@@ -85,8 +85,14 @@ export function resetBraveRateLimiter(): void {
 	braveQueue = Promise.resolve();
 }
 
-function decodeHtmlEntities(text: string): string {
-	return text
+/**
+ * Decode standard HTML-escaped characters returned by Brave Search API `description` / `extra_snippets`
+ * even when `text_decorations=false` (live Brave responses return UTF-8 punctuation like `—`/`…` directly
+ * while HTML-escaping `&amp;`, `&#x27;`, `&quot;`, `&lt;`, `&gt;`). Kept dependency-free to preserve zero
+ * runtime dependencies.
+ */
+function decodeBraveHtmlEntities(raw: string): string {
+	return raw
 		.replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
 			const code = Number.parseInt(hex, 16);
 			return Number.isFinite(code) && code > 0 && code <= 0x10_ffff
@@ -99,16 +105,12 @@ function decodeHtmlEntities(text: string): string {
 				? String.fromCodePoint(code)
 				: _;
 		})
-		.replace(/&nbsp;/giu, " ")
 		.replace(/&quot;/giu, '"')
 		.replace(/&apos;/giu, "'")
 		.replace(/&lt;/giu, "<")
 		.replace(/&gt;/giu, ">")
-		.replace(/&amp;/giu, "&");
-}
-
-function cleanBraveText(raw: string): string {
-	return decodeHtmlEntities(raw.replace(/<\/?(?:strong|b|em|i|mark)\b[^>]*>/giu, "")).trim();
+		.replace(/&amp;/giu, "&")
+		.trim();
 }
 
 export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
@@ -191,7 +193,7 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 			continue;
 		}
 		const itemUrl = item.url.trim();
-		const cleanedTitle = typeof item.title === "string" ? cleanBraveText(item.title) : "";
+		const cleanedTitle = typeof item.title === "string" ? decodeBraveHtmlEntities(item.title) : "";
 		const title = cleanedTitle.length > 0 ? cleanedTitle : itemUrl;
 		const publishedDate =
 			typeof item.page_age === "string" && item.page_age.trim().length > 0
@@ -201,7 +203,7 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 					: undefined;
 		const parts: string[] = [];
 		if (typeof item.description === "string") {
-			const cleanedDesc = cleanBraveText(item.description);
+			const cleanedDesc = decodeBraveHtmlEntities(item.description);
 			if (cleanedDesc.length > 0) {
 				parts.push(cleanedDesc);
 			}
@@ -209,7 +211,7 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 		if (Array.isArray(item.extra_snippets)) {
 			for (const extra of item.extra_snippets) {
 				if (typeof extra === "string") {
-					const cleanedExtra = cleanBraveText(extra);
+					const cleanedExtra = decodeBraveHtmlEntities(extra);
 					if (cleanedExtra.length > 0) {
 						parts.push(cleanedExtra);
 					}

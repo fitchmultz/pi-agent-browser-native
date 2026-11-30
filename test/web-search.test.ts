@@ -214,10 +214,10 @@ describe("agent_browser_web_search tool", () => {
 					web: {
 						results: [
 							{
-								title: "<strong>Brave</strong> &amp; Result",
+								title: "Brave &amp; Result",
 								url: "https://brave.com/search",
 								page_age: "2026-11-01",
-								description: "Independent <strong>search</strong> &amp; index.",
+								description: "Brave&#x27;s independent search &amp; index — UTF-8.",
 								extra_snippets: ["Fast &quot;API&quot; fallback."],
 							},
 						],
@@ -253,15 +253,18 @@ describe("agent_browser_web_search tool", () => {
 			assert.equal(res.details?.provider, "brave");
 			assert.equal(res.details?.resultCount, 1);
 			const braveText = res.content[0]?.type === "text" ? res.content[0].text : "";
-			assert.ok(braveText.includes("Brave & Result"), "HTML entities and <strong> must be cleaned");
-			assert.ok(!braveText.includes("<strong>"), "<strong> markup must not leak into text");
+			assert.ok(braveText.includes("Brave & Result"), "HTML entities must be decoded");
+			assert.ok(
+				braveText.includes("Brave's independent search & index — UTF-8."),
+				"Brave HTML entities must decode cleanly while preserving UTF-8 punctuation",
+			);
 			const structured = res.structuredContent as {
 				results: Array<{ title: string; snippet: string }>;
 			};
 			assert.equal(structured.results[0]?.title, "Brave & Result");
 			assert.equal(
 				structured.results[0]?.snippet,
-				'Independent search & index.\nFast "API" fallback.',
+				'Brave\'s independent search & index — UTF-8.\nFast "API" fallback.',
 			);
 		} finally {
 			server.close();
