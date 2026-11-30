@@ -39,6 +39,11 @@
 		"CHANGELOG.md",
 		"LICENSE"
 	],
+	"os": [
+		"darwin",
+		"linux",
+		"android"
+	],
 	"type": "module",
 	"scripts": {
 		"build": "node scripts/build.mjs",
