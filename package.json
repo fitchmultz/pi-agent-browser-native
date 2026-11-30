@@ -41,7 +41,8 @@
 	],
 	"os": [
 		"darwin",
-		"linux"
+		"linux",
+		"android"
 	],
 	"type": "module",
 	"scripts": {
