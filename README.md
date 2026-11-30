@@ -20,11 +20,11 @@ Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser
 pi install npm:pi-agent-browser-native
 ```
 
-Verify prerequisites or inspect active config and shared browser state at any time:
+Verify prerequisites or inspect active config and shared browser state at any time (or run `pi-agent-browser-doctor` / `pi-agent-browser status` directly when also installed via `npm install -g pi-agent-browser-native`):
 
 ```bash
-pi-agent-browser-doctor
-pi-agent-browser status
+npx --package pi-agent-browser-native pi-agent-browser-doctor
+npx --package pi-agent-browser-native pi-agent-browser status
 ```
 
 ## Shared Persistent Auth
