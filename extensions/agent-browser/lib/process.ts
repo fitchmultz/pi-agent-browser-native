@@ -19,8 +19,8 @@ export interface RunProcessResult {
 }
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
+/** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
-const KILL_GRACE_MS = 1_500;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string {
 	const override = env.PI_AGENT_BROWSER_BIN?.trim();
@@ -28,59 +28,65 @@ export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): str
 }
 
 /**
- * Spawn `agent-browser` directly without a shell.
+ * Spawn `agent-browser` directly without a shell using Node's native AbortSignal support.
  * Resolves promptly even if a detached browser/daemon inherits stdio FDs.
  */
 export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessResult> {
+	if (process.platform === "win32") {
+		return Promise.resolve({
+			stdout: "",
+			stderr: "",
+			exitCode: 1,
+			timedOut: false,
+			aborted: false,
+			spawnError:
+				"pi-agent-browser-native supports macOS and Linux only; native Windows is not supported.",
+		});
+	}
+
 	const env = options.env ?? process.env;
 	const binary = getAgentBrowserBinary(env);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-	return new Promise<RunProcessResult>((resolvePromise) => {
-		if (options.signal?.aborted) {
-			resolvePromise({
-				stdout: "",
-				stderr: "Aborted before launch.",
-				exitCode: 130,
-				timedOut: false,
-				aborted: true,
-			});
-			return;
-		}
+	if (options.signal?.aborted) {
+		return Promise.resolve({
+			stdout: "",
+			stderr: "Aborted before launch.",
+			exitCode: 130,
+			timedOut: false,
+			aborted: true,
+		});
+	}
 
+	const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+	const combinedSignal =
+		options.signal && timeoutSignal
+			? AbortSignal.any([options.signal, timeoutSignal])
+			: (options.signal ?? timeoutSignal);
+
+	return new Promise<RunProcessResult>((resolvePromise) => {
 		const child = spawn(binary, [...options.args], {
 			cwd: options.cwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
+			...(combinedSignal ? { signal: combinedSignal, killSignal: "SIGTERM" } : {}),
 		});
 
 		const stdoutChunks: Buffer[] = [];
 		const stderrChunks: Buffer[] = [];
 		let settled = false;
-		let timedOut = false;
-		let aborted = false;
 		let exitTimer: NodeJS.Timeout | undefined;
-		let killTimer: NodeJS.Timeout | undefined;
-
-		const cleanup = () => {
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-			}
-			if (exitTimer) {
-				clearTimeout(exitTimer);
-			}
-			if (killTimer) {
-				clearTimeout(killTimer);
-			}
-			options.signal?.removeEventListener("abort", onAbort);
-		};
 
 		const finish = (exitCode: number, spawnError?: string) => {
 			if (settled) {
 				return;
 			}
 			settled = true;
-			cleanup();
+			if (exitTimer) {
+				clearTimeout(exitTimer);
+			}
+			const aborted = Boolean(options.signal?.aborted);
+			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
 			resolvePromise({
 				stdout: Buffer.concat(stdoutChunks).toString("utf8"),
 				stderr: Buffer.concat(stderrChunks).toString("utf8"),
@@ -91,55 +97,22 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			});
 		};
 
-		const terminate = () => {
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// Ignore if already exited.
-			}
-			killTimer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// Ignore if already exited.
-				}
-			}, KILL_GRACE_MS);
-			killTimer.unref();
-		};
-
-		const onAbort = () => {
-			aborted = true;
-			terminate();
-		};
-
-		const timeoutTimer =
-			timeoutMs > 0
-				? setTimeout(() => {
-						timedOut = true;
-						terminate();
-					}, timeoutMs)
-				: undefined;
-		timeoutTimer?.unref();
-
-		options.signal?.addEventListener("abort", onAbort, { once: true });
-
 		child.stdout.on("data", (chunk: Buffer) => {
 			stdoutChunks.push(chunk);
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
 			stderrChunks.push(chunk);
 		});
-
 		child.stdin.on("error", () => {
 			// Ignore EPIPE if child closes stdin early.
 		});
-		if (options.stdin !== undefined) {
-			child.stdin.end(options.stdin);
-		} else {
-			child.stdin.end();
-		}
+		child.stdin.end(options.stdin ?? "");
 
 		child.once("error", (error: NodeJS.ErrnoException) => {
+			if (error.name === "AbortError") {
+				finish(options.signal?.aborted ? 130 : 124);
+				return;
+			}
 			if (error.code === "ENOENT") {
 				finish(
 					127,
@@ -152,7 +125,6 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 
 		child.once("exit", (code, sig) => {
 			const resolvedCode = code ?? (sig ? 128 : 1);
-			// Wait briefly for normal stdio flush, then destroy inherited pipes so background Chrome never hangs us.
 			exitTimer = setTimeout(() => {
 				child.stdout.destroy();
 				child.stderr.destroy();
@@ -162,8 +134,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 
 		child.once("close", (code, sig) => {
-			const resolvedCode = code ?? (sig ? 128 : 1);
-			finish(resolvedCode);
+			finish(code ?? (sig ? 128 : 1));
 		});
 	});
 }

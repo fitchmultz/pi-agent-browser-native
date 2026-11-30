@@ -49,6 +49,7 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			args: ["--session", "pi-shared-browser-real-test", "close"],
 			cwd: tempDir,
 		});
+		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(tempDir, { recursive: true, force: true });
 		if (savedProfileRoot === undefined) {
@@ -207,6 +208,15 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		assert.ok(
 			fresh.content[0]?.type === "text" && !fresh.content[0].text.includes("pi_auth=alive"),
 		);
+		await Promise.all(
+			[...runtime.freshSessions].map((freshSession) =>
+				runAgentBrowser({
+					args: ["--session", freshSession, "close"],
+					cwd: tempDir,
+				}),
+			),
+		);
+		runtime.freshSessions.clear();
 
 		// Close A & B, restart shared host, and verify C still has all 3 auth stores persisted!
 		await tool.execute(

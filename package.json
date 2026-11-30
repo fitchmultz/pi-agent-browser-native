@@ -39,6 +39,10 @@
 		"CHANGELOG.md",
 		"LICENSE"
 	],
+	"os": [
+		"darwin",
+		"linux"
+	],
 	"type": "module",
 	"scripts": {
 		"build": "node scripts/build.mjs",
@@ -49,7 +53,7 @@
 		"format": "oxfmt --write .",
 		"format:check": "oxfmt --check .",
 		"test": "tsx --test \"test/**/*.test.ts\"",
-		"test:real": "PI_AGENT_BROWSER_REAL_UPSTREAM=1 tsx --test test/real-upstream.test.ts",
+		"test:real": "PI_AGENT_BROWSER_REAL_UPSTREAM=1 tsx --test --test-force-exit test/real-upstream.test.ts",
 		"doctor": "node scripts/doctor.mjs",
 		"verify:package": "node scripts/verify-package.mjs --smoke-pi",
 		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm test",

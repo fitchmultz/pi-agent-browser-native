@@ -2,11 +2,15 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import type { ImageContent, JsonValue, TextContent } from "@earendil-works/pi-ai";
-import type {
-	AgentToolResult,
-	ExtensionAPI,
-	ExtensionToolContext,
-	ToolDefinition,
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	truncateHead,
+	type AgentToolResult,
+	type ExtensionAPI,
+	type ExtensionToolContext,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { parseArgv } from "./argv.js";
@@ -27,12 +31,12 @@ import {
 } from "./session.js";
 import {
 	closeSharedAttachedSession,
+	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
 	isStaleCdpError,
 } from "./shared-browser.js";
 
-const MAX_INLINE_TEXT_CHARS = 40_000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_BATCH_IMAGES = 4;
 
@@ -261,7 +265,7 @@ function formatCleanData(data: unknown): string {
 		return "OK";
 	}
 	if (typeof data === "string") {
-		return data;
+		return data.length > 0 ? data : "(empty)";
 	}
 	if (isRecord(data)) {
 		// Unwrap common single-field upstream payloads for crisp model readability.
@@ -276,7 +280,7 @@ function formatCleanData(data: unknown): string {
 					onlyKey === "title") &&
 				typeof onlyVal === "string"
 			) {
-				return onlyVal;
+				return onlyVal.length > 0 ? onlyVal : "(empty)";
 			}
 		}
 	}
@@ -302,21 +306,25 @@ function applyOutputPathOrTruncate(
 		writeFileSync(resolved, fullText, "utf8");
 		const preview =
 			fullText.length > 800
-				? `${fullText.slice(0, 800)}\n... (${fullText.length} chars total)`
+				? `${fullText.slice(0, 800)}\n... (${formatSize(Buffer.byteLength(fullText, "utf8"))} total)`
 				: fullText;
 		return {
-			visibleText: `Saved output (${fullText.length} chars) to ${resolved}\n\n${preview}`,
+			visibleText: `Saved output (${formatSize(Buffer.byteLength(fullText, "utf8"))}) to ${resolved}\n\n${preview}`,
 			savedPath: resolved,
 		};
 	}
 
-	if (fullText.length <= MAX_INLINE_TEXT_CHARS) {
+	const truncated = truncateHead(fullText, {
+		maxBytes: DEFAULT_MAX_BYTES,
+		maxLines: DEFAULT_MAX_LINES,
+	});
+	if (!truncated.truncated) {
 		return { visibleText: fullText };
 	}
 
 	const spillPath = writeSpillFile(fullText);
 	return {
-		visibleText: `${fullText.slice(0, MAX_INLINE_TEXT_CHARS)}\n\n[Output truncated at ${MAX_INLINE_TEXT_CHARS} of ${fullText.length} chars; full output saved to ${spillPath}]`,
+		visibleText: `${truncated.content}\n\n[Output truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}); full output saved to ${spillPath}]`,
 		savedPath: spillPath,
 	};
 }
@@ -468,8 +476,12 @@ export function createBrowserTool(
 						timeoutMs,
 						...(signal ? { signal } : {}),
 					});
-					// Transparent one-shot recovery if the shared browser restarted (e.g. after `/browser-auth` or idle exit).
-					if (proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) {
+					// Transparent one-shot recovery if the shared browser restarted or the pinned daemon exited
+					// and upstream silently launched an unattached local browser instead of talking to the host.
+					const needsReattach =
+						(proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) ||
+						(proc.exitCode === 0 && didUnexpectedlyLaunchLocalBrowser(proc.stdout));
+					if (needsReattach) {
 						const refreshedHost = await ensureSharedHost({
 							config: config.browser,
 							...(params.profile ? { profileOverride: params.profile } : {}),
@@ -637,7 +649,7 @@ export function createBrowserTool(
 				cwd,
 			);
 			const content: (TextContent | ImageContent)[] = [
-				{ type: "text", text: visibleText },
+				{ type: "text", text: visibleText.length > 0 ? visibleText : "(empty)" },
 				...images,
 			];
 

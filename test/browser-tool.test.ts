@@ -73,7 +73,15 @@ process.stdin.on("end", () => {
 	if (args.includes("huge")) {
 		console.log(JSON.stringify({
 			success: true,
-			data: { text: "X".repeat(50000) },
+			data: { text: "X".repeat(60000) },
+			error: null,
+		}));
+		process.exit(0);
+	}
+	if (args.includes("empty-title")) {
+		console.log(JSON.stringify({
+			success: true,
+			data: { title: "" },
 			error: null,
 		}));
 		process.exit(0);
@@ -198,7 +206,7 @@ describe("agent_browser tool execution", () => {
 		);
 	});
 
-	it("redacts cookies, writes outputPath, and spills >40KiB output to disk", async () => {
+	it("redacts cookies, writes outputPath, spills >DEFAULT_MAX_BYTES via Pi truncateHead, and never emits empty text", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-tool-out-"));
 		tempDirs.push(dir);
 		const logPath = join(dir, "calls.jsonl");
@@ -227,7 +235,7 @@ describe("agent_browser tool execution", () => {
 			makeCtx(dir),
 		);
 		assert.equal(existsSync(outFile), true);
-		assert.equal(readFileSync(outFile, "utf8").length, 50_000);
+		assert.equal(readFileSync(outFile, "utf8").length, 60_000);
 		assert.equal(savedRes.details?.outputPath, outFile);
 
 		const spilledRes = await tool.execute(
@@ -240,6 +248,16 @@ describe("agent_browser tool execution", () => {
 		const spilledText = spilledRes.content[0]?.type === "text" ? spilledRes.content[0].text : "";
 		assert.ok(spilledText.includes("Output truncated"));
 		assert.ok(spilledRes.details?.outputPath && existsSync(spilledRes.details.outputPath));
+
+		const emptyRes = await tool.execute(
+			"c7b",
+			{ args: ["empty-title"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		assert.equal(emptyRes.isError, false);
+		assert.equal(emptyRes.content[0]?.type === "text" ? emptyRes.content[0].text : "", "(empty)");
 	});
 
 	it("keeps explicit --json parseable and reports ENOENT clearly", async () => {

@@ -8,6 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import {
 	clearSharedBrowserCache,
 	closeSharedAttachedSession,
+	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
@@ -112,7 +113,7 @@ describe("shared persistent browser orchestration", () => {
 		assert.equal(host2.port, port);
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterLaunch);
 
-		// First attach opens a new pinned tab on the shared CDP port.
+		// First attach opens a new pinned tab on the shared CDP port with `--idle-timeout 0`.
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-aaa",
 			host: host1,
@@ -122,11 +123,14 @@ describe("shared persistent browser orchestration", () => {
 		const callsAfterAttach = readFileSync(logPath, "utf8").trim().split("\n");
 		assert.ok(
 			callsAfterAttach.some(
-				(line) => line.includes(`"--cdp","${port}"`) && line.includes('"--pin-tab"'),
+				(line) =>
+					line.includes(`"--cdp","${port}"`) &&
+					line.includes('"--pin-tab"') &&
+					line.includes('"--idle-timeout","0"'),
 			),
 		);
 
-		// Second attach in same process hits in-memory cache with zero spawns.
+		// Second attach in same process hits cache with zero spawns.
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-aaa",
 			host: host1,
@@ -134,6 +138,45 @@ describe("shared persistent browser orchestration", () => {
 			env,
 		});
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterAttach.length);
+
+		// If the recorded daemon PID is dead, fast-path detects it immediately and re-attaches.
+		clearSharedBrowserCache();
+		writeFileSync(
+			join(host1.profileDir, ".pi-tabs", "pi-root-dead.json"),
+			JSON.stringify({ port, pid: 99_999_999, updatedAt: Date.now() }),
+		);
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-dead",
+			host: host1,
+			cwd: dir,
+			env,
+		});
+		const callsAfterDeadReattach = readFileSync(logPath, "utf8").trim().split("\n");
+		assert.ok(
+			callsAfterDeadReattach
+				.slice(callsAfterAttach.length)
+				.some((l) => l.includes('"pi-root-dead"') && l.includes('"--pin-tab"')),
+		);
+
+		// Defense-in-depth detector spots detached local browser launches from upstream lifecycle JSON.
+		assert.equal(
+			didUnexpectedlyLaunchLocalBrowser(
+				JSON.stringify({
+					success: true,
+					lifecycle: { effectiveLaunch: { browserLaunched: true } },
+				}),
+			),
+			true,
+		);
+		assert.equal(
+			didUnexpectedlyLaunchLocalBrowser(
+				JSON.stringify({
+					success: true,
+					lifecycle: { effectiveLaunch: { browserLaunched: false } },
+				}),
+			),
+			false,
+		);
 
 		// Simulated subagent (cleared in-memory cache, active daemon) reuses parent's tab via marker + session info!
 		clearSharedBrowserCache();
@@ -144,7 +187,7 @@ describe("shared persistent browser orchestration", () => {
 			env: { ...env, FAKE_DAEMON_ACTIVE: "1" },
 		});
 		const callsAfterSubagent = readFileSync(logPath, "utf8").trim().split("\n");
-		const subagentCalls = callsAfterSubagent.slice(callsAfterAttach.length);
+		const subagentCalls = callsAfterSubagent.slice(callsAfterDeadReattach.length);
 		assert.equal(subagentCalls.length, 1);
 		assert.ok(subagentCalls[0]?.includes('"session","info"'));
 

@@ -1,82 +1,103 @@
-/** Global flags in agent-browser 0.45+ that consume the next argv token as a value. */
-const GLOBAL_VALUE_FLAGS = new Set([
-	"--session",
-	"--namespace",
-	"--profile",
-	"--state",
-	"--cdp",
-	"--cdp-headers",
-	"--executable-path",
-	"--extension",
-	"--args",
-	"--user-agent",
-	"--proxy",
-	"--proxy-bypass",
-	"--provider",
-	"-p",
-	"--device",
-	"--color-scheme",
-	"--download-path",
-	"--allowed-domains",
-	"--engine",
-	"--init-script",
-	"--idle-timeout",
-	"--config",
-	"--session-name",
-	"--restore",
-	"--restore-save",
-	"--restore-check-url",
-	"--restore-check-text",
-	"--restore-check-selector",
-	"--capture",
-	"--enable",
-	"--ca-cert",
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+
+/**
+ * Only the `agent-browser` flags that affect wrapper routing, output formatting, or screenshot extraction.
+ * Everything else passes through untouched via `parseArgs({ strict: false, allowPositionals: true, tokens: true })`.
+ */
+const PARSE_OPTIONS: ParseArgsOptionsConfig = {
+	session: { type: "string" },
+	namespace: { type: "string" },
+	profile: { type: "string" },
+	state: { type: "string" },
+	cdp: { type: "string" },
+	"cdp-headers": { type: "string" },
+	"executable-path": { type: "string" },
+	extension: { type: "string" },
+	args: { type: "string" },
+	"user-agent": { type: "string" },
+	proxy: { type: "string" },
+	"proxy-bypass": { type: "string" },
+	provider: { type: "string", short: "p" },
+	device: { type: "string" },
+	"color-scheme": { type: "string" },
+	"download-path": { type: "string" },
+	"allowed-domains": { type: "string" },
+	engine: { type: "string" },
+	"init-script": { type: "string" },
+	"idle-timeout": { type: "string" },
+	config: { type: "string" },
+	"session-name": { type: "string" },
+	restore: { type: "string" },
+	"restore-save": { type: "string" },
+	"restore-check-url": { type: "string" },
+	"restore-check-text": { type: "string" },
+	"restore-check-selector": { type: "string" },
+	capture: { type: "string" },
+	enable: { type: "string" },
+	"ca-cert": { type: "string" },
+	// Screenshot-local value flags so positional output path extraction skips option values.
+	selector: { type: "string", short: "s" },
+	format: { type: "string" },
+	quality: { type: "string" },
+	clip: { type: "string" },
+	// Boolean flags inspected by the wrapper.
+	help: { type: "boolean", short: "h" },
+	version: { type: "boolean", short: "V" },
+	json: { type: "boolean" },
+	all: { type: "boolean" },
+	headed: { type: "boolean" },
+	"auto-connect": { type: "boolean" },
+	"no-auto-connect": { type: "boolean" },
+	"ignore-https-errors": { type: "boolean" },
+	"allow-file-access": { type: "boolean" },
+	"hide-scrollbars": { type: "boolean" },
+	webgpu: { type: "boolean" },
+	"no-webmcp": { type: "boolean" },
+	"pin-tab": { type: "boolean" },
+	relaunch: { type: "boolean" },
+};
+
+const OPTIONAL_BOOL_FLAGS = new Set([
+	"headed",
+	"auto-connect",
+	"no-auto-connect",
+	"ignore-https-errors",
+	"allow-file-access",
+	"hide-scrollbars",
+	"webgpu",
+	"no-webmcp",
+	"pin-tab",
+	"relaunch",
 ]);
 
-/** Global boolean flags that may optionally take a separated `true` or `false` token. */
-const GLOBAL_OPTIONAL_BOOL_FLAGS = new Set([
-	"--headed",
-	"--auto-connect",
-	"--no-auto-connect",
-	"--ignore-https-errors",
-	"--allow-file-access",
-	"--hide-scrollbars",
-	"--webgpu",
-	"--no-webmcp",
-	"--pin-tab",
-	"--relaunch",
-]);
-
-/** Global flags that signal the caller wants custom browser launch/attach semantics, bypassing shared host. */
+/** Launch/attach flags where the caller explicitly requests non-shared browser semantics. */
 const SHARED_HOST_BYPASS_FLAGS = new Set([
-	"--session",
-	"--namespace",
-	"--profile",
-	"--state",
-	"--cdp",
-	"--cdp-headers",
-	"--auto-connect",
-	"--no-auto-connect",
-	"--allowed-domains",
-	"--provider",
-	"-p",
-	"--device",
-	"--config",
-	"--extension",
-	"--proxy",
-	"--proxy-bypass",
-	"--ignore-https-errors",
-	"--allow-file-access",
-	"--ca-cert",
-	"--init-script",
-	"--user-agent",
-	"--args",
-	"--restore",
-	"--session-name",
-	"--executable-path",
+	"session",
+	"namespace",
+	"profile",
+	"state",
+	"cdp",
+	"cdp-headers",
+	"auto-connect",
+	"no-auto-connect",
+	"allowed-domains",
+	"provider",
+	"device",
+	"config",
+	"extension",
+	"proxy",
+	"proxy-bypass",
+	"ignore-https-errors",
+	"allow-file-access",
+	"ca-cert",
+	"init-script",
+	"user-agent",
+	"args",
+	"restore",
+	"session-name",
+	"executable-path",
 ]);
 
-const INSPECTION_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
 const CLOSE_COMMANDS = new Set(["close", "quit", "exit"]);
 
 export interface ParsedArgv {
@@ -94,18 +115,6 @@ export interface ParsedArgv {
 	readonly bypassesSharedHost: boolean;
 	readonly bypassesProfileDefault: boolean;
 	readonly screenshotPath: string | undefined;
-}
-
-function splitFlagToken(token: string): { flag: string; inlineValue: string | undefined } {
-	const eq = token.indexOf("=");
-	if (eq <= 0) {
-		return { flag: token, inlineValue: undefined };
-	}
-	return { flag: token.slice(0, eq), inlineValue: token.slice(eq + 1) };
-}
-
-function isCommandWaitState(command: string | undefined, flag: string): boolean {
-	return command === "wait" && flag === "--state";
 }
 
 function isStatelessLocalCommand(
@@ -143,32 +152,19 @@ function isStatelessLocalCommand(
 	return false;
 }
 
-function extractScreenshotPath(args: readonly string[], commandIndex: number): string | undefined {
-	const VALUE_OPTS = new Set(["--selector", "-s", "--format", "--quality", "--clip"]);
-	let endOfOptions = false;
-	for (let i = commandIndex + 1; i < args.length; i++) {
-		const token = args[i] ?? "";
-		if (!endOfOptions && token === "--") {
-			endOfOptions = true;
-			continue;
-		}
-		if (!endOfOptions && token.startsWith("-")) {
-			const { flag, inlineValue } = splitFlagToken(token);
-			if (inlineValue === undefined && (VALUE_OPTS.has(flag) || GLOBAL_VALUE_FLAGS.has(flag))) {
-				i += 1;
-			}
-			continue;
-		}
-		return token.length > 0 ? token : undefined;
-	}
-	return undefined;
-}
-
 /**
- * Parse raw agent-browser argv faithfully without mutating caller operands.
- * Stops flag scanning at `--` so operands like `open -- --draft` stay literal.
+ * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
+ * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
  */
 export function parseArgv(args: readonly string[]): ParsedArgv {
+	const { tokens } = parseArgs({
+		args: [...args],
+		options: PARSE_OPTIONS,
+		strict: false,
+		allowPositionals: true,
+		tokens: true,
+	});
+
 	let command: string | undefined;
 	let subcommand: string | undefined;
 	let commandIndex = -1;
@@ -177,118 +173,108 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 	let explicitJson = false;
 	let explicitEngine: string | undefined;
 	let explicitHeaded = false;
-	let bypassesSharedHost = false;
-	let bypassesProfileDefault = false;
-	let isCloseAll = false;
-	let afterEndOfOptions = false;
+	let explicitAutoConnect = false;
+	let explicitCloseAll = false;
+	let bypassesFromOtherFlags = false;
+	let screenshotPath: string | undefined;
 
-	for (let i = 0; i < args.length; i++) {
-		const token = args[i] ?? "";
-		if (afterEndOfOptions) {
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (!token || token.kind === "option-terminator") {
+			continue;
+		}
+		if (token.kind === "positional") {
 			if (command === undefined) {
-				command = token;
-				commandIndex = i;
+				command = token.value;
+				commandIndex = token.index;
 			} else if (subcommand === undefined) {
-				subcommand = token;
+				subcommand = token.value;
+			}
+			if (command === "screenshot" && token.index > commandIndex && screenshotPath === undefined) {
+				screenshotPath = token.value.length > 0 ? token.value : undefined;
 			}
 			continue;
 		}
-		if (token === "--") {
-			afterEndOfOptions = true;
+
+		// `token.kind === "option"`
+		const name = token.name;
+		const value = typeof token.value === "string" ? token.value : undefined;
+
+		if (name === "help" || name === "version") {
+			isInspection = true;
 			continue;
 		}
-		if (token.startsWith("-")) {
-			const { flag, inlineValue } = splitFlagToken(token);
-			if (INSPECTION_FLAGS.has(flag)) {
-				isInspection = true;
-				continue;
-			}
-			if (flag === "--json") {
-				explicitJson = inlineValue !== "false";
-				continue;
-			}
-			if (flag === "--all" && command !== undefined && CLOSE_COMMANDS.has(command)) {
-				isCloseAll = true;
-				continue;
-			}
-			if (GLOBAL_VALUE_FLAGS.has(flag) && !isCommandWaitState(command, flag)) {
-				let value = inlineValue;
-				if (value === undefined && i + 1 < args.length) {
-					value = args[i + 1];
+		if (name === "json") {
+			explicitJson = true;
+			continue;
+		}
+		if (name === "all") {
+			explicitCloseAll = true;
+			continue;
+		}
+
+		// Handle both `--flag=false` inline values and optional separated `true`/`false` tokens.
+		let boolEnabled = true;
+		if (OPTIONAL_BOOL_FLAGS.has(name)) {
+			const rawToken = args[token.index] ?? "";
+			const eqIdx = rawToken.indexOf("=");
+			if (eqIdx > 0) {
+				boolEnabled = rawToken.slice(eqIdx + 1) !== "false";
+			} else {
+				const next = tokens[i + 1];
+				if (next?.kind === "positional" && (next.value === "true" || next.value === "false")) {
+					boolEnabled = next.value === "true";
 					i += 1;
 				}
-				if (flag === "--session" && value !== undefined && value.length > 0) {
-					explicitSession = value;
-				}
-				if (flag === "--engine" && value !== undefined && value.length > 0) {
-					explicitEngine = value.toLowerCase();
-					if (explicitEngine !== "chrome") {
-						bypassesSharedHost = true;
-						bypassesProfileDefault = true;
-					}
-				}
-				if (SHARED_HOST_BYPASS_FLAGS.has(flag)) {
-					bypassesSharedHost = true;
-				}
-				if (
-					flag === "--session" ||
-					flag === "--profile" ||
-					flag === "--state" ||
-					flag === "--allowed-domains" ||
-					flag === "--cdp" ||
-					flag === "--provider" ||
-					flag === "-p" ||
-					flag === "--device"
-				) {
-					bypassesProfileDefault = true;
-				}
-				continue;
 			}
-			if (GLOBAL_OPTIONAL_BOOL_FLAGS.has(flag)) {
-				let boolVal = true;
-				if (inlineValue !== undefined) {
-					boolVal = inlineValue !== "false";
-				} else if (i + 1 < args.length && (args[i + 1] === "true" || args[i + 1] === "false")) {
-					boolVal = args[i + 1] === "true";
-					i += 1;
-				}
-				if (flag === "--headed") {
-					explicitHeaded = boolVal;
-					if (boolVal) {
-						bypassesSharedHost = true;
-					}
-				}
-				if (SHARED_HOST_BYPASS_FLAGS.has(flag) && boolVal) {
-					bypassesSharedHost = true;
-				}
-				if (flag === "--auto-connect" && boolVal) {
-					bypassesProfileDefault = true;
-				}
-				continue;
+		}
+
+		if (name === "headed") {
+			explicitHeaded = boolEnabled;
+			continue;
+		}
+		if (name === "auto-connect") {
+			explicitAutoConnect = boolEnabled;
+			continue;
+		}
+		if (name === "no-auto-connect") {
+			explicitAutoConnect = !boolEnabled;
+			bypassesFromOtherFlags = true;
+			continue;
+		}
+		if (name === "session" && value !== undefined) {
+			explicitSession = value;
+			bypassesFromOtherFlags = true;
+			continue;
+		}
+		if (name === "engine" && value !== undefined) {
+			explicitEngine = value;
+			const lower = value.toLowerCase();
+			if (lower !== "chrome" && lower !== "chromium") {
+				bypassesFromOtherFlags = true;
 			}
 			continue;
 		}
-		if (command === undefined) {
-			command = token;
-			commandIndex = i;
-		} else if (subcommand === undefined) {
-			subcommand = token;
+		// `wait --state <visible|hidden|...>` is a wait predicate, not launch storage state.
+		if (name === "state" && command === "wait") {
+			continue;
+		}
+		if (SHARED_HOST_BYPASS_FLAGS.has(name)) {
+			bypassesFromOtherFlags = true;
 		}
 	}
 
+	const bypassesSharedHost = bypassesFromOtherFlags || explicitHeaded || explicitAutoConnect;
+
 	const isClose = command !== undefined && CLOSE_COMMANDS.has(command);
-	const isStatelessLocal = isStatelessLocalCommand(command, subcommand);
-	const screenshotPath =
-		command === "screenshot" && commandIndex >= 0
-			? extractScreenshotPath(args, commandIndex)
-			: undefined;
+	const isCloseAll = isClose && explicitCloseAll;
 
 	return {
 		command,
 		subcommand,
 		commandIndex,
 		isInspection,
-		isStatelessLocal,
+		isStatelessLocal: isStatelessLocalCommand(command, subcommand),
 		isClose,
 		isCloseAll,
 		explicitSession,
@@ -296,7 +282,7 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		explicitEngine,
 		explicitHeaded,
 		bypassesSharedHost,
-		bypassesProfileDefault,
+		bypassesProfileDefault: bypassesSharedHost,
 		screenshotPath,
 	};
 }

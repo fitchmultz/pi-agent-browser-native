@@ -4,19 +4,17 @@ import {
 	openSync,
 	readFileSync,
 	rmSync,
-	statSync,
 	unlinkSync,
 	writeFileSync,
 	closeSync,
 } from "node:fs";
-import { get as httpGet } from "node:http";
 import { dirname, join } from "node:path";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
 	resolveSharedProfileDir,
 } from "./config.js";
-import { runAgentBrowser } from "./process.js";
+import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
 
 export interface SharedHostInfo {
 	readonly port: number;
@@ -25,16 +23,20 @@ export interface SharedHostInfo {
 	readonly profileLabel: string;
 }
 
-const LOCK_STALE_MS = 35_000;
-const LOCK_WAIT_TIMEOUT_MS = 35_000;
-const LOCK_POLL_MS = 100;
-const CDP_PROBE_TIMEOUT_MS = 450;
+interface AttachedSessionRecord {
+	readonly port: number;
+	readonly pid?: number;
+}
 
-/** In-memory cache of `sessionName -> attached host port` for zero-overhead follow-ups. */
-const attachedPortCache = new Map<string, number>();
+const LOCK_POLL_MS = 100;
+/** Localhost loopback TCP connect/refuse settles in <5ms; 1s absorbs cold CI startup jitter. */
+const CDP_PROBE_TIMEOUT_MS = 1_000;
+
+/** In-memory cache of `sessionName -> { port, pid }` for microsecond PID-verified fast paths. */
+const attachedCache = new Map<string, AttachedSessionRecord>();
 
 export function clearSharedBrowserCache(): void {
-	attachedPortCache.clear();
+	attachedCache.clear();
 }
 
 function readDevToolsPort(profileDir: string): number | undefined {
@@ -55,23 +57,16 @@ function readDevToolsPort(profileDir: string): number | undefined {
 }
 
 /** Fast loopback probe (~1 ms) to confirm the shared browser CDP endpoint is actually serving. */
-export function probeCdpPort(port: number): Promise<boolean> {
-	return new Promise<boolean>((resolvePromise) => {
-		const req = httpGet(
-			{ host: "127.0.0.1", port, path: "/json/version", timeout: CDP_PROBE_TIMEOUT_MS },
-			(res) => {
-				res.resume();
-				resolvePromise(res.statusCode === 200);
-			},
-		);
-		req.on("timeout", () => {
-			req.destroy();
-			resolvePromise(false);
+export async function probeCdpPort(port: number): Promise<boolean> {
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+			signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
 		});
-		req.on("error", () => {
-			resolvePromise(false);
-		});
-	});
+		await response.body?.cancel();
+		return response.ok;
+	} catch {
+		return false;
+	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -82,7 +77,7 @@ function getErrorCode(error: unknown): string | undefined {
 	return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
 	if (!Number.isInteger(pid) || pid <= 0) {
 		return false;
 	}
@@ -96,19 +91,12 @@ function isProcessAlive(pid: number): boolean {
 
 function isLockStale(lockPath: string): boolean {
 	try {
-		const stats = statSync(lockPath);
-		if (Date.now() - stats.mtimeMs > LOCK_STALE_MS) {
-			return true;
-		}
 		const content = readFileSync(lockPath, "utf8").trim();
 		const pid = Number.parseInt(content, 10);
-		if (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid)) {
-			return true;
-		}
+		return !Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid);
 	} catch {
 		return true;
 	}
-	return false;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -148,7 +136,7 @@ async function acquireLockFile(lockPath: string, deadline: number): Promise<void
 
 async function withProfileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
 	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-	await acquireLockFile(lockPath, Date.now() + LOCK_WAIT_TIMEOUT_MS);
+	await acquireLockFile(lockPath, Date.now() + DEFAULT_TIMEOUT_MS);
 	try {
 		return await fn();
 	} finally {
@@ -182,6 +170,7 @@ function buildHostLaunchArgs(
 	if (headed) {
 		args.push("--headed");
 	}
+	// Per `agent-browser --help`: `--idle-timeout 0` disables auto-shutdown so persistent auth stays alive.
 	args.push("--idle-timeout", String(headed ? 0 : idleTimeoutMs));
 	args.push("--json", "open", url);
 	return args;
@@ -205,7 +194,6 @@ export async function ensureSharedHost(options: {
 		env,
 	);
 
-	// Fast path without lock: if DevToolsActivePort exists and responds, return immediately.
 	const existingPort = readDevToolsPort(profileDir);
 	if (existingPort !== undefined && (await probeCdpPort(existingPort))) {
 		return { port: existingPort, profileDir, hostSession, profileLabel };
@@ -272,16 +260,20 @@ function tabMarkerPath(profileDir: string, sessionName: string): string {
 	return join(profileDir, ".pi-tabs", `${sessionName}.json`);
 }
 
-function readAttachedMarkerPort(profileDir: string, sessionName: string): number | undefined {
+function readAttachedMarker(
+	profileDir: string,
+	sessionName: string,
+): AttachedSessionRecord | undefined {
 	const filePath = tabMarkerPath(profileDir, sessionName);
 	if (!existsSync(filePath)) {
 		return undefined;
 	}
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-		if (typeof parsed === "object" && parsed !== null && "port" in parsed) {
-			const port = (parsed as { port?: unknown }).port;
-			return typeof port === "number" ? port : undefined;
+		if (isRecord(parsed) && typeof parsed.port === "number") {
+			const pid =
+				typeof parsed.pid === "number" && Number.isInteger(parsed.pid) ? parsed.pid : undefined;
+			return { port: parsed.port, ...(pid !== undefined ? { pid } : {}) };
 		}
 	} catch {
 		return undefined;
@@ -289,10 +281,22 @@ function readAttachedMarkerPort(profileDir: string, sessionName: string): number
 	return undefined;
 }
 
-function writeAttachedMarkerPort(profileDir: string, sessionName: string, port: number): void {
+function writeAttachedMarker(
+	profileDir: string,
+	sessionName: string,
+	record: AttachedSessionRecord,
+): void {
 	const filePath = tabMarkerPath(profileDir, sessionName);
 	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-	writeFileSync(filePath, JSON.stringify({ port, updatedAt: Date.now() }), { mode: 0o600 });
+	writeFileSync(
+		filePath,
+		JSON.stringify({
+			port: record.port,
+			...(record.pid !== undefined ? { pid: record.pid } : {}),
+			updatedAt: Date.now(),
+		}),
+		{ mode: 0o600 },
+	);
 }
 
 function removeAttachedMarker(profileDir: string, sessionName: string): void {
@@ -303,11 +307,11 @@ function removeAttachedMarker(profileDir: string, sessionName: string): void {
 	}
 }
 
-async function isAgentDaemonActive(
+async function queryAttachedDaemonInfo(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-): Promise<boolean> {
+): Promise<{ readonly active: boolean; readonly pid?: number; readonly cdpConnected: boolean }> {
 	const info = await runAgentBrowser({
 		args: ["--session", sessionName, "--json", "session", "info"],
 		cwd,
@@ -315,23 +319,38 @@ async function isAgentDaemonActive(
 		timeoutMs: 5_000,
 	});
 	if (info.exitCode !== 0) {
-		return false;
+		return { active: false, cdpConnected: false };
 	}
 	try {
 		const parsed: unknown = JSON.parse(info.stdout);
 		if (!isRecord(parsed) || parsed.success !== true || !isRecord(parsed.data)) {
-			return false;
+			return { active: false, cdpConnected: false };
 		}
+		const active = parsed.data.active === true;
+		const pid =
+			typeof parsed.data.pid === "number" && Number.isInteger(parsed.data.pid)
+				? parsed.data.pid
+				: undefined;
 		const runtime = parsed.data.runtime;
-		return parsed.data.active === true && isRecord(runtime) && runtime.browserLaunched === true;
+		const effectiveLaunch =
+			isRecord(runtime) && isRecord(runtime.effectiveLaunch) ? runtime.effectiveLaunch : undefined;
+		// When attached via `--cdp`, effectiveLaunch.browserLaunched is false (or runtime.cdpUrl/cdpPort is set).
+		const cdpConnected =
+			isRecord(runtime) &&
+			(typeof runtime.cdpUrl === "string" ||
+				typeof runtime.cdpPort === "number" ||
+				effectiveLaunch?.browserLaunched === false ||
+				runtime.browserLaunched === true);
+		return { active, ...(pid !== undefined ? { pid } : {}), cdpConnected };
 	} catch {
-		return false;
+		return { active: false, cdpConnected: false };
 	}
 }
 
 /**
  * Ensure `sessionName` is attached to the live shared browser host in its own private pinned tab.
- * Reuses an already-attached session (including across parent <-> subagent processes) without opening duplicate tabs.
+ * Fast path checks cached port + live daemon PID (`process.kill(pid, 0)`, ~10 µs, zero subprocesses)
+ * so an exited/OOM'd/closed daemon is detected before spawning an unauthenticated browser.
  */
 export async function ensureSessionAttachedToSharedHost(options: {
 	readonly sessionName: string;
@@ -344,15 +363,44 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	const env = options.env ?? process.env;
 	const { sessionName, host } = options;
 
-	if (!options.forceReattach && attachedPortCache.get(sessionName) === host.port) {
-		return;
-	}
-
 	if (!options.forceReattach) {
-		const markerPort = readAttachedMarkerPort(host.profileDir, sessionName);
-		if (markerPort === host.port && (await isAgentDaemonActive(sessionName, options.cwd, env))) {
-			attachedPortCache.set(sessionName, host.port);
-			return;
+		const cached = attachedCache.get(sessionName);
+		if (cached && cached.port === host.port) {
+			if (cached.pid !== undefined) {
+				if (isProcessAlive(cached.pid)) {
+					return;
+				}
+				attachedCache.delete(sessionName);
+			} else {
+				// No PID recorded (e.g. test double without `session info` pid): verify via marker existence.
+				const marker = readAttachedMarker(host.profileDir, sessionName);
+				if (marker?.port === host.port) {
+					return;
+				}
+				attachedCache.delete(sessionName);
+			}
+		}
+
+		const marker = readAttachedMarker(host.profileDir, sessionName);
+		if (marker && marker.port === host.port) {
+			if (marker.pid !== undefined && isProcessAlive(marker.pid)) {
+				attachedCache.set(sessionName, marker);
+				return;
+			}
+			if (marker.pid === undefined) {
+				const daemon = await queryAttachedDaemonInfo(sessionName, options.cwd, env);
+				if (daemon.active && daemon.cdpConnected) {
+					const record: AttachedSessionRecord = {
+						port: host.port,
+						...(daemon.pid !== undefined ? { pid: daemon.pid } : {}),
+					};
+					attachedCache.set(sessionName, record);
+					if (daemon.pid !== undefined) {
+						writeAttachedMarker(host.profileDir, sessionName, record);
+					}
+					return;
+				}
+			}
 		}
 	}
 
@@ -364,6 +412,8 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		timeoutMs: 5_000,
 	});
 
+	// Attach with `--idle-timeout 0` (per `agent-browser --help`: 0 disables idle auto-shutdown)
+	// because the wrapper owns this pinned tab's lifetime and closes it explicitly on `close`.
 	const attachResult = await runAgentBrowser({
 		args: [
 			"--session",
@@ -371,6 +421,8 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			"--cdp",
 			String(host.port),
 			"--pin-tab",
+			"--idle-timeout",
+			"0",
 			"--json",
 			"tab",
 			"new",
@@ -391,8 +443,14 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		);
 	}
 
-	attachedPortCache.set(sessionName, host.port);
-	writeAttachedMarkerPort(host.profileDir, sessionName, host.port);
+	// Capture the newly attached daemon's PID once so subsequent fast-path calls verify liveness in ~10 µs.
+	const info = await queryAttachedDaemonInfo(sessionName, options.cwd, env);
+	const record: AttachedSessionRecord = {
+		port: host.port,
+		...(info.pid !== undefined ? { pid: info.pid } : {}),
+	};
+	attachedCache.set(sessionName, record);
+	writeAttachedMarker(host.profileDir, sessionName, record);
 }
 
 /**
@@ -409,7 +467,6 @@ export async function closeSharedAttachedSession(options: {
 	const env = options.env ?? process.env;
 	const { profileDir } = resolveSharedProfileDir(options.config, options.profileOverride, env);
 
-	// Best-effort close our pinned tab first (ignores "Cannot close the last tab").
 	await runAgentBrowser({
 		args: ["--session", options.sessionName, "--json", "tab", "close"],
 		cwd: options.cwd,
@@ -424,27 +481,19 @@ export async function closeSharedAttachedSession(options: {
 		timeoutMs: 10_000,
 	});
 
-	attachedPortCache.delete(options.sessionName);
+	attachedCache.delete(options.sessionName);
 	removeAttachedMarker(profileDir, options.sessionName);
 
 	return {
 		closed: closeResult.exitCode === 0,
-		stdout: closeResult.stdout,
 		stderr: closeResult.stderr,
+		stdout: closeResult.stdout,
 	};
 }
 
-/** Check if an error message indicates the attached CDP connection dropped (e.g. host restarted). */
-export function isStaleCdpError(output: string): boolean {
-	return /CDP connection failed|WebSocket|Connection refused|Target closed|Session closed|browser has been closed/iu.test(
-		output,
-	);
-}
-
 /**
- * Open (or switch) the shared persistent profile in a headed window so the user can sign in once
- * (Touch ID / Okta / MFA / Passkey). All cookies, localStorage, and IndexedDB persist on disk
- * and are immediately shared with every agent.
+ * Open (or restart into headed mode) the shared persistent browser so the user can sign into sites once.
+ * Passing `headless: true` restarts it back to headless mode while preserving all persisted logins.
  */
 export async function openSharedAuthWindow(options: {
 	readonly config: BrowserConfig;
@@ -456,89 +505,126 @@ export async function openSharedAuthWindow(options: {
 }): Promise<{
 	readonly hostSession: string;
 	readonly profileDir: string;
+	readonly port: number;
 	readonly headed: boolean;
 	readonly url: string;
 }> {
 	const env = options.env ?? process.env;
+	const headed = options.headless !== true;
+	const url = options.url && options.url.trim().length > 0 ? options.url.trim() : "about:blank";
 	const { profileDir, hostSession } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
 		env,
 	);
-	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-
-	const headed = options.headless !== true;
-	const url = options.url && options.url.trim().length > 0 ? options.url.trim() : "about:blank";
 	const executablePath = resolveExecutable(options.config, env);
 
-	// Gracefully close the running host first so Chrome/Brave flushes Cookies/LevelDB cleanly
-	// before relaunching in headed (or back to headless) mode.
-	await runAgentBrowser({
-		args: ["--session", hostSession, "close"],
-		cwd: options.cwd,
-		env,
-		timeoutMs: 10_000,
-	});
+	const lockPath = `${profileDir}.lock`;
+	return withProfileLock(lockPath, async () => {
+		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-	const stalePortFile = join(profileDir, "DevToolsActivePort");
-	if (existsSync(stalePortFile)) {
-		rmSync(stalePortFile, { force: true });
-	}
-	attachedPortCache.clear();
+		await runAgentBrowser({
+			args: ["--session", hostSession, "close"],
+			cwd: options.cwd,
+			env,
+			timeoutMs: 10_000,
+		});
+		const stalePortFile = join(profileDir, "DevToolsActivePort");
+		if (existsSync(stalePortFile)) {
+			rmSync(stalePortFile, { force: true });
+		}
+		attachedCache.clear();
 
-	const launchArgs = buildHostLaunchArgs(
-		hostSession,
-		profileDir,
-		executablePath,
-		options.config.idleTimeoutMs,
-		headed,
-		url,
-	);
-	const result = await runAgentBrowser({
-		args: launchArgs,
-		cwd: options.cwd,
-		env,
-		timeoutMs: 30_000,
-	});
-	if (result.spawnError) {
-		throw new Error(result.spawnError);
-	}
-	if (result.exitCode !== 0) {
-		const detail = (result.stderr || result.stdout).trim();
-		throw new Error(
-			`Failed to launch ${headed ? "headed" : "headless"} shared browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
+		const launchArgs = buildHostLaunchArgs(
+			hostSession,
+			profileDir,
+			executablePath,
+			options.config.idleTimeoutMs,
+			headed,
+			url,
 		);
-	}
+		const result = await runAgentBrowser({
+			args: launchArgs,
+			cwd: options.cwd,
+			env,
+			timeoutMs: 30_000,
+		});
+		if (result.spawnError) {
+			throw new Error(result.spawnError);
+		}
+		if (result.exitCode !== 0) {
+			const detail = (result.stderr || result.stdout).trim();
+			throw new Error(
+				`Failed to open shared auth browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
+			);
+		}
 
-	return { hostSession, profileDir, headed, url };
+		const port = readDevToolsPort(profileDir);
+		if (port === undefined || !(await probeCdpPort(port))) {
+			throw new Error(
+				`Shared auth browser launched (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
+			);
+		}
+
+		return { hostSession, profileDir, port, headed, url };
+	});
 }
 
-/** Check whether the shared host browser is currently alive for status/doctor output. */
 export async function inspectSharedHostStatus(
 	config: BrowserConfig,
 	profileOverride?: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): Promise<{
 	readonly running: boolean;
-	readonly port: number | undefined;
+	readonly port?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
-	readonly executablePath: string | undefined;
+	readonly executablePath?: string;
 }> {
 	const { profileDir, hostSession, profileLabel } = resolveSharedProfileDir(
 		config,
 		profileOverride,
 		env,
 	);
+	const executablePath = resolveExecutable(config, env);
 	const port = readDevToolsPort(profileDir);
 	const running = port !== undefined && (await probeCdpPort(port));
 	return {
 		running,
-		port: running ? port : undefined,
+		...(running ? { port } : {}),
 		profileDir,
 		hostSession,
 		profileLabel,
-		executablePath: resolveExecutable(config, env),
+		...(executablePath ? { executablePath } : {}),
 	};
+}
+
+/** Detect stale CDP disconnection errors after a shared browser host restarts. */
+export function isStaleCdpError(output: string): boolean {
+	return /ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
+		output,
+	);
+}
+
+/**
+ * Defense-in-depth check: on a shared-CDP route, if upstream's JSON lifecycle reports
+ * `effectiveLaunch.browserLaunched === true`, the pinned daemon exited and upstream
+ * silently launched an unattached local browser instead of talking to the shared host.
+ */
+export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{")) {
+		return false;
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (!isRecord(parsed) || !isRecord(parsed.lifecycle)) {
+			return false;
+		}
+		const effectiveLaunch = parsed.lifecycle.effectiveLaunch;
+		return isRecord(effectiveLaunch) && effectiveLaunch.browserLaunched === true;
+	} catch {
+		return false;
+	}
 }

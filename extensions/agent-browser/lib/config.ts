@@ -59,7 +59,8 @@ interface RawConfigLayer {
 	};
 }
 
-export const DEFAULT_IDLE_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+/** Per `agent-browser --help`: `0` disables idle auto-shutdown so the shared auth browser stays alive until closed. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 0;
 const VALID_MODES = new Set<BrowserMode>(["shared", "auto-connect", "profile", "ephemeral"]);
 const VALID_PROVIDERS = new Set<WebSearchProvider>(["exa", "brave"]);
 const VALID_SEARCH_TYPES = new Set<ExaSearchType>(["deep", "deep-lite", "auto", "lite"]);
