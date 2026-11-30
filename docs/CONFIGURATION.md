@@ -6,11 +6,15 @@
 
 Layers merge in order (later layers override earlier ones):
 
-1. **Built-in defaults** (`browser.mode: "shared"`, `webSearch.preferredProvider: "exa"`, `webSearch.defaultSearchType: "deep"`)
+1. **Built-in defaults** (`browser.mode: "shared"`, `browser.idleTimeoutMs: 0`, `webSearch.preferredProvider: "exa"`, `webSearch.defaultSearchType: "deep"`)
 2. **Global config:** `~/.pi/config/pi-agent-browser-native/config.json` (override path with `PI_AGENT_BROWSER_GLOBAL_CONFIG`)
 3. **Project config (trusted workspaces only):** `<cwd>/.pi/config/pi-agent-browser-native/config.json` — automatically skipped when Pi marks the project untrusted
 4. **Explicit override file:** `PI_AGENT_BROWSER_CONFIG=/path/to/config.json`
-5. **Environment overrides:** `PI_AGENT_BROWSER_MODE`, `PI_AGENT_BROWSER_EXECUTABLE`, `PI_AGENT_BROWSER_PROFILE_ROOT`, `EXA_API_KEY`, `BRAVE_API_KEY`
+5. **Environment overrides:**
+   - `PI_AGENT_BROWSER_MODE` — overrides `browser.mode`
+   - `PI_AGENT_BROWSER_PROFILE_ROOT` — overrides the root directory (`~/.pi/agent-browser`) for shared profiles
+   - `AGENT_BROWSER_EXECUTABLE_PATH` — upstream binary override used when `browser.executablePath` is unset
+   - `EXA_API_KEY` / `BRAVE_API_KEY` — fallback API keys when not configured in JSON
 
 ## Schema
 
@@ -18,10 +22,14 @@ Layers merge in order (later layers override earlier ones):
 {
 	"browser": {
 		"mode": "shared",
+		"sharedProfile": "work",
+		"sharedProfileDir": "~/.pi/agent-browser/profile",
 		"executablePath": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-		"profileDir": "~/.pi/agent-browser/profile",
-		"defaultProfile": "work",
-		"headedAuth": true
+		"idleTimeoutMs": 0,
+		"defaultProfile": {
+			"name": "work",
+			"policy": "always"
+		}
 	},
 	"webSearch": {
 		"enabled": true,
@@ -35,13 +43,14 @@ Layers merge in order (later layers override earlier ones):
 
 ### `browser` Options
 
-| Key                      | Values                                                   | Default                            | Notes                                                                                                         |
-| ------------------------ | -------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `browser.mode`           | `"shared" \| "auto-connect" \| "profile" \| "ephemeral"` | `"shared"`                         | `"shared"` runs one persistent host browser with isolated per-session pinned tabs.                            |
-| `browser.executablePath` | file path                                                | auto-detected Brave, else Chromium | Explicit browser binary for `shared` and `profile` modes.                                                     |
-| `browser.profileDir`     | directory path                                           | `~/.pi/agent-browser/profile`      | Isolated persistent profile directory. Must not point inside a live desktop Brave/Chrome user-data directory. |
-| `browser.defaultProfile` | string (alphanumeric/`._-`)                              | —                                  | Optional named profile under `~/.pi/agent-browser/profiles/<name>`.                                           |
-| `browser.headedAuth`     | boolean                                                  | `true`                             | Whether `pi-agent-browser auth` / `/browser-auth` opens a visible window by default.                          |
+| Key                        | Values                                                   | Default                                                                 | Notes                                                                                                                                      |
+| -------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `browser.mode`             | `"shared" \| "auto-connect" \| "profile" \| "ephemeral"` | `"shared"`                                                              | `"shared"` runs one persistent host browser with isolated per-session pinned tabs.                                                         |
+| `browser.sharedProfile`    | string                                                   | —                                                                       | Default named profile under `~/.pi/agent-browser/profiles/<name>` for `shared` mode.                                                       |
+| `browser.sharedProfileDir` | directory path                                           | `~/.pi/agent-browser/profile`                                           | Explicit isolated profile directory for the default shared browser. Must not point inside a live desktop Brave/Chrome user-data directory. |
+| `browser.executablePath`   | file path                                                | auto-detected Brave (or `AGENT_BROWSER_EXECUTABLE_PATH`), else Chromium | Explicit browser binary for `shared`, `profile`, and `ephemeral` modes.                                                                    |
+| `browser.idleTimeoutMs`    | non-negative integer (ms)                                | `0`                                                                     | Passed as `--idle-timeout` to the shared host browser (`0` disables idle shutdown per `agent-browser --help`).                             |
+| `browser.defaultProfile`   | `{ name?, path?, policy?: "always" \| "opt-in" }`        | —                                                                       | Used in `profile` mode: when `name` is set and `policy` is `"always"` (or omitted), injects `--profile <name> --restore <root>`.           |
 
 ### `webSearch` Options
 
@@ -72,7 +81,8 @@ pi-agent-browser auth [url] [--profile <name>] [--headless]
 
 # Update global config (add --project for project-local config)
 pi-agent-browser set browser.mode shared
-pi-agent-browser set browser.defaultProfile work
+pi-agent-browser set browser.sharedProfile work
+pi-agent-browser set browser.idleTimeoutMs 0
 pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
-pi-agent-browser unset browser.defaultProfile
+pi-agent-browser unset browser.sharedProfile
 ```
