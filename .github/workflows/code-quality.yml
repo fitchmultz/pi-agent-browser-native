@@ -51,7 +51,7 @@ jobs:
         run: |
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
-          UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.AGENT_BROWSER_RECOMMENDED_VERSION))')"
+          UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.TARGET_AGENT_BROWSER_VERSION))')"
           npm install --global "agent-browser@${UPSTREAM_VERSION}"
           agent-browser install --with-deps
       - name: Run real upstream browser lifecycle integration tests
