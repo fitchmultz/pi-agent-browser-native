@@ -552,6 +552,70 @@ describe("agent_browser_web_search tool", () => {
 				"structuredContent must stay within DEFAULT_MAX_BYTES",
 			);
 
+			let exaHits = 0;
+			const server2 = createServer((_req, res) => {
+				exaHits += 1;
+				// Plain text < 50 KiB (~46 KB), but JSON-escaped quotes push structuredContent over 50 KiB!
+				const results = Array.from({ length: 45 }, (_, i) => ({
+					title: `Item ${i + 1}`,
+					url: `https://example.com/q-${i + 1}`,
+					highlights: ['"'.repeat(950)],
+				}));
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ results }));
+			});
+			await new Promise<void>((r) => server2.listen(0, "127.0.0.1", r));
+			const port2 = (server2.address() as AddressInfo).port;
+			let structSpillPath: string | undefined;
+			try {
+				const exaOnly = createWebSearchTool({
+					exaEndpoint: `http://127.0.0.1:${port2}/search`,
+					env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+				});
+				const rejectedBraveParam = await exaOnly.execute(
+					"ef1",
+					{ query: "nodejs", offset: 2, searchLang: "en-US" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(rejectedBraveParam.isError, true);
+				assert.equal(
+					exaHits,
+					0,
+					"Exa endpoint must not be hit when Brave-only params are rejected",
+				);
+				const exaErr =
+					rejectedBraveParam.content[0]?.type === "text" ? rejectedBraveParam.content[0].text : "";
+				assert.match(exaErr, /offset/);
+				assert.match(exaErr, /searchLang/);
+
+				const structOnlySpill = await exaOnly.execute(
+					"sos1",
+					{ query: "escaped quotes", count: 45 },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(structOnlySpill.isError, false);
+				structSpillPath = structOnlySpill.details?.outputPath;
+				assert.ok(
+					structSpillPath && existsSync(structSpillPath),
+					"structuredContent-only truncation must still write outputPath spill file",
+				);
+				const structText =
+					structOnlySpill.content[0]?.type === "text" ? structOnlySpill.content[0].text : "";
+				assert.match(structText, /Full search output saved to:/);
+				const sc = structOnlySpill.structuredContent as { outputPath?: string };
+				assert.equal(sc.outputPath, structSpillPath);
+			} finally {
+				if (structSpillPath) {
+					rmSync(join(structSpillPath, ".."), { recursive: true, force: true });
+				}
+				server2.closeAllConnections();
+				server2.close();
+			}
+
 			// Lazy provider secret resolution: a Brave call must never execute an unselected Exa `!command`,
 			// and an already-aborted signal must skip `!command` execution altogether.
 			const lazyDir = mkdtempSync(join(tmpdir(), "piab-lazy-secret-"));

@@ -286,11 +286,23 @@ function getSuppliedExaOnlyParams(params: WebSearchParams): string[] {
 	return supplied;
 }
 
+function getSuppliedBraveOnlyParams(params: WebSearchParams): string[] {
+	const supplied: string[] = [];
+	if (params.offset !== undefined) {
+		supplied.push("offset");
+	}
+	if (params.searchLang && params.searchLang.trim().length > 0) {
+		supplied.push("searchLang");
+	}
+	return supplied;
+}
+
 async function selectProviderLazy(
 	requested: "auto" | "exa" | "brave",
 	config: WebSearchConfig,
 	env: NodeJS.ProcessEnv,
 	requiresExa: boolean,
+	requiresBrave: boolean,
 	signal?: AbortSignal,
 ): Promise<{ readonly provider: WebSearchProvider; readonly apiKey: string }> {
 	const resolveOne = (provider: WebSearchProvider): Promise<string | undefined> =>
@@ -318,8 +330,13 @@ async function selectProviderLazy(
 	}
 
 	// Determine provider resolution priority first so an unselected provider's `!command` never runs.
-	const primary: WebSearchProvider =
-		requiresExa || config.preferredProvider !== "brave" ? "exa" : "brave";
+	const primary: WebSearchProvider = requiresExa
+		? "exa"
+		: requiresBrave
+			? "brave"
+			: config.preferredProvider === "brave"
+				? "brave"
+				: "exa";
 	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
 
 	const primaryKey = await resolveOne(primary);
@@ -418,10 +435,15 @@ function writeSearchSpillFile(fullText: string): string {
 	return filePath;
 }
 
-function buildStructured(response: WebSearchResponse, outputPath?: string): JsonValue {
+function buildStructured(
+	response: WebSearchResponse,
+	existingSpillPath: string | undefined,
+	ensureSpillPath: () => string,
+): { readonly structured: JsonValue; readonly spillPath?: string; readonly truncated: boolean } {
 	const toPayload = (
 		synthesis: string | undefined,
 		results: readonly WebSearchResultItem[],
+		outputPath: string | undefined,
 	): JsonValue => ({
 		ok: true,
 		provider: response.provider,
@@ -447,15 +469,20 @@ function buildStructured(response: WebSearchResponse, outputPath?: string): Json
 		})),
 	});
 
-	const full = toPayload(response.synthesis, response.results);
+	const full = toPayload(response.synthesis, response.results, existingSpillPath);
 	if (Buffer.byteLength(JSON.stringify(full), "utf8") <= DEFAULT_MAX_BYTES) {
-		return full;
+		return {
+			structured: full,
+			...(existingSpillPath ? { spillPath: existingSpillPath } : {}),
+			truncated: false,
+		};
 	}
 
-	// Keep structuredContent strictly within Pi's DEFAULT_MAX_BYTES budget (full output is saved at outputPath).
+	// Ensure full output is persisted before truncating structuredContent so callers always get outputPath.
+	const spillPath = existingSpillPath ?? ensureSpillPath();
 	let boundedSynthesis = response.synthesis;
 	if (boundedSynthesis) {
-		const synthOnly = toPayload(boundedSynthesis, []);
+		const synthOnly = toPayload(boundedSynthesis, [], spillPath);
 		const synthBytes = Buffer.byteLength(JSON.stringify(synthOnly), "utf8");
 		if (synthBytes > DEFAULT_MAX_BYTES) {
 			const overhead = synthBytes - Buffer.byteLength(boundedSynthesis, "utf8");
@@ -468,13 +495,17 @@ function buildStructured(response: WebSearchResponse, outputPath?: string): Json
 	}
 	const kept: WebSearchResultItem[] = [];
 	for (const item of response.results) {
-		const candidate = toPayload(boundedSynthesis, [...kept, item]);
+		const candidate = toPayload(boundedSynthesis, [...kept, item], spillPath);
 		if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > DEFAULT_MAX_BYTES) {
 			break;
 		}
 		kept.push(item);
 	}
-	return toPayload(boundedSynthesis, kept);
+	return {
+		structured: toPayload(boundedSynthesis, kept, spillPath),
+		spillPath,
+		truncated: true,
+	};
 }
 
 export interface WebSearchToolOptions {
@@ -537,9 +568,22 @@ export function createWebSearchTool(
 
 			const count = params.count ?? DEFAULT_COUNT;
 			const exaOnlyParams = getSuppliedExaOnlyParams(params);
+			const braveOnlyParams = getSuppliedBraveOnlyParams(params);
 			const requestedProvider = params.provider ?? "auto";
 
-			// Reject explicit `provider: "brave"` with Exa-only params before executing any `!command` secret.
+			// Validate incompatible provider-specific params before executing any `!command` secret.
+			if (exaOnlyParams.length > 0 && braveOnlyParams.length > 0) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Cannot combine Exa-only parameter(s) (${exaOnlyParams.join(", ")}) with Brave-only parameter(s) (${braveOnlyParams.join(", ")}) in one search call.`,
+						},
+					],
+					details: { resultCount: 0 },
+				};
+			}
 			if (requestedProvider === "brave" && exaOnlyParams.length > 0) {
 				return {
 					isError: true,
@@ -552,6 +596,18 @@ export function createWebSearchTool(
 					details: { provider: "brave", resultCount: 0 },
 				};
 			}
+			if (requestedProvider === "exa" && braveOnlyParams.length > 0) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Exa search does not support Brave-only parameter(s): ${braveOnlyParams.join(", ")}. Resolved provider was exa; pass provider: "brave" with BRAVE_API_KEY or omit those parameters.`,
+						},
+					],
+					details: { provider: "exa", resultCount: 0 },
+				};
+			}
 
 			let selected: { readonly provider: WebSearchProvider; readonly apiKey: string };
 			try {
@@ -560,6 +616,7 @@ export function createWebSearchTool(
 					config.webSearch,
 					env,
 					exaOnlyParams.length > 0,
+					braveOnlyParams.length > 0,
 					signal,
 				);
 			} catch (error) {
@@ -580,6 +637,18 @@ export function createWebSearchTool(
 						},
 					],
 					details: { provider: "brave", resultCount: 0 },
+				};
+			}
+			if (selected.provider === "exa" && braveOnlyParams.length > 0) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Exa search does not support Brave-only parameter(s): ${braveOnlyParams.join(", ")}. Resolved provider was exa; configure BRAVE_API_KEY / webSearch.braveApiKey or omit those parameters.`,
+						},
+					],
+					details: { provider: "exa", resultCount: 0 },
 				};
 			}
 
@@ -633,23 +702,35 @@ export function createWebSearchTool(
 					maxBytes: DEFAULT_MAX_BYTES,
 					maxLines: DEFAULT_MAX_LINES,
 				});
-				let renderedText = truncated.content;
 				let spillPath: string | undefined;
+				const ensureSpillPath = (): string => {
+					if (!spillPath) {
+						spillPath = writeSearchSpillFile(fullText);
+					}
+					return spillPath;
+				};
+
+				let renderedText = truncated.content;
 				if (truncated.truncated) {
-					spillPath = writeSearchSpillFile(fullText);
-					renderedText += `\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}). Full search output saved to: ${spillPath}]`;
+					const savedPath = ensureSpillPath();
+					renderedText += `\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}). Full search output saved to: ${savedPath}]`;
+				}
+
+				const structuredResult = buildStructured(sanitized, spillPath, ensureSpillPath);
+				if (structuredResult.truncated && !truncated.truncated && structuredResult.spillPath) {
+					renderedText += `\n\n[Structured output truncated to fit context budget. Full search output saved to: ${structuredResult.spillPath}]`;
 				}
 
 				return {
 					isError: false,
 					content: [{ type: "text", text: renderedText }],
-					structuredContent: buildStructured(sanitized, spillPath),
+					structuredContent: structuredResult.structured,
 					details: {
 						provider: sanitized.provider,
 						...(sanitized.searchType ? { searchType: sanitized.searchType } : {}),
 						resultCount: sanitized.results.length,
 						...(sanitized.costUsd !== undefined ? { costUsd: sanitized.costUsd } : {}),
-						...(spillPath ? { outputPath: spillPath } : {}),
+						...(structuredResult.spillPath ? { outputPath: structuredResult.spillPath } : {}),
 					},
 				};
 			} catch (error) {
