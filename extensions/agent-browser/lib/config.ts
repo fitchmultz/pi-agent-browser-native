@@ -1,7 +1,10 @@
-import { execSync } from "node:child_process";
+import { exec, execSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execAsync = promisify(exec);
 
 export type BrowserMode = "shared" | "auto-connect" | "profile" | "ephemeral";
 export type ExaSearchType = "deep" | "deep-lite" | "auto" | "lite";
@@ -393,6 +396,54 @@ export function resolveSecretValue(
 				commandSecretCache.set(command, resolved);
 				return resolved;
 			} catch {
+				commandSecretCache.set(command, undefined);
+				return undefined;
+			}
+		}
+		return configured;
+	}
+	const fallback = env[fallbackEnvName]?.trim();
+	return fallback && fallback.length > 0 ? fallback : undefined;
+}
+
+/** Async, signal-aware secret resolver so `!command` credentials never block the event loop or ignore aborts. */
+export async function resolveSecretValueAsync(
+	configured: string | undefined,
+	fallbackEnvName: string,
+	env: NodeJS.ProcessEnv = process.env,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	if (signal?.aborted) {
+		throw new Error("Secret resolution aborted.");
+	}
+	if (configured !== undefined && configured.length > 0) {
+		if (configured.startsWith("$")) {
+			const envName = configured.slice(1).trim();
+			const val = envName.length > 0 ? env[envName]?.trim() : undefined;
+			return val && val.length > 0 ? val : undefined;
+		}
+		if (configured.startsWith("!")) {
+			const command = configured.slice(1).trim();
+			if (command.length === 0) {
+				return undefined;
+			}
+			if (commandSecretCache.has(command)) {
+				return commandSecretCache.get(command);
+			}
+			try {
+				const { stdout } = await execAsync(command, {
+					encoding: "utf8",
+					timeout: 10_000,
+					...(signal ? { signal } : {}),
+				});
+				const trimmed = stdout.trim();
+				const resolved = trimmed.length > 0 ? trimmed : undefined;
+				commandSecretCache.set(command, resolved);
+				return resolved;
+			} catch (error) {
+				if (signal?.aborted) {
+					throw new Error("Secret resolution aborted.", { cause: error });
+				}
 				commandSecretCache.set(command, undefined);
 				return undefined;
 			}

@@ -214,11 +214,11 @@ describe("agent_browser_web_search tool", () => {
 					web: {
 						results: [
 							{
-								title: "Brave Result",
+								title: "<strong>Brave</strong> &amp; Result",
 								url: "https://brave.com/search",
 								page_age: "2026-11-01",
-								description: "Independent search index.",
-								extra_snippets: ["Fast API fallback."],
+								description: "Independent <strong>search</strong> &amp; index.",
+								extra_snippets: ["Fast &quot;API&quot; fallback."],
 							},
 						],
 					},
@@ -246,11 +246,23 @@ describe("agent_browser_web_search tool", () => {
 			assert.equal(res.isError, false);
 			assert.equal(seenToken, "test-brave-key");
 			assert.match(seenUrl, /q=brave\+search\+api/);
+			assert.match(seenUrl, /text_decorations=false/);
 			assert.match(seenUrl, /freshness=pw/);
 			assert.match(seenUrl, /country=US/);
 			assert.match(seenUrl, /offset=1/);
 			assert.equal(res.details?.provider, "brave");
 			assert.equal(res.details?.resultCount, 1);
+			const braveText = res.content[0]?.type === "text" ? res.content[0].text : "";
+			assert.ok(braveText.includes("Brave & Result"), "HTML entities and <strong> must be cleaned");
+			assert.ok(!braveText.includes("<strong>"), "<strong> markup must not leak into text");
+			const structured = res.structuredContent as {
+				results: Array<{ title: string; snippet: string }>;
+			};
+			assert.equal(structured.results[0]?.title, "Brave & Result");
+			assert.equal(
+				structured.results[0]?.snippet,
+				'Independent search & index.\nFast "API" fallback.',
+			);
 		} finally {
 			server.close();
 		}
@@ -539,6 +551,74 @@ describe("agent_browser_web_search tool", () => {
 				Buffer.byteLength(JSON.stringify(big.structuredContent), "utf8") <= DEFAULT_MAX_BYTES,
 				"structuredContent must stay within DEFAULT_MAX_BYTES",
 			);
+
+			// Lazy provider secret resolution: a Brave call must never execute an unselected Exa `!command`,
+			// and an already-aborted signal must skip `!command` execution altogether.
+			const lazyDir = mkdtempSync(join(tmpdir(), "piab-lazy-secret-"));
+			const exaSentinel = join(lazyDir, "exa-ran.txt");
+			const abortSentinel = join(lazyDir, "abort-ran.txt");
+			const cfgPath = join(lazyDir, "config.json");
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({
+					webSearch: {
+						preferredProvider: "brave",
+						exaApiKey: `!touch ${JSON.stringify(exaSentinel)} && echo exa-secret`,
+						braveApiKey: "direct-brave-key",
+					},
+				}),
+			);
+			try {
+				const lazyTool = createWebSearchTool({
+					braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+					braveRateLimitMs: 0,
+					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath, PI_AGENT_BROWSER_CONFIG: "" },
+				});
+				const braveRes = await lazyTool.execute(
+					"lazy1",
+					{ query: "brave preferred" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(braveRes.isError, false);
+				assert.equal(
+					existsSync(exaSentinel),
+					false,
+					"unselected Exa !command secret must not execute when Brave resolves first",
+				);
+
+				const abortCfgPath = join(lazyDir, "abort-config.json");
+				writeFileSync(
+					abortCfgPath,
+					JSON.stringify({
+						webSearch: {
+							exaApiKey: `!touch ${JSON.stringify(abortSentinel)} && echo exa-secret`,
+						},
+					}),
+				);
+				const abortTool = createWebSearchTool({
+					exaEndpoint: `http://127.0.0.1:${port}/search`,
+					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: abortCfgPath, PI_AGENT_BROWSER_CONFIG: "" },
+				});
+				const ac = new AbortController();
+				ac.abort();
+				const abortedRes = await abortTool.execute(
+					"ab1",
+					{ query: "aborted" },
+					ac.signal,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(abortedRes.isError, true);
+				assert.equal(
+					existsSync(abortSentinel),
+					false,
+					"pre-aborted signal must prevent !command secret execution",
+				);
+			} finally {
+				rmSync(lazyDir, { recursive: true, force: true });
+			}
 		} finally {
 			if (spillPath) {
 				rmSync(join(spillPath, ".."), { recursive: true, force: true });

@@ -25,7 +25,11 @@ export interface BraveSearchRequest {
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
-/** Headroom above typical <2s Brave Web Search REST responses to bound stalled sockets. */
+/**
+ * Request timeout sized above Brave's published search latency
+ * (`https://brave.com/search/api/`: "Over 95% of queries return in under 1 second")
+ * so normal slow responses finish while stalled connections still fail boundedly.
+ */
 const DEFAULT_BRAVE_TIMEOUT_MS = 15_000;
 /** Documented Brave Web Search API maximum `count`. */
 export const BRAVE_MAX_RESULTS = 20;
@@ -81,6 +85,32 @@ export function resetBraveRateLimiter(): void {
 	braveQueue = Promise.resolve();
 }
 
+function decodeHtmlEntities(text: string): string {
+	return text
+		.replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
+			const code = Number.parseInt(hex, 16);
+			return Number.isFinite(code) && code > 0 && code <= 0x10_ffff
+				? String.fromCodePoint(code)
+				: _;
+		})
+		.replace(/&#([0-9]+);/gu, (_, dec: string) => {
+			const code = Number.parseInt(dec, 10);
+			return Number.isFinite(code) && code > 0 && code <= 0x10_ffff
+				? String.fromCodePoint(code)
+				: _;
+		})
+		.replace(/&nbsp;/giu, " ")
+		.replace(/&quot;/giu, '"')
+		.replace(/&apos;/giu, "'")
+		.replace(/&lt;/giu, "<")
+		.replace(/&gt;/giu, ">")
+		.replace(/&amp;/giu, "&");
+}
+
+function cleanBraveText(raw: string): string {
+	return decodeHtmlEntities(raw.replace(/<\/?(?:strong|b|em|i|mark)\b[^>]*>/giu, "")).trim();
+}
+
 export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
 	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
 
@@ -88,6 +118,8 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	const url = new URL(req.endpoint ?? DEFAULT_BRAVE_ENDPOINT);
 	url.searchParams.set("q", req.query);
 	url.searchParams.set("count", String(clampedCount));
+	// Request plain text without Brave's default `<strong>` highlight markup for LLM consumption.
+	url.searchParams.set("text_decorations", "false");
 	if (req.offset !== undefined && req.offset > 0) {
 		url.searchParams.set("offset", String(req.offset));
 	}
@@ -159,8 +191,8 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 			continue;
 		}
 		const itemUrl = item.url.trim();
-		const title =
-			typeof item.title === "string" && item.title.trim().length > 0 ? item.title.trim() : itemUrl;
+		const cleanedTitle = typeof item.title === "string" ? cleanBraveText(item.title) : "";
+		const title = cleanedTitle.length > 0 ? cleanedTitle : itemUrl;
 		const publishedDate =
 			typeof item.page_age === "string" && item.page_age.trim().length > 0
 				? item.page_age.trim()
@@ -168,13 +200,19 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 					? item.age.trim()
 					: undefined;
 		const parts: string[] = [];
-		if (typeof item.description === "string" && item.description.trim().length > 0) {
-			parts.push(item.description.trim());
+		if (typeof item.description === "string") {
+			const cleanedDesc = cleanBraveText(item.description);
+			if (cleanedDesc.length > 0) {
+				parts.push(cleanedDesc);
+			}
 		}
 		if (Array.isArray(item.extra_snippets)) {
 			for (const extra of item.extra_snippets) {
-				if (typeof extra === "string" && extra.trim().length > 0) {
-					parts.push(extra.trim());
+				if (typeof extra === "string") {
+					const cleanedExtra = cleanBraveText(extra);
+					if (cleanedExtra.length > 0) {
+						parts.push(cleanedExtra);
+					}
 				}
 			}
 		}

@@ -16,7 +16,7 @@ import { Type, type Static } from "typebox";
 import { searchBrave } from "./brave.js";
 import {
 	loadConfig,
-	resolveSecretValue,
+	resolveSecretValueAsync,
 	type ExaSearchType,
 	type WebSearchConfig,
 	type WebSearchProvider,
@@ -286,14 +286,20 @@ function getSuppliedExaOnlyParams(params: WebSearchParams): string[] {
 	return supplied;
 }
 
-function selectProvider(
+async function selectProviderLazy(
 	requested: "auto" | "exa" | "brave",
 	config: WebSearchConfig,
-	exaKey: string | undefined,
-	braveKey: string | undefined,
+	env: NodeJS.ProcessEnv,
 	requiresExa: boolean,
-): { readonly provider: WebSearchProvider; readonly apiKey: string } {
+	signal?: AbortSignal,
+): Promise<{ readonly provider: WebSearchProvider; readonly apiKey: string }> {
+	const resolveOne = (provider: WebSearchProvider): Promise<string | undefined> =>
+		provider === "exa"
+			? resolveSecretValueAsync(config.exaApiKey, "EXA_API_KEY", env, signal)
+			: resolveSecretValueAsync(config.braveApiKey, "BRAVE_API_KEY", env, signal);
+
 	if (requested === "exa") {
+		const exaKey = await resolveOne("exa");
 		if (!exaKey) {
 			throw new Error(
 				"Exa search requested, but EXA_API_KEY / webSearch.exaApiKey is not configured.",
@@ -302,6 +308,7 @@ function selectProvider(
 		return { provider: "exa", apiKey: exaKey };
 	}
 	if (requested === "brave") {
+		const braveKey = await resolveOne("brave");
 		if (!braveKey) {
 			throw new Error(
 				"Brave search requested, but BRAVE_API_KEY / webSearch.braveApiKey is not configured.",
@@ -309,25 +316,21 @@ function selectProvider(
 		}
 		return { provider: "brave", apiKey: braveKey };
 	}
-	// When `provider: "auto"` and Exa-only filters are present, route to Exa whenever configured.
-	if (requiresExa && exaKey) {
-		return { provider: "exa", apiKey: exaKey };
+
+	// Determine provider resolution priority first so an unselected provider's `!command` never runs.
+	const primary: WebSearchProvider =
+		requiresExa || config.preferredProvider !== "brave" ? "exa" : "brave";
+	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
+
+	const primaryKey = await resolveOne(primary);
+	if (primaryKey) {
+		return { provider: primary, apiKey: primaryKey };
 	}
-	if (config.preferredProvider === "brave") {
-		if (braveKey) {
-			return { provider: "brave", apiKey: braveKey };
-		}
-		if (exaKey) {
-			return { provider: "exa", apiKey: exaKey };
-		}
-	} else {
-		if (exaKey) {
-			return { provider: "exa", apiKey: exaKey };
-		}
-		if (braveKey) {
-			return { provider: "brave", apiKey: braveKey };
-		}
+	const fallbackKey = await resolveOne(fallback);
+	if (fallbackKey) {
+		return { provider: fallback, apiKey: fallbackKey };
 	}
+
 	throw new Error(
 		"No web search API key configured. Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via `pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'`.",
 	);
@@ -449,20 +452,27 @@ function buildStructured(response: WebSearchResponse, outputPath?: string): Json
 		return full;
 	}
 
-	// Keep structuredContent within Pi's DEFAULT_MAX_BYTES context budget when large counts are requested.
-	const boundedSynthesis =
-		response.synthesis && response.synthesis.length > 8_000
-			? `${response.synthesis.slice(0, 8_000)}…`
-			: response.synthesis;
+	// Keep structuredContent strictly within Pi's DEFAULT_MAX_BYTES budget (full output is saved at outputPath).
+	let boundedSynthesis = response.synthesis;
+	if (boundedSynthesis) {
+		const synthOnly = toPayload(boundedSynthesis, []);
+		const synthBytes = Buffer.byteLength(JSON.stringify(synthOnly), "utf8");
+		if (synthBytes > DEFAULT_MAX_BYTES) {
+			const overhead = synthBytes - Buffer.byteLength(boundedSynthesis, "utf8");
+			const budget = Math.max(0, DEFAULT_MAX_BYTES - overhead);
+			boundedSynthesis = truncateHead(boundedSynthesis, {
+				maxBytes: budget,
+				maxLines: DEFAULT_MAX_LINES,
+			}).content;
+		}
+	}
 	const kept: WebSearchResultItem[] = [];
 	for (const item of response.results) {
-		const trimmedItem: WebSearchResultItem =
-			item.snippet.length > 500 ? { ...item, snippet: `${item.snippet.slice(0, 500)}…` } : item;
-		const candidate = toPayload(boundedSynthesis, [...kept, trimmedItem]);
+		const candidate = toPayload(boundedSynthesis, [...kept, item]);
 		if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > DEFAULT_MAX_BYTES) {
 			break;
 		}
-		kept.push(trimmedItem);
+		kept.push(item);
 	}
 	return toPayload(boundedSynthesis, kept);
 }
@@ -525,19 +535,32 @@ export function createWebSearchTool(
 				};
 			}
 
-			const exaKey = resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY", env);
-			const braveKey = resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY", env);
 			const count = params.count ?? DEFAULT_COUNT;
 			const exaOnlyParams = getSuppliedExaOnlyParams(params);
+			const requestedProvider = params.provider ?? "auto";
+
+			// Reject explicit `provider: "brave"` with Exa-only params before executing any `!command` secret.
+			if (requestedProvider === "brave" && exaOnlyParams.length > 0) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Brave search does not support Exa-only parameter(s): ${exaOnlyParams.join(", ")}. Resolved provider was brave; configure EXA_API_KEY / webSearch.exaApiKey or omit those parameters.`,
+						},
+					],
+					details: { provider: "brave", resultCount: 0 },
+				};
+			}
 
 			let selected: { readonly provider: WebSearchProvider; readonly apiKey: string };
 			try {
-				selected = selectProvider(
-					params.provider ?? "auto",
+				selected = await selectProviderLazy(
+					requestedProvider,
 					config.webSearch,
-					exaKey,
-					braveKey,
+					env,
 					exaOnlyParams.length > 0,
+					signal,
 				);
 			} catch (error) {
 				return {
