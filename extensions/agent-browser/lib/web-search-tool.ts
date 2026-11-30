@@ -1,0 +1,460 @@
+import type { JsonValue } from "@earendil-works/pi-ai";
+import type {
+	AgentToolResult,
+	ExtensionToolContext,
+	ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
+import { searchBrave } from "./brave.js";
+import {
+	loadConfig,
+	resolveSecretValue,
+	type ExaSearchType,
+	type WebSearchConfig,
+	type WebSearchProvider,
+} from "./config.js";
+import { searchExa, type WebSearchResponse, type WebSearchResultItem } from "./exa.js";
+import {
+	WEB_SEARCH_PROMPT_GUIDELINES,
+	WEB_SEARCH_PROMPT_SNIPPET,
+	WEB_SEARCH_TOOL_DESCRIPTION,
+} from "./guidance.js";
+
+const DEFAULT_COUNT = 5;
+const TRACKING_PARAMS = new Set([
+	"utm_source",
+	"utm_medium",
+	"utm_campaign",
+	"utm_term",
+	"utm_content",
+	"fbclid",
+	"gclid",
+	"ref",
+]);
+
+export const WebSearchParamsSchema = Type.Object({
+	query: Type.String({
+		minLength: 1,
+		description: "Search query.",
+	}),
+	searchType: Type.Optional(
+		Type.Union(
+			[Type.Literal("deep"), Type.Literal("deep-lite"), Type.Literal("auto"), Type.Literal("lite")],
+			{
+				description:
+					'Exa search mode (default: configured defaultSearchType, else `"deep"`). ' +
+					"`deep` (~4–15s, $0.012): multi-step iterative research + cited synthesis; " +
+					"`deep-lite` (~2–4s, $0.012): fast single-pass synthesis for focused docs/API questions; " +
+					"`auto` (~1s, $0.007): balanced ranked pages without synthesis; " +
+					"`lite` (~0.25s, $0.004): cache-only ultra-fast lookup.",
+			},
+		),
+	),
+	objective: Type.Optional(
+		Type.String({
+			description: "Exa only: focus highlights on a specific question or extraction goal.",
+		}),
+	),
+	synthesize: Type.Optional(
+		Type.Boolean({
+			description:
+				"Exa `deep`/`deep-lite` only: include Exa's free grounded synthesis + citations (default: true).",
+		}),
+	),
+	additionalQueries: Type.Optional(
+		Type.Array(Type.String(), {
+			minItems: 1,
+			maxItems: 10,
+			description: "Exa `deep`/`deep-lite` only: extra query variations (up to 10).",
+		}),
+	),
+	count: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 10,
+			description: "Maximum results to return (default: 5, max: 10).",
+		}),
+	),
+	includeDomains: Type.Optional(
+		Type.Array(Type.String(), {
+			minItems: 1,
+			maxItems: 20,
+			description:
+				"Exa only: hostnames, path prefixes (`exa.ai/docs`), or wildcard subdomains to include.",
+		}),
+	),
+	excludeDomains: Type.Optional(
+		Type.Array(Type.String(), {
+			minItems: 1,
+			maxItems: 20,
+			description: "Exa only: hostnames, path prefixes, or wildcard subdomains to skip.",
+		}),
+	),
+	freshness: Type.Optional(
+		Type.Union([Type.Literal("pd"), Type.Literal("pw"), Type.Literal("pm"), Type.Literal("py")], {
+			description: "Recency filter: `pd` (past day), `pw` (week), `pm` (month), or `py` (year).",
+		}),
+	),
+	country: Type.Optional(
+		Type.String({
+			pattern: "^[A-Za-z]{2}$",
+			description: "2-letter ISO country code, e.g. `US`.",
+		}),
+	),
+	safesearch: Type.Optional(
+		Type.Union([Type.Literal("off"), Type.Literal("moderate"), Type.Literal("strict")], {
+			description: "Safe search filtering (`off`, `moderate`, `strict`).",
+		}),
+	),
+	provider: Type.Optional(
+		Type.Union([Type.Literal("auto"), Type.Literal("exa"), Type.Literal("brave")], {
+			description:
+				"Provider override (`auto` uses preferredProvider when both Exa and Brave keys are configured).",
+		}),
+	),
+	offset: Type.Optional(
+		Type.Integer({
+			minimum: 0,
+			maximum: 9,
+			description: "Brave only: pagination offset (0–9).",
+		}),
+	),
+	searchLang: Type.Optional(
+		Type.String({
+			description: "Brave only: language code such as `en-US`.",
+		}),
+	),
+});
+
+export const WebSearchOutputSchema = Type.Object({
+	ok: Type.Boolean(),
+	provider: Type.Union([Type.Literal("exa"), Type.Literal("brave")]),
+	searchType: Type.Optional(Type.String()),
+	synthesis: Type.Optional(Type.String()),
+	grounding: Type.Optional(
+		Type.Array(
+			Type.Object({
+				url: Type.String(),
+				title: Type.Optional(Type.String()),
+			}),
+		),
+	),
+	notices: Type.Optional(Type.Array(Type.String())),
+	costUsd: Type.Optional(Type.Number()),
+	results: Type.Array(
+		Type.Object({
+			title: Type.String(),
+			url: Type.String(),
+			publishedDate: Type.Optional(Type.String()),
+			author: Type.Optional(Type.String()),
+			snippet: Type.String(),
+		}),
+	),
+});
+
+export type WebSearchParams = Static<typeof WebSearchParamsSchema>;
+
+export interface WebSearchDetails {
+	readonly provider?: WebSearchProvider;
+	readonly searchType?: ExaSearchType;
+	readonly resultCount: number;
+	readonly costUsd?: number;
+}
+
+/** Normalize URLs for exact first-wins deduplication without stripping meaningful query params. */
+export function normalizeResultUrl(raw: string): string {
+	try {
+		const parsed = new URL(raw);
+		parsed.hash = "";
+		parsed.hostname = parsed.hostname.toLowerCase();
+		for (const key of Array.from(parsed.searchParams.keys())) {
+			if (TRACKING_PARAMS.has(key.toLowerCase())) {
+				parsed.searchParams.delete(key);
+			}
+		}
+		parsed.searchParams.sort();
+		if (parsed.pathname.length > 1 && parsed.pathname.endsWith("/")) {
+			parsed.pathname = parsed.pathname.slice(0, -1);
+		}
+		return parsed.toString();
+	} catch {
+		return raw.trim();
+	}
+}
+
+export function dedupeResults(items: readonly WebSearchResultItem[]): WebSearchResultItem[] {
+	const seen = new Set<string>();
+	const out: WebSearchResultItem[] = [];
+	for (const item of items) {
+		const key = normalizeResultUrl(item.url);
+		if (seen.has(key)) {
+			continue;
+		}
+		seen.add(key);
+		out.push(item);
+	}
+	return out;
+}
+
+export function hasConfiguredSearchProvider(
+	config: WebSearchConfig,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (!config.enabled) {
+		return false;
+	}
+	return Boolean(
+		resolveSecretValue(config.exaApiKey, "EXA_API_KEY", env) ||
+		resolveSecretValue(config.braveApiKey, "BRAVE_API_KEY", env),
+	);
+}
+
+function selectProvider(
+	requested: "auto" | "exa" | "brave",
+	config: WebSearchConfig,
+	exaKey: string | undefined,
+	braveKey: string | undefined,
+): { readonly provider: WebSearchProvider; readonly apiKey: string } {
+	if (requested === "exa") {
+		if (!exaKey) {
+			throw new Error(
+				"Exa search requested, but EXA_API_KEY / webSearch.exaApiKey is not configured.",
+			);
+		}
+		return { provider: "exa", apiKey: exaKey };
+	}
+	if (requested === "brave") {
+		if (!braveKey) {
+			throw new Error(
+				"Brave search requested, but BRAVE_API_KEY / webSearch.braveApiKey is not configured.",
+			);
+		}
+		return { provider: "brave", apiKey: braveKey };
+	}
+	if (config.preferredProvider === "brave") {
+		if (braveKey) {
+			return { provider: "brave", apiKey: braveKey };
+		}
+		if (exaKey) {
+			return { provider: "exa", apiKey: exaKey };
+		}
+	} else {
+		if (exaKey) {
+			return { provider: "exa", apiKey: exaKey };
+		}
+		if (braveKey) {
+			return { provider: "brave", apiKey: braveKey };
+		}
+	}
+	throw new Error(
+		"No web search API key configured. Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via `pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'`.",
+	);
+}
+
+export function formatWebSearchText(query: string, response: WebSearchResponse): string {
+	const header =
+		response.provider === "exa"
+			? `Exa web search (${response.searchType ?? "deep"}) for: ${query}`
+			: `Brave web search for: ${query}`;
+	const lines: string[] = [header];
+
+	if (response.notices && response.notices.length > 0) {
+		lines.push("", `Notices: ${response.notices.join(" | ")}`);
+	}
+
+	if (response.synthesis) {
+		lines.push("", "## Synthesis", response.synthesis);
+		if (response.grounding && response.grounding.length > 0) {
+			lines.push(
+				"",
+				"Grounding sources:",
+				...response.grounding.map((g) => `- ${g.title ? `${g.title}: ` : ""}${g.url}`),
+			);
+		}
+	}
+
+	if (response.results.length === 0) {
+		lines.push("", "No matching results returned.");
+		return lines.join("\n");
+	}
+
+	lines.push("", "## Results");
+	response.results.forEach((item, index) => {
+		lines.push(`${index + 1}. ${item.title}`);
+		lines.push(`   URL: ${item.url}`);
+		if (item.publishedDate) {
+			lines.push(`   Published: ${item.publishedDate}`);
+		}
+		if (item.snippet) {
+			lines.push(`   ${item.snippet.replace(/\n+/gu, "\n   ")}`);
+		}
+	});
+
+	return lines.join("\n");
+}
+
+function buildStructured(response: WebSearchResponse): JsonValue {
+	return {
+		ok: true,
+		provider: response.provider,
+		...(response.searchType ? { searchType: response.searchType } : {}),
+		...(response.synthesis ? { synthesis: response.synthesis } : {}),
+		...(response.grounding
+			? {
+					grounding: response.grounding.map((g) => ({
+						url: g.url,
+						...(g.title ? { title: g.title } : {}),
+					})),
+				}
+			: {}),
+		...(response.notices ? { notices: [...response.notices] } : {}),
+		...(response.costUsd !== undefined ? { costUsd: response.costUsd } : {}),
+		results: response.results.map((r) => ({
+			title: r.title,
+			url: r.url,
+			...(r.publishedDate ? { publishedDate: r.publishedDate } : {}),
+			...(r.author ? { author: r.author } : {}),
+			snippet: r.snippet,
+		})),
+	};
+}
+
+export interface WebSearchToolOptions {
+	readonly exaEndpoint?: string;
+	readonly braveEndpoint?: string;
+	readonly braveRateLimitMs?: number;
+	readonly env?: NodeJS.ProcessEnv;
+}
+
+export function createWebSearchTool(
+	options: WebSearchToolOptions = {},
+): ToolDefinition<typeof WebSearchParamsSchema, WebSearchDetails> {
+	return {
+		name: "agent_browser_web_search",
+		label: "Web Search",
+		description: WEB_SEARCH_TOOL_DESCRIPTION,
+		promptSnippet: WEB_SEARCH_PROMPT_SNIPPET,
+		promptGuidelines: [...WEB_SEARCH_PROMPT_GUIDELINES],
+		parameters: WebSearchParamsSchema,
+		outputSchema: WebSearchOutputSchema,
+		executionMode: "parallel",
+
+		async execute(
+			_toolCallId: string,
+			params: WebSearchParams,
+			signal: AbortSignal | undefined,
+			_onUpdate,
+			ctx: ExtensionToolContext,
+		): Promise<AgentToolResult<WebSearchDetails>> {
+			const env = options.env ?? process.env;
+			const config = loadConfig({
+				cwd: ctx.cwd,
+				isProjectTrusted:
+					typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+				env,
+			});
+
+			if (!config.webSearch.enabled) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: "Web search is disabled in package config (`webSearch.enabled: false`).",
+						},
+					],
+					details: { resultCount: 0 },
+				};
+			}
+
+			const query = params.query.trim();
+			if (query.length === 0) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "Search query must not be empty." }],
+					details: { resultCount: 0 },
+				};
+			}
+
+			const exaKey = resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY", env);
+			const braveKey = resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY", env);
+			const count = params.count ?? DEFAULT_COUNT;
+
+			let selected: { readonly provider: WebSearchProvider; readonly apiKey: string };
+			try {
+				selected = selectProvider(params.provider ?? "auto", config.webSearch, exaKey, braveKey);
+			} catch (error) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+					details: { resultCount: 0 },
+				};
+			}
+
+			try {
+				let rawResponse: WebSearchResponse;
+				if (selected.provider === "exa") {
+					const searchType: ExaSearchType = params.searchType ?? config.webSearch.defaultSearchType;
+					rawResponse = await searchExa({
+						apiKey: selected.apiKey,
+						query,
+						searchType,
+						count,
+						...(params.synthesize !== undefined ? { synthesize: params.synthesize } : {}),
+						...(params.objective ? { objective: params.objective } : {}),
+						...(params.additionalQueries ? { additionalQueries: params.additionalQueries } : {}),
+						...(params.includeDomains ? { includeDomains: params.includeDomains } : {}),
+						...(params.excludeDomains ? { excludeDomains: params.excludeDomains } : {}),
+						...(params.freshness ? { freshness: params.freshness } : {}),
+						...(params.country ? { country: params.country } : {}),
+						...(params.safesearch ? { safesearch: params.safesearch } : {}),
+						...(signal ? { signal } : {}),
+						...(options.exaEndpoint ? { endpoint: options.exaEndpoint } : {}),
+					});
+				} else {
+					rawResponse = await searchBrave({
+						apiKey: selected.apiKey,
+						query,
+						count,
+						...(params.offset !== undefined ? { offset: params.offset } : {}),
+						...(params.country ? { country: params.country } : {}),
+						...(params.searchLang ? { searchLang: params.searchLang } : {}),
+						...(params.freshness ? { freshness: params.freshness } : {}),
+						...(params.safesearch ? { safesearch: params.safesearch } : {}),
+						...(signal ? { signal } : {}),
+						...(options.braveEndpoint ? { endpoint: options.braveEndpoint } : {}),
+						...(options.braveRateLimitMs !== undefined
+							? { rateLimitMs: options.braveRateLimitMs }
+							: {}),
+					});
+				}
+
+				const deduped: WebSearchResponse = {
+					...rawResponse,
+					results: dedupeResults(rawResponse.results).slice(0, count),
+				};
+
+				return {
+					isError: false,
+					content: [{ type: "text", text: formatWebSearchText(query, deduped) }],
+					structuredContent: buildStructured(deduped),
+					details: {
+						provider: deduped.provider,
+						...(deduped.searchType ? { searchType: deduped.searchType } : {}),
+						resultCount: deduped.results.length,
+						...(deduped.costUsd !== undefined ? { costUsd: deduped.costUsd } : {}),
+					},
+				};
+			} catch (error) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+					details: {
+						provider: selected.provider,
+						resultCount: 0,
+					},
+				};
+			}
+		},
+	};
+}

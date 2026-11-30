@@ -13,3 +13,14 @@ export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 	'By default, your session shares persistent auth (cookies/storage/IndexedDB) in its own isolated tab; use `sessionMode: "fresh"` for clean unauthenticated QA or `--state`/`--allowed-domains` runs.',
 	"If a site requires interactive login or MFA, ask the user to run `/browser-auth <url>` (or `pi-agent-browser auth <url>`) once so all agents share the authenticated session.",
 ];
+
+export const WEB_SEARCH_TOOL_DESCRIPTION =
+	"Search the live web with Exa (default: `deep` with cited synthesis) or Brave fallback for current facts, documentation, and research.";
+
+export const WEB_SEARCH_PROMPT_SNIPPET =
+	"Search the live web with Exa (`deep` default with grounded synthesis, plus `deep-lite`, `auto`, `lite`) or Brave fallback.";
+
+export const WEB_SEARCH_PROMPT_GUIDELINES: readonly string[] = [
+	"Use `agent_browser_web_search` for live discovery and current facts before opening target URLs with `agent_browser`.",
+	"Pick `searchType` by task: omit (`deep`) for multi-step research with cited synthesis, `deep-lite` for fast focused docs/API synthesis, `auto` for quick ranked URLs, or `lite` for instant cache-only lookups. Cite result URLs when web evidence informed the answer.",
+];

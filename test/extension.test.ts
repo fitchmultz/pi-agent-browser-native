@@ -27,7 +27,9 @@ describe("agentBrowserExtension registration", () => {
 			events: { emit: () => undefined },
 		} as unknown as ExtensionAPI;
 
-		agentBrowserExtension(mockPi);
+		agentBrowserExtension(mockPi, {
+			env: { HOME: "/nonexistent-home-for-test" },
+		});
 
 		assert.deepEqual(
 			tools.map((t) => t.name),

@@ -1,0 +1,138 @@
+import type {
+	FreshnessWindow,
+	SafeSearchLevel,
+	WebSearchResponse,
+	WebSearchResultItem,
+} from "./exa.js";
+
+export interface BraveSearchRequest {
+	readonly apiKey: string;
+	readonly query: string;
+	readonly count: number;
+	readonly offset?: number;
+	readonly country?: string;
+	readonly searchLang?: string;
+	readonly freshness?: FreshnessWindow;
+	readonly safesearch?: SafeSearchLevel;
+	readonly signal?: AbortSignal;
+	readonly endpoint?: string;
+	readonly rateLimitMs?: number;
+}
+
+const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
+
+let braveQueue: Promise<void> = Promise.resolve();
+let lastBraveRequestAt = 0;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Brave free/base tier enforces ~1 req/s; serialize Brave calls only (never throttles Exa). */
+function scheduleBraveSlot(minGapMs: number): Promise<void> {
+	if (minGapMs <= 0) {
+		return Promise.resolve();
+	}
+	const run = braveQueue.then(async () => {
+		const elapsed = Date.now() - lastBraveRequestAt;
+		const waitMs = Math.max(0, minGapMs - elapsed);
+		if (waitMs > 0) {
+			await new Promise<void>((resolvePromise) => {
+				const timer = setTimeout(resolvePromise, waitMs);
+				timer.unref();
+			});
+		}
+		lastBraveRequestAt = Date.now();
+		return undefined;
+	});
+	braveQueue = run.catch(() => undefined);
+	return run;
+}
+
+export function resetBraveRateLimiter(): void {
+	lastBraveRequestAt = 0;
+	braveQueue = Promise.resolve();
+}
+
+export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
+	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
+
+	const url = new URL(req.endpoint ?? DEFAULT_BRAVE_ENDPOINT);
+	url.searchParams.set("q", req.query);
+	url.searchParams.set("count", String(req.count));
+	if (req.offset !== undefined && req.offset > 0) {
+		url.searchParams.set("offset", String(req.offset));
+	}
+	if (req.country && req.country.trim().length === 2) {
+		url.searchParams.set("country", req.country.trim().toUpperCase());
+	}
+	if (req.searchLang && req.searchLang.trim().length > 0) {
+		url.searchParams.set("search_lang", req.searchLang.trim());
+	}
+	if (req.freshness) {
+		url.searchParams.set("freshness", req.freshness);
+	}
+	if (req.safesearch) {
+		url.searchParams.set("safesearch", req.safesearch);
+	}
+
+	const response = await fetch(url, {
+		method: "GET",
+		headers: {
+			"x-subscription-token": req.apiKey,
+			accept: "application/json",
+			"user-agent": "pi-agent-browser-native",
+		},
+		...(req.signal ? { signal: req.signal } : {}),
+	});
+
+	if (!response.ok) {
+		const body = (await response.text()).trim();
+		throw new Error(
+			`Brave search failed (HTTP ${response.status})${body ? `: ${body.slice(0, 400)}` : ""}`,
+		);
+	}
+
+	const raw: unknown = await response.json();
+	const results: WebSearchResultItem[] = [];
+	const webResults =
+		isRecord(raw) && isRecord(raw.web) && Array.isArray(raw.web.results) ? raw.web.results : [];
+
+	for (const item of webResults) {
+		if (!isRecord(item) || typeof item.url !== "string" || item.url.trim().length === 0) {
+			continue;
+		}
+		const itemUrl = item.url.trim();
+		const title =
+			typeof item.title === "string" && item.title.trim().length > 0 ? item.title.trim() : itemUrl;
+		const publishedDate =
+			typeof item.page_age === "string" && item.page_age.trim().length > 0
+				? item.page_age.trim()
+				: typeof item.age === "string" && item.age.trim().length > 0
+					? item.age.trim()
+					: undefined;
+		const parts: string[] = [];
+		if (typeof item.description === "string" && item.description.trim().length > 0) {
+			parts.push(item.description.trim());
+		}
+		if (Array.isArray(item.extra_snippets)) {
+			for (const extra of item.extra_snippets) {
+				if (typeof extra === "string" && extra.trim().length > 0) {
+					parts.push(extra.trim());
+				}
+			}
+		}
+		results.push({
+			title,
+			url: itemUrl,
+			...(publishedDate ? { publishedDate } : {}),
+			snippet: parts.join("\n"),
+		});
+	}
+
+	return {
+		provider: "brave",
+		results,
+	};
+}
