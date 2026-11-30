@@ -52,12 +52,17 @@ const DEFAULT_HIGHLIGHT_CHARS = 2_000;
 export const EXA_MAX_RESULTS = 100;
 export const EXA_MAX_DOMAINS = 1_200;
 
+/**
+ * Request timeouts sized at ~5x Exa's published `/search` latency ranges
+ * (`https://docs.exa.ai/reference/search`: `deep` 4-12s, `deep-lite` ~4s, `auto` ~1s, `lite` <0.5s)
+ * so normal slow responses finish while stalled connections still fail boundedly.
+ */
 function defaultExaTimeoutMs(searchType: ExaSearchType): number {
 	if (searchType === "deep") {
 		return 60_000;
 	}
 	if (searchType === "deep-lite") {
-		return 45_000;
+		return 30_000;
 	}
 	return 15_000;
 }

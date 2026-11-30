@@ -25,6 +25,7 @@ export interface BraveSearchRequest {
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
+/** Headroom above typical <2s Brave Web Search REST responses to bound stalled sockets. */
 const DEFAULT_BRAVE_TIMEOUT_MS = 15_000;
 /** Documented Brave Web Search API maximum `count`. */
 export const BRAVE_MAX_RESULTS = 20;

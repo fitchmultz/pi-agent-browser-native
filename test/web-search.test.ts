@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { resetBraveRateLimiter } from "../extensions/agent-browser/lib/brave.js";
 import { buildExaPayload } from "../extensions/agent-browser/lib/exa.js";
@@ -463,6 +463,88 @@ describe("agent_browser_web_search tool", () => {
 			oscServer.close();
 			stallServer.closeAllConnections();
 			stallServer.close();
+		}
+	});
+
+	it("rejects Exa-only filters on Brave fallback and bounds count=100 output via Pi truncateHead", async () => {
+		resetBraveRateLimiter();
+		let braveHits = 0;
+		const server = createServer((req, res) => {
+			if (req.url?.startsWith("/web/search")) {
+				braveHits += 1;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ web: { results: [] } }));
+				return;
+			}
+			const results = Array.from({ length: 100 }, (_, i) => ({
+				title: `Result ${i + 1}`,
+				url: `https://example.com/item-${i + 1}`,
+				highlights: ["A".repeat(1_000), "B".repeat(1_000)],
+			}));
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ results }));
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		let spillPath: string | undefined;
+		try {
+			const braveOnly = createWebSearchTool({
+				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+				braveRateLimitMs: 0,
+				env: isolatedEnv({ BRAVE_API_KEY: "test-brave" }),
+			});
+			const rejected = await braveOnly.execute(
+				"bf1",
+				{ query: "nodejs", includeDomains: ["nodejs.org"] },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(rejected.isError, true);
+			assert.equal(
+				braveHits,
+				0,
+				"Brave endpoint must not be hit when Exa-only filters are rejected",
+			);
+			const errText = rejected.content[0]?.type === "text" ? rejected.content[0].text : "";
+			assert.match(errText, /includeDomains/);
+			assert.match(errText, /brave/i);
+
+			const exaBig = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+			});
+			const big = await exaBig.execute(
+				"big1",
+				{ query: "huge result set", count: 100 },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(big.isError, false);
+			const text = big.content[0]?.type === "text" ? big.content[0].text : "";
+			assert.ok(
+				Buffer.byteLength(text, "utf8") <= DEFAULT_MAX_BYTES + 1_024,
+				`Text output exceeded Pi budget: ${Buffer.byteLength(text, "utf8")} bytes`,
+			);
+			assert.match(text, /Full search output saved to:/);
+			spillPath = big.details?.outputPath;
+			assert.ok(spillPath && existsSync(spillPath), "full search output must be spilled to disk");
+			assert.ok(
+				readFileSync(spillPath, "utf8").includes("Result 100"),
+				"spilled file must contain all 100 results",
+			);
+			assert.ok(
+				Buffer.byteLength(JSON.stringify(big.structuredContent), "utf8") <= DEFAULT_MAX_BYTES,
+				"structuredContent must stay within DEFAULT_MAX_BYTES",
+			);
+		} finally {
+			if (spillPath) {
+				rmSync(join(spillPath, ".."), { recursive: true, force: true });
+			}
+			server.closeAllConnections();
+			server.close();
 		}
 	});
 });

@@ -1,8 +1,15 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { JsonValue } from "@earendil-works/pi-ai";
-import type {
-	AgentToolResult,
-	ExtensionToolContext,
-	ToolDefinition,
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	truncateHead,
+	type AgentToolResult,
+	type ExtensionToolContext,
+	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
@@ -149,6 +156,7 @@ export const WebSearchOutputSchema = Type.Object({
 	),
 	notices: Type.Optional(Type.Array(Type.String())),
 	costUsd: Type.Optional(Type.Number()),
+	outputPath: Type.Optional(Type.String()),
 	results: Type.Array(
 		Type.Object({
 			title: Type.String(),
@@ -167,6 +175,7 @@ export interface WebSearchDetails {
 	readonly searchType?: ExaSearchType;
 	readonly resultCount: number;
 	readonly costUsd?: number;
+	readonly outputPath?: string;
 }
 
 /** Normalize URLs for exact first-wins deduplication without stripping meaningful query params. */
@@ -254,11 +263,35 @@ export function hasConfiguredSearchProvider(
 	);
 }
 
+function getSuppliedExaOnlyParams(params: WebSearchParams): string[] {
+	const supplied: string[] = [];
+	if (params.includeDomains && params.includeDomains.length > 0) {
+		supplied.push("includeDomains");
+	}
+	if (params.excludeDomains && params.excludeDomains.length > 0) {
+		supplied.push("excludeDomains");
+	}
+	if (params.additionalQueries && params.additionalQueries.length > 0) {
+		supplied.push("additionalQueries");
+	}
+	if (params.objective && params.objective.trim().length > 0) {
+		supplied.push("objective");
+	}
+	if (params.searchType !== undefined) {
+		supplied.push("searchType");
+	}
+	if (params.synthesize !== undefined) {
+		supplied.push("synthesize");
+	}
+	return supplied;
+}
+
 function selectProvider(
 	requested: "auto" | "exa" | "brave",
 	config: WebSearchConfig,
 	exaKey: string | undefined,
 	braveKey: string | undefined,
+	requiresExa: boolean,
 ): { readonly provider: WebSearchProvider; readonly apiKey: string } {
 	if (requested === "exa") {
 		if (!exaKey) {
@@ -275,6 +308,10 @@ function selectProvider(
 			);
 		}
 		return { provider: "brave", apiKey: braveKey };
+	}
+	// When `provider: "auto"` and Exa-only filters are present, route to Exa whenever configured.
+	if (requiresExa && exaKey) {
+		return { provider: "exa", apiKey: exaKey };
 	}
 	if (config.preferredProvider === "brave") {
 		if (braveKey) {
@@ -371,12 +408,22 @@ export function formatWebSearchText(query: string, response: WebSearchResponse):
 	return lines.join("\n");
 }
 
-function buildStructured(response: WebSearchResponse): JsonValue {
-	return {
+function writeSearchSpillFile(fullText: string): string {
+	const dir = mkdtempSync(join(tmpdir(), "piab-search-"));
+	const filePath = join(dir, "output.txt");
+	writeFileSync(filePath, fullText, { encoding: "utf8", mode: 0o600 });
+	return filePath;
+}
+
+function buildStructured(response: WebSearchResponse, outputPath?: string): JsonValue {
+	const toPayload = (
+		synthesis: string | undefined,
+		results: readonly WebSearchResultItem[],
+	): JsonValue => ({
 		ok: true,
 		provider: response.provider,
 		...(response.searchType ? { searchType: response.searchType } : {}),
-		...(response.synthesis ? { synthesis: response.synthesis } : {}),
+		...(synthesis ? { synthesis } : {}),
 		...(response.grounding
 			? {
 					grounding: response.grounding.map((g) => ({
@@ -387,14 +434,37 @@ function buildStructured(response: WebSearchResponse): JsonValue {
 			: {}),
 		...(response.notices ? { notices: [...response.notices] } : {}),
 		...(response.costUsd !== undefined ? { costUsd: response.costUsd } : {}),
-		results: response.results.map((r) => ({
+		...(outputPath ? { outputPath } : {}),
+		results: results.map((r) => ({
 			title: r.title,
 			url: r.url,
 			...(r.publishedDate ? { publishedDate: r.publishedDate } : {}),
 			...(r.author ? { author: r.author } : {}),
 			snippet: r.snippet,
 		})),
-	};
+	});
+
+	const full = toPayload(response.synthesis, response.results);
+	if (Buffer.byteLength(JSON.stringify(full), "utf8") <= DEFAULT_MAX_BYTES) {
+		return full;
+	}
+
+	// Keep structuredContent within Pi's DEFAULT_MAX_BYTES context budget when large counts are requested.
+	const boundedSynthesis =
+		response.synthesis && response.synthesis.length > 8_000
+			? `${response.synthesis.slice(0, 8_000)}…`
+			: response.synthesis;
+	const kept: WebSearchResultItem[] = [];
+	for (const item of response.results) {
+		const trimmedItem: WebSearchResultItem =
+			item.snippet.length > 500 ? { ...item, snippet: `${item.snippet.slice(0, 500)}…` } : item;
+		const candidate = toPayload(boundedSynthesis, [...kept, trimmedItem]);
+		if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > DEFAULT_MAX_BYTES) {
+			break;
+		}
+		kept.push(trimmedItem);
+	}
+	return toPayload(boundedSynthesis, kept);
 }
 
 export interface WebSearchToolOptions {
@@ -458,15 +528,35 @@ export function createWebSearchTool(
 			const exaKey = resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY", env);
 			const braveKey = resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY", env);
 			const count = params.count ?? DEFAULT_COUNT;
+			const exaOnlyParams = getSuppliedExaOnlyParams(params);
 
 			let selected: { readonly provider: WebSearchProvider; readonly apiKey: string };
 			try {
-				selected = selectProvider(params.provider ?? "auto", config.webSearch, exaKey, braveKey);
+				selected = selectProvider(
+					params.provider ?? "auto",
+					config.webSearch,
+					exaKey,
+					braveKey,
+					exaOnlyParams.length > 0,
+				);
 			} catch (error) {
 				return {
 					isError: true,
 					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
 					details: { resultCount: 0 },
+				};
+			}
+
+			if (selected.provider === "brave" && exaOnlyParams.length > 0) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Brave search does not support Exa-only parameter(s): ${exaOnlyParams.join(", ")}. Resolved provider was brave; configure EXA_API_KEY / webSearch.exaApiKey or omit those parameters.`,
+						},
+					],
+					details: { provider: "brave", resultCount: 0 },
 				};
 			}
 
@@ -515,15 +605,28 @@ export function createWebSearchTool(
 					results: dedupeResults(rawResponse.results).slice(0, count),
 				});
 
+				const fullText = formatWebSearchText(query, sanitized);
+				const truncated = truncateHead(fullText, {
+					maxBytes: DEFAULT_MAX_BYTES,
+					maxLines: DEFAULT_MAX_LINES,
+				});
+				let renderedText = truncated.content;
+				let spillPath: string | undefined;
+				if (truncated.truncated) {
+					spillPath = writeSearchSpillFile(fullText);
+					renderedText += `\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}). Full search output saved to: ${spillPath}]`;
+				}
+
 				return {
 					isError: false,
-					content: [{ type: "text", text: formatWebSearchText(query, sanitized) }],
-					structuredContent: buildStructured(sanitized),
+					content: [{ type: "text", text: renderedText }],
+					structuredContent: buildStructured(sanitized, spillPath),
 					details: {
 						provider: sanitized.provider,
 						...(sanitized.searchType ? { searchType: sanitized.searchType } : {}),
 						resultCount: sanitized.results.length,
 						...(sanitized.costUsd !== undefined ? { costUsd: sanitized.costUsd } : {}),
+						...(spillPath ? { outputPath: spillPath } : {}),
 					},
 				};
 			} catch (error) {
