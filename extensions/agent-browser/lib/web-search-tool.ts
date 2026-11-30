@@ -4,6 +4,7 @@ import type {
 	ExtensionToolContext,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { searchBrave } from "./brave.js";
 import {
@@ -203,6 +204,43 @@ export function dedupeResults(items: readonly WebSearchResultItem[]): WebSearchR
 	return out;
 }
 
+const BIDI_OVERRIDE_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+/** Strip ANSI/OSC/DCS sequences, control characters, and bidi overrides from untrusted provider text. */
+export function sanitizeDisplayText(raw: string, singleLine = false): string {
+	const cleaned = stripTerminalSequences(raw).replace(BIDI_OVERRIDE_RE, "");
+	if (singleLine) {
+		return replaceControlCharacters(cleaned).replace(/\s+/gu, " ").trim();
+	}
+	return cleaned
+		.split(/\r?\n/u)
+		.map((line) => replaceControlCharacters(line))
+		.join("\n")
+		.trim();
+}
+
+function hasCredentialSource(
+	configured: string | undefined,
+	fallbackEnvName: string,
+	env: NodeJS.ProcessEnv,
+): boolean {
+	if (configured && configured.trim().length > 0) {
+		const trimmed = configured.trim();
+		// Never execute `!command` during extension registration; treat it as a configured lazy source.
+		if (trimmed.startsWith("!")) {
+			return trimmed.slice(1).trim().length > 0;
+		}
+		if (trimmed.startsWith("$")) {
+			const varName = trimmed.slice(1).trim();
+			const val = varName.length > 0 ? env[varName]?.trim() : undefined;
+			return Boolean(val && val.length > 0);
+		}
+		return true;
+	}
+	const fallback = env[fallbackEnvName]?.trim();
+	return Boolean(fallback && fallback.length > 0);
+}
+
 export function hasConfiguredSearchProvider(
 	config: WebSearchConfig,
 	env: NodeJS.ProcessEnv = process.env,
@@ -210,9 +248,9 @@ export function hasConfiguredSearchProvider(
 	if (!config.enabled) {
 		return false;
 	}
-	return Boolean(
-		resolveSecretValue(config.exaApiKey, "EXA_API_KEY", env) ||
-		resolveSecretValue(config.braveApiKey, "BRAVE_API_KEY", env),
+	return (
+		hasCredentialSource(config.exaApiKey, "EXA_API_KEY", env) ||
+		hasCredentialSource(config.braveApiKey, "BRAVE_API_KEY", env)
 	);
 }
 
@@ -258,35 +296,68 @@ function selectProvider(
 	);
 }
 
+function sanitizeResponse(response: WebSearchResponse): WebSearchResponse {
+	return {
+		...response,
+		...(response.synthesis ? { synthesis: sanitizeDisplayText(response.synthesis) } : {}),
+		...(response.grounding
+			? {
+					grounding: response.grounding.map((g) => ({
+						url: sanitizeDisplayText(g.url, true),
+						...(g.title ? { title: sanitizeDisplayText(g.title, true) } : {}),
+					})),
+				}
+			: {}),
+		...(response.notices
+			? {
+					notices: response.notices
+						.map((n) => sanitizeDisplayText(n, true))
+						.filter((n) => n.length > 0),
+				}
+			: {}),
+		results: response.results.map((item) => ({
+			title: sanitizeDisplayText(item.title, true),
+			url: sanitizeDisplayText(item.url, true),
+			...(item.publishedDate
+				? { publishedDate: sanitizeDisplayText(item.publishedDate, true) }
+				: {}),
+			...(item.author ? { author: sanitizeDisplayText(item.author, true) } : {}),
+			snippet: sanitizeDisplayText(item.snippet),
+		})),
+	};
+}
+
 export function formatWebSearchText(query: string, response: WebSearchResponse): string {
+	const safeQuery = sanitizeDisplayText(query, true);
+	const safe = sanitizeResponse(response);
 	const header =
-		response.provider === "exa"
-			? `Exa web search (${response.searchType ?? "deep"}) for: ${query}`
-			: `Brave web search for: ${query}`;
+		safe.provider === "exa"
+			? `Exa web search (${safe.searchType ?? "deep"}) for: ${safeQuery}`
+			: `Brave web search for: ${safeQuery}`;
 	const lines: string[] = [header];
 
-	if (response.notices && response.notices.length > 0) {
-		lines.push("", `Notices: ${response.notices.join(" | ")}`);
+	if (safe.notices && safe.notices.length > 0) {
+		lines.push("", `Notices: ${safe.notices.join(" | ")}`);
 	}
 
-	if (response.synthesis) {
-		lines.push("", "## Synthesis", response.synthesis);
-		if (response.grounding && response.grounding.length > 0) {
+	if (safe.synthesis) {
+		lines.push("", "## Synthesis", safe.synthesis);
+		if (safe.grounding && safe.grounding.length > 0) {
 			lines.push(
 				"",
 				"Grounding sources:",
-				...response.grounding.map((g) => `- ${g.title ? `${g.title}: ` : ""}${g.url}`),
+				...safe.grounding.map((g) => `- ${g.title ? `${g.title}: ` : ""}${g.url}`),
 			);
 		}
 	}
 
-	if (response.results.length === 0) {
+	if (safe.results.length === 0) {
 		lines.push("", "No matching results returned.");
 		return lines.join("\n");
 	}
 
 	lines.push("", "## Results");
-	response.results.forEach((item, index) => {
+	safe.results.forEach((item, index) => {
 		lines.push(`${index + 1}. ${item.title}`);
 		lines.push(`   URL: ${item.url}`);
 		if (item.publishedDate) {
@@ -330,6 +401,7 @@ export interface WebSearchToolOptions {
 	readonly exaEndpoint?: string;
 	readonly braveEndpoint?: string;
 	readonly braveRateLimitMs?: number;
+	readonly timeoutMs?: number;
 	readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -416,6 +488,7 @@ export function createWebSearchTool(
 						...(params.country ? { country: params.country } : {}),
 						...(params.safesearch ? { safesearch: params.safesearch } : {}),
 						...(signal ? { signal } : {}),
+						...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
 						...(options.exaEndpoint ? { endpoint: options.exaEndpoint } : {}),
 					});
 				} else {
@@ -429,6 +502,7 @@ export function createWebSearchTool(
 						...(params.freshness ? { freshness: params.freshness } : {}),
 						...(params.safesearch ? { safesearch: params.safesearch } : {}),
 						...(signal ? { signal } : {}),
+						...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
 						...(options.braveEndpoint ? { endpoint: options.braveEndpoint } : {}),
 						...(options.braveRateLimitMs !== undefined
 							? { rateLimitMs: options.braveRateLimitMs }
@@ -436,20 +510,20 @@ export function createWebSearchTool(
 					});
 				}
 
-				const deduped: WebSearchResponse = {
+				const sanitized = sanitizeResponse({
 					...rawResponse,
 					results: dedupeResults(rawResponse.results).slice(0, count),
-				};
+				});
 
 				return {
 					isError: false,
-					content: [{ type: "text", text: formatWebSearchText(query, deduped) }],
-					structuredContent: buildStructured(deduped),
+					content: [{ type: "text", text: formatWebSearchText(query, sanitized) }],
+					structuredContent: buildStructured(sanitized),
 					details: {
-						provider: deduped.provider,
-						...(deduped.searchType ? { searchType: deduped.searchType } : {}),
-						resultCount: deduped.results.length,
-						...(deduped.costUsd !== undefined ? { costUsd: deduped.costUsd } : {}),
+						provider: sanitized.provider,
+						...(sanitized.searchType ? { searchType: sanitized.searchType } : {}),
+						resultCount: sanitized.results.length,
+						...(sanitized.costUsd !== undefined ? { costUsd: sanitized.costUsd } : {}),
 					},
 				};
 			} catch (error) {

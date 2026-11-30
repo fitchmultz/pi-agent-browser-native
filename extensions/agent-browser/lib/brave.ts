@@ -18,12 +18,14 @@ export interface BraveSearchRequest {
 	readonly freshness?: FreshnessWindow;
 	readonly safesearch?: SafeSearchLevel;
 	readonly signal?: AbortSignal;
+	readonly timeoutMs?: number;
 	readonly endpoint?: string;
 	readonly rateLimitMs?: number;
 }
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
+const DEFAULT_BRAVE_TIMEOUT_MS = 15_000;
 /** Documented Brave Web Search API maximum `count`. */
 export const BRAVE_MAX_RESULTS = 20;
 
@@ -48,23 +50,25 @@ const BraveResponseSchema = Type.Object({
 });
 
 let braveQueue: Promise<void> = Promise.resolve();
-let lastBraveRequestAt = 0;
+let lastBraveRequestAt: number | undefined;
 
-/** Brave free/base tier enforces ~1 req/s; serialize Brave calls only (never throttles Exa). */
+/** Brave free/base tier enforces ~1 req/s; serialize Brave calls only using a monotonic clock so wall-clock steps never skip or stretch spacing. */
 function scheduleBraveSlot(minGapMs: number): Promise<void> {
 	if (minGapMs <= 0) {
 		return Promise.resolve();
 	}
 	const run = braveQueue.then(async () => {
-		const elapsed = Date.now() - lastBraveRequestAt;
-		const waitMs = Math.max(0, minGapMs - elapsed);
-		if (waitMs > 0) {
-			await new Promise<void>((resolvePromise) => {
-				const timer = setTimeout(resolvePromise, waitMs);
-				timer.unref();
-			});
+		if (lastBraveRequestAt !== undefined) {
+			const elapsed = performance.now() - lastBraveRequestAt;
+			const waitMs = Math.max(0, minGapMs - elapsed);
+			if (waitMs > 0) {
+				await new Promise<void>((resolvePromise) => {
+					const timer = setTimeout(resolvePromise, waitMs);
+					timer.unref();
+				});
+			}
 		}
-		lastBraveRequestAt = Date.now();
+		lastBraveRequestAt = performance.now();
 		return undefined;
 	});
 	braveQueue = run.catch(() => undefined);
@@ -72,7 +76,7 @@ function scheduleBraveSlot(minGapMs: number): Promise<void> {
 }
 
 export function resetBraveRateLimiter(): void {
-	lastBraveRequestAt = 0;
+	lastBraveRequestAt = undefined;
 	braveQueue = Promise.resolve();
 }
 
@@ -99,15 +103,30 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 		url.searchParams.set("safesearch", req.safesearch);
 	}
 
-	const response = await fetch(url, {
-		method: "GET",
-		headers: {
-			"x-subscription-token": req.apiKey,
-			accept: "application/json",
-			"user-agent": "pi-agent-browser-native",
-		},
-		...(req.signal ? { signal: req.signal } : {}),
-	});
+	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const combinedSignal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
+
+	let response: Response;
+	try {
+		response = await fetch(url, {
+			method: "GET",
+			headers: {
+				"x-subscription-token": req.apiKey,
+				accept: "application/json",
+				"user-agent": "pi-agent-browser-native",
+			},
+			signal: combinedSignal,
+		});
+	} catch (error) {
+		if (req.signal?.aborted) {
+			throw new Error("Brave search aborted.", { cause: error });
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(`Brave search timed out after ${timeoutMs}ms.`, { cause: error });
+		}
+		throw new Error("Brave search network request failed.", { cause: error });
+	}
 
 	if (!response.ok) {
 		await response.body?.cancel();
@@ -117,8 +136,14 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	let raw: unknown;
 	try {
 		raw = await response.json();
-	} catch {
-		throw new Error("Brave search returned invalid JSON.");
+	} catch (error) {
+		if (req.signal?.aborted) {
+			throw new Error("Brave search aborted.", { cause: error });
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(`Brave search timed out after ${timeoutMs}ms.`, { cause: error });
+		}
+		throw new Error("Brave search returned invalid JSON.", { cause: error });
 	}
 
 	if (!Check(BraveResponseSchema, raw)) {

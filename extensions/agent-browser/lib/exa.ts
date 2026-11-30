@@ -42,6 +42,7 @@ export interface ExaSearchRequest {
 	readonly country?: string;
 	readonly safesearch?: SafeSearchLevel;
 	readonly signal?: AbortSignal;
+	readonly timeoutMs?: number;
 	readonly endpoint?: string;
 }
 
@@ -50,6 +51,16 @@ const DEFAULT_HIGHLIGHT_CHARS = 2_000;
 /** Documented Exa `/search` limits (`https://docs.exa.ai/reference/search`). */
 export const EXA_MAX_RESULTS = 100;
 export const EXA_MAX_DOMAINS = 1_200;
+
+function defaultExaTimeoutMs(searchType: ExaSearchType): number {
+	if (searchType === "deep") {
+		return 60_000;
+	}
+	if (searchType === "deep-lite") {
+		return 45_000;
+	}
+	return 15_000;
+}
 
 const ExaNoticeObjectSchema = Type.Object({
 	code: Type.Optional(Type.String()),
@@ -243,18 +254,32 @@ export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> 
 export async function searchExa(req: ExaSearchRequest): Promise<WebSearchResponse> {
 	const endpoint = req.endpoint ?? DEFAULT_EXA_ENDPOINT;
 	const payload = buildExaPayload(req);
+	const timeoutMs = req.timeoutMs ?? defaultExaTimeoutMs(req.searchType);
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const combinedSignal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
 
-	const response = await fetch(endpoint, {
-		method: "POST",
-		headers: {
-			"x-api-key": req.apiKey,
-			"content-type": "application/json",
-			accept: "application/json",
-			"user-agent": "pi-agent-browser-native",
-		},
-		body: JSON.stringify(payload),
-		...(req.signal ? { signal: req.signal } : {}),
-	});
+	let response: Response;
+	try {
+		response = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				"x-api-key": req.apiKey,
+				"content-type": "application/json",
+				accept: "application/json",
+				"user-agent": "pi-agent-browser-native",
+			},
+			body: JSON.stringify(payload),
+			signal: combinedSignal,
+		});
+	} catch (error) {
+		if (req.signal?.aborted) {
+			throw new Error("Exa search aborted.", { cause: error });
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(`Exa search timed out after ${timeoutMs}ms.`, { cause: error });
+		}
+		throw new Error("Exa search network request failed.", { cause: error });
+	}
 
 	if (!response.ok) {
 		await response.body?.cancel();
@@ -264,8 +289,14 @@ export async function searchExa(req: ExaSearchRequest): Promise<WebSearchRespons
 	let raw: unknown;
 	try {
 		raw = await response.json();
-	} catch {
-		throw new Error("Exa search returned invalid JSON.");
+	} catch (error) {
+		if (req.signal?.aborted) {
+			throw new Error("Exa search aborted.", { cause: error });
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(`Exa search timed out after ${timeoutMs}ms.`, { cause: error });
+		}
+		throw new Error("Exa search returned invalid JSON.", { cause: error });
 	}
 
 	if (!Check(ExaResponseSchema, raw)) {

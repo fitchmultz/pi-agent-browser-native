@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
@@ -11,6 +14,16 @@ import {
 	dedupeResults,
 	normalizeResultUrl,
 } from "../extensions/agent-browser/lib/web-search-tool.js";
+
+const ISOLATED_GLOBAL_CONFIG = join(tmpdir(), "piab-missing-web-search-test-config.json");
+
+function isolatedEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	return {
+		PI_AGENT_BROWSER_GLOBAL_CONFIG: ISOLATED_GLOBAL_CONFIG,
+		PI_AGENT_BROWSER_CONFIG: "",
+		...extra,
+	};
+}
 
 function makeMockPi(bucket: string[]) {
 	return {
@@ -149,7 +162,7 @@ describe("agent_browser_web_search tool", () => {
 		try {
 			const tool = createWebSearchTool({
 				exaEndpoint: `http://127.0.0.1:${port}/search`,
-				env: { EXA_API_KEY: "test-exa-key", HOME: "/nonexistent-home-for-test" },
+				env: isolatedEnv({ EXA_API_KEY: "test-exa-key" }),
 			});
 
 			const started = Date.now();
@@ -220,7 +233,7 @@ describe("agent_browser_web_search tool", () => {
 			const tool = createWebSearchTool({
 				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
 				braveRateLimitMs: 0,
-				env: { BRAVE_API_KEY: "test-brave-key", HOME: "/nonexistent-home-for-test" },
+				env: isolatedEnv({ BRAVE_API_KEY: "test-brave-key" }),
 			});
 
 			const res = await tool.execute(
@@ -243,19 +256,43 @@ describe("agent_browser_web_search tool", () => {
 		}
 	});
 
-	it("conditionally registers agent_browser_web_search only when a search provider key exists", () => {
+	it("conditionally registers agent_browser_web_search without executing !command secrets at load time", () => {
 		const toolsWithoutKey: string[] = [];
 		const toolsWithKey: string[] = [];
+		const toolsWithCommand: string[] = [];
 
 		agentBrowserExtension(makeMockPi(toolsWithoutKey) as never, {
-			env: { HOME: "/nonexistent-home-for-test" },
+			env: isolatedEnv(),
 		});
 		assert.deepEqual(toolsWithoutKey, ["agent_browser"]);
 
 		agentBrowserExtension(makeMockPi(toolsWithKey) as never, {
-			env: { HOME: "/nonexistent-home-for-test", EXA_API_KEY: "live-key" },
+			env: isolatedEnv({ EXA_API_KEY: "live-key" }),
 		});
 		assert.deepEqual(toolsWithKey, ["agent_browser", "agent_browser_web_search"]);
+
+		const tempDir = mkdtempSync(join(tmpdir(), "piab-lazy-cmd-"));
+		const markerFile = join(tempDir, "ran.txt");
+		const cfgFile = join(tempDir, "config.json");
+		writeFileSync(
+			cfgFile,
+			JSON.stringify({
+				webSearch: { exaApiKey: `!touch ${JSON.stringify(markerFile)} && echo lazy-key` },
+			}),
+		);
+		try {
+			agentBrowserExtension(makeMockPi(toolsWithCommand) as never, {
+				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgFile, PI_AGENT_BROWSER_CONFIG: "" },
+			});
+			assert.deepEqual(toolsWithCommand, ["agent_browser", "agent_browser_web_search"]);
+			assert.equal(
+				existsSync(markerFile),
+				false,
+				"!command secret must not run during extension load",
+			);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("returns source-free fixed hints on 401/429/500 and invalid-JSON bodies without echoing raw payloads", async () => {
@@ -278,12 +315,12 @@ describe("agent_browser_web_search tool", () => {
 		try {
 			const exaTool = createWebSearchTool({
 				exaEndpoint: `http://127.0.0.1:${port}/search`,
-				env: { EXA_API_KEY: "test-key", HOME: "/nonexistent-home-for-test" },
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
 			});
 			const braveTool = createWebSearchTool({
 				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
 				braveRateLimitMs: 0,
-				env: { BRAVE_API_KEY: "test-key", HOME: "/nonexistent-home-for-test" },
+				env: isolatedEnv({ BRAVE_API_KEY: "test-key" }),
 			});
 
 			const cases: readonly (readonly [
@@ -324,6 +361,108 @@ describe("agent_browser_web_search tool", () => {
 		} finally {
 			server.closeAllConnections();
 			server.close();
+		}
+	});
+
+	it("strips terminal escape sequences and bidi overrides, enforces fetch timeouts, and spaces Brave monotonically", async () => {
+		resetBraveRateLimiter();
+		const oscServer = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					results: [
+						{
+							title: "\u001b]0;PWN_TITLE\u0007Safe \u202ETitle",
+							url: "https://example.com/safe",
+							highlights: ["\u001b[31mRed\u001b[0m snippet"],
+						},
+					],
+					output: {
+						content: "\u001b]52;c;ZGF0YQ==\u0007Clean synthesis",
+						grounding: [
+							{ citations: [{ title: "\u001b]0;G\u0007Cite", url: "https://example.com/safe" }] },
+						],
+					},
+					notices: [{ code: "NOTICE", message: "\u001b[2JHeads up" }],
+				}),
+			);
+		});
+		const stallServer = createServer((_req, _res) => {
+			// Intentionally never respond to exercise request timeout.
+		});
+
+		await Promise.all([
+			new Promise<void>((r) => oscServer.listen(0, "127.0.0.1", r)),
+			new Promise<void>((r) => stallServer.listen(0, "127.0.0.1", r)),
+		]);
+		const oscPort = (oscServer.address() as AddressInfo).port;
+		const stallPort = (stallServer.address() as AddressInfo).port;
+
+		try {
+			const exaTool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${oscPort}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const res = await exaTool.execute(
+				"san1",
+				{ query: "\u001b]0;Q\u0007query" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(res.isError, false);
+			const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+			assert.ok(!text.includes("\u001b"), "ESC sequences must be stripped");
+			assert.ok(!text.includes("PWN_TITLE"), "OSC title payload must be stripped");
+			assert.ok(!text.includes("\u202E"), "Bidi override must be stripped");
+			assert.ok(text.includes("Clean synthesis"));
+
+			const stalledExa = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${stallPort}/search`,
+				timeoutMs: 120,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const timeoutRes = await stalledExa.execute(
+				"to1",
+				{ query: "stall" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(timeoutRes.isError, true);
+			assert.match(
+				timeoutRes.content[0]?.type === "text" ? timeoutRes.content[0].text : "",
+				/Exa search timed out/,
+			);
+
+			// Verify Brave rate limiter uses monotonic performance.now() even if Date.now() steps backwards.
+			const origDateNow = Date.now;
+			let nowOffset = 0;
+			Date.now = () => origDateNow() + nowOffset;
+			try {
+				const braveTool = createWebSearchTool({
+					braveEndpoint: `http://127.0.0.1:${oscPort}/web/search`,
+					braveRateLimitMs: 80,
+					env: isolatedEnv({ BRAVE_API_KEY: "test-key" }),
+				});
+				const t0 = performance.now();
+				await braveTool.execute("b1", { query: "one" }, undefined, undefined, makeToolCtx());
+				// Step wall clock backward by 120s — monotonic spacing must still finish in ~80ms, not 120s.
+				nowOffset = -120_000;
+				await braveTool.execute("b2", { query: "two" }, undefined, undefined, makeToolCtx());
+				const elapsed = performance.now() - t0;
+				assert.ok(
+					elapsed >= 70 && elapsed < 1_000,
+					`Expected ~80ms monotonic gap, got ${elapsed}ms`,
+				);
+			} finally {
+				Date.now = origDateNow;
+			}
+		} finally {
+			oscServer.closeAllConnections();
+			oscServer.close();
+			stallServer.closeAllConnections();
+			stallServer.close();
 		}
 	});
 });
