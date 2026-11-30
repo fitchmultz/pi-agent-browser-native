@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.49 - 2026-11-30
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(pkg): allow android (Termux) in package.json os list (#466) ([0403e80](https://github.com/fitchmultz/pi-agent-browser-native/commit/0403e80d91166ff611cb512c21889b1ca0cb46cd))
+
+### What's Changed
+
+- fix(pkg): allow android (Termux) in package.json os list by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/466
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.48...v0.9.49
+
 ## 0.9.48 - 2026-11-30
 
 <!-- npm-release:unreleased:start -->
