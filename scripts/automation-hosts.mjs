@@ -70,8 +70,13 @@ function isHostIdentity(value) {
 /** @param {unknown} value
  * @returns {value is PreparedHost}
  */
-function isPreparedHost(value) {
-	return isHostIdentity(value) && typeof value.flavor === "string" && "provenance" in value;
+export function isPreparedHost(value) {
+	return (
+		isHostIdentity(value) &&
+		"flavor" in value &&
+		typeof value.flavor === "string" &&
+		"provenance" in value
+	);
 }
 
 /** @param {string} directory */

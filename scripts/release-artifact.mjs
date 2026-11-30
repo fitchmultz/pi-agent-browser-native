@@ -3,10 +3,8 @@ import assert from "node:assert/strict";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Type } from "typebox";
-import { Check } from "typebox/value";
 import { loadCommonAutomation } from "./automation-common.mjs";
-import { preparedHostSchema } from "./automation-hosts.mjs";
+import { isPreparedHost } from "./automation-hosts.mjs";
 
 export const source = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** @satisfies {import("node:util").ParseArgsOptionsConfig} */
@@ -20,22 +18,59 @@ export const options = {
 	"fork-ref": { type: "string" },
 };
 
-const candidateSchema = Type.Object({
-	repository: Type.String(),
-	name: Type.String(),
-	version: Type.String(),
-	source: Type.String(),
-	releaseSource: Type.String(),
-	filename: Type.String(),
-	sha256: Type.String(),
-	hosts: Type.Object({
-		official: preparedHostSchema,
-		fork: Type.Intersect([
-			preparedHostSchema,
-			Type.Object({ provenance: Type.Object({ ref: Type.String() }) }),
-		]),
-	}),
-});
+/**
+ * @typedef {{
+ *   repository: string;
+ *   name: string;
+ *   version: string;
+ *   source: string;
+ *   releaseSource: string;
+ *   filename: string;
+ *   sha256: string;
+ *   hosts: {
+ *     official: import("./automation-hosts.mjs").PreparedHost;
+ *     fork: import("./automation-hosts.mjs").PreparedHost & { provenance: { ref: string } };
+ *   };
+ * }} ReleaseCandidate
+ */
+
+/** @param {unknown} value
+ * @returns {value is ReleaseCandidate}
+ */
+function isReleaseCandidate(value) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const rec = /** @type {Record<string, unknown>} */ (value);
+	for (const key of [
+		"repository",
+		"name",
+		"version",
+		"source",
+		"releaseSource",
+		"filename",
+		"sha256",
+	]) {
+		if (typeof rec[key] !== "string") {
+			return false;
+		}
+	}
+	if (typeof rec.hosts !== "object" || rec.hosts === null || Array.isArray(rec.hosts)) {
+		return false;
+	}
+	const hosts = /** @type {Record<string, unknown>} */ (rec.hosts);
+	if (!isPreparedHost(hosts.official) || !isPreparedHost(hosts.fork)) {
+		return false;
+	}
+	const forkProv = hosts.fork.provenance;
+	return (
+		typeof forkProv === "object" &&
+		forkProv !== null &&
+		!Array.isArray(forkProv) &&
+		"ref" in forkProv &&
+		typeof forkProv.ref === "string"
+	);
+}
 
 /** @param {Readonly<Record<string, string | undefined>>} values */
 export async function inspectCandidate(values) {
@@ -47,7 +82,7 @@ export async function inspectCandidate(values) {
 		join(resolve(/** @type {string} */ (values.artifact)), "release.json"),
 	);
 	assert.ok(
-		Check(candidateSchema, candidate),
+		isReleaseCandidate(candidate),
 		"Candidate receipt is missing release or host identity fields.",
 	);
 	assert.equal(candidate.repository, values.repository);
