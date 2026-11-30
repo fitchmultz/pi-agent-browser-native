@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -277,17 +277,23 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		);
 
 		// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
-		// close the orphaned pinned tab via the live host, reattach without growing host tab count,
-		// and still read shared cookies.
-		const countHostTabs = async (): Promise<number> => {
-			const listRes = await runAgentBrowser({
-				args: ["--session", "pi-shared-browser-real-test", "--json", "tab", "list"],
-				cwd: tempDir,
-			});
-			const parsed = JSON.parse(listRes.stdout) as { data?: { tabs?: unknown[] } };
-			return parsed.data?.tabs?.length ?? 0;
+		// close the orphaned pinned tab via the live host, reattach without growing live CDP page count,
+		// and still read shared cookies. Query Chromium's /json/list directly to avoid host daemon cache lag.
+		const listLiveHostPages = async (): Promise<
+			Array<{ readonly id: string; readonly url: string }>
+		> => {
+			const portText = readFileSync(
+				join(tempDir, "profiles", "profiles", "real-test", "DevToolsActivePort"),
+				"utf8",
+			);
+			const port = Number.parseInt(portText.split(/\r?\n/u)[0] ?? "", 10);
+			const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+			const targets = (await resp.json()) as Array<{ id: string; type: string; url: string }>;
+			return targets.filter((t) => t.type === "page").map((t) => ({ id: t.id, url: t.url }));
 		};
-		const tabsBeforeCrash = await countHostTabs();
+		const pagesBeforeCrash = await listLiveHostPages();
+		const oldTarget = pagesBeforeCrash.find((p) => p.url.includes("/alpha"));
+		assert.ok(oldTarget, "expected live /alpha page target before simulated daemon exit");
 		const cSession = (readC.details as { session?: string } | undefined)?.session;
 		assert.ok(cSession, "expected resolved session name on details");
 		await runAgentBrowser({
@@ -302,11 +308,15 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			ctxC,
 		);
 		assert.equal(reopenC.isError, false);
-		const tabsAfterRecover = await countHostTabs();
+		const pagesAfterRecover = await listLiveHostPages();
+		assert.ok(
+			!pagesAfterRecover.some((p) => p.id === oldTarget.id),
+			`reattach must close orphaned target ${oldTarget.id}`,
+		);
 		assert.equal(
-			tabsAfterRecover,
-			tabsBeforeCrash,
-			`reattach must close the orphaned pinned tab instead of growing host tab count (${tabsBeforeCrash} -> ${tabsAfterRecover})`,
+			pagesAfterRecover.length,
+			pagesBeforeCrash.length,
+			`reattach must not grow live host page count (${pagesBeforeCrash.length} -> ${pagesAfterRecover.length})`,
 		);
 		const cookieAfterRecover = await tool.execute(
 			"r13c",
