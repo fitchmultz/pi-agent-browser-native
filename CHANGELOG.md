@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Breaking Changes
+
+- **Greenfield thin native core:** Rebuilt `agent_browser` as a thin, zero-probe passthrough to `agent-browser >=0.45.0` with zero runtime npm dependencies and a ~59 KB bundle. Removed the unused deferred tools (`agent_browser_action`, `agent_browser_qa`, `agent_browser_electron`, `agent_browser_source`, `agent_browser_network_source`), `pi-agent-browser-convert`, wrapper-side shadow ref/page guards, and hidden helper probes.
+- **Shared persistent Brave auth by default:** Replaced per-session ephemeral/restore pools with a single persistent shared host browser (`browser.mode: "shared"`, isolated `~/.pi/agent-browser/profile`, auto-detecting Brave) where every Pi session and subagent attaches in its own isolated pinned tab (`--cdp --pin-tab`). Use `/browser-auth` or `pi-agent-browser auth` to sign in once, or pass `sessionMode: "fresh"` for clean unauthenticated runs.
+
+### Improvements
+
+- **Upgraded `agent_browser_web_search`:** Switched Exa default to `deep` with free grounded synthesis (`outputSchema: { type: "text" }`) and citations, added modern modes (`deep`, `deep-lite`, `auto`, `lite`), `objective`, 2,000-character highlights, Exa `notices`, and Brave-only rate limiting so parallel Exa calls run concurrently.
+- **Dependencies & CI:** Removed all 7 runtime dependencies, upgraded `typebox` (1.4.7), `oxlint` (1.95.0), `oxfmt` (0.80.0), and `@types/node` (26.6.11), and streamlined CI to fast native quality, Pi official/fork compatibility, macOS package smoke, and real-browser Linux lifecycle verification.
+
 ## 0.9.47 - 2026-11-27
 
 <!-- npm-release:unreleased:start -->
