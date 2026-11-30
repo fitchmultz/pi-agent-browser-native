@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,7 +16,24 @@ import {
 const tempDirs: string[] = [];
 const servers: Server[] = [];
 
-async function startMockCdpServer(): Promise<{ server: Server; port: number }> {
+async function startMockCdpServer(): Promise<{
+	server: Server;
+	port: number;
+	closedTargets: string[];
+	failTarget: string | undefined;
+}> {
+	const closedTargets: string[] = [];
+	const state: {
+		server: Server;
+		port: number;
+		closedTargets: string[];
+		failTarget: string | undefined;
+	} = {
+		server: undefined as unknown as Server,
+		port: 0,
+		closedTargets,
+		failTarget: undefined,
+	};
 	const server = createServer((req, res) => {
 		if (req.url === "/json/version") {
 			res.writeHead(200, { "content-type": "application/json" });
@@ -28,12 +45,26 @@ async function startMockCdpServer(): Promise<{ server: Server; port: number }> {
 			);
 			return;
 		}
+		if (req.method === "PUT" && req.url?.startsWith("/json/close/")) {
+			const targetId = decodeURIComponent(req.url.slice("/json/close/".length));
+			if (state.failTarget === targetId) {
+				res.writeHead(500);
+				res.end("Internal Error");
+				return;
+			}
+			closedTargets.push(targetId);
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end("Target is closing");
+			return;
+		}
 		res.writeHead(404);
 		res.end();
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	servers.push(server);
-	return { server, port: (server.address() as AddressInfo).port };
+	state.server = server;
+	state.port = (server.address() as AddressInfo).port;
+	return state;
 }
 
 function makeFakeAgentBrowser(dir: string, logPath: string, cdpPort: number): string {
@@ -93,7 +124,8 @@ describe("shared persistent browser orchestration", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-shared-unit-"));
 		tempDirs.push(dir);
 		const logPath = join(dir, "calls.jsonl");
-		const { port } = await startMockCdpServer();
+		const cdp = await startMockCdpServer();
+		const { port } = cdp;
 		const fakeBin = makeFakeAgentBrowser(dir, logPath, port);
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
@@ -139,8 +171,8 @@ describe("shared persistent browser orchestration", () => {
 		});
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterAttach.length);
 
-		// If the recorded daemon PID is dead, reattach closes the recorded orphan targetId via the
-		// live host session (never sending `tab close` to the dead session, which would launch a throwaway browser).
+		// If the recorded daemon PID is dead, reattach closes the recorded orphan targetId directly via
+		// Chromium's loopback CDP PUT /json/close/<targetId> (zero subprocesses for dead-daemon cleanup).
 		clearSharedBrowserCache();
 		writeFileSync(
 			join(host1.profileDir, ".pi-tabs", "pi-root-dead.json"),
@@ -154,24 +186,75 @@ describe("shared persistent browser orchestration", () => {
 		});
 		const callsAfterDeadReattach = readFileSync(logPath, "utf8").trim().split("\n");
 		const reattachCalls = callsAfterDeadReattach.slice(callsAfterAttach.length);
-		const hostTabCloseIdx = reattachCalls.findIndex(
-			(l) => l.includes(`"${host1.hostSession}"`) && l.includes('"tab","close","T_ORPHAN"'),
-		);
-		const tabNewIdx = reattachCalls.findIndex(
-			(l) => l.includes('"pi-root-dead"') && l.includes('"--pin-tab"') && l.includes('"tab","new"'),
+		assert.ok(
+			cdp.closedTargets.includes("T_ORPHAN"),
+			"dead-daemon reattach must close recorded orphan targetId via CDP HTTP PUT /json/close",
 		);
 		assert.ok(
-			hostTabCloseIdx >= 0,
-			"dead-daemon reattach must close recorded orphan targetId through the live host",
+			!reattachCalls.some((l) => l.includes('"tab","close"')),
+			"dead-daemon reattach must never spawn tab close against dead or uncached daemons",
 		);
 		assert.ok(
-			!reattachCalls.some((l) => l.includes('"pi-root-dead"') && l.includes('"tab","close"')),
-			"dead-daemon reattach must never send tab close to the dead session",
-		);
-		assert.ok(
-			tabNewIdx > hostTabCloseIdx,
+			reattachCalls.some(
+				(l) =>
+					l.includes('"pi-root-dead"') && l.includes('"--pin-tab"') && l.includes('"tab","new"'),
+			),
 			"reattach must open new pinned tab after closing orphan",
 		);
+
+		// When CDP close fails on a live host, closeSharedAttachedSession reports closed:false and preserves marker.
+		cdp.failTarget = "T_FAIL";
+		const failMarkerPath = join(host1.profileDir, ".pi-tabs", "pi-root-fail.json");
+		writeFileSync(
+			failMarkerPath,
+			JSON.stringify({ port, pid: 99_999_999, targetId: "T_FAIL", updatedAt: Date.now() }),
+		);
+		const failedClose = await closeSharedAttachedSession({
+			sessionName: "pi-root-fail",
+			config,
+			cwd: dir,
+			env,
+		});
+		assert.equal(failedClose.closed, false);
+		assert.equal(existsSync(failMarkerPath), true, "marker must remain when live CDP close fails");
+		cdp.failTarget = undefined;
+
+		// Closing a dead session while the host CDP port is down spawns ZERO subprocesses and cleans the stale marker.
+		const downMarkerPath = join(host1.profileDir, ".pi-tabs", "pi-root-down.json");
+		const unusedPortServer = createServer();
+		await new Promise<void>((r) => unusedPortServer.listen(0, "127.0.0.1", r));
+		const deadPort = (unusedPortServer.address() as AddressInfo).port;
+		await new Promise<void>((r) => unusedPortServer.close(() => r()));
+		writeFileSync(join(host1.profileDir, "DevToolsActivePort"), `${deadPort}\n/devtools/browser\n`);
+		writeFileSync(
+			downMarkerPath,
+			JSON.stringify({
+				port: deadPort,
+				pid: 99_999_999,
+				targetId: "T_GONE",
+				updatedAt: Date.now(),
+			}),
+		);
+		const callsBeforeDownClose = readFileSync(logPath, "utf8").trim().split("\n").length;
+		const downClose = await closeSharedAttachedSession({
+			sessionName: "pi-root-down",
+			config,
+			cwd: dir,
+			env,
+		});
+		assert.equal(downClose.closed, true);
+		assert.equal(
+			existsSync(downMarkerPath),
+			false,
+			"stale marker must be removed when host is down",
+		);
+		assert.equal(
+			readFileSync(logPath, "utf8").trim().split("\n").length,
+			callsBeforeDownClose,
+			"closing a dead session when host is down must spawn zero subprocesses",
+		);
+		// Restore live DevToolsActivePort for remaining subtests.
+		writeFileSync(join(host1.profileDir, "DevToolsActivePort"), `${port}\n/devtools/browser\n`);
 
 		// Defense-in-depth detector matches upstream 0.45.0 `data.lifecycle`:
 		// healthy reused attached sessions report `browserLaunched: true, launched: false, reused: true`,

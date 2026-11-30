@@ -376,14 +376,45 @@ async function queryAttachedDaemonInfo(
 }
 
 /**
+ * Close an orphaned page target directly through Chromium's loopback CDP HTTP endpoint
+ * (`PUT /json/close/<targetId>`). Bypasses the host daemon's cached tab list and never
+ * spawns a subprocess or throwaway browser when the shared host is already stopped.
+ */
+async function closeTargetViaCdp(
+	port: number,
+	targetId: string,
+): Promise<"closed" | "not-found" | "host-down" | "failed"> {
+	try {
+		const response = await fetch(
+			`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`,
+			{
+				method: "PUT",
+				signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+			},
+		);
+		await response.body?.cancel();
+		if (response.ok) {
+			return "closed";
+		}
+		if (response.status === 404) {
+			return "not-found";
+		}
+		return "failed";
+	} catch {
+		return (await probeCdpPort(port)) ? "failed" : "host-down";
+	}
+}
+
+/**
  * Close an attached session's pinned tab and daemon without spawning a throwaway browser.
  * - When the attached daemon is alive: send `tab close` then `close` directly to `sessionName`.
- * - When the attached daemon is already dead: close any recorded `targetId` through the live
- *   `hostSession` so orphaned tabs never accumulate in the immortal shared browser.
+ * - When the attached daemon is already dead: close any recorded `targetId` directly via
+ *   Chromium's loopback CDP `/json/close/<targetId>` so stale daemon caches never leak tabs
+ *   and a stopped host never launches a throwaway browser.
  */
 async function detachAttachedSession(options: {
 	readonly sessionName: string;
-	readonly hostSession?: string;
+	readonly cdpPort?: number;
 	readonly record?: AttachedSessionRecord;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
@@ -392,7 +423,7 @@ async function detachAttachedSession(options: {
 	readonly stderr: string;
 	readonly stdout: string;
 }> {
-	const { sessionName, hostSession, record, cwd, env } = options;
+	const { sessionName, cdpPort, record, cwd, env } = options;
 	let daemonAlive = false;
 	if (record?.pid !== undefined) {
 		daemonAlive = isProcessAlive(record.pid);
@@ -402,13 +433,16 @@ async function detachAttachedSession(options: {
 	}
 
 	if (!daemonAlive) {
-		if (record?.targetId && hostSession) {
-			await runAgentBrowser({
-				args: ["--session", hostSession, "--json", "tab", "close", record.targetId],
-				cwd,
-				env,
-				timeoutMs: 5_000,
-			});
+		const targetPort = cdpPort ?? record?.port;
+		if (record?.targetId && targetPort !== undefined) {
+			const status = await closeTargetViaCdp(targetPort, record.targetId);
+			if (status === "failed") {
+				return {
+					exitCode: 1,
+					stderr: `Failed to close orphaned tab ${record.targetId} on shared CDP port ${targetPort}.`,
+					stdout: "",
+				};
+			}
 		}
 		return { exitCode: 0, stderr: "", stdout: "" };
 	}
@@ -496,7 +530,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	// Clean up any stale pinned tab and daemon bound to an old CDP port (or dead daemon's orphan tab).
 	await detachAttachedSession({
 		sessionName,
-		hostSession: host.hostSession,
+		cdpPort: host.port,
 		...(previousRecord ? { record: previousRecord } : {}),
 		cwd: options.cwd,
 		env,
@@ -558,24 +592,23 @@ export async function closeSharedAttachedSession(options: {
 	readonly env?: NodeJS.ProcessEnv;
 }): Promise<{ readonly closed: boolean; readonly stderr: string; readonly stdout: string }> {
 	const env = options.env ?? process.env;
-	const { profileDir, hostSession } = resolveSharedProfileDir(
-		options.config,
-		options.profileOverride,
-		env,
-	);
+	const { profileDir } = resolveSharedProfileDir(options.config, options.profileOverride, env);
 	const existingRecord =
 		attachedCache.get(options.sessionName) ?? readAttachedMarker(profileDir, options.sessionName);
+	const cdpPort = readDevToolsPort(profileDir) ?? existingRecord?.port;
 
 	const closeResult = await detachAttachedSession({
 		sessionName: options.sessionName,
-		hostSession,
+		...(cdpPort !== undefined ? { cdpPort } : {}),
 		...(existingRecord ? { record: existingRecord } : {}),
 		cwd: options.cwd,
 		env,
 	});
 
-	attachedCache.delete(options.sessionName);
-	removeAttachedMarker(profileDir, options.sessionName);
+	if (closeResult.exitCode === 0) {
+		attachedCache.delete(options.sessionName);
+		removeAttachedMarker(profileDir, options.sessionName);
+	}
 
 	return {
 		closed: closeResult.exitCode === 0,
