@@ -29,7 +29,7 @@ npx --package pi-agent-browser-native pi-agent-browser status
 
 ## Shared Persistent Auth
 
-By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave (auto-detected on macOS and Linux, falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
+By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave (auto-detected on macOS and Linux, falling back to Google Chrome on macOS and then `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
 
 1. **Sign in once** (interactive headed window):
    - Inside Pi: `/browser-auth https://github.com`

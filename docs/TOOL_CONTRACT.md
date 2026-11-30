@@ -78,7 +78,7 @@ Conditionally registered when `webSearch.enabled !== false` and either `EXA_API_
 
 - Deduplicates results first-wins by normalized URL (lowercase host, stripped hash, trailing slash, and `utm_*`/`fbclid`/`gclid`/`ref` tracking parameters).
 - Renders `## Synthesis`, `Grounding sources`, Exa `Notices` (parsed from Exa `SearchNoticeOutput` `{ code, path, message }` objects), and numbered `## Results` with up to 2,000-char highlights.
-- Rejects Exa-only parameters (`includeDomains`, `excludeDomains`, `additionalQueries`, `objective`, `searchType`, `synthesize`) before dispatch when resolved to Brave (under `provider: "auto"`, routes to Exa automatically whenever an Exa key is configured).
+- Rejects incompatible provider-only parameters before dispatch — Exa-only (`includeDomains`, `excludeDomains`, `additionalQueries`, `objective`, `searchType`, `synthesize`) when resolved to Brave, and Brave-only (`offset`, `searchLang`) when resolved to Exa (under `provider: "auto"`, routes automatically to the compatible provider whenever its key is configured).
 - Strips terminal escape sequences, control characters, and bidi overrides from provider output and query echoes, and bounds large outputs with Pi's `truncateHead` (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`), spilling full search text to a temp file (`outputPath`) and keeping `structuredContent` within `DEFAULT_MAX_BYTES`.
 - Search-provider HTTP failures, timeouts, and invalid-JSON responses report deterministic source-free error messages without echoing raw provider response bodies.
 - Successful calls return typed `structuredContent` matching `{ ok, provider, searchType?, synthesis?, grounding?, notices?, costUsd?, outputPath?, results }`.
