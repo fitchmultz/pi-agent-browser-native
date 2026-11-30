@@ -41,7 +41,7 @@ By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived 
    - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `pi-agent-browser auth --headless`.
 3. **Need a clean unauthenticated run or direct upstream launch?**
    - Pass `sessionMode: "fresh"` on any `agent_browser` call for a disposable, unauthenticated browser session.
-   - Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
+   - Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
 4. **Multiple auth profiles** (for example work vs personal):
    - Pass `profile: "work"` on `agent_browser`, run `/browser-auth --profile work https://...`, or set `browser.sharedProfile` (`pi-agent-browser set browser.sharedProfile work`).
 5. **Desktop profile safety:**
