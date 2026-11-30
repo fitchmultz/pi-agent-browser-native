@@ -3,7 +3,7 @@
 Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
 
 - **Thin native passthrough:** Passes your `args` directly to `agent-browser --json` with zero hidden probes, zero wrapper-owned command blocks, and zero runtime npm dependencies.
-- **Persistent shared Brave auth:** All Pi sessions and subagents share one persistent headless Brave (or Chrome for Testing) browser in an isolated profile (`~/.pi/agent-browser/profile`). Each session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 0`), so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
+- **Persistent shared Brave auth:** All Pi sessions and subagents share one persistent headless Brave (or macOS Google Chrome / `agent-browser`'s installed Chromium) browser in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 0`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
 - **Native screenshots & structured outputs:** Screenshots attach directly as images, `outputPath` writes full results to disk, large outputs truncate via Pi's built-in `truncateHead` (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`) and spill cleanly to disk, sensitive tokens/cookies are redacted from model-visible output, and `structuredContent` works cleanly in Pi codemode.
 - **Optional Exa `deep` web search:** When an Exa or Brave API key is configured, `agent_browser_web_search` provides Exa `deep` (with free cited synthesis), `deep-lite`, `auto`, and `lite` search, with Brave fallback.
 
@@ -33,17 +33,17 @@ By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived 
 
 1. **Sign in once** (interactive headed window):
    - Inside Pi: `/browser-auth https://github.com`
-   - From terminal: `pi-agent-browser auth https://github.com`
+   - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://github.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
 2. **Every Pi session & subagent reuses that auth automatically:**
-   - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 0`).
+   - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 0`), and subagents spawned by that root session share its pinned tab.
    - Cookies, `localStorage`, and `IndexedDB` are shared live and survive restarts.
    - Closing an agent session closes only its own tab — the shared browser stays running.
-   - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `pi-agent-browser auth --headless`.
+   - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `npx --package pi-agent-browser-native pi-agent-browser auth --headless`.
 3. **Need a clean unauthenticated run or direct upstream launch?**
    - Pass `sessionMode: "fresh"` on any `agent_browser` call for a disposable, unauthenticated browser session.
    - Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
 4. **Multiple auth profiles** (for example work vs personal):
-   - Pass `profile: "work"` on `agent_browser`, run `/browser-auth --profile work https://...`, or set `browser.sharedProfile` (`pi-agent-browser set browser.sharedProfile work`).
+   - Pass `profile: "work"` on `agent_browser`, run `/browser-auth --profile work https://...`, or set `browser.sharedProfile` (`npx --package pi-agent-browser-native pi-agent-browser set browser.sharedProfile work`).
 5. **Desktop profile safety:**
    - The extension refuses to open live desktop Brave or Chrome user-data directories in-place to prevent profile corruption.
 
@@ -97,14 +97,16 @@ Brave is used automatically when only `BRAVE_API_KEY` is configured or when `pro
 
 ## Configuration CLI (`pi-agent-browser`)
 
+After `pi install npm:pi-agent-browser-native`, invoke the CLI with `npx --package pi-agent-browser-native pi-agent-browser …` (or install globally with `npm install -g pi-agent-browser-native` to put `pi-agent-browser` and `pi-agent-browser-doctor` on `PATH`):
+
 ```bash
-pi-agent-browser status
-pi-agent-browser auth [url] [--profile <name>] [--headless]
-pi-agent-browser set browser.mode shared
-pi-agent-browser set browser.sharedProfile work
-pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
-pi-agent-browser set webSearch.defaultSearchType deep
-pi-agent-browser unset browser.executablePath
+npx --package pi-agent-browser-native pi-agent-browser status
+npx --package pi-agent-browser-native pi-agent-browser auth [url] [--profile <name>] [--headless]
+npx --package pi-agent-browser-native pi-agent-browser set browser.mode shared
+npx --package pi-agent-browser-native pi-agent-browser set browser.sharedProfile work
+npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
+npx --package pi-agent-browser-native pi-agent-browser set webSearch.defaultSearchType deep
+npx --package pi-agent-browser-native pi-agent-browser unset browser.executablePath
 ```
 
 Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` instead of the global `~/.pi/config/pi-agent-browser-native/config.json`.

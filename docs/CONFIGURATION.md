@@ -72,17 +72,19 @@ Secret fields (`webSearch.exaApiKey`, `webSearch.braveApiKey`) support Pi-standa
 
 ## CLI (`pi-agent-browser`)
 
+After installing via `pi install npm:pi-agent-browser-native`, run the CLI via `npx --package pi-agent-browser-native pi-agent-browser …` (or install globally with `npm install -g pi-agent-browser-native` to put `pi-agent-browser` and `pi-agent-browser-doctor` directly on `PATH`):
+
 ```bash
 # Show resolved config, browser executable, shared profile path, and masked API key status
-pi-agent-browser status
+npx --package pi-agent-browser-native pi-agent-browser status
 
 # Open headed shared browser to sign into sites once (pass --headless to return to headless)
-pi-agent-browser auth [url] [--profile <name>] [--headless]
+npx --package pi-agent-browser-native pi-agent-browser auth [url] [--profile <name>] [--headless]
 
 # Update global config (add --project for project-local config)
-pi-agent-browser set browser.mode shared
-pi-agent-browser set browser.sharedProfile work
-pi-agent-browser set browser.idleTimeoutMs 0
-pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
-pi-agent-browser unset browser.sharedProfile
+npx --package pi-agent-browser-native pi-agent-browser set browser.mode shared
+npx --package pi-agent-browser-native pi-agent-browser set browser.sharedProfile work
+npx --package pi-agent-browser-native pi-agent-browser set browser.idleTimeoutMs 0
+npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
+npx --package pi-agent-browser-native pi-agent-browser unset browser.sharedProfile
 ```
