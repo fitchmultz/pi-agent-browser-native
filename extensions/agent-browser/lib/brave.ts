@@ -90,26 +90,30 @@ export const BRAVE_SEARCH_LANGS = new Set([
 	"vi",
 ]);
 
-/** Normalize user-supplied `searchLang` (including BCP-47 tags like `en-US` -> `en`) against Brave's enum. */
+/** Normalize user-supplied `searchLang` (including BCP-47 tags like `en-US` -> `en`, `zh-TW` -> `zh-hant`) via native `Intl.Locale`. */
 export function normalizeBraveSearchLang(raw: string): string | undefined {
-	const normalized = raw.trim().toLowerCase().replace(/_/gu, "-");
-	if (normalized.length === 0) {
+	const cleaned = raw.trim().replace(/_/gu, "-");
+	if (cleaned.length === 0) {
 		return undefined;
 	}
-	if (BRAVE_SEARCH_LANGS.has(normalized)) {
-		return normalized;
+	const lower = cleaned.toLowerCase();
+	if (BRAVE_SEARCH_LANGS.has(lower)) {
+		return lower;
 	}
-	if (normalized === "zh-cn" || normalized === "zh-sg") {
-		return "zh-hans";
+	try {
+		const locale = new Intl.Locale(cleaned);
+		const lang = locale.language.toLowerCase();
+		const region = locale.region?.toLowerCase();
+		if (lang === "zh") {
+			return locale.maximize().script?.toLowerCase() === "hant" ? "zh-hant" : "zh-hans";
+		}
+		if (region && BRAVE_SEARCH_LANGS.has(`${lang}-${region}`)) {
+			return `${lang}-${region}`;
+		}
+		return BRAVE_SEARCH_LANGS.has(lang) ? lang : undefined;
+	} catch {
+		return undefined;
 	}
-	if (normalized === "zh-tw" || normalized === "zh-hk" || normalized === "zh-mo") {
-		return "zh-hant";
-	}
-	const primary = normalized.split("-")[0];
-	if (primary && BRAVE_SEARCH_LANGS.has(primary)) {
-		return primary;
-	}
-	return undefined;
 }
 
 const BraveResultItemSchema = Type.Object({
@@ -207,13 +211,7 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 		url.searchParams.set("country", req.country.trim().toUpperCase());
 	}
 	if (req.searchLang && req.searchLang.trim().length > 0) {
-		const normalizedLang = normalizeBraveSearchLang(req.searchLang);
-		if (!normalizedLang) {
-			throw new Error(
-				`Unsupported Brave searchLang "${req.searchLang.trim()}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
-			);
-		}
-		url.searchParams.set("search_lang", normalizedLang);
+		url.searchParams.set("search_lang", req.searchLang.trim());
 	}
 	if (req.freshness) {
 		url.searchParams.set("freshness", req.freshness);

@@ -591,12 +591,13 @@ export function createWebSearchTool(
 				};
 			}
 			if (trimmedSearchLang && trimmedSearchLang.length > 0 && !normalizedSearchLang) {
+				const safeLang = sanitizeDisplayText(trimmedSearchLang, true);
 				return {
 					isError: true,
 					content: [
 						{
 							type: "text",
-							text: `Unsupported Brave searchLang "${trimmedSearchLang}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
+							text: `Unsupported Brave searchLang "${safeLang}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
 						},
 					],
 					details: { resultCount: 0 },

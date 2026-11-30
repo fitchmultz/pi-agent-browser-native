@@ -261,16 +261,16 @@ describe("agent_browser_web_search tool", () => {
 
 			const badLang = await tool.execute(
 				"c3b",
-				{ query: "brave search api", searchLang: "xx-invalid" },
+				{ query: "brave search api", searchLang: "\u001b]0;PWN\u0007xx-invalid" },
 				undefined,
 				undefined,
 				makeToolCtx(),
 			);
 			assert.equal(badLang.isError, true);
-			assert.match(
-				badLang.content[0]?.type === "text" ? badLang.content[0].text : "",
-				/Unsupported Brave searchLang/,
-			);
+			const badLangText = badLang.content[0]?.type === "text" ? badLang.content[0].text : "";
+			assert.match(badLangText, /Unsupported Brave searchLang/);
+			assert.ok(!badLangText.includes("\u001b"), "ESC sequences must be stripped from error echo");
+			assert.ok(!badLangText.includes("PWN"), "OSC payload must be stripped from error echo");
 			assert.equal(res.details?.provider, "brave");
 			assert.equal(res.details?.resultCount, 1);
 			const braveText = res.content[0]?.type === "text" ? res.content[0].text : "";
