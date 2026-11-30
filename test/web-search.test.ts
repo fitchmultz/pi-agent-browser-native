@@ -1,0 +1,718 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { DEFAULT_MAX_BYTES, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "../extensions/agent-browser/index.js";
+import { resetBraveRateLimiter } from "../extensions/agent-browser/lib/brave.js";
+import { buildExaPayload } from "../extensions/agent-browser/lib/exa.js";
+import {
+	createWebSearchTool,
+	dedupeResults,
+	normalizeResultUrl,
+} from "../extensions/agent-browser/lib/web-search-tool.js";
+
+const ISOLATED_GLOBAL_CONFIG = join(tmpdir(), "piab-missing-web-search-test-config.json");
+
+function isolatedEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	return {
+		PI_AGENT_BROWSER_GLOBAL_CONFIG: ISOLATED_GLOBAL_CONFIG,
+		PI_AGENT_BROWSER_CONFIG: "",
+		...extra,
+	};
+}
+
+function makeMockPi(bucket: string[]) {
+	return {
+		registerTool: (def: { name: string }) => bucket.push(def.name),
+		registerCommand: () => undefined,
+		on: () => undefined,
+	};
+}
+
+function makeToolCtx(): ExtensionToolContext {
+	return {
+		cwd: process.cwd(),
+		isProjectTrusted: () => false,
+		sessionManager: {
+			getSessionId: () => "ws-session-1",
+		},
+	} as unknown as ExtensionToolContext;
+}
+
+describe("Exa payload & URL deduplication", () => {
+	it("builds modern deep payload with free text synthesis, full highlights, and objective", () => {
+		const payload = buildExaPayload({
+			apiKey: "test-key",
+			query: "Node 24 native TypeScript stripping",
+			searchType: "deep",
+			count: 5,
+			objective: "focus on CLI flags and limitations",
+			additionalQueries: ["node 24 type stripping flags"],
+			includeDomains: ["nodejs.org"],
+			freshness: "pm",
+			country: "us",
+			safesearch: "moderate",
+		});
+
+		assert.equal(payload.type, "deep");
+		assert.deepEqual(payload.outputSchema, { type: "text" });
+		assert.deepEqual(payload.additionalQueries, ["node 24 type stripping flags"]);
+		assert.deepEqual(payload.includeDomains, ["nodejs.org"]);
+		assert.equal(payload.userLocation, "US");
+		assert.equal(payload.moderation, true);
+		assert.equal(typeof payload.startPublishedDate, "string");
+		assert.deepEqual(payload.contents, {
+			highlights: {
+				maxCharacters: 2000,
+				query: "focus on CLI flags and limitations",
+			},
+		});
+	});
+
+	it("omits outputSchema for auto/lite and when synthesize=false", () => {
+		const autoPayload = buildExaPayload({
+			apiKey: "k",
+			query: "test",
+			searchType: "auto",
+			count: 3,
+		});
+		assert.equal(autoPayload.outputSchema, undefined);
+
+		const noSynthDeep = buildExaPayload({
+			apiKey: "k",
+			query: "test",
+			searchType: "deep",
+			count: 3,
+			synthesize: false,
+		});
+		assert.equal(noSynthDeep.outputSchema, undefined);
+	});
+
+	it("deduplicates URLs with normalized host, trailing slash, hash, and utm params", () => {
+		assert.equal(
+			normalizeResultUrl("https://DOCS.Example.com/guide/?utm_source=x&b=2&a=1#top"),
+			"https://docs.example.com/guide?a=1&b=2",
+		);
+		const deduped = dedupeResults([
+			{ title: "First", url: "https://example.com/a/", snippet: "one" },
+			{ title: "Dup", url: "https://EXAMPLE.com/a?utm_medium=email#sec", snippet: "two" },
+			{ title: "Distinct", url: "https://example.com/b", snippet: "three" },
+		]);
+		assert.deepEqual(
+			deduped.map((d) => d.title),
+			["First", "Distinct"],
+		);
+	});
+});
+
+describe("agent_browser_web_search tool", () => {
+	it("calls Exa deep by default, renders synthesis + grounding + notices, and does not throttle parallel calls", async () => {
+		const seenBodies: Record<string, unknown>[] = [];
+		const server = createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk: Buffer) => {
+				body += chunk.toString("utf8");
+			});
+			req.on("end", () => {
+				seenBodies.push(JSON.parse(body) as Record<string, unknown>);
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						results: [
+							{
+								title: "Exa Deep Guide",
+								url: "https://exa.ai/docs/deep/",
+								publishedDate: "2026-10-01",
+								highlights: ["Exa deep runs multi-step iterative search with cited synthesis."],
+							},
+							{
+								title: "Duplicate Exa Link",
+								url: "https://exa.ai/docs/deep?utm_source=test",
+								highlights: ["Duplicate should be removed"],
+							},
+						],
+						output: {
+							content: "Exa deep synthesizes multi-source answers directly [1].",
+							grounding: [
+								{
+									citations: [{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/" }],
+								},
+							],
+						},
+						notices: [
+							{
+								code: "RESTRICTIONS_RELAXED",
+								path: "query",
+								message: "Exact-phrase restriction matched nothing and was relaxed.",
+							},
+						],
+						costDollars: { total: 0.012 },
+					}),
+				);
+			});
+		});
+
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		try {
+			const tool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-exa-key" }),
+			});
+
+			const started = Date.now();
+			const [r1, r2] = await Promise.all([
+				tool.execute("c1", { query: "exa deep search" }, undefined, undefined, makeToolCtx()),
+				tool.execute(
+					"c2",
+					{ query: "exa lite search", searchType: "lite" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				),
+			]);
+			const elapsed = Date.now() - started;
+
+			assert.ok(elapsed < 900, `Exa calls must not suffer Brave 1.1s throttle (took ${elapsed}ms)`);
+			assert.equal(r1.isError, false);
+			const text = r1.content[0]?.type === "text" ? r1.content[0].text : "";
+			assert.match(text, /## Synthesis/);
+			assert.match(text, /Exa deep synthesizes multi-source answers/);
+			assert.match(
+				text,
+				/Notices: \[RESTRICTIONS_RELAXED\] Exact-phrase restriction matched nothing/,
+			);
+			assert.match(text, /Grounding sources:/);
+			assert.equal(r1.details?.provider, "exa");
+			assert.equal(r1.details?.searchType, "deep");
+			assert.equal(r1.details?.resultCount, 1);
+			assert.equal(r1.details?.costUsd, 0.012);
+
+			const types = seenBodies.map((b) => String(b.type)).toSorted((a, b) => a.localeCompare(b));
+			assert.deepEqual(types, ["deep", "lite"]);
+			assert.equal(r2.details?.searchType, "lite");
+		} finally {
+			server.close();
+		}
+	});
+
+	it("falls back to Brave when only BRAVE_API_KEY is configured and honors Brave params", async () => {
+		resetBraveRateLimiter();
+		let seenUrl = "";
+		let seenToken = "";
+		const server = createServer((req, res) => {
+			seenUrl = req.url ?? "";
+			seenToken = String(req.headers["x-subscription-token"] ?? "");
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					web: {
+						results: [
+							{
+								title: "Brave &amp; Result",
+								url: "https://brave.com/search",
+								page_age: "2026-11-01",
+								description: "Brave&#x27;s independent search &amp; index — UTF-8.",
+								extra_snippets: ["Fast &quot;API&quot; fallback."],
+							},
+						],
+					},
+				}),
+			);
+		});
+
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		try {
+			const tool = createWebSearchTool({
+				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+				braveRateLimitMs: 0,
+				env: isolatedEnv({ BRAVE_API_KEY: "test-brave-key" }),
+			});
+
+			const res = await tool.execute(
+				"c3",
+				{
+					query: "brave search api",
+					count: 3,
+					freshness: "pw",
+					country: "us",
+					offset: 1,
+					searchLang: "en-US",
+				},
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(res.isError, false);
+			assert.equal(seenToken, "test-brave-key");
+			assert.match(seenUrl, /q=brave\+search\+api/);
+			assert.match(seenUrl, /text_decorations=false/);
+			assert.match(seenUrl, /search_lang=en(&|$)/);
+			assert.match(seenUrl, /freshness=pw/);
+			assert.match(seenUrl, /country=US/);
+			assert.match(seenUrl, /offset=1/);
+
+			const badLang = await tool.execute(
+				"c3b",
+				{ query: "brave search api", searchLang: "\u001b]0;PWN\u0007xx-invalid" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(badLang.isError, true);
+			const badLangText = badLang.content[0]?.type === "text" ? badLang.content[0].text : "";
+			assert.match(badLangText, /Unsupported Brave searchLang/);
+			assert.ok(!badLangText.includes("\u001b"), "ESC sequences must be stripped from error echo");
+			assert.ok(!badLangText.includes("PWN"), "OSC payload must be stripped from error echo");
+			assert.equal(res.details?.provider, "brave");
+			assert.equal(res.details?.resultCount, 1);
+			const braveText = res.content[0]?.type === "text" ? res.content[0].text : "";
+			assert.ok(braveText.includes("Brave & Result"), "HTML entities must be decoded");
+			assert.ok(
+				braveText.includes("Brave's independent search & index — UTF-8."),
+				"Brave HTML entities must decode cleanly while preserving UTF-8 punctuation",
+			);
+			const structured = res.structuredContent as {
+				results: Array<{ title: string; snippet: string }>;
+			};
+			assert.equal(structured.results[0]?.title, "Brave & Result");
+			assert.equal(
+				structured.results[0]?.snippet,
+				'Brave\'s independent search & index — UTF-8.\nFast "API" fallback.',
+			);
+		} finally {
+			server.close();
+		}
+	});
+
+	it("conditionally registers agent_browser_web_search without executing !command secrets at load time", () => {
+		const toolsWithoutKey: string[] = [];
+		const toolsWithKey: string[] = [];
+		const toolsWithCommand: string[] = [];
+
+		agentBrowserExtension(makeMockPi(toolsWithoutKey) as never, {
+			env: isolatedEnv(),
+		});
+		assert.deepEqual(toolsWithoutKey, ["agent_browser"]);
+
+		agentBrowserExtension(makeMockPi(toolsWithKey) as never, {
+			env: isolatedEnv({ EXA_API_KEY: "live-key" }),
+		});
+		assert.deepEqual(toolsWithKey, ["agent_browser", "agent_browser_web_search"]);
+
+		const tempDir = mkdtempSync(join(tmpdir(), "piab-lazy-cmd-"));
+		const markerFile = join(tempDir, "ran.txt");
+		const cfgFile = join(tempDir, "config.json");
+		writeFileSync(
+			cfgFile,
+			JSON.stringify({
+				webSearch: { exaApiKey: `!touch ${JSON.stringify(markerFile)} && echo lazy-key` },
+			}),
+		);
+		try {
+			agentBrowserExtension(makeMockPi(toolsWithCommand) as never, {
+				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgFile, PI_AGENT_BROWSER_CONFIG: "" },
+			});
+			assert.deepEqual(toolsWithCommand, ["agent_browser", "agent_browser_web_search"]);
+			assert.equal(
+				existsSync(markerFile),
+				false,
+				"!command secret must not run during extension load",
+			);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("returns source-free fixed hints on 401/429/500 and invalid-JSON bodies without echoing raw payloads", async () => {
+		resetBraveRateLimiter();
+		let mode: "401" | "429" | "500" | "html" = "401";
+		const server = createServer((_req, res) => {
+			if (mode === "html") {
+				res.writeHead(200, { "content-type": "text/html" });
+				res.end("<html><body>SECRET_CAPTIVE_PORTAL_LEAK</body></html>");
+				return;
+			}
+			const status = Number(mode);
+			res.writeHead(status, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "SECRET_PROVIDER_BODY_LEAK" }));
+		});
+
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		try {
+			const exaTool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const braveTool = createWebSearchTool({
+				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+				braveRateLimitMs: 0,
+				env: isolatedEnv({ BRAVE_API_KEY: "test-key" }),
+			});
+
+			const cases: readonly (readonly [
+				string,
+				ReturnType<typeof createWebSearchTool>,
+				"401" | "429" | "500" | "html",
+			])[] = [
+				["Exa", exaTool, "401"],
+				["Exa", exaTool, "429"],
+				["Exa", exaTool, "500"],
+				["Exa", exaTool, "html"],
+				["Brave", braveTool, "401"],
+				["Brave", braveTool, "429"],
+				["Brave", braveTool, "500"],
+				["Brave", braveTool, "html"],
+			];
+
+			await cases.reduce(async (prev, [label, tool, status]) => {
+				await prev;
+				mode = status;
+				const res = await tool.execute(
+					"err",
+					{ query: "test" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(res.isError, true, `${label} ${status} should error`);
+				const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+				assert.ok(!text.includes("SECRET_PROVIDER_BODY_LEAK"), `${label} ${status} leaked body`);
+				assert.ok(!text.includes("SECRET_CAPTIVE_PORTAL_LEAK"), `${label} ${status} leaked HTML`);
+				if (status === "html") {
+					assert.match(text, /returned invalid JSON/);
+				} else {
+					assert.ok(text.includes(`HTTP ${status}`));
+				}
+			}, Promise.resolve());
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
+	});
+
+	it("strips terminal escape sequences and bidi overrides, enforces fetch timeouts, and spaces Brave monotonically", async () => {
+		resetBraveRateLimiter();
+		const oscServer = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					results: [
+						{
+							title: "\u001b]0;PWN_TITLE\u0007Safe \u202ETitle",
+							url: "https://example.com/safe",
+							highlights: ["\u001b[31mRed\u001b[0m snippet"],
+						},
+					],
+					output: {
+						content: "\u001b]52;c;ZGF0YQ==\u0007Clean synthesis",
+						grounding: [
+							{ citations: [{ title: "\u001b]0;G\u0007Cite", url: "https://example.com/safe" }] },
+						],
+					},
+					notices: [{ code: "NOTICE", message: "\u001b[2JHeads up" }],
+				}),
+			);
+		});
+		const stallServer = createServer((_req, _res) => {
+			// Intentionally never respond to exercise request timeout.
+		});
+
+		await Promise.all([
+			new Promise<void>((r) => oscServer.listen(0, "127.0.0.1", r)),
+			new Promise<void>((r) => stallServer.listen(0, "127.0.0.1", r)),
+		]);
+		const oscPort = (oscServer.address() as AddressInfo).port;
+		const stallPort = (stallServer.address() as AddressInfo).port;
+
+		try {
+			const exaTool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${oscPort}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const res = await exaTool.execute(
+				"san1",
+				{ query: "\u001b]0;Q\u0007query" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(res.isError, false);
+			const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+			assert.ok(!text.includes("\u001b"), "ESC sequences must be stripped");
+			assert.ok(!text.includes("PWN_TITLE"), "OSC title payload must be stripped");
+			assert.ok(!text.includes("\u202E"), "Bidi override must be stripped");
+			assert.ok(text.includes("Clean synthesis"));
+
+			const stalledExa = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${stallPort}/search`,
+				timeoutMs: 120,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const timeoutRes = await stalledExa.execute(
+				"to1",
+				{ query: "stall" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(timeoutRes.isError, true);
+			assert.match(
+				timeoutRes.content[0]?.type === "text" ? timeoutRes.content[0].text : "",
+				/Exa search timed out/,
+			);
+
+			// Verify Brave rate limiter uses monotonic performance.now() even if Date.now() steps backwards.
+			const origDateNow = Date.now;
+			let nowOffset = 0;
+			Date.now = () => origDateNow() + nowOffset;
+			try {
+				const braveTool = createWebSearchTool({
+					braveEndpoint: `http://127.0.0.1:${oscPort}/web/search`,
+					braveRateLimitMs: 80,
+					env: isolatedEnv({ BRAVE_API_KEY: "test-key" }),
+				});
+				const t0 = performance.now();
+				await braveTool.execute("b1", { query: "one" }, undefined, undefined, makeToolCtx());
+				// Step wall clock backward by 120s — monotonic spacing must still finish in ~80ms, not 120s.
+				nowOffset = -120_000;
+				await braveTool.execute("b2", { query: "two" }, undefined, undefined, makeToolCtx());
+				const elapsed = performance.now() - t0;
+				assert.ok(
+					elapsed >= 70 && elapsed < 1_000,
+					`Expected ~80ms monotonic gap, got ${elapsed}ms`,
+				);
+			} finally {
+				Date.now = origDateNow;
+			}
+		} finally {
+			oscServer.closeAllConnections();
+			oscServer.close();
+			stallServer.closeAllConnections();
+			stallServer.close();
+		}
+	});
+
+	it("rejects Exa-only filters on Brave fallback and bounds count=100 output via Pi truncateHead", async () => {
+		resetBraveRateLimiter();
+		let braveHits = 0;
+		const server = createServer((req, res) => {
+			if (req.url?.startsWith("/web/search")) {
+				braveHits += 1;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ web: { results: [] } }));
+				return;
+			}
+			const results = Array.from({ length: 100 }, (_, i) => ({
+				title: `Result ${i + 1}`,
+				url: `https://example.com/item-${i + 1}`,
+				highlights: ["A".repeat(1_000), "B".repeat(1_000)],
+			}));
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ results }));
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		let spillPath: string | undefined;
+		try {
+			const braveOnly = createWebSearchTool({
+				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+				braveRateLimitMs: 0,
+				env: isolatedEnv({ BRAVE_API_KEY: "test-brave" }),
+			});
+			const rejected = await braveOnly.execute(
+				"bf1",
+				{ query: "nodejs", includeDomains: ["nodejs.org"] },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(rejected.isError, true);
+			assert.equal(
+				braveHits,
+				0,
+				"Brave endpoint must not be hit when Exa-only filters are rejected",
+			);
+			const errText = rejected.content[0]?.type === "text" ? rejected.content[0].text : "";
+			assert.match(errText, /includeDomains/);
+			assert.match(errText, /brave/i);
+
+			const exaBig = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+			});
+			const big = await exaBig.execute(
+				"big1",
+				{ query: "huge result set", count: 100 },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(big.isError, false);
+			const text = big.content[0]?.type === "text" ? big.content[0].text : "";
+			assert.ok(
+				Buffer.byteLength(text, "utf8") <= DEFAULT_MAX_BYTES + 1_024,
+				`Text output exceeded Pi budget: ${Buffer.byteLength(text, "utf8")} bytes`,
+			);
+			assert.match(text, /Full search output saved to:/);
+			spillPath = big.details?.outputPath;
+			assert.ok(spillPath && existsSync(spillPath), "full search output must be spilled to disk");
+			assert.ok(
+				readFileSync(spillPath, "utf8").includes("Result 100"),
+				"spilled file must contain all 100 results",
+			);
+			assert.ok(
+				Buffer.byteLength(JSON.stringify(big.structuredContent), "utf8") <= DEFAULT_MAX_BYTES,
+				"structuredContent must stay within DEFAULT_MAX_BYTES",
+			);
+
+			let exaHits = 0;
+			const server2 = createServer((_req, res) => {
+				exaHits += 1;
+				// Plain text < 50 KiB (~46 KB), but JSON-escaped quotes push structuredContent over 50 KiB!
+				const results = Array.from({ length: 45 }, (_, i) => ({
+					title: `Item ${i + 1}`,
+					url: `https://example.com/q-${i + 1}`,
+					highlights: ['"'.repeat(950)],
+				}));
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ results }));
+			});
+			await new Promise<void>((r) => server2.listen(0, "127.0.0.1", r));
+			const port2 = (server2.address() as AddressInfo).port;
+			let structSpillPath: string | undefined;
+			try {
+				const exaOnly = createWebSearchTool({
+					exaEndpoint: `http://127.0.0.1:${port2}/search`,
+					env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+				});
+				const rejectedBraveParam = await exaOnly.execute(
+					"ef1",
+					{ query: "nodejs", offset: 2, searchLang: "en" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(rejectedBraveParam.isError, true);
+				assert.equal(
+					exaHits,
+					0,
+					"Exa endpoint must not be hit when Brave-only params are rejected",
+				);
+				const exaErr =
+					rejectedBraveParam.content[0]?.type === "text" ? rejectedBraveParam.content[0].text : "";
+				assert.match(exaErr, /offset/);
+				assert.match(exaErr, /searchLang/);
+
+				const structOnlySpill = await exaOnly.execute(
+					"sos1",
+					{ query: "escaped quotes", count: 45 },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(structOnlySpill.isError, false);
+				structSpillPath = structOnlySpill.details?.outputPath;
+				assert.ok(
+					structSpillPath && existsSync(structSpillPath),
+					"structuredContent-only truncation must still write outputPath spill file",
+				);
+				const structText =
+					structOnlySpill.content[0]?.type === "text" ? structOnlySpill.content[0].text : "";
+				assert.match(structText, /Full search output saved to:/);
+				const sc = structOnlySpill.structuredContent as { outputPath?: string };
+				assert.equal(sc.outputPath, structSpillPath);
+			} finally {
+				if (structSpillPath) {
+					rmSync(join(structSpillPath, ".."), { recursive: true, force: true });
+				}
+				server2.closeAllConnections();
+				server2.close();
+			}
+
+			// Lazy provider secret resolution: a Brave call must never execute an unselected Exa `!command`,
+			// and an already-aborted signal must skip `!command` execution altogether.
+			const lazyDir = mkdtempSync(join(tmpdir(), "piab-lazy-secret-"));
+			const exaSentinel = join(lazyDir, "exa-ran.txt");
+			const abortSentinel = join(lazyDir, "abort-ran.txt");
+			const cfgPath = join(lazyDir, "config.json");
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({
+					webSearch: {
+						preferredProvider: "brave",
+						exaApiKey: `!touch ${JSON.stringify(exaSentinel)} && echo exa-secret`,
+						braveApiKey: "direct-brave-key",
+					},
+				}),
+			);
+			try {
+				const lazyTool = createWebSearchTool({
+					braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+					braveRateLimitMs: 0,
+					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath, PI_AGENT_BROWSER_CONFIG: "" },
+				});
+				const braveRes = await lazyTool.execute(
+					"lazy1",
+					{ query: "brave preferred" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(braveRes.isError, false);
+				assert.equal(
+					existsSync(exaSentinel),
+					false,
+					"unselected Exa !command secret must not execute when Brave resolves first",
+				);
+
+				const abortCfgPath = join(lazyDir, "abort-config.json");
+				writeFileSync(
+					abortCfgPath,
+					JSON.stringify({
+						webSearch: {
+							exaApiKey: `!touch ${JSON.stringify(abortSentinel)} && echo exa-secret`,
+						},
+					}),
+				);
+				const abortTool = createWebSearchTool({
+					exaEndpoint: `http://127.0.0.1:${port}/search`,
+					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: abortCfgPath, PI_AGENT_BROWSER_CONFIG: "" },
+				});
+				const ac = new AbortController();
+				ac.abort();
+				const abortedRes = await abortTool.execute(
+					"ab1",
+					{ query: "aborted" },
+					ac.signal,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(abortedRes.isError, true);
+				assert.equal(
+					existsSync(abortSentinel),
+					false,
+					"pre-aborted signal must prevent !command secret execution",
+				);
+			} finally {
+				rmSync(lazyDir, { recursive: true, force: true });
+			}
+		} finally {
+			if (spillPath) {
+				rmSync(join(spillPath, ".."), { recursive: true, force: true });
+			}
+			server.closeAllConnections();
+			server.close();
+		}
+	});
+});

@@ -3,6 +3,11 @@ import { createBrowserTool, type BrowserToolRuntime } from "./lib/browser-tool.j
 import { loadConfig } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { openSharedAuthWindow } from "./lib/shared-browser.js";
+import {
+	createWebSearchTool,
+	hasConfiguredSearchProvider,
+	type WebSearchToolOptions,
+} from "./lib/web-search-tool.js";
 
 function parseAuthCommandArgs(raw: string): {
 	readonly url?: string;
@@ -37,12 +42,42 @@ function parseAuthCommandArgs(raw: string): {
 	};
 }
 
-export default function agentBrowserExtension(pi: ExtensionAPI): void {
+export interface AgentBrowserExtensionOptions {
+	readonly env?: NodeJS.ProcessEnv;
+	readonly webSearch?: WebSearchToolOptions;
+}
+
+export default function agentBrowserExtension(
+	pi: ExtensionAPI,
+	options: AgentBrowserExtensionOptions = {},
+): void {
+	const env = options.env ?? process.env;
 	const runtime: BrowserToolRuntime = {
 		freshSessions: new Set<string>(),
 	};
 
 	pi.registerTool(createBrowserTool(pi, runtime));
+
+	let webSearchRegistered = false;
+	const maybeRegisterWebSearch = (cwd: string, isProjectTrusted: boolean): void => {
+		if (webSearchRegistered) {
+			return;
+		}
+		const config = loadConfig({ cwd, isProjectTrusted, env });
+		if (hasConfiguredSearchProvider(config.webSearch, env)) {
+			pi.registerTool(createWebSearchTool({ env, ...options.webSearch }));
+			webSearchRegistered = true;
+		}
+	};
+
+	maybeRegisterWebSearch(process.cwd(), false);
+
+	pi.on("session_start", (_event, ctx) => {
+		maybeRegisterWebSearch(
+			ctx.cwd,
+			typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+		);
+	});
 
 	pi.registerCommand("browser-auth", {
 		description:

@@ -27,7 +27,11 @@ describe("agentBrowserExtension registration", () => {
 			events: { emit: () => undefined },
 		} as unknown as ExtensionAPI;
 
-		agentBrowserExtension(mockPi);
+		agentBrowserExtension(mockPi, {
+			env: {
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
+			},
+		});
 
 		assert.deepEqual(
 			tools.map((t) => t.name),
