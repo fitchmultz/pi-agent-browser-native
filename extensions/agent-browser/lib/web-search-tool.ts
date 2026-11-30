@@ -13,7 +13,13 @@ import {
 	type WebSearchConfig,
 	type WebSearchProvider,
 } from "./config.js";
-import { searchExa, type WebSearchResponse, type WebSearchResultItem } from "./exa.js";
+import {
+	EXA_MAX_DOMAINS,
+	EXA_MAX_RESULTS,
+	searchExa,
+	type WebSearchResponse,
+	type WebSearchResultItem,
+} from "./exa.js";
 import {
 	WEB_SEARCH_PROMPT_GUIDELINES,
 	WEB_SEARCH_PROMPT_SNIPPET,
@@ -71,23 +77,24 @@ export const WebSearchParamsSchema = Type.Object({
 	count: Type.Optional(
 		Type.Integer({
 			minimum: 1,
-			maximum: 10,
-			description: "Maximum results to return (default: 5, max: 10).",
+			maximum: EXA_MAX_RESULTS,
+			description: "Maximum results to return (default: 5; Exa max: 100, Brave clamped to max 20).",
 		}),
 	),
 	includeDomains: Type.Optional(
 		Type.Array(Type.String(), {
 			minItems: 1,
-			maxItems: 20,
+			maxItems: EXA_MAX_DOMAINS,
 			description:
-				"Exa only: hostnames, path prefixes (`exa.ai/docs`), or wildcard subdomains to include.",
+				"Exa only: hostnames, path prefixes (`exa.ai/docs`), or wildcard subdomains to include (up to 1,200).",
 		}),
 	),
 	excludeDomains: Type.Optional(
 		Type.Array(Type.String(), {
 			minItems: 1,
-			maxItems: 20,
-			description: "Exa only: hostnames, path prefixes, or wildcard subdomains to skip.",
+			maxItems: EXA_MAX_DOMAINS,
+			description:
+				"Exa only: hostnames, path prefixes, or wildcard subdomains to skip (up to 1,200).",
 		}),
 	),
 	freshness: Type.Optional(

@@ -1,8 +1,11 @@
-import type {
-	FreshnessWindow,
-	SafeSearchLevel,
-	WebSearchResponse,
-	WebSearchResultItem,
+import { Type } from "typebox";
+import { Check } from "typebox/value";
+import {
+	formatSearchHttpError,
+	type FreshnessWindow,
+	type SafeSearchLevel,
+	type WebSearchResponse,
+	type WebSearchResultItem,
 } from "./exa.js";
 
 export interface BraveSearchRequest {
@@ -21,13 +24,31 @@ export interface BraveSearchRequest {
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
+/** Documented Brave Web Search API maximum `count`. */
+export const BRAVE_MAX_RESULTS = 20;
+
+const BraveResultItemSchema = Type.Object({
+	url: Type.String(),
+	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	page_age: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	age: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	description: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	extra_snippets: Type.Optional(Type.Array(Type.Unknown())),
+});
+
+const BraveResponseSchema = Type.Object({
+	web: Type.Optional(
+		Type.Union([
+			Type.Object({
+				results: Type.Optional(Type.Array(Type.Unknown())),
+			}),
+			Type.Null(),
+		]),
+	),
+});
 
 let braveQueue: Promise<void> = Promise.resolve();
 let lastBraveRequestAt = 0;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** Brave free/base tier enforces ~1 req/s; serialize Brave calls only (never throttles Exa). */
 function scheduleBraveSlot(minGapMs: number): Promise<void> {
@@ -58,9 +79,10 @@ export function resetBraveRateLimiter(): void {
 export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
 	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
 
+	const clampedCount = Math.min(Math.max(1, req.count), BRAVE_MAX_RESULTS);
 	const url = new URL(req.endpoint ?? DEFAULT_BRAVE_ENDPOINT);
 	url.searchParams.set("q", req.query);
-	url.searchParams.set("count", String(req.count));
+	url.searchParams.set("count", String(clampedCount));
 	if (req.offset !== undefined && req.offset > 0) {
 		url.searchParams.set("offset", String(req.offset));
 	}
@@ -88,19 +110,26 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	});
 
 	if (!response.ok) {
-		const body = (await response.text()).trim();
-		throw new Error(
-			`Brave search failed (HTTP ${response.status})${body ? `: ${body.slice(0, 400)}` : ""}`,
-		);
+		await response.body?.cancel();
+		throw new Error(formatSearchHttpError("Brave", response.status));
 	}
 
-	const raw: unknown = await response.json();
+	let raw: unknown;
+	try {
+		raw = await response.json();
+	} catch {
+		throw new Error("Brave search returned invalid JSON.");
+	}
+
+	if (!Check(BraveResponseSchema, raw)) {
+		throw new Error("Brave search returned an unexpected response shape.");
+	}
+
 	const results: WebSearchResultItem[] = [];
-	const webResults =
-		isRecord(raw) && isRecord(raw.web) && Array.isArray(raw.web.results) ? raw.web.results : [];
+	const webResults = raw.web?.results ?? [];
 
 	for (const item of webResults) {
-		if (!isRecord(item) || typeof item.url !== "string" || item.url.trim().length === 0) {
+		if (!Check(BraveResultItemSchema, item) || item.url.trim().length === 0) {
 			continue;
 		}
 		const itemUrl = item.url.trim();

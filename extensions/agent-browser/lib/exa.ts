@@ -1,3 +1,5 @@
+import { Type } from "typebox";
+import { Check } from "typebox/value";
 import type { ExaSearchType } from "./config.js";
 
 export type FreshnessWindow = "pd" | "pw" | "pm" | "py";
@@ -45,9 +47,74 @@ export interface ExaSearchRequest {
 
 const DEFAULT_EXA_ENDPOINT = "https://api.exa.ai/search";
 const DEFAULT_HIGHLIGHT_CHARS = 2_000;
+/** Documented Exa `/search` limits (`https://docs.exa.ai/reference/search`). */
+export const EXA_MAX_RESULTS = 100;
+export const EXA_MAX_DOMAINS = 1_200;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+const ExaNoticeObjectSchema = Type.Object({
+	code: Type.Optional(Type.String()),
+	path: Type.Optional(Type.String()),
+	message: Type.String(),
+});
+
+const ExaCitationSchema = Type.Object({
+	url: Type.String(),
+	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+});
+
+const ExaGroundingEntrySchema = Type.Object({
+	url: Type.Optional(Type.String()),
+	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	citations: Type.Optional(Type.Array(Type.Unknown())),
+});
+
+const ExaResultItemSchema = Type.Object({
+	url: Type.String(),
+	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	publishedDate: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	author: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	highlights: Type.Optional(Type.Array(Type.Unknown())),
+	summary: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+	text: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+});
+
+const ExaResponseSchema = Type.Object({
+	results: Type.Optional(Type.Array(Type.Unknown())),
+	output: Type.Optional(
+		Type.Union([
+			Type.Object({
+				content: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+				grounding: Type.Optional(Type.Array(Type.Unknown())),
+			}),
+			Type.Null(),
+		]),
+	),
+	notices: Type.Optional(Type.Array(Type.Unknown())),
+	costDollars: Type.Optional(
+		Type.Union([
+			Type.Object({
+				total: Type.Optional(Type.Number()),
+			}),
+			Type.Null(),
+		]),
+	),
+});
+
+/** Deterministic, source-free HTTP error message (never echoes provider response bodies). */
+export function formatSearchHttpError(provider: "Exa" | "Brave", status: number): string {
+	if (status === 401 || status === 403) {
+		return `${provider} search failed (HTTP ${status}): API key rejected or unauthorized. Check your configured API key.`;
+	}
+	if (status === 429) {
+		return `${provider} search failed (HTTP 429): rate limit exceeded. Wait before retrying rather than retrying in a tight loop.`;
+	}
+	if (status === 400 || status === 422) {
+		return `${provider} search failed (HTTP ${status}): request parameters were rejected by ${provider}.`;
+	}
+	if (status >= 500) {
+		return `${provider} search failed (HTTP ${status}): ${provider} service error. Try again later or switch providers.`;
+	}
+	return `${provider} search failed (HTTP ${status}).`;
 }
 
 function freshnessToStartDate(freshness: FreshnessWindow): string {
@@ -55,7 +122,11 @@ function freshnessToStartDate(freshness: FreshnessWindow): string {
 	return new Date(Date.now() - days * 86_400_000).toISOString();
 }
 
-function extractHighlights(entry: Record<string, unknown>): string {
+function extractHighlights(entry: {
+	readonly highlights?: readonly unknown[];
+	readonly summary?: string | null;
+	readonly text?: string | null;
+}): string {
 	if (Array.isArray(entry.highlights)) {
 		const parts = entry.highlights
 			.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
@@ -73,19 +144,19 @@ function extractHighlights(entry: Record<string, unknown>): string {
 	return "";
 }
 
-function parseGrounding(raw: unknown): WebSearchGrounding[] {
-	if (!Array.isArray(raw)) {
+function parseGrounding(raw: readonly unknown[] | undefined): WebSearchGrounding[] {
+	if (!raw) {
 		return [];
 	}
 	const seen = new Set<string>();
 	const out: WebSearchGrounding[] = [];
-	for (const item of raw) {
-		if (!isRecord(item)) {
+	for (const entry of raw) {
+		if (!Check(ExaGroundingEntrySchema, entry)) {
 			continue;
 		}
-		const citations = Array.isArray(item.citations) ? item.citations : [item];
+		const citations = Array.isArray(entry.citations) ? entry.citations : [entry];
 		for (const cite of citations) {
-			if (!isRecord(cite) || typeof cite.url !== "string" || cite.url.trim().length === 0) {
+			if (!Check(ExaCitationSchema, cite) || cite.url.trim().length === 0) {
 				continue;
 			}
 			const url = cite.url.trim();
@@ -103,6 +174,29 @@ function parseGrounding(raw: unknown): WebSearchGrounding[] {
 	return out;
 }
 
+/** Parse Exa OpenAPI `SearchNoticeOutput` (`{ code, path, message }`) and string fallbacks. */
+export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
+	if (!raw) {
+		return [];
+	}
+	const notices: string[] = [];
+	for (const entry of raw) {
+		if (Check(ExaNoticeObjectSchema, entry)) {
+			const msg = entry.message.trim();
+			if (msg.length === 0) {
+				continue;
+			}
+			const code = entry.code?.trim();
+			notices.push(code ? `[${code}] ${msg}` : msg);
+			continue;
+		}
+		if (typeof entry === "string" && entry.trim().length > 0) {
+			notices.push(entry.trim());
+		}
+	}
+	return notices;
+}
+
 /** Build the Exa `/search` request body using current 2026 Exa Search API conventions. */
 export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> {
 	const isDeep = req.searchType === "deep" || req.searchType === "deep-lite";
@@ -116,7 +210,7 @@ export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> 
 	const payload: Record<string, unknown> = {
 		query: req.query,
 		type: req.searchType,
-		numResults: req.count,
+		numResults: Math.min(Math.max(1, req.count), EXA_MAX_RESULTS),
 		contents: { highlights },
 	};
 
@@ -127,10 +221,10 @@ export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> 
 		payload.additionalQueries = req.additionalQueries.slice(0, 10);
 	}
 	if (req.includeDomains && req.includeDomains.length > 0) {
-		payload.includeDomains = req.includeDomains.slice(0, 20);
+		payload.includeDomains = req.includeDomains.slice(0, EXA_MAX_DOMAINS);
 	}
 	if (req.excludeDomains && req.excludeDomains.length > 0) {
-		payload.excludeDomains = req.excludeDomains.slice(0, 20);
+		payload.excludeDomains = req.excludeDomains.slice(0, EXA_MAX_DOMAINS);
 	}
 	if (req.freshness) {
 		payload.startPublishedDate = freshnessToStartDate(req.freshness);
@@ -163,21 +257,25 @@ export async function searchExa(req: ExaSearchRequest): Promise<WebSearchRespons
 	});
 
 	if (!response.ok) {
-		const body = (await response.text()).trim();
-		throw new Error(
-			`Exa search failed (HTTP ${response.status})${body ? `: ${body.slice(0, 400)}` : ""}`,
-		);
+		await response.body?.cancel();
+		throw new Error(formatSearchHttpError("Exa", response.status));
 	}
 
-	const raw: unknown = await response.json();
-	if (!isRecord(raw)) {
-		throw new Error("Exa search returned an unexpected non-object response.");
+	let raw: unknown;
+	try {
+		raw = await response.json();
+	} catch {
+		throw new Error("Exa search returned invalid JSON.");
+	}
+
+	if (!Check(ExaResponseSchema, raw)) {
+		throw new Error("Exa search returned an unexpected response shape.");
 	}
 
 	const results: WebSearchResultItem[] = [];
-	if (Array.isArray(raw.results)) {
+	if (raw.results) {
 		for (const item of raw.results) {
-			if (!isRecord(item) || typeof item.url !== "string" || item.url.trim().length === 0) {
+			if (!Check(ExaResultItemSchema, item) || item.url.trim().length === 0) {
 				continue;
 			}
 			const url = item.url.trim();
@@ -201,33 +299,20 @@ export async function searchExa(req: ExaSearchRequest): Promise<WebSearchRespons
 		}
 	}
 
-	let synthesis: string | undefined;
-	let grounding: WebSearchGrounding[] | undefined;
-	if (isRecord(raw.output)) {
-		if (typeof raw.output.content === "string" && raw.output.content.trim().length > 0) {
-			synthesis = raw.output.content.trim();
-		}
-		const parsedGrounding = parseGrounding(raw.output.grounding);
-		if (parsedGrounding.length > 0) {
-			grounding = parsedGrounding;
-		}
-	}
-
-	const notices = Array.isArray(raw.notices)
-		? raw.notices.filter((n): n is string => typeof n === "string" && n.trim().length > 0)
-		: undefined;
-
-	const costUsd =
-		isRecord(raw.costDollars) && typeof raw.costDollars.total === "number"
-			? raw.costDollars.total
+	const synthesis =
+		raw.output && typeof raw.output.content === "string" && raw.output.content.trim().length > 0
+			? raw.output.content.trim()
 			: undefined;
+	const grounding = raw.output ? parseGrounding(raw.output.grounding) : [];
+	const notices = parseExaNotices(raw.notices);
+	const costUsd = raw.costDollars?.total;
 
 	return {
 		provider: "exa",
 		searchType: req.searchType,
 		...(synthesis ? { synthesis } : {}),
-		...(grounding ? { grounding } : {}),
-		...(notices && notices.length > 0 ? { notices } : {}),
+		...(grounding.length > 0 ? { grounding } : {}),
+		...(notices.length > 0 ? { notices } : {}),
 		...(costUsd !== undefined ? { costUsd } : {}),
 		results,
 	};

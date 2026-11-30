@@ -130,7 +130,13 @@ describe("agent_browser_web_search tool", () => {
 								},
 							],
 						},
-						notices: ["Results narrowed to recent docs."],
+						notices: [
+							{
+								code: "RESTRICTIONS_RELAXED",
+								path: "query",
+								message: "Exact-phrase restriction matched nothing and was relaxed.",
+							},
+						],
 						costDollars: { total: 0.012 },
 					}),
 				);
@@ -164,7 +170,10 @@ describe("agent_browser_web_search tool", () => {
 			const text = r1.content[0]?.type === "text" ? r1.content[0].text : "";
 			assert.match(text, /## Synthesis/);
 			assert.match(text, /Exa deep synthesizes multi-source answers/);
-			assert.match(text, /Notices: Results narrowed to recent docs\./);
+			assert.match(
+				text,
+				/Notices: \[RESTRICTIONS_RELAXED\] Exact-phrase restriction matched nothing/,
+			);
 			assert.match(text, /Grounding sources:/);
 			assert.equal(r1.details?.provider, "exa");
 			assert.equal(r1.details?.searchType, "deep");
@@ -247,5 +256,74 @@ describe("agent_browser_web_search tool", () => {
 			env: { HOME: "/nonexistent-home-for-test", EXA_API_KEY: "live-key" },
 		});
 		assert.deepEqual(toolsWithKey, ["agent_browser", "agent_browser_web_search"]);
+	});
+
+	it("returns source-free fixed hints on 401/429/500 and invalid-JSON bodies without echoing raw payloads", async () => {
+		resetBraveRateLimiter();
+		let mode: "401" | "429" | "500" | "html" = "401";
+		const server = createServer((_req, res) => {
+			if (mode === "html") {
+				res.writeHead(200, { "content-type": "text/html" });
+				res.end("<html><body>SECRET_CAPTIVE_PORTAL_LEAK</body></html>");
+				return;
+			}
+			const status = Number(mode);
+			res.writeHead(status, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "SECRET_PROVIDER_BODY_LEAK" }));
+		});
+
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const { port } = server.address() as AddressInfo;
+
+		try {
+			const exaTool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: { EXA_API_KEY: "test-key", HOME: "/nonexistent-home-for-test" },
+			});
+			const braveTool = createWebSearchTool({
+				braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+				braveRateLimitMs: 0,
+				env: { BRAVE_API_KEY: "test-key", HOME: "/nonexistent-home-for-test" },
+			});
+
+			const cases: readonly (readonly [
+				string,
+				ReturnType<typeof createWebSearchTool>,
+				"401" | "429" | "500" | "html",
+			])[] = [
+				["Exa", exaTool, "401"],
+				["Exa", exaTool, "429"],
+				["Exa", exaTool, "500"],
+				["Exa", exaTool, "html"],
+				["Brave", braveTool, "401"],
+				["Brave", braveTool, "429"],
+				["Brave", braveTool, "500"],
+				["Brave", braveTool, "html"],
+			];
+
+			await cases.reduce(async (prev, [label, tool, status]) => {
+				await prev;
+				mode = status;
+				const res = await tool.execute(
+					"err",
+					{ query: "test" },
+					undefined,
+					undefined,
+					makeToolCtx(),
+				);
+				assert.equal(res.isError, true, `${label} ${status} should error`);
+				const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+				assert.ok(!text.includes("SECRET_PROVIDER_BODY_LEAK"), `${label} ${status} leaked body`);
+				assert.ok(!text.includes("SECRET_CAPTIVE_PORTAL_LEAK"), `${label} ${status} leaked HTML`);
+				if (status === "html") {
+					assert.match(text, /returned invalid JSON/);
+				} else {
+					assert.ok(text.includes(`HTTP ${status}`));
+				}
+			}, Promise.resolve());
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
 	});
 });
