@@ -238,7 +238,14 @@ describe("agent_browser_web_search tool", () => {
 
 			const res = await tool.execute(
 				"c3",
-				{ query: "brave search api", count: 3, freshness: "pw", country: "us", offset: 1 },
+				{
+					query: "brave search api",
+					count: 3,
+					freshness: "pw",
+					country: "us",
+					offset: 1,
+					searchLang: "en-US",
+				},
 				undefined,
 				undefined,
 				makeToolCtx(),
@@ -247,9 +254,23 @@ describe("agent_browser_web_search tool", () => {
 			assert.equal(seenToken, "test-brave-key");
 			assert.match(seenUrl, /q=brave\+search\+api/);
 			assert.match(seenUrl, /text_decorations=false/);
+			assert.match(seenUrl, /search_lang=en(&|$)/);
 			assert.match(seenUrl, /freshness=pw/);
 			assert.match(seenUrl, /country=US/);
 			assert.match(seenUrl, /offset=1/);
+
+			const badLang = await tool.execute(
+				"c3b",
+				{ query: "brave search api", searchLang: "xx-invalid" },
+				undefined,
+				undefined,
+				makeToolCtx(),
+			);
+			assert.equal(badLang.isError, true);
+			assert.match(
+				badLang.content[0]?.type === "text" ? badLang.content[0].text : "",
+				/Unsupported Brave searchLang/,
+			);
 			assert.equal(res.details?.provider, "brave");
 			assert.equal(res.details?.resultCount, 1);
 			const braveText = res.content[0]?.type === "text" ? res.content[0].text : "";
@@ -577,7 +598,7 @@ describe("agent_browser_web_search tool", () => {
 				});
 				const rejectedBraveParam = await exaOnly.execute(
 					"ef1",
-					{ query: "nodejs", offset: 2, searchLang: "en-US" },
+					{ query: "nodejs", offset: 2, searchLang: "en" },
 					undefined,
 					undefined,
 					makeToolCtx(),

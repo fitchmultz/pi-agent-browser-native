@@ -34,6 +34,84 @@ const DEFAULT_BRAVE_TIMEOUT_MS = 15_000;
 /** Documented Brave Web Search API maximum `count`. */
 export const BRAVE_MAX_RESULTS = 20;
 
+/** Documented Brave Web Search `search_lang` enum (`https://api-dashboard.search.brave.com/api-reference/web/search/get`). */
+export const BRAVE_SEARCH_LANGS = new Set([
+	"ar",
+	"eu",
+	"bn",
+	"bg",
+	"ca",
+	"zh-hans",
+	"zh-hant",
+	"hr",
+	"cs",
+	"da",
+	"nl",
+	"en",
+	"en-gb",
+	"et",
+	"fi",
+	"fr",
+	"gl",
+	"de",
+	"el",
+	"gu",
+	"he",
+	"hi",
+	"hu",
+	"is",
+	"it",
+	"ja",
+	"jp",
+	"kn",
+	"ko",
+	"lv",
+	"lt",
+	"ms",
+	"ml",
+	"mr",
+	"nb",
+	"pl",
+	"pt-br",
+	"pt-pt",
+	"pa",
+	"ro",
+	"ru",
+	"sr",
+	"sk",
+	"sl",
+	"es",
+	"sv",
+	"ta",
+	"te",
+	"th",
+	"tr",
+	"uk",
+	"vi",
+]);
+
+/** Normalize user-supplied `searchLang` (including BCP-47 tags like `en-US` -> `en`) against Brave's enum. */
+export function normalizeBraveSearchLang(raw: string): string | undefined {
+	const normalized = raw.trim().toLowerCase().replace(/_/gu, "-");
+	if (normalized.length === 0) {
+		return undefined;
+	}
+	if (BRAVE_SEARCH_LANGS.has(normalized)) {
+		return normalized;
+	}
+	if (normalized === "zh-cn" || normalized === "zh-sg") {
+		return "zh-hans";
+	}
+	if (normalized === "zh-tw" || normalized === "zh-hk" || normalized === "zh-mo") {
+		return "zh-hant";
+	}
+	const primary = normalized.split("-")[0];
+	if (primary && BRAVE_SEARCH_LANGS.has(primary)) {
+		return primary;
+	}
+	return undefined;
+}
+
 const BraveResultItemSchema = Type.Object({
 	url: Type.String(),
 	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
@@ -129,7 +207,13 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 		url.searchParams.set("country", req.country.trim().toUpperCase());
 	}
 	if (req.searchLang && req.searchLang.trim().length > 0) {
-		url.searchParams.set("search_lang", req.searchLang.trim());
+		const normalizedLang = normalizeBraveSearchLang(req.searchLang);
+		if (!normalizedLang) {
+			throw new Error(
+				`Unsupported Brave searchLang "${req.searchLang.trim()}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
+			);
+		}
+		url.searchParams.set("search_lang", normalizedLang);
 	}
 	if (req.freshness) {
 		url.searchParams.set("freshness", req.freshness);

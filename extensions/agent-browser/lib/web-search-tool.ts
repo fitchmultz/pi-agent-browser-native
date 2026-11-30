@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { searchBrave } from "./brave.js";
+import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import {
 	loadConfig,
 	resolveSecretValueAsync,
@@ -136,7 +136,8 @@ export const WebSearchParamsSchema = Type.Object({
 	),
 	searchLang: Type.Optional(
 		Type.String({
-			description: "Brave only: language code such as `en-US`.",
+			description:
+				"Brave only: Brave `search_lang` code such as `en`, `en-gb`, `de`, `ja`, or `zh-hans`.",
 		}),
 	),
 });
@@ -570,6 +571,11 @@ export function createWebSearchTool(
 			const exaOnlyParams = getSuppliedExaOnlyParams(params);
 			const braveOnlyParams = getSuppliedBraveOnlyParams(params);
 			const requestedProvider = params.provider ?? "auto";
+			const trimmedSearchLang = params.searchLang?.trim();
+			const normalizedSearchLang =
+				trimmedSearchLang && trimmedSearchLang.length > 0
+					? normalizeBraveSearchLang(trimmedSearchLang)
+					: undefined;
 
 			// Validate incompatible provider-specific params before executing any `!command` secret.
 			if (exaOnlyParams.length > 0 && braveOnlyParams.length > 0) {
@@ -579,6 +585,18 @@ export function createWebSearchTool(
 						{
 							type: "text",
 							text: `Cannot combine Exa-only parameter(s) (${exaOnlyParams.join(", ")}) with Brave-only parameter(s) (${braveOnlyParams.join(", ")}) in one search call.`,
+						},
+					],
+					details: { resultCount: 0 },
+				};
+			}
+			if (trimmedSearchLang && trimmedSearchLang.length > 0 && !normalizedSearchLang) {
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: `Unsupported Brave searchLang "${trimmedSearchLang}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
 						},
 					],
 					details: { resultCount: 0 },
@@ -680,7 +698,7 @@ export function createWebSearchTool(
 						count,
 						...(params.offset !== undefined ? { offset: params.offset } : {}),
 						...(params.country ? { country: params.country } : {}),
-						...(params.searchLang ? { searchLang: params.searchLang } : {}),
+						...(normalizedSearchLang ? { searchLang: normalizedSearchLang } : {}),
 						...(params.freshness ? { freshness: params.freshness } : {}),
 						...(params.safesearch ? { safesearch: params.safesearch } : {}),
 						...(signal ? { signal } : {}),
