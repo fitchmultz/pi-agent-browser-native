@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -109,22 +108,7 @@ export async function inspectCandidate(values) {
 	return { candidate, tarball, common, values };
 }
 
-/**
- * @param {string} metaUrl
- * @param {string | undefined} argv1
- */
-function isDirectRun(metaUrl, argv1) {
-	if (!argv1) {
-		return false;
-	}
-	try {
-		return realpathSync(fileURLToPath(metaUrl)) === realpathSync(argv1);
-	} catch {
-		return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
-	}
-}
-
-if (isDirectRun(import.meta.url, process.argv[1])) {
+if (import.meta.main) {
 	const { values } = parseArgs({ options });
 	await inspectCandidate(values);
 	console.log("Candidate receipt verified.");

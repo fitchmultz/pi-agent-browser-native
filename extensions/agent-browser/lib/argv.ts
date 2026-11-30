@@ -87,6 +87,7 @@ const SHARED_HOST_BYPASS_FLAGS = new Set([
 	"extension",
 	"proxy",
 	"proxy-bypass",
+	"relaunch",
 	"ignore-https-errors",
 	"allow-file-access",
 	"ca-cert",

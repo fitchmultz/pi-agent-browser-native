@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
 	MINIMUM_PI_VERSION,
@@ -130,21 +128,6 @@ Pi (>= ${MINIMUM_PI_VERSION}), browser binary, and web search credentials.`);
 	return 0;
 }
 
-/**
- * @param {string} metaUrl
- * @param {string | undefined} argv1
- */
-function isDirectRun(metaUrl, argv1) {
-	if (!argv1) {
-		return false;
-	}
-	try {
-		return realpathSync(fileURLToPath(metaUrl)) === realpathSync(argv1);
-	} catch {
-		return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
-	}
-}
-
-if (isDirectRun(import.meta.url, process.argv[1])) {
+if (import.meta.main) {
 	process.exitCode = main();
 }

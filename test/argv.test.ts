@@ -40,6 +40,7 @@ describe("parseArgv", () => {
 			["--auto-connect", "get", "url"],
 			["--engine", "firefox", "open", "https://example.com"],
 			["--session", "custom-sess", "open", "https://example.com"],
+			["--relaunch", "get", "title"],
 		]) {
 			const parsed = parseArgv(args);
 			assert.equal(parsed.bypassesSharedHost, true, `expected bypass for ${args.join(" ")}`);

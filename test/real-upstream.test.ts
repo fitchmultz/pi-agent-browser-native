@@ -277,7 +277,17 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		);
 
 		// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
-		// detect the dead daemon, reattach to the shared host, and still read shared cookies.
+		// close the orphaned pinned tab via the live host, reattach without growing host tab count,
+		// and still read shared cookies.
+		const countHostTabs = async (): Promise<number> => {
+			const listRes = await runAgentBrowser({
+				args: ["--session", "pi-shared-browser-real-test", "--json", "tab", "list"],
+				cwd: tempDir,
+			});
+			const parsed = JSON.parse(listRes.stdout) as { data?: { tabs?: unknown[] } };
+			return parsed.data?.tabs?.length ?? 0;
+		};
+		const tabsBeforeCrash = await countHostTabs();
 		const cSession = (readC.details as { session?: string } | undefined)?.session;
 		assert.ok(cSession, "expected resolved session name on details");
 		await runAgentBrowser({
@@ -292,6 +302,12 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			ctxC,
 		);
 		assert.equal(reopenC.isError, false);
+		const tabsAfterRecover = await countHostTabs();
+		assert.equal(
+			tabsAfterRecover,
+			tabsBeforeCrash,
+			`reattach must close the orphaned pinned tab instead of growing host tab count (${tabsBeforeCrash} -> ${tabsAfterRecover})`,
+		);
 		const cookieAfterRecover = await tool.execute(
 			"r13c",
 			{ args: ["eval", "document.cookie"], profile: "real-test" },

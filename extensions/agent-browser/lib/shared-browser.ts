@@ -26,6 +26,7 @@ export interface SharedHostInfo {
 interface AttachedSessionRecord {
 	readonly port: number;
 	readonly pid?: number;
+	readonly targetId?: string;
 }
 
 const LOCK_POLL_MS = 100;
@@ -273,7 +274,15 @@ function readAttachedMarker(
 		if (isRecord(parsed) && typeof parsed.port === "number") {
 			const pid =
 				typeof parsed.pid === "number" && Number.isInteger(parsed.pid) ? parsed.pid : undefined;
-			return { port: parsed.port, ...(pid !== undefined ? { pid } : {}) };
+			const targetId =
+				typeof parsed.targetId === "string" && parsed.targetId.length > 0
+					? parsed.targetId
+					: undefined;
+			return {
+				port: parsed.port,
+				...(pid !== undefined ? { pid } : {}),
+				...(targetId !== undefined ? { targetId } : {}),
+			};
 		}
 	} catch {
 		return undefined;
@@ -293,10 +302,29 @@ function writeAttachedMarker(
 		JSON.stringify({
 			port: record.port,
 			...(record.pid !== undefined ? { pid: record.pid } : {}),
+			...(record.targetId !== undefined ? { targetId: record.targetId } : {}),
 			updatedAt: Date.now(),
 		}),
 		{ mode: 0o600 },
 	);
+}
+
+function extractTargetId(stdout: string): string | undefined {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{")) {
+		return undefined;
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (!isRecord(parsed) || !isRecord(parsed.data)) {
+			return undefined;
+		}
+		return typeof parsed.data.targetId === "string" && parsed.data.targetId.length > 0
+			? parsed.data.targetId
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function removeAttachedMarker(profileDir: string, sessionName: string): void {
@@ -348,14 +376,43 @@ async function queryAttachedDaemonInfo(
 }
 
 /**
- * Best-effort close of an attached session's pinned tab before closing its daemon,
- * so neither `close` nor reattach leaks orphaned tabs inside the long-lived shared host.
+ * Close an attached session's pinned tab and daemon without spawning a throwaway browser.
+ * - When the attached daemon is alive: send `tab close` then `close` directly to `sessionName`.
+ * - When the attached daemon is already dead: close any recorded `targetId` through the live
+ *   `hostSession` so orphaned tabs never accumulate in the immortal shared browser.
  */
-async function detachAttachedSession(
-	sessionName: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<{ readonly exitCode: number | null; readonly stderr: string; readonly stdout: string }> {
+async function detachAttachedSession(options: {
+	readonly sessionName: string;
+	readonly hostSession?: string;
+	readonly record?: AttachedSessionRecord;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<{
+	readonly exitCode: number | null;
+	readonly stderr: string;
+	readonly stdout: string;
+}> {
+	const { sessionName, hostSession, record, cwd, env } = options;
+	let daemonAlive = false;
+	if (record?.pid !== undefined) {
+		daemonAlive = isProcessAlive(record.pid);
+	} else {
+		const info = await queryAttachedDaemonInfo(sessionName, cwd, env);
+		daemonAlive = info.active;
+	}
+
+	if (!daemonAlive) {
+		if (record?.targetId && hostSession) {
+			await runAgentBrowser({
+				args: ["--session", hostSession, "--json", "tab", "close", record.targetId],
+				cwd,
+				env,
+				timeoutMs: 5_000,
+			});
+		}
+		return { exitCode: 0, stderr: "", stdout: "" };
+	}
+
 	await runAgentBrowser({
 		args: ["--session", sessionName, "--json", "tab", "close"],
 		cwd,
@@ -391,6 +448,9 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	const env = options.env ?? process.env;
 	const { sessionName, host } = options;
 
+	const previousRecord =
+		attachedCache.get(sessionName) ?? readAttachedMarker(host.profileDir, sessionName);
+
 	if (!options.forceReattach) {
 		const cached = attachedCache.get(sessionName);
 		if (cached && cached.port === host.port) {
@@ -421,6 +481,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 					const record: AttachedSessionRecord = {
 						port: host.port,
 						...(daemon.pid !== undefined ? { pid: daemon.pid } : {}),
+						...(marker.targetId !== undefined ? { targetId: marker.targetId } : {}),
 					};
 					attachedCache.set(sessionName, record);
 					if (daemon.pid !== undefined) {
@@ -432,8 +493,14 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		}
 	}
 
-	// Clean up any stale pinned tab and daemon bound to an old CDP port before attaching fresh.
-	await detachAttachedSession(sessionName, options.cwd, env);
+	// Clean up any stale pinned tab and daemon bound to an old CDP port (or dead daemon's orphan tab).
+	await detachAttachedSession({
+		sessionName,
+		hostSession: host.hostSession,
+		...(previousRecord ? { record: previousRecord } : {}),
+		cwd: options.cwd,
+		env,
+	});
 
 	// Attach with `--idle-timeout 0` (per `agent-browser --help`: 0 disables idle auto-shutdown)
 	// because the wrapper owns this pinned tab's lifetime and closes it explicitly on `close`.
@@ -466,11 +533,14 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		);
 	}
 
-	// Capture the newly attached daemon's PID once so subsequent fast-path calls verify liveness in ~10 µs.
+	// Capture the newly attached daemon's PID and pinned targetId so fast-path checks stay ~10 µs
+	// and dead-daemon recovery can close any orphaned tab directly through the live host.
+	const targetId = extractTargetId(attachResult.stdout);
 	const info = await queryAttachedDaemonInfo(sessionName, options.cwd, env);
 	const record: AttachedSessionRecord = {
 		port: host.port,
 		...(info.pid !== undefined ? { pid: info.pid } : {}),
+		...(targetId !== undefined ? { targetId } : {}),
 	};
 	attachedCache.set(sessionName, record);
 	writeAttachedMarker(host.profileDir, sessionName, record);
@@ -488,9 +558,21 @@ export async function closeSharedAttachedSession(options: {
 	readonly env?: NodeJS.ProcessEnv;
 }): Promise<{ readonly closed: boolean; readonly stderr: string; readonly stdout: string }> {
 	const env = options.env ?? process.env;
-	const { profileDir } = resolveSharedProfileDir(options.config, options.profileOverride, env);
+	const { profileDir, hostSession } = resolveSharedProfileDir(
+		options.config,
+		options.profileOverride,
+		env,
+	);
+	const existingRecord =
+		attachedCache.get(options.sessionName) ?? readAttachedMarker(profileDir, options.sessionName);
 
-	const closeResult = await detachAttachedSession(options.sessionName, options.cwd, env);
+	const closeResult = await detachAttachedSession({
+		sessionName: options.sessionName,
+		hostSession,
+		...(existingRecord ? { record: existingRecord } : {}),
+		cwd: options.cwd,
+		env,
+	});
 
 	attachedCache.delete(options.sessionName);
 	removeAttachedMarker(profileDir, options.sessionName);
@@ -636,6 +718,9 @@ export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
 			return false;
 		}
 		const lifecycle = parsed.data.lifecycle;
+		if (lifecycle.relaunchedBrowser === true) {
+			return false;
+		}
 		return lifecycle.launched === true || lifecycle.reused === false;
 	} catch {
 		return false;

@@ -139,11 +139,12 @@ describe("shared persistent browser orchestration", () => {
 		});
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterAttach.length);
 
-		// If the recorded daemon PID is dead, fast-path detects it immediately and re-attaches.
+		// If the recorded daemon PID is dead, reattach closes the recorded orphan targetId via the
+		// live host session (never sending `tab close` to the dead session, which would launch a throwaway browser).
 		clearSharedBrowserCache();
 		writeFileSync(
 			join(host1.profileDir, ".pi-tabs", "pi-root-dead.json"),
-			JSON.stringify({ port, pid: 99_999_999, updatedAt: Date.now() }),
+			JSON.stringify({ port, pid: 99_999_999, targetId: "T_ORPHAN", updatedAt: Date.now() }),
 		);
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-dead",
@@ -153,21 +154,28 @@ describe("shared persistent browser orchestration", () => {
 		});
 		const callsAfterDeadReattach = readFileSync(logPath, "utf8").trim().split("\n");
 		const reattachCalls = callsAfterDeadReattach.slice(callsAfterAttach.length);
-		const tabCloseIdx = reattachCalls.findIndex(
-			(l) => l.includes('"pi-root-dead"') && l.includes('"tab","close"'),
-		);
-		const closeIdx = reattachCalls.findIndex(
-			(l) => l.includes('"pi-root-dead"') && l.includes('"close"') && !l.includes('"tab"'),
+		const hostTabCloseIdx = reattachCalls.findIndex(
+			(l) => l.includes(`"${host1.hostSession}"`) && l.includes('"tab","close","T_ORPHAN"'),
 		);
 		const tabNewIdx = reattachCalls.findIndex(
 			(l) => l.includes('"pi-root-dead"') && l.includes('"--pin-tab"') && l.includes('"tab","new"'),
 		);
-		assert.ok(tabCloseIdx >= 0, "reattach must close the previous pinned tab before detaching");
-		assert.ok(closeIdx > tabCloseIdx, "reattach must close daemon after tab close");
-		assert.ok(tabNewIdx > closeIdx, "reattach must open new pinned tab after daemon close");
+		assert.ok(
+			hostTabCloseIdx >= 0,
+			"dead-daemon reattach must close recorded orphan targetId through the live host",
+		);
+		assert.ok(
+			!reattachCalls.some((l) => l.includes('"pi-root-dead"') && l.includes('"tab","close"')),
+			"dead-daemon reattach must never send tab close to the dead session",
+		);
+		assert.ok(
+			tabNewIdx > hostTabCloseIdx,
+			"reattach must open new pinned tab after closing orphan",
+		);
 
 		// Defense-in-depth detector matches upstream 0.45.0 `data.lifecycle`:
-		// healthy reused attached sessions report `browserLaunched: true, launched: false, reused: true`.
+		// healthy reused attached sessions report `browserLaunched: true, launched: false, reused: true`,
+		// and intentional relaunches report `relaunchedBrowser: true`.
 		assert.equal(
 			didUnexpectedlyLaunchLocalBrowser(
 				JSON.stringify({
@@ -179,6 +187,24 @@ describe("shared persistent browser orchestration", () => {
 							reused: true,
 						},
 						title: "",
+					},
+					error: null,
+				}),
+			),
+			false,
+		);
+		assert.equal(
+			didUnexpectedlyLaunchLocalBrowser(
+				JSON.stringify({
+					success: true,
+					data: {
+						lifecycle: {
+							effectiveLaunch: { browserLaunched: true, engine: "chrome" },
+							launched: true,
+							reused: false,
+							relaunchedBrowser: true,
+						},
+						title: "ProbeTitle",
 					},
 					error: null,
 				}),
@@ -221,7 +247,7 @@ describe("shared persistent browser orchestration", () => {
 			sessionName: "pi-root-aaa",
 			config,
 			cwd: dir,
-			env,
+			env: { ...env, FAKE_DAEMON_ACTIVE: "1" },
 		});
 		assert.equal(closeRes.closed, true);
 		const closeCalls = readFileSync(logPath, "utf8")
