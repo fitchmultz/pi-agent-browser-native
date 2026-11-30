@@ -8,16 +8,5 @@
 	"trailingComma": "all",
 	"endOfLine": "lf",
 	"insertFinalNewline": true,
-	"sortImports": false,
-	"sortPackageJson": false,
-	"sortTailwindcss": false,
-	"jsdoc": false,
-	"ignorePatterns": [
-		"package-lock.json",
-		"node_modules/**",
-		"dist/**",
-		".artifacts/**",
-		".crabbox/**",
-		".cueloop/**"
-	]
+	"ignorePatterns": ["package-lock.json", "node_modules/**", "dist/**"]
 }

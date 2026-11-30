@@ -1,4 +1,3 @@
-// Validate the graph prepared by the compatibility runner; never install a host here.
 import assert from "node:assert/strict";
 import { hash as cryptoHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
@@ -43,8 +42,8 @@ assert.equal(
 	realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))),
 	realpathSync(hostIndex),
 );
-/** @param {string} path */
-const hash = (path) => cryptoHash("sha256", readFileSync(path), "hex");
+/** @param {string} filePath */
+const hash = (filePath) => cryptoHash("sha256", readFileSync(filePath), "hex");
 console.log(
 	JSON.stringify({
 		host: process.env.PI_COMPAT_HOST ?? "local",

@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
+import {
+	redactArgv,
+	redactText,
+	redactUrl,
+	redactValue,
+} from "../extensions/agent-browser/lib/redact.js";
+
+describe("parseArgv", () => {
+	it("accepts shell-like literal characters without rewriting", () => {
+		const parsed = parseArgv(["fill", "#field", "|"]);
+		assert.equal(parsed.command, "fill");
+		assert.equal(parsed.subcommand, "#field");
+		assert.equal(parsed.bypassesSharedHost, false);
+		assert.equal(parsed.isInspection, false);
+	});
+
+	it("stops flag scanning at -- so operand flags stay literal", () => {
+		const parsed = parseArgv(["open", "--", "--draft"]);
+		assert.equal(parsed.command, "open");
+		assert.equal(parsed.subcommand, "--draft");
+		assert.equal(parsed.bypassesSharedHost, false);
+	});
+
+	it("treats wait --state as a wait predicate rather than launch storage state", () => {
+		const parsed = parseArgv(["wait", "#btn", "--state", "visible"]);
+		assert.equal(parsed.command, "wait");
+		assert.equal(parsed.bypassesSharedHost, false);
+		assert.equal(parsed.bypassesProfileDefault, false);
+	});
+
+	it("bypasses shared host and profile defaults for conflicting launch flags", () => {
+		for (const args of [
+			["--state", "auth.json", "open", "https://example.com"],
+			["--allowed-domains", "example.com", "open", "https://example.com"],
+			["--profile", "/tmp/custom", "open", "https://example.com"],
+			["--cdp", "9222", "get", "url"],
+			["--auto-connect", "get", "url"],
+			["--engine", "firefox", "open", "https://example.com"],
+			["--session", "custom-sess", "open", "https://example.com"],
+			["--relaunch", "get", "title"],
+		]) {
+			const parsed = parseArgv(args);
+			assert.equal(parsed.bypassesSharedHost, true, `expected bypass for ${args.join(" ")}`);
+			assert.equal(
+				parsed.bypassesProfileDefault,
+				true,
+				`expected profile bypass for ${args.join(" ")}`,
+			);
+		}
+	});
+
+	it("handles optional boolean values on --headed", () => {
+		assert.equal(parseArgv(["--headed", "open", "https://example.com"]).explicitHeaded, true);
+		assert.equal(
+			parseArgv(["--headed", "false", "open", "https://example.com"]).explicitHeaded,
+			false,
+		);
+		assert.equal(
+			parseArgv(["--headed=false", "open", "https://example.com"]).explicitHeaded,
+			false,
+		);
+	});
+
+	it("classifies inspection, stateless local, and close commands", () => {
+		assert.equal(parseArgv(["--version"]).isInspection, true);
+		assert.equal(parseArgv(["open", "--help"]).isInspection, true);
+		assert.equal(parseArgv(["skills", "list"]).isStatelessLocal, true);
+		assert.equal(parseArgv(["session", "list"]).isStatelessLocal, true);
+		assert.equal(parseArgv(["close"]).isClose, true);
+		assert.equal(parseArgv(["close", "--all"]).isCloseAll, true);
+	});
+
+	it("extracts screenshot output path around command options", () => {
+		assert.equal(parseArgv(["screenshot", "shot.png"]).screenshotPath, "shot.png");
+		assert.equal(
+			parseArgv(["screenshot", "--full", "--selector", "#main", "out/page.png"]).screenshotPath,
+			"out/page.png",
+		);
+		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
+	});
+});
+
+describe("redaction", () => {
+	it("redacts sensitive URL query params and userinfo", () => {
+		const url = redactUrl("https://alice:hunter2@example.com/cb?code=secret123&page=2&token=abc");
+		assert.ok(!url.includes("hunter2"));
+		assert.ok(!url.includes("secret123"));
+		assert.ok(!url.includes("token=abc"));
+		assert.ok(url.includes("page=2"));
+	});
+
+	it("redacts bearer tokens, cookie values, and sensitive argv values while keeping ordinary fields", () => {
+		const text = redactText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
+		assert.ok(!text.includes("eyJhbGci"));
+
+		const data = redactValue({
+			title: "Dashboard",
+			session: "pi-root-abc",
+			cookies: [{ name: "sid", value: "top-secret-cookie", domain: "example.com" }],
+			password: "my-password",
+		}) as Record<string, unknown>;
+		assert.equal(data.title, "Dashboard");
+		assert.equal(data.session, "pi-root-abc");
+		assert.equal(data.password, "[REDACTED]");
+		assert.deepEqual(data.cookies, [{ name: "sid", value: "[REDACTED]", domain: "example.com" }]);
+
+		const argv = redactArgv(["cookies", "set", "sid", "super-secret", "--password", "pw123"]);
+		assert.deepEqual(argv, ["cookies", "set", "sid", "[REDACTED]", "--password", "[REDACTED]"]);
+	});
+});
