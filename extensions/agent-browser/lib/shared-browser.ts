@@ -348,6 +348,34 @@ async function queryAttachedDaemonInfo(
 }
 
 /**
+ * Best-effort close of an attached session's pinned tab before closing its daemon,
+ * so neither `close` nor reattach leaks orphaned tabs inside the long-lived shared host.
+ */
+async function detachAttachedSession(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<{ readonly exitCode: number | null; readonly stderr: string; readonly stdout: string }> {
+	await runAgentBrowser({
+		args: ["--session", sessionName, "--json", "tab", "close"],
+		cwd,
+		env,
+		timeoutMs: 5_000,
+	});
+	const closeResult = await runAgentBrowser({
+		args: ["--session", sessionName, "--json", "close"],
+		cwd,
+		env,
+		timeoutMs: 10_000,
+	});
+	return {
+		exitCode: closeResult.exitCode,
+		stderr: closeResult.stderr,
+		stdout: closeResult.stdout,
+	};
+}
+
+/**
  * Ensure `sessionName` is attached to the live shared browser host in its own private pinned tab.
  * Fast path checks cached port + live daemon PID (`process.kill(pid, 0)`, ~10 µs, zero subprocesses)
  * so an exited/OOM'd/closed daemon is detected before spawning an unauthenticated browser.
@@ -404,13 +432,8 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		}
 	}
 
-	// Clean up any stale daemon bound to an old CDP port before attaching fresh.
-	await runAgentBrowser({
-		args: ["--session", sessionName, "close"],
-		cwd: options.cwd,
-		env,
-		timeoutMs: 5_000,
-	});
+	// Clean up any stale pinned tab and daemon bound to an old CDP port before attaching fresh.
+	await detachAttachedSession(sessionName, options.cwd, env);
 
 	// Attach with `--idle-timeout 0` (per `agent-browser --help`: 0 disables idle auto-shutdown)
 	// because the wrapper owns this pinned tab's lifetime and closes it explicitly on `close`.
@@ -467,19 +490,7 @@ export async function closeSharedAttachedSession(options: {
 	const env = options.env ?? process.env;
 	const { profileDir } = resolveSharedProfileDir(options.config, options.profileOverride, env);
 
-	await runAgentBrowser({
-		args: ["--session", options.sessionName, "--json", "tab", "close"],
-		cwd: options.cwd,
-		env,
-		timeoutMs: 5_000,
-	});
-
-	const closeResult = await runAgentBrowser({
-		args: ["--session", options.sessionName, "--json", "close"],
-		cwd: options.cwd,
-		env,
-		timeoutMs: 10_000,
-	});
+	const closeResult = await detachAttachedSession(options.sessionName, options.cwd, env);
 
 	attachedCache.delete(options.sessionName);
 	removeAttachedMarker(profileDir, options.sessionName);
@@ -608,9 +619,11 @@ export function isStaleCdpError(output: string): boolean {
 }
 
 /**
- * Defense-in-depth check: on a shared-CDP route, if upstream's JSON lifecycle reports
- * `effectiveLaunch.browserLaunched === true`, the pinned daemon exited and upstream
- * silently launched an unattached local browser instead of talking to the shared host.
+ * Defense-in-depth check: on a shared-CDP route, if upstream's `data.lifecycle` reports
+ * `launched === true` or `reused === false`, the pinned daemon exited and upstream
+ * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
+ * Note: `effectiveLaunch.browserLaunched` is `true` even for healthy reused attached sessions,
+ * so we key strictly on the per-call `launched` / `reused` fields.
  */
 export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
 	const trimmed = stdout.trim();
@@ -619,11 +632,11 @@ export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
 	}
 	try {
 		const parsed: unknown = JSON.parse(trimmed);
-		if (!isRecord(parsed) || !isRecord(parsed.lifecycle)) {
+		if (!isRecord(parsed) || !isRecord(parsed.data) || !isRecord(parsed.data.lifecycle)) {
 			return false;
 		}
-		const effectiveLaunch = parsed.lifecycle.effectiveLaunch;
-		return isRecord(effectiveLaunch) && effectiveLaunch.browserLaunched === true;
+		const lifecycle = parsed.data.lifecycle;
+		return lifecycle.launched === true || lifecycle.reused === false;
 	} catch {
 		return false;
 	}

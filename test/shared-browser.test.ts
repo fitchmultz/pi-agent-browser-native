@@ -152,30 +152,55 @@ describe("shared persistent browser orchestration", () => {
 			env,
 		});
 		const callsAfterDeadReattach = readFileSync(logPath, "utf8").trim().split("\n");
-		assert.ok(
-			callsAfterDeadReattach
-				.slice(callsAfterAttach.length)
-				.some((l) => l.includes('"pi-root-dead"') && l.includes('"--pin-tab"')),
+		const reattachCalls = callsAfterDeadReattach.slice(callsAfterAttach.length);
+		const tabCloseIdx = reattachCalls.findIndex(
+			(l) => l.includes('"pi-root-dead"') && l.includes('"tab","close"'),
 		);
+		const closeIdx = reattachCalls.findIndex(
+			(l) => l.includes('"pi-root-dead"') && l.includes('"close"') && !l.includes('"tab"'),
+		);
+		const tabNewIdx = reattachCalls.findIndex(
+			(l) => l.includes('"pi-root-dead"') && l.includes('"--pin-tab"') && l.includes('"tab","new"'),
+		);
+		assert.ok(tabCloseIdx >= 0, "reattach must close the previous pinned tab before detaching");
+		assert.ok(closeIdx > tabCloseIdx, "reattach must close daemon after tab close");
+		assert.ok(tabNewIdx > closeIdx, "reattach must open new pinned tab after daemon close");
 
-		// Defense-in-depth detector spots detached local browser launches from upstream lifecycle JSON.
+		// Defense-in-depth detector matches upstream 0.45.0 `data.lifecycle`:
+		// healthy reused attached sessions report `browserLaunched: true, launched: false, reused: true`.
 		assert.equal(
 			didUnexpectedlyLaunchLocalBrowser(
 				JSON.stringify({
 					success: true,
-					lifecycle: { effectiveLaunch: { browserLaunched: true } },
-				}),
-			),
-			true,
-		);
-		assert.equal(
-			didUnexpectedlyLaunchLocalBrowser(
-				JSON.stringify({
-					success: true,
-					lifecycle: { effectiveLaunch: { browserLaunched: false } },
+					data: {
+						lifecycle: {
+							effectiveLaunch: { browserLaunched: true, engine: "chrome" },
+							launched: false,
+							reused: true,
+						},
+						title: "",
+					},
+					error: null,
 				}),
 			),
 			false,
+		);
+		assert.equal(
+			didUnexpectedlyLaunchLocalBrowser(
+				JSON.stringify({
+					success: true,
+					data: {
+						lifecycle: {
+							effectiveLaunch: { browserLaunched: true, engine: "chrome" },
+							launched: true,
+							reused: false,
+						},
+						title: "",
+					},
+					error: null,
+				}),
+			),
+			true,
 		);
 
 		// Simulated subagent (cleared in-memory cache, active daemon) reuses parent's tab via marker + session info!

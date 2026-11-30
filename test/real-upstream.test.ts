@@ -275,6 +275,36 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			cText.includes("pi_auth=alive") && cText.includes("ls_ok") && cText.includes("idb_ok"),
 			`Expected persisted auth, got: ${cText}`,
 		);
+
+		// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
+		// detect the dead daemon, reattach to the shared host, and still read shared cookies.
+		const cSession = (readC.details as { session?: string } | undefined)?.session;
+		assert.ok(cSession, "expected resolved session name on details");
+		await runAgentBrowser({
+			args: ["--session", cSession, "close"],
+			cwd: tempDir,
+		});
+		const reopenC = await tool.execute(
+			"r13b",
+			{ args: ["open", `${baseUrl}/alpha`], profile: "real-test" },
+			undefined,
+			undefined,
+			ctxC,
+		);
+		assert.equal(reopenC.isError, false);
+		const cookieAfterRecover = await tool.execute(
+			"r13c",
+			{ args: ["eval", "document.cookie"], profile: "real-test" },
+			undefined,
+			undefined,
+			ctxC,
+		);
+		assert.equal(cookieAfterRecover.isError, false);
+		assert.ok(
+			cookieAfterRecover.content[0]?.type === "text" &&
+				cookieAfterRecover.content[0].text.includes("pi_auth=alive"),
+			"recovered session must still be attached to the authenticated shared host",
+		);
 		await tool.execute(
 			"r14",
 			{ args: ["close"], profile: "real-test" },
