@@ -37,7 +37,7 @@ When an agent closes its own session (`close`, `quit`, `exit`, without `--all`) 
 
 ### Output, Images, Redaction, and Spill
 
-- **Clean output:** Internal daemon `lifecycle` metadata is stripped from normal text output; explicit caller `--json` remains raw valid JSON. Empty responses render as `"(empty)"` so `TextContent.text` is never empty.
+- **Clean output:** Internal daemon `lifecycle` metadata is stripped from normal text output; explicit caller `--json` returns a parseable redacted JSON envelope (with `data.lifecycle` stripped and credentials redacted). Empty responses render as `"(empty)"` so `TextContent.text` is never empty.
 - **Native screenshot attachment:** Any captured image path (direct `screenshot` or `batch` rows, up to 4 images per batch, 20 MiB per image) is read and attached as a native Pi `ImageContent` block. Conditional unchanged screenshots (`changed: false`) are skipped cleanly.
 - **Redaction:** Cookies, passwords, bearer/basic tokens, authorization headers, secret URL query parameters (`token`, `code`, `api_key`, `signature`, etc.), and URL userinfo are redacted from model-visible output and argv echoes without blocking execution.
 - **Truncation & spill:** Inline text exceeding Pi's built-in `truncateHead` limits (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`) is truncated and the full redacted output is saved to a temp file (or `outputPath` if provided).
