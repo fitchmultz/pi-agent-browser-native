@@ -34,3 +34,29 @@ jobs:
           npm run verify:package
       - name: Ensure checks do not modify tracked files
         run: git diff --exit-code
+
+  native-lifecycle-linux:
+    name: Native lifecycle Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - name: Install locked dependencies and upstream agent-browser
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          npm ci --ignore-scripts --no-audit --no-fund
+          UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.AGENT_BROWSER_RECOMMENDED_VERSION))')"
+          npm install --global "agent-browser@${UPSTREAM_VERSION}"
+          agent-browser install --with-deps
+      - name: Run real upstream browser lifecycle integration tests
+        run: |
+          npm run build
+          npm run test:real
+      - name: Ensure checks do not modify tracked files
+        run: git diff --exit-code
