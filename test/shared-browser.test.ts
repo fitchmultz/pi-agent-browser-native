@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+	clearSharedBrowserCache,
+	closeSharedAttachedSession,
+	ensureSessionAttachedToSharedHost,
+	ensureSharedHost,
+} from "../extensions/agent-browser/lib/shared-browser.js";
+
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+
+async function startMockCdpServer(): Promise<{ server: Server; port: number }> {
+	const server = createServer((req, res) => {
+		if (req.url === "/json/version") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					Browser: "Brave/158",
+					webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser",
+				}),
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	servers.push(server);
+	return { server, port: (server.address() as AddressInfo).port };
+}
+
+function makeFakeAgentBrowser(dir: string, logPath: string, cdpPort: number): string {
+	const bin = join(dir, "fake-agent-browser");
+	const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+
+const profileIdx = args.indexOf("--profile");
+if (profileIdx !== -1 && args.includes("open")) {
+	const pdir = args[profileIdx + 1];
+	fs.mkdirSync(pdir, { recursive: true });
+	fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdpPort}\\n/devtools/browser\\n");
+	console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
+	process.exit(0);
+}
+if (args.includes("session") && args.includes("info")) {
+	const active = process.env.FAKE_DAEMON_ACTIVE === "1";
+	console.log(JSON.stringify({ success: true, data: { active, runtime: active ? { browserLaunched: true } : null } }));
+	process.exit(0);
+}
+if (args.includes("tab") && args.includes("new")) {
+	console.log(JSON.stringify({ success: true, data: { tabId: "t2", targetId: "T2", url: "about:blank" }, error: null }));
+	process.exit(0);
+}
+if (args.includes("tab") && args.includes("close")) {
+	console.log(JSON.stringify({ success: true, data: { closed: true }, error: null }));
+	process.exit(0);
+}
+if (args.includes("close")) {
+	console.log(JSON.stringify({ success: true, data: { closed: true }, error: null }));
+	process.exit(0);
+}
+console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+`;
+	writeFileSync(bin, script);
+	chmodSync(bin, 0o755);
+	return bin;
+}
+
+afterEach(async () => {
+	clearSharedBrowserCache();
+	const toClose = servers.splice(0, servers.length);
+	await Promise.all(toClose.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+	while (tempDirs.length > 0) {
+		const d = tempDirs.pop();
+		if (d) {
+			rmSync(d, { recursive: true, force: true });
+		}
+	}
+});
+
+describe("shared persistent browser orchestration", () => {
+	it("launches host once, fast-paths subsequent calls, allocates private pinned tabs, and closes only agent tab", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-shared-unit-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		const { port } = await startMockCdpServer();
+		const fakeBin = makeFakeAgentBrowser(dir, logPath, port);
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_AGENT_BROWSER_BIN: fakeBin,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+		};
+		const config = { mode: "shared" as const, idleTimeoutMs: 60_000 };
+
+		const host1 = await ensureSharedHost({ config, cwd: dir, env });
+		assert.equal(host1.port, port);
+		assert.equal(host1.hostSession, "pi-shared-browser");
+
+		const callsAfterLaunch = readFileSync(logPath, "utf8").trim().split("\n").length;
+
+		// Second call hits fast path (DevToolsActivePort + /json/version) with ZERO subprocesses.
+		const host2 = await ensureSharedHost({ config, cwd: dir, env });
+		assert.equal(host2.port, port);
+		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterLaunch);
+
+		// First attach opens a new pinned tab on the shared CDP port.
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-aaa",
+			host: host1,
+			cwd: dir,
+			env,
+		});
+		const callsAfterAttach = readFileSync(logPath, "utf8").trim().split("\n");
+		assert.ok(
+			callsAfterAttach.some(
+				(line) => line.includes(`"--cdp","${port}"`) && line.includes('"--pin-tab"'),
+			),
+		);
+
+		// Second attach in same process hits in-memory cache with zero spawns.
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-aaa",
+			host: host1,
+			cwd: dir,
+			env,
+		});
+		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterAttach.length);
+
+		// Simulated subagent (cleared in-memory cache, active daemon) reuses parent's tab via marker + session info!
+		clearSharedBrowserCache();
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-aaa",
+			host: host1,
+			cwd: dir,
+			env: { ...env, FAKE_DAEMON_ACTIVE: "1" },
+		});
+		const callsAfterSubagent = readFileSync(logPath, "utf8").trim().split("\n");
+		const subagentCalls = callsAfterSubagent.slice(callsAfterAttach.length);
+		assert.equal(subagentCalls.length, 1);
+		assert.ok(subagentCalls[0]?.includes('"session","info"'));
+
+		// Closing agent session closes ONLY its tab + daemon, NEVER pi-shared-browser.
+		const closeRes = await closeSharedAttachedSession({
+			sessionName: "pi-root-aaa",
+			config,
+			cwd: dir,
+			env,
+		});
+		assert.equal(closeRes.closed, true);
+		const closeCalls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.slice(callsAfterSubagent.length);
+		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"tab","close"')));
+		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"close"')));
+		assert.ok(!closeCalls.some((l) => l.includes('"pi-shared-browser"')));
+	});
+});

@@ -1,82 +1,73 @@
 {
 	"name": "pi-agent-browser-native",
 	"version": "0.9.47",
-	"description": "pi extension that exposes agent-browser as a native tool for browser automation",
-	"type": "module",
-	"author": "Mitch Fultz (https://github.com/fitchmultz)",
+	"description": "Fast, thin Pi extension exposing native agent-browser with persistent shared auth and Exa/Brave web search",
 	"keywords": [
-		"pi-package",
-		"pi",
-		"pi-extension",
-		"extension",
 		"agent-browser",
 		"browser-automation",
-		"typescript",
-		"npm-package"
+		"extension",
+		"npm-package",
+		"pi",
+		"pi-extension",
+		"pi-package",
+		"typescript"
 	],
-	"license": "MIT",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/fitchmultz/pi-agent-browser-native.git"
-	},
 	"homepage": "https://github.com/fitchmultz/pi-agent-browser-native#readme",
 	"bugs": {
 		"url": "https://github.com/fitchmultz/pi-agent-browser-native/issues"
 	},
-	"engines": {
-		"node": "^24.22.3 || >=26.13.1"
+	"license": "MIT",
+	"author": "Mitch Fultz (https://github.com/fitchmultz)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/fitchmultz/pi-agent-browser-native.git"
 	},
 	"bin": {
-		"pi-agent-browser-config": "scripts/config.mjs",
-		"pi-agent-browser-convert": "scripts/convert-browser-session.mjs",
+		"pi-agent-browser": "scripts/config-cli.mjs",
+		"pi-agent-browser-config": "scripts/config-cli.mjs",
 		"pi-agent-browser-doctor": "scripts/doctor.mjs"
 	},
 	"files": [
 		"dist/extensions/agent-browser/index.js",
-		"dist/packaged/lib/config-policy.js",
-		"dist/packaged/lib/browser-session-conversion.js",
-		"dist/packaged/lib/parsing.js",
-		"dist/packaged/lib/playbook.js",
-		"dist/packaged/lib/results/snapshot.js",
-		"dist/packaged/lib/runtime.js",
-		"platform-smoke.config.mjs",
-		"scripts/config.mjs",
-		"scripts/config-policy-loader.mjs",
-		"scripts/convert-browser-session.mjs",
-		"scripts/doctor.mjs",
-		"scripts/doctor-sources.mjs",
-		"scripts/version-compare.mjs",
-		"scripts/prepare.mjs",
-		"scripts/build.mjs",
-		"scripts/agent-browser-capability-baseline.mjs",
-		"scripts/capability-core-commands.mjs",
-		"scripts/capability-options.mjs",
-		"scripts/capability-samples.mjs",
-		"scripts/capability-section.mjs",
+		"dist/cli/config.js",
 		"scripts/agent-browser-target.mjs",
-		"scripts/platform-smoke.mjs",
-		"scripts/platform-smoke",
+		"scripts/build.mjs",
+		"scripts/config-cli.mjs",
+		"scripts/doctor.mjs",
+		"scripts/prepare.mjs",
 		"README.md",
 		"CHANGELOG.md",
-		"LICENSE",
-		"docs/ARCHITECTURE.md",
-		"docs/CODE_QUALITY.md",
-		"docs/PERFORMANCE.md",
-		"docs/performance/2026-10-12.json",
-		"docs/COMMAND_REFERENCE.md",
-		"docs/ELECTRON.md",
-		"docs/RELEASE.md",
-		"docs/REFERENCE.md",
-		"docs/SESSION_STORAGE.md",
-		"docs/platform-smoke.md",
-		"docs/REQUIREMENTS.md",
-		"docs/SUPPORT_MATRIX.md",
-		"docs/TOOL_CONTRACT.md"
+		"LICENSE"
 	],
-	"pi": {
-		"extensions": [
-			"./dist/extensions/agent-browser/index.js"
-		]
+	"type": "module",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"prepare": "node scripts/prepare.mjs",
+		"typecheck": "tsc --noEmit",
+		"lint": "oxlint --type-aware",
+		"lint:fix": "oxlint --type-aware --fix",
+		"format": "oxfmt --write .",
+		"format:check": "oxfmt --check .",
+		"test": "tsx --test \"test/**/*.test.ts\"",
+		"test:real": "PI_AGENT_BROWSER_REAL_UPSTREAM=1 tsx --test test/real-upstream.test.ts",
+		"doctor": "node scripts/doctor.mjs",
+		"verify:package": "node scripts/verify-package.mjs --smoke-pi",
+		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm test",
+		"check:compat": "node scripts/compat-host.mjs && npm test && npm run typecheck && node scripts/verify-package.mjs --smoke-pi",
+		"prepublishOnly": "npm run verify && npm run verify:package && npm pack --dry-run"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "1.7.0",
+		"@earendil-works/pi-coding-agent": "1.7.0",
+		"@earendil-works/pi-tui": "1.7.0",
+		"@types/node": "26.6.11",
+		"esbuild": "0.28.2",
+		"oxfmt": "0.80.0",
+		"oxlint": "1.95.0",
+		"oxlint-tsgolint": "7.0.2009",
+		"tsx": "4.23.15",
+		"typebox": "1.4.7",
+		"typescript": "7.0.2"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
@@ -84,55 +75,6 @@
 		"@earendil-works/pi-tui": "*",
 		"typebox": "*"
 	},
-	"devDependencies": {
-		"@earendil-works/pi-ai": "1.7.0",
-		"@earendil-works/pi-coding-agent": "1.7.0",
-		"@earendil-works/pi-tui": "1.7.0",
-		"@types/cross-spawn": "6.0.6",
-		"@types/node": "24.19.1",
-		"@types/semver": "7.8.0",
-		"@types/which": "2.0.2",
-		"esbuild": "0.28.2",
-		"eslint-node-test": "1.0.1",
-		"oxc-parser": "0.157.0",
-		"oxfmt": "0.79.0",
-		"oxlint": "1.94.0",
-		"tsrs": "7.1.0-beta.tsrs2",
-		"tsx": "4.23.15",
-		"typebox": "1.3.27",
-		"typescript": "7.0.2"
-	},
-	"scripts": {
-		"lint": "node ./scripts/code-quality.mjs lint",
-		"lint:agent": "node ./scripts/code-quality.mjs lint --format=agent",
-		"lint:fix": "node ./scripts/code-quality.mjs lint --fix",
-		"format": "oxfmt --write .",
-		"format:check": "oxfmt --check .",
-		"quality:scope": "node ./scripts/code-quality.mjs scope",
-		"quality:policy": "node ./scripts/code-quality.mjs check",
-		"quality:probes": "tsx --test --test-concurrency=1 test/code-quality*.test.ts",
-		"quality:mutations": "node ./scripts/verify-quality-mutations.mjs",
-		"quality": "node ./scripts/project.mjs verify quality",
-		"docs": "node ./scripts/project.mjs docs",
-		"doctor": "node ./scripts/doctor.mjs",
-		"check:platform-smoke": "node --check platform-smoke.config.mjs && node --check scripts/platform-smoke.mjs && node --check scripts/platform-smoke/doctor.mjs && node --check scripts/platform-smoke/crabbox-runner.mjs && node --check scripts/platform-smoke/targets.mjs && node --check scripts/platform-smoke/artifacts.mjs && tsx --test test/platform-smoke.test.ts",
-		"smoke:platform": "node scripts/platform-smoke.mjs",
-		"smoke:platform:doctor": "node scripts/platform-smoke.mjs doctor",
-		"smoke:platform:ubuntu-image": "node scripts/platform-smoke/build-ubuntu-image.mjs",
-		"smoke:platform:macos": "node scripts/platform-smoke.mjs run --target macos",
-		"smoke:platform:ubuntu": "node scripts/platform-smoke.mjs run --target ubuntu",
-		"smoke:platform:all": "npm run smoke:platform:doctor && node scripts/platform-smoke.mjs run",
-		"check:compat": "node scripts/compat-host.mjs && npm test && npm run typecheck && node scripts/verify-package.mjs --smoke-pi",
-		"typecheck": "node ./scripts/project.mjs verify typecheck",
-		"test": "node ./scripts/project.mjs test",
-		"verify": "node ./scripts/project.mjs verify",
-		"prepublishOnly": "npm run verify -- release && npm pack --dry-run",
-		"build": "node ./scripts/build.mjs",
-		"startup-profile": "node ./scripts/profile-startup.mjs",
-		"performance-profile": "node --expose-gc ./scripts/profile-performance.mjs",
-		"prepare": "node ./scripts/prepare.mjs"
-	},
-	"packageManager": "npm@12.2.0",
 	"peerDependenciesMeta": {
 		"@earendil-works/pi-ai": {
 			"optional": true
@@ -147,13 +89,13 @@
 			"optional": true
 		}
 	},
-	"dependencies": {
-		"cross-spawn": "7.0.6",
-		"path-key": "3.1.1",
-		"semver": "7.8.6",
-		"stream-chain": "4.2.6",
-		"stream-json": "3.7.0",
-		"strip-json-comments": "5.0.3",
-		"which": "2.0.2"
+	"engines": {
+		"node": "^24.22.3 || >=26.13.1"
+	},
+	"packageManager": "npm@12.2.0",
+	"pi": {
+		"extensions": [
+			"./dist/extensions/agent-browser/index.js"
+		]
 	}
 }

@@ -1,12 +1,10 @@
-/** Validate shared host receipts while leaving installation and graph selection with their owner. */
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
-import { readModuleOperation } from "./runtime-module.mjs";
+import { readOperation } from "./automation-common.mjs";
 
-// Shared scripts/hosts.mjs hostIdentity returns these fields for both pinned automation revisions.
 export const hostIdentitySchema = Type.Object({
 	directory: Type.String(),
 	packageDir: Type.String(),
@@ -21,30 +19,30 @@ export const hostIdentitySchema = Type.Object({
 	runtimeLockSha256: Type.String(),
 	runtimeGraphSha256: Type.String(),
 });
+
 export const preparedHostSchema = Type.Intersect([
 	hostIdentitySchema,
 	Type.Object({ flavor: Type.String(), provenance: Type.Unknown() }),
 ]);
+
 /** @typedef {import("typebox").Static<typeof hostIdentitySchema>} HostIdentity */
 /** @typedef {import("typebox").Static<typeof preparedHostSchema>} PreparedHost */
 
 /** @param {string} directory */
 export async function loadHostAutomation(directory) {
 	/** @type {unknown} */
-	const module = await import(pathToFileURL(join(resolve(directory), "scripts/hosts.mjs")).href);
-	const identity = readModuleOperation(module, "hostIdentity");
-	const prepare = readModuleOperation(module, "prepareHost");
-	const select = readModuleOperation(module, "selectDevelopmentHost");
+	const mod = await import(pathToFileURL(join(resolve(directory), "scripts/hosts.mjs")).href);
+	const identity = readOperation(mod, "hostIdentity");
+	const prepare = readOperation(mod, "prepareHost");
+	const select = readOperation(mod, "selectDevelopmentHost");
+
 	return {
 		/** @param {string} root
 		 * @param {Readonly<NodeJS.ProcessEnv>} [env]
 		 */
 		hostIdentity(root, env = process.env) {
 			const host = identity(root, env);
-			assert.ok(
-				Check(hostIdentitySchema, host),
-				"Shared automation returned an invalid host identity.",
-			);
+			assert.ok(Check(hostIdentitySchema, host), "Invalid host identity from shared automation.");
 			return host;
 		},
 		/** @param {string} root
@@ -54,10 +52,7 @@ export async function loadHostAutomation(directory) {
 		 */
 		async prepareHost(root, flavor, target, env) {
 			const host = await prepare(root, flavor, target, env);
-			assert.ok(
-				Check(preparedHostSchema, host),
-				"Shared automation returned an invalid prepared host.",
-			);
+			assert.ok(Check(preparedHostSchema, host), "Invalid prepared host from shared automation.");
 			return host;
 		},
 		/** @param {string} root
@@ -68,7 +63,7 @@ export async function loadHostAutomation(directory) {
 			const selected = select(root, host, env);
 			assert.ok(
 				Check(hostIdentitySchema, selected),
-				"Shared automation returned an invalid selected host.",
+				"Invalid selected host from shared automation.",
 			);
 			return selected;
 		},

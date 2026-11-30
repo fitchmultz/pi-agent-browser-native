@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-/** Verify the candidate identity before and after each package-owned release gate. */
 import assert from "node:assert/strict";
-import { appendFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -9,7 +7,6 @@ import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { loadCommonAutomation } from "./automation-common.mjs";
 import { preparedHostSchema } from "./automation-hosts.mjs";
-import { isConfigObject } from "../extensions/agent-browser/lib/config-policy.js";
 
 export const source = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** @satisfies {import("node:util").ParseArgsOptionsConfig} */
@@ -23,9 +20,6 @@ export const options = {
 	"fork-ref": { type: "string" },
 };
 
-/** @typedef {ReturnType<typeof parseArgs<{options: typeof options}>>["values"]} CandidateValues */
-
-// Shared npm-release.mjs:280-284 writes the complete native hosts and opaque extra receipt metadata.
 const candidateSchema = Type.Object({
 	repository: Type.String(),
 	name: Type.String(),
@@ -43,39 +37,23 @@ const candidateSchema = Type.Object({
 	}),
 });
 
-/** @param {Readonly<CandidateValues>} values
- * @returns {asserts values is Required<Readonly<CandidateValues>>}
- */
-function requireCandidateValues(values) {
-	/** @type {Readonly<Record<string, string | undefined>>} */
-	const entries = values;
-	for (const key of Object.keys(options)) {
-		const value = entries[key];
-		assert.ok(value !== undefined && value.length > 0, `Missing --${key}`);
-	}
-}
-
-/** @param {Readonly<CandidateValues>} values */
+/** @param {Readonly<Record<string, string | undefined>>} values */
 export async function inspectCandidate(values) {
-	requireCandidateValues(values);
-	const common = await loadCommonAutomation(values.automation);
-	const candidate = common.readJson(join(resolve(values.artifact), "release.json"));
+	for (const key of Object.keys(options)) {
+		assert.ok(values[key] && values[key].length > 0, `Missing --${key}`);
+	}
+	const common = await loadCommonAutomation(/** @type {string} */ (values.automation));
+	const candidate = common.readJson(
+		join(resolve(/** @type {string} */ (values.artifact)), "release.json"),
+	);
 	assert.ok(
 		Check(candidateSchema, candidate),
 		"Candidate receipt is missing release or host identity fields.",
 	);
-	assert.equal(
-		candidate.repository,
-		values.repository,
-		"Candidate repository differs from the caller",
-	);
+	assert.equal(candidate.repository, values.repository);
 	assert.equal(candidate.name, "pi-agent-browser-native");
-	assert.equal(candidate.source, values["source-ref"], "Candidate source differs from the plan");
-	assert.equal(
-		candidate.releaseSource,
-		values["release-source"],
-		"Candidate queue source differs from the plan",
-	);
+	assert.equal(candidate.source, values["source-ref"]);
+	assert.equal(candidate.releaseSource, values["release-source"]);
 	assert.equal(
 		common.capture("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
 		candidate.source,
@@ -83,29 +61,20 @@ export async function inspectCandidate(values) {
 	assert.equal(
 		common.capture("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim(),
 		"",
-		"Qualification source must be clean",
 	);
 	const manifest = common.readJson(join(source, "package.json"));
-	assert.ok(isConfigObject(manifest));
+	assert.ok(typeof manifest === "object" && manifest !== null && "version" in manifest);
 	assert.equal(manifest.version, candidate.version);
 	assert.equal(candidate.hosts.official.version, values["official-version"]);
 	assert.equal(candidate.hosts.fork.provenance.ref, values["fork-ref"]);
 	assert.equal(basename(candidate.filename), candidate.filename);
-	const tarball = join(resolve(values.artifact), candidate.filename);
-	assert.equal(
-		common.sha256(tarball),
-		candidate.sha256,
-		"Candidate tarball differs from its receipt",
-	);
+	const tarball = join(resolve(/** @type {string} */ (values.artifact)), candidate.filename);
+	assert.equal(common.sha256(tarball), candidate.sha256, "Candidate tarball differs from receipt");
 	return { candidate, tarball, common, values };
 }
 
-if (import.meta.main) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
 	const { values } = parseArgs({ options });
-	const { candidate, tarball } = await inspectCandidate(values);
-	console.log(`Retained ${candidate.name}@${candidate.version}, SHA-256 ${candidate.sha256}`);
-	const githubEnv = process.env.GITHUB_ENV;
-	if (githubEnv !== undefined && githubEnv.length > 0) {
-		appendFileSync(githubEnv, `PI_AGENT_BROWSER_RELEASE_TARBALL=${tarball}\n`);
-	}
+	await inspectCandidate(values);
+	console.log("Candidate receipt verified.");
 }

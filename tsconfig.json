@@ -1,43 +1,24 @@
 {
 	"compilerOptions": {
-		"target": "ES2022",
-		"lib": [
-			"ES2024",
-			"DOM",
-			"WebWorker.ImportScripts",
-			"ScriptHost",
-			"DOM.Iterable",
-			"DOM.AsyncIterable"
-		],
+		"target": "ES2024",
+		"lib": ["ES2024", "DOM"],
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
 		"strict": true,
-		"noImplicitReturns": true,
 		"noEmit": true,
+		"noImplicitReturns": true,
 		"noUnusedLocals": true,
-		"allowImportingTsExtensions": true,
-		"allowJs": true,
-		"skipLibCheck": true,
-		"esModuleInterop": true,
-		"forceConsistentCasingInFileNames": true,
-		"types": ["node"],
+		"noUnusedParameters": true,
 		"noFallthroughCasesInSwitch": true,
-		"noImplicitOverride": true,
 		"noUncheckedIndexedAccess": true,
 		"exactOptionalPropertyTypes": true,
-		"noUncheckedSideEffectImports": true,
-		"noCheck": false,
-		"checkJs": true
+		"allowImportingTsExtensions": true,
+		"allowJs": true,
+		"checkJs": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"types": ["node"]
 	},
-	"include": [
-		"**/*.ts",
-		"**/*.tsx",
-		"**/*.mts",
-		"**/*.cts",
-		"**/*.js",
-		"**/*.jsx",
-		"**/*.mjs",
-		"**/*.cjs"
-	],
-	"exclude": ["node_modules", "dist", ".artifacts", ".crabbox", ".cueloop"]
+	"include": ["extensions/**/*.ts", "scripts/**/*.mjs", "test/**/*.ts"],
+	"exclude": ["node_modules", "dist"]
 }

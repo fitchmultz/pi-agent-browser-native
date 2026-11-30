@@ -1,38 +1,27 @@
 #!/usr/bin/env node
-// Run the CI host contract against one complete, selected Pi dependency graph.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadCommonAutomation } from "./automation-common.mjs";
+import { loadHostAutomation } from "./automation-hosts.mjs";
 
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
-	console.log(
-		"Usage: ci-host-compat.mjs official|fork full|smoke|install AUTOMATION_PATH [VERSION|FORK_PACKAGES]\nOfficial defaults to latest stable; CI passes its once-resolved version. Fork requires packed artifacts.\nExample: node scripts/ci-host-compat.mjs official full ../automation latest\nExit codes: 0 passed/help, 1 invalid input or verification failure.",
-	);
-	process.exit(0);
-}
 const [flavor, mode, automationPath, target] = process.argv.slice(2);
 assert.ok(flavor === "official" || flavor === "fork", "Host must be official or fork");
 assert.ok(
 	mode === "full" || mode === "smoke" || mode === "install",
 	"Mode must be full, smoke, or install",
 );
+assert.ok(automationPath && automationPath.length > 0, "Pass the pinned automation checkout");
 assert.ok(
-	automationPath !== undefined && automationPath.length > 0,
-	"Pass the pinned automation checkout",
-);
-assert.ok(
-	flavor !== "fork" || (target !== undefined && target.length > 0),
+	flavor !== "fork" || (target && target.length > 0),
 	"Fork requires the built package directory",
 );
-const hostTarget = target !== undefined && target.length > 0 ? target : "latest";
 
+const hostTarget = target && target.length > 0 ? target : "latest";
 const source = process.cwd();
 const automation = resolve(automationPath);
 const common = await loadCommonAutomation(automation);
-// Install-mode links stay external and outlive this process; the caller owns fixture cleanup.
-// Full/smoke test sockets retain the pinned qualifier's short temporary root.
 const rootParent = mode === "install" ? resolve(source, "..", ".artifacts") : "/tmp";
 mkdirSync(rootParent, { recursive: true });
 const root = mkdtempSync(join(rootParent, "pc-"));
@@ -57,7 +46,6 @@ function execute(command, args) {
 
 try {
 	execute("npm", ["ci", "--ignore-scripts"]);
-	const { loadHostAutomation } = await import("./automation-hosts.mjs");
 	const hosts = await loadHostAutomation(automation);
 	const host = await hosts.prepareHost(
 		join(root, "host"),
@@ -68,11 +56,7 @@ try {
 	const selected = hosts.selectDevelopmentHost(source, host, env);
 	const receipt = { flavor, provenance: host.provenance, ...selected };
 	console.log(JSON.stringify(receipt));
-	const evidenceOverride = process.env.PI_COMPAT_EVIDENCE_DIR;
-	const evidence =
-		evidenceOverride !== undefined && evidenceOverride.length > 0
-			? evidenceOverride
-			: join(source, ".artifacts", "ci-host");
+	const evidence = process.env.PI_COMPAT_EVIDENCE_DIR || join(source, ".artifacts", "ci-host");
 	mkdirSync(evidence, { recursive: true });
 	common.writeJson(join(evidence, "host.json"), receipt);
 	Object.assign(env, {
@@ -84,8 +68,10 @@ try {
 		PI_HOST_CLI: selected.cli,
 	});
 	if (mode === "full") {
+		execute("npm", ["run", "build"]);
 		execute("npm", ["run", "check:compat"]);
 	} else if (mode === "smoke") {
+		execute("npm", ["run", "build"]);
 		execute("node", ["scripts/verify-package.mjs", "--smoke-pi"]);
 		execute("npm", ["run", "typecheck"]);
 	} else {
