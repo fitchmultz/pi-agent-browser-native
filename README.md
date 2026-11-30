@@ -20,9 +20,10 @@ Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser
 pi install npm:pi-agent-browser-native
 ```
 
-Verify prerequisites at any time:
+Verify prerequisites or inspect active config and shared browser state at any time:
 
 ```bash
+pi-agent-browser-doctor
 pi-agent-browser status
 ```
 
