@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.48 - 2026-11-30
+
+<!-- npm-release:unreleased:start -->
+
 ### Breaking Changes
 
 - **Greenfield thin native core:** Rebuilt `agent_browser` as a thin, zero-probe passthrough to `agent-browser >=0.45.0` with zero runtime npm dependencies and a ~59 KB bundle. Removed the unused deferred tools (`agent_browser_action`, `agent_browser_qa`, `agent_browser_electron`, `agent_browser_source`, `agent_browser_network_source`), `pi-agent-browser-convert`, wrapper-side shadow ref/page guards, and hidden helper probes.
@@ -11,6 +15,19 @@
 
 - **Upgraded `agent_browser_web_search`:** Switched Exa default to `deep` with free grounded synthesis (`outputSchema: { type: "text" }`) and citations, added modern modes (`deep`, `deep-lite`, `auto`, `lite`), `objective`, 2,000-character highlights, Exa `notices`, and Brave-only rate limiting so parallel Exa calls run concurrently.
 - **Dependencies & CI:** Removed all 7 runtime dependencies, upgraded `typebox` (1.4.7), `oxlint` (1.95.0), `oxfmt` (0.80.0), and `@types/node` (26.6.11), and streamlined CI to fast native quality, Pi official/fork compatibility, macOS package smoke, and real-browser Linux lifecycle verification.
+
+<!-- npm-release:unreleased:end -->
+
+- chore: remove retired PI_TELEMETRY switches after Pi 1.7.0 bump (PEA-240) (#461) ([3c5174d](https://github.com/fitchmultz/pi-agent-browser-native/commit/3c5174dcd4a2a71f398bc2f1d8cf8a4075fdfda1))
+
+### What's Changed
+
+- chore: remove retired PI_TELEMETRY switches after Pi 1.7.0 bump (PEA-240) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/461
+- refactor!: greenfield core, shared persistent Brave auth, deps & lean CI (1/3) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/462
+- feat(web-search): upgrade Exa to deep default with cited synthesis, modern modes & Brave fallback (2/3) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/463
+- docs: rewrite concise README, AGENTS.md, tool/config contracts, and CHANGELOG (3/3) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/465
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.47...v0.9.48
 
 ## 0.9.47 - 2026-11-27
 
