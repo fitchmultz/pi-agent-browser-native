@@ -457,7 +457,7 @@ if (args.includes("sleep-long")) {
 
 		const watchdog = await tool.execute(
 			"t2",
-			{ args: ["eval", "sleep-long"], timeoutMs: 120 },
+			{ args: ["eval", "--timeout", "90000", "sleep-long"], timeoutMs: 120 },
 			undefined,
 			undefined,
 			makeCtx(dir),

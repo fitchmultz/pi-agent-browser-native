@@ -199,28 +199,6 @@ function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
 	return undefined;
 }
 
-/** Extract explicit `eval --timeout <ms>` so the default wrapper watchdog grants headroom. */
-function parseEvalTimeoutMs(args: readonly string[]): number | undefined {
-	const evalIndex = args.indexOf("eval");
-	if (evalIndex === -1) return undefined;
-	for (let i = evalIndex + 1; i < args.length; i++) {
-		const token = args[i];
-		if (token === "--") break;
-		if (token === "-b" || token === "--base64" || token === "--stdin") continue;
-		if (token === "--timeout") {
-			const raw = args[i + 1];
-			const ms = raw ? Number(raw) : Number.NaN;
-			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-		}
-		if (token?.startsWith("--timeout=")) {
-			const ms = Number(token.slice("--timeout=".length));
-			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-		}
-		break;
-	}
-	return undefined;
-}
-
 function collectScreenshotPaths(
 	command: string | undefined,
 	explicitArgPath: string | undefined,
@@ -445,8 +423,7 @@ export function createBrowserTool(
 			});
 
 			const redactedArgs = redactArgv(params.args);
-			const explicitEvalTimeoutMs =
-				parsed.command === "eval" ? parseEvalTimeoutMs(params.args) : undefined;
+			const explicitEvalTimeoutMs = parsed.evalTimeoutMs;
 			const timeoutMs =
 				params.timeoutMs ??
 				(explicitEvalTimeoutMs !== undefined

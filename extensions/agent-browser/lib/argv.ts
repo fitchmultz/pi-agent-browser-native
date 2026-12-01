@@ -119,6 +119,26 @@ export interface ParsedArgv {
 	readonly bypassesSharedHost: boolean;
 	readonly bypassesProfileDefault: boolean;
 	readonly screenshotPath: string | undefined;
+	readonly evalTimeoutMs: number | undefined;
+}
+
+function parseEvalTimeoutMs(args: readonly string[], commandIndex: number): number | undefined {
+	for (let i = commandIndex + 1; i < args.length; i++) {
+		const token = args[i];
+		if (token === "--") break;
+		if (token === "-b" || token === "--base64" || token === "--stdin") continue;
+		if (token === "--timeout") {
+			const raw = args[i + 1];
+			const ms = raw ? Number(raw) : Number.NaN;
+			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+		}
+		if (token?.startsWith("--timeout=")) {
+			const ms = Number(token.slice("--timeout=".length));
+			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+		}
+		break;
+	}
+	return undefined;
 }
 
 function isStatelessLocalCommand(
@@ -277,6 +297,8 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 
 	const isClose = command !== undefined && CLOSE_COMMANDS.has(command);
 	const isCloseAll = isClose && explicitCloseAll;
+	const evalTimeoutMs =
+		command === "eval" && commandIndex >= 0 ? parseEvalTimeoutMs(args, commandIndex) : undefined;
 
 	return {
 		command,
@@ -294,5 +316,6 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		bypassesSharedHost,
 		bypassesProfileDefault: bypassesSharedHost,
 		screenshotPath,
+		evalTimeoutMs,
 	};
 }
