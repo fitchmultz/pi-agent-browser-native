@@ -11,7 +11,7 @@ export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 	"Prefer `snapshot -i` to inspect interactive `@eN` refs, `batch --bail` (with a JSON array of argv arrays in `stdin`) to combine multi-step flows, and `eval --stdin` for JS.",
 	"Screenshots attach directly as images so you can inspect rendered UI; pass `outputPath` when saving large text or JSON to disk.",
 	'By default, your session shares persistent auth (cookies/storage/IndexedDB) in its own isolated tab; use `sessionMode: "fresh"` for clean unauthenticated QA or `--state`/`--allowed-domains` runs.',
-	"If a site requires interactive login or MFA, ask the user to run `/browser-auth <url>` (or `pi-agent-browser auth <url>`) once so all agents share the authenticated session.",
+	'For interactive login/MFA, ask the user to run `/browser-auth <url>` once. Non-headed calls stay in the background; call `["bringtofront"]` only when the user must see a tab.',
 ];
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =

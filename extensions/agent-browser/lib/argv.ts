@@ -46,6 +46,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	json: { type: "boolean" },
 	all: { type: "boolean" },
 	headed: { type: "boolean" },
+	background: { type: "boolean" },
 	"auto-connect": { type: "boolean" },
 	"no-auto-connect": { type: "boolean" },
 	"ignore-https-errors": { type: "boolean" },
@@ -59,6 +60,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 
 const OPTIONAL_BOOL_FLAGS = new Set([
 	"headed",
+	"background",
 	"auto-connect",
 	"no-auto-connect",
 	"ignore-https-errors",
@@ -113,6 +115,7 @@ export interface ParsedArgv {
 	readonly explicitJson: boolean;
 	readonly explicitEngine: string | undefined;
 	readonly explicitHeaded: boolean;
+	readonly explicitBackground: boolean | undefined;
 	readonly bypassesSharedHost: boolean;
 	readonly bypassesProfileDefault: boolean;
 	readonly screenshotPath: string | undefined;
@@ -174,6 +177,7 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 	let explicitJson = false;
 	let explicitEngine: string | undefined;
 	let explicitHeaded = false;
+	let explicitBackground: boolean | undefined;
 	let explicitAutoConnect = false;
 	let explicitCloseAll = false;
 	let bypassesFromOtherFlags = false;
@@ -234,6 +238,10 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			explicitHeaded = boolEnabled;
 			continue;
 		}
+		if (name === "background") {
+			explicitBackground = boolEnabled;
+			continue;
+		}
 		if (name === "auto-connect") {
 			explicitAutoConnect = boolEnabled;
 			continue;
@@ -282,6 +290,7 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		explicitJson,
 		explicitEngine,
 		explicitHeaded,
+		explicitBackground,
 		bypassesSharedHost,
 		bypassesProfileDefault: bypassesSharedHost,
 		screenshotPath,

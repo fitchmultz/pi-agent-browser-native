@@ -35,7 +35,7 @@ let stdin = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { stdin += c; });
 process.stdin.on("end", () => {
-	fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin }) + "\\n");
+	fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin, backgroundEnv: process.env.AGENT_BROWSER_BACKGROUND }) + "\\n");
 
 	if (args.includes("--version")) {
 		console.log("agent-browser 0.45.0-fake");
@@ -111,11 +111,15 @@ const savedEnv = { ...process.env };
 afterEach(() => {
 	process.env.PI_AGENT_BROWSER_BIN = savedEnv.PI_AGENT_BROWSER_BIN;
 	process.env.PI_AGENT_BROWSER_MODE = savedEnv.PI_AGENT_BROWSER_MODE;
+	process.env.AGENT_BROWSER_BACKGROUND = savedEnv.AGENT_BROWSER_BACKGROUND;
 	if (savedEnv.PI_AGENT_BROWSER_BIN === undefined) {
 		delete process.env.PI_AGENT_BROWSER_BIN;
 	}
 	if (savedEnv.PI_AGENT_BROWSER_MODE === undefined) {
 		delete process.env.PI_AGENT_BROWSER_MODE;
+	}
+	if (savedEnv.AGENT_BROWSER_BACKGROUND === undefined) {
+		delete process.env.AGENT_BROWSER_BACKGROUND;
 	}
 	while (tempDirs.length > 0) {
 		const d = tempDirs.pop();
@@ -295,5 +299,49 @@ describe("agent_browser tool execution", () => {
 		assert.equal(missing.isError, true);
 		const missingText = missing.content[0]?.type === "text" ? missing.content[0].text : "";
 		assert.ok(missingText.includes("npm install -g agent-browser"));
+	});
+
+	it("defaults AGENT_BROWSER_BACKGROUND=1 on non-headed calls and respects opt-outs", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-tool-bg-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, logPath);
+		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+		delete process.env.AGENT_BROWSER_BACKGROUND;
+
+		const tool = createBrowserTool(makePi(), { freshSessions: new Set() });
+
+		await tool.execute(
+			"bg1",
+			{ args: ["--cdp", "9222", "tab", "new", "https://example.com"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		await tool.execute(
+			"bg2",
+			{ args: ["--headed", "open", "https://example.com"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		await tool.execute(
+			"bg3",
+			{ args: ["--background", "false", "tab", "new"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		process.env.AGENT_BROWSER_BACKGROUND = "0";
+		await tool.execute("bg4", { args: ["get", "title"] }, undefined, undefined, makeCtx(dir));
+
+		const records = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { backgroundEnv?: string });
+		assert.equal(records[0]?.backgroundEnv, "1");
+		assert.equal(records[1]?.backgroundEnv, undefined);
+		assert.equal(records[2]?.backgroundEnv, undefined);
+		assert.equal(records[3]?.backgroundEnv, "0");
 	});
 });

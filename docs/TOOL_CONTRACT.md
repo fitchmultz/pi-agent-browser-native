@@ -35,6 +35,10 @@ Root session identity uses `PI_INTERCOM_ROOT_SESSION_ID` (when matching `PI_INTE
 
 When an agent closes its own session (`close`, `quit`, `exit`, without `--all`) in `shared` mode, the wrapper closes only that agent's attached tab and daemon — never the shared host browser.
 
+### Focus Preservation (Background Mode)
+
+For non-inspection, non-stateless invocations that do not pass `--headed` or `--background false`, the wrapper defaults `AGENT_BROWSER_BACKGROUND=1` in the child environment (preserving any `AGENT_BROWSER_BACKGROUND` already set in the host environment). With an `agent-browser` build that supports `--background` / `AGENT_BROWSER_BACKGROUND`, attached headed browsers (`--auto-connect`, `--cdp`, or a headed shared host) open and switch tabs in the background without stealing OS keyboard or mouse focus, while keeping agent-created tabs live for reliable clicks and screenshots. Pass `args: ["bringtofront"]` to explicitly bring a tab forward, or set `AGENT_BROWSER_BACKGROUND=0` / `--background false` to opt out. Headed `/browser-auth` launches explicitly set `AGENT_BROWSER_BACKGROUND=0` so the sign-in window appears in front.
+
 ### Output, Images, Redaction, and Spill
 
 - **Clean output:** Internal daemon `lifecycle` metadata is stripped from normal text output; explicit caller `--json` returns a parseable redacted JSON envelope (with `data.lifecycle` stripped and credentials redacted). Empty responses render as `"(empty)"` so `TextContent.text` is never empty.

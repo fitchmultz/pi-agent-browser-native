@@ -64,6 +64,23 @@ describe("parseArgv", () => {
 		);
 	});
 
+	it("handles optional boolean values on --background without bypassing shared host", () => {
+		const enabled = parseArgv(["--background", "open", "https://example.com"]);
+		assert.equal(enabled.explicitBackground, true);
+		assert.equal(enabled.command, "open");
+		assert.equal(enabled.bypassesSharedHost, false);
+
+		const disabled = parseArgv(["--background", "false", "open", "https://example.com"]);
+		assert.equal(disabled.explicitBackground, false);
+		assert.equal(disabled.command, "open");
+		assert.equal(disabled.bypassesSharedHost, false);
+
+		const inlineDisabled = parseArgv(["--background=false", "tab", "new"]);
+		assert.equal(inlineDisabled.explicitBackground, false);
+		assert.equal(inlineDisabled.command, "tab");
+		assert.equal(inlineDisabled.subcommand, "new");
+	});
+
 	it("classifies inspection, stateless local, and close commands", () => {
 		assert.equal(parseArgv(["--version"]).isInspection, true);
 		assert.equal(parseArgv(["open", "--help"]).isInspection, true);

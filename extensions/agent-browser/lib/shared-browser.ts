@@ -14,7 +14,7 @@ import {
 	detectPreferredBrowserExecutable,
 	resolveSharedProfileDir,
 } from "./config.js";
-import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
+import { DEFAULT_TIMEOUT_MS, runAgentBrowser, withBackgroundEnv } from "./process.js";
 
 export interface SharedHostInfo {
 	readonly port: number;
@@ -538,6 +538,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 
 	// Attach with `--idle-timeout 0` (per `agent-browser --help`: 0 disables idle auto-shutdown)
 	// because the wrapper owns this pinned tab's lifetime and closes it explicitly on `close`.
+	const attachEnv = withBackgroundEnv(env, true);
 	const attachResult = await runAgentBrowser({
 		args: [
 			"--session",
@@ -553,7 +554,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			"about:blank",
 		],
 		cwd: options.cwd,
-		env,
+		env: attachEnv,
 		timeoutMs: 15_000,
 		...(options.signal ? { signal: options.signal } : {}),
 	});
@@ -669,10 +670,12 @@ export async function openSharedAuthWindow(options: {
 			headed,
 			url,
 		);
+		// Interactive headed auth explicitly wants the sign-in window visible in front of the user.
+		const authEnv = headed ? { ...env, AGENT_BROWSER_BACKGROUND: "0" } : env;
 		const result = await runAgentBrowser({
 			args: launchArgs,
 			cwd: options.cwd,
-			env,
+			env: authEnv,
 			timeoutMs: 30_000,
 		});
 		if (result.spawnError) {
