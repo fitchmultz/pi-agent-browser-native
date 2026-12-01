@@ -107,6 +107,12 @@ describe("parseArgv", () => {
 			parseArgv(["--session", "eval", "eval", "--timeout", "80000", "1+1"]).evalTimeoutMs,
 			80_000,
 		);
+		assert.equal(parseArgv(["eval", "--json", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
+		assert.equal(
+			parseArgv(["eval", "--session", "s1", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).subcommand, "1+1");
 		assert.equal(
 			parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
 			undefined,

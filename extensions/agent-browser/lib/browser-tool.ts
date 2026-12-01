@@ -46,6 +46,8 @@ import {
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_BATCH_IMAGES = 4;
+/** Headroom over `eval --timeout` (upstream IPC read margin in `cli/src/connection.rs` is +10s, plus 5s for CLI spawn/flush). */
+const EVAL_WATCHDOG_MARGIN_MS = 15_000;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
 	".png": "image/png",
@@ -427,7 +429,10 @@ export function createBrowserTool(
 			const timeoutMs =
 				params.timeoutMs ??
 				(explicitEvalTimeoutMs !== undefined
-					? Math.min(600_000, Math.max(DEFAULT_TIMEOUT_MS, explicitEvalTimeoutMs + 15_000))
+					? Math.min(
+							600_000,
+							Math.max(DEFAULT_TIMEOUT_MS, explicitEvalTimeoutMs + EVAL_WATCHDOG_MARGIN_MS),
+						)
 					: DEFAULT_TIMEOUT_MS);
 
 			// Track process-owned fresh sessions for clean shutdown cleanup.

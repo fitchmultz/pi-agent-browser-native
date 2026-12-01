@@ -40,6 +40,8 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	format: { type: "string" },
 	quality: { type: "string" },
 	clip: { type: "string" },
+	// Per-command timeout flag (e.g. `eval --timeout <ms>`) so its value stays paired with the option.
+	timeout: { type: "string" },
 	// Boolean flags inspected by the wrapper.
 	help: { type: "boolean", short: "h" },
 	version: { type: "boolean", short: "V" },
@@ -122,25 +124,6 @@ export interface ParsedArgv {
 	readonly evalTimeoutMs: number | undefined;
 }
 
-function parseEvalTimeoutMs(args: readonly string[], commandIndex: number): number | undefined {
-	for (let i = commandIndex + 1; i < args.length; i++) {
-		const token = args[i];
-		if (token === "--") break;
-		if (token === "-b" || token === "--base64" || token === "--stdin") continue;
-		if (token === "--timeout") {
-			const raw = args[i + 1];
-			const ms = raw ? Number(raw) : Number.NaN;
-			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-		}
-		if (token?.startsWith("--timeout=")) {
-			const ms = Number(token.slice("--timeout=".length));
-			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-		}
-		break;
-	}
-	return undefined;
-}
-
 function isStatelessLocalCommand(
 	command: string | undefined,
 	subcommand: string | undefined,
@@ -202,10 +185,16 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 	let explicitCloseAll = false;
 	let bypassesFromOtherFlags = false;
 	let screenshotPath: string | undefined;
+	let evalTimeoutMs: number | undefined;
+	let sawOptionTerminator = false;
 
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
-		if (!token || token.kind === "option-terminator") {
+		if (!token) {
+			continue;
+		}
+		if (token.kind === "option-terminator") {
+			sawOptionTerminator = true;
 			continue;
 		}
 		if (token.kind === "positional") {
@@ -235,6 +224,17 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		}
 		if (name === "all") {
 			explicitCloseAll = true;
+			continue;
+		}
+		if (
+			name === "timeout" &&
+			command === "eval" &&
+			subcommand === undefined &&
+			!sawOptionTerminator &&
+			value !== undefined
+		) {
+			const ms = Number(value);
+			evalTimeoutMs = Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 			continue;
 		}
 
@@ -297,8 +297,6 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 
 	const isClose = command !== undefined && CLOSE_COMMANDS.has(command);
 	const isCloseAll = isClose && explicitCloseAll;
-	const evalTimeoutMs =
-		command === "eval" && commandIndex >= 0 ? parseEvalTimeoutMs(args, commandIndex) : undefined;
 
 	return {
 		command,
