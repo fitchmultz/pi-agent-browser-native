@@ -11,6 +11,7 @@ import {
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
+	openSharedAuthWindow,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 
 const tempDirs: string[] = [];
@@ -73,7 +74,7 @@ function makeFakeAgentBrowser(dir: string, logPath: string, cdpPort: number): st
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, backgroundEnv: process.env.AGENT_BROWSER_BACKGROUND }) + "\\n");
 
 const profileIdx = args.indexOf("--profile");
 if (profileIdx !== -1 && args.includes("open")) {
@@ -127,8 +128,9 @@ describe("shared persistent browser orchestration", () => {
 		const cdp = await startMockCdpServer();
 		const { port } = cdp;
 		const fakeBin = makeFakeAgentBrowser(dir, logPath, port);
+		const { AGENT_BROWSER_BACKGROUND: _ignoredBg, ...cleanProcessEnv } = process.env;
 		const env: NodeJS.ProcessEnv = {
-			...process.env,
+			...cleanProcessEnv,
 			PI_AGENT_BROWSER_BIN: fakeBin,
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
 		};
@@ -158,7 +160,8 @@ describe("shared persistent browser orchestration", () => {
 				(line) =>
 					line.includes(`"--cdp","${port}"`) &&
 					line.includes('"--pin-tab"') &&
-					line.includes('"--idle-timeout","0"'),
+					line.includes('"--idle-timeout","0"') &&
+					line.includes('"backgroundEnv":"1"'),
 			),
 		);
 
@@ -340,5 +343,48 @@ describe("shared persistent browser orchestration", () => {
 		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"tab","close"')));
 		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"close"')));
 		assert.ok(!closeCalls.some((l) => l.includes('"pi-shared-browser"')));
+
+		// Headed `/browser-auth` explicitly clears background mode so the sign-in window appears in front.
+		const callsBeforeAuth = readFileSync(logPath, "utf8").trim().split("\n").length;
+		await openSharedAuthWindow({
+			config,
+			cwd: dir,
+			env: { ...env, AGENT_BROWSER_BACKGROUND: "1" },
+			url: "https://example.com/login",
+		});
+		const authCalls = readFileSync(logPath, "utf8").trim().split("\n").slice(callsBeforeAuth);
+		assert.ok(
+			authCalls.some((l) => l.includes('"--headed"') && l.includes('"backgroundEnv":"0"')),
+			"headed auth launch must pass AGENT_BROWSER_BACKGROUND=0",
+		);
+
+		// Shared attach respects `background: false` opt-out and explicit `AGENT_BROWSER_BACKGROUND=0`.
+		const callsBeforeOptOut = readFileSync(logPath, "utf8").trim().split("\n").length;
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-optout",
+			host: host1,
+			cwd: dir,
+			env,
+			background: false,
+		});
+		await ensureSessionAttachedToSharedHost({
+			sessionName: "pi-root-envzero",
+			host: host1,
+			cwd: dir,
+			env: { ...env, AGENT_BROWSER_BACKGROUND: "0" },
+		});
+		const optOutCalls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.slice(callsBeforeOptOut)
+			.map((line) => JSON.parse(line) as { args: string[]; backgroundEnv?: string });
+		const optOutAttach = optOutCalls.find(
+			(c) => c.args.includes("pi-root-optout") && c.args.includes("new"),
+		);
+		const envZeroAttach = optOutCalls.find(
+			(c) => c.args.includes("pi-root-envzero") && c.args.includes("new"),
+		);
+		assert.equal(optOutAttach?.backgroundEnv, undefined);
+		assert.equal(envZeroAttach?.backgroundEnv, "0");
 	});
 });

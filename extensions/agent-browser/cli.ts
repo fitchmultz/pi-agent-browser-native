@@ -81,8 +81,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 			cwd: process.cwd(),
 		});
 		if (res.headed) {
+			const profileFlag = values.profile ? ` --profile ${values.profile}` : "";
 			console.log(
-				`Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}\n  URL:     ${res.url}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth --headless\` when you want to switch it back to background mode.`,
+				`Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}\n  URL:     ${res.url}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`,
 			);
 		} else {
 			console.log(

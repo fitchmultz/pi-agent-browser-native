@@ -20,7 +20,12 @@ import {
 	BROWSER_PROMPT_SNIPPET,
 	BROWSER_TOOL_DESCRIPTION,
 } from "./guidance.js";
-import { DEFAULT_TIMEOUT_MS, runAgentBrowser, type RunProcessResult } from "./process.js";
+import {
+	DEFAULT_TIMEOUT_MS,
+	runAgentBrowser,
+	withBackgroundEnv,
+	type RunProcessResult,
+} from "./process.js";
 import { redactArgv, redactText, redactValue } from "./redact.js";
 import {
 	isDirectoryAvailable,
@@ -446,6 +451,9 @@ export function createBrowserTool(
 
 			// Build effective upstream argv: prepend route flags + `--json` unless plain-text inspection.
 			const useJsonEnvelope = !parsed.isInspection && !parsed.isStatelessLocal;
+			const enableBackground =
+				useJsonEnvelope && !parsed.explicitHeaded && parsed.explicitBackground !== false;
+			const childEnv = withBackgroundEnv(process.env, enableBackground);
 			const buildEffectiveArgs = (): string[] => {
 				const prefix = [...route.injectedFlags];
 				if (useJsonEnvelope && !parsed.explicitJson) {
@@ -467,11 +475,14 @@ export function createBrowserTool(
 						sessionName: route.sessionName,
 						host,
 						cwd,
+						env: childEnv,
+						background: enableBackground,
 						...(signal ? { signal } : {}),
 					});
 					proc = await runAgentBrowser({
 						args: buildEffectiveArgs(),
 						cwd,
+						env: childEnv,
 						...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
 						timeoutMs,
 						...(signal ? { signal } : {}),
@@ -492,12 +503,15 @@ export function createBrowserTool(
 							sessionName: route.sessionName,
 							host: refreshedHost,
 							cwd,
+							env: childEnv,
+							background: enableBackground,
 							forceReattach: true,
 							...(signal ? { signal } : {}),
 						});
 						proc = await runAgentBrowser({
 							args: buildEffectiveArgs(),
 							cwd,
+							env: childEnv,
 							...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
 							timeoutMs,
 							...(signal ? { signal } : {}),
@@ -507,6 +521,7 @@ export function createBrowserTool(
 					proc = await runAgentBrowser({
 						args: buildEffectiveArgs(),
 						cwd,
+						env: childEnv,
 						...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
 						timeoutMs,
 						...(signal ? { signal } : {}),

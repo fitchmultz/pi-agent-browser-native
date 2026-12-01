@@ -39,6 +39,7 @@ By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived 
    - Cookies, `localStorage`, and `IndexedDB` are shared live and survive restarts.
    - Closing an agent session closes only its own tab — the shared browser stays running.
    - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `npx --package pi-agent-browser-native pi-agent-browser auth --headless`.
+   - Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
 3. **Need a clean unauthenticated run or direct upstream launch?**
    - Pass `sessionMode: "fresh"` on any `agent_browser` call for a disposable, unauthenticated browser session.
    - Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).

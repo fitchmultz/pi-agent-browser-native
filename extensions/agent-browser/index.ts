@@ -97,8 +97,9 @@ export default function agentBrowserExtension(
 					headless: parsed.headless,
 					cwd: ctx.cwd,
 				});
+				const profileFlag = parsed.profile ? ` --profile ${parsed.profile}` : "";
 				const message = result.headed
-					? `Opened headed shared browser (${result.hostSession}, profile ${result.profileDir}) at ${result.url}. Sign in once and all agents will reuse it.`
+					? `Opened headed shared browser (${result.hostSession}, profile ${result.profileDir}) at ${result.url}. Sign in once and all agents will reuse it. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`
 					: `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
 				ctx.ui.notify(message, "info");
 			} catch (error) {

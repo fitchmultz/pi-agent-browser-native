@@ -28,6 +28,22 @@ export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): str
 }
 
 /**
+ * Default `AGENT_BROWSER_BACKGROUND=1` for non-interactive automation calls so CDP-attached
+ * headed browsers do not steal OS focus. Respects any explicit `AGENT_BROWSER_BACKGROUND` value
+ * already present in `env` and stays a no-op on older `agent-browser` binaries that ignore it.
+ */
+export function withBackgroundEnv(
+	env: NodeJS.ProcessEnv | undefined,
+	enableBackground: boolean,
+): NodeJS.ProcessEnv {
+	const base = env ?? process.env;
+	if (!enableBackground || base.AGENT_BROWSER_BACKGROUND !== undefined) {
+		return base;
+	}
+	return { ...base, AGENT_BROWSER_BACKGROUND: "1" };
+}
+
+/**
  * Spawn `agent-browser` directly without a shell using Node's native AbortSignal support.
  * Resolves promptly even if a detached browser/daemon inherits stdio FDs.
  */
