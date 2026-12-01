@@ -1,6 +1,6 @@
 {
 	"name": "pi-agent-browser-native",
-	"version": "0.9.50",
+	"version": "0.9.51",
 	"description": "Fast, thin Pi extension exposing native agent-browser with persistent shared auth and Exa/Brave web search",
 	"keywords": [
 		"agent-browser",

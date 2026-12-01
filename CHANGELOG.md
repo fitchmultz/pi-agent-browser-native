@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.51 - 2026-12-01
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(lifecycle): add root ownership cleanup, positive attached idle timeout, and streaming spills (PAB-212) (#469) ([cec7705](https://github.com/fitchmultz/pi-agent-browser-native/commit/cec77052178cc4ea3ca66edfbaf6fe3e37235a89))
+
+### What's Changed
+
+- feat(lifecycle): root ownership cleanup, attached idle timeout, and streaming spills (PAB-212) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/469
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.50...v0.9.51
+
 ## 0.9.50 - 2026-12-01
 
 <!-- npm-release:unreleased:start -->
