@@ -8,7 +8,6 @@ import { after, before, describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
-import { clearSharedBrowserCache } from "../extensions/agent-browser/lib/shared-browser.js";
 
 const ENABLED = process.env.PI_AGENT_BROWSER_REAL_UPSTREAM === "1";
 
@@ -25,7 +24,6 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		process.env.PI_AGENT_BROWSER_PROFILE_ROOT = join(tempDir, "profiles");
 		process.env.PI_AGENT_BROWSER_MODE = "shared";
 		process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG = join(tempDir, "no-config.json");
-		clearSharedBrowserCache();
 
 		server = createServer((req, res) => {
 			if (req.url === "/alpha") {
@@ -237,7 +235,6 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			args: ["--session", "pi-shared-browser-real-test", "close"],
 			cwd: tempDir,
 		});
-		clearSharedBrowserCache();
 
 		const ctxC = makeCtx("real-agent-C");
 		await tool.execute(
@@ -277,7 +274,7 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		);
 
 		// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
-		// close the orphaned pinned tab via the live host, reattach without growing live CDP page count,
+		// reuse the pinned tab via the live host without growing the live CDP page count,
 		// and still read shared cookies. Query Chromium's /json/list directly to avoid host daemon cache lag.
 		const listLiveHostPages = async (): Promise<
 			Array<{ readonly id: string; readonly url: string }>
@@ -302,7 +299,7 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		});
 		const reopenC = await tool.execute(
 			"r13b",
-			{ args: ["open", `${baseUrl}/alpha`], profile: "real-test" },
+			{ args: ["get", "url"], profile: "real-test" },
 			undefined,
 			undefined,
 			ctxC,
@@ -310,8 +307,8 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		assert.equal(reopenC.isError, false);
 		const pagesAfterRecover = await listLiveHostPages();
 		assert.ok(
-			!pagesAfterRecover.some((p) => p.id === oldTarget.id),
-			`reattach must close orphaned target ${oldTarget.id}`,
+			pagesAfterRecover.some((p) => p.id === oldTarget.id && p.url === oldTarget.url),
+			`reattach must preserve target ${oldTarget.id}`,
 		);
 		assert.equal(
 			pagesAfterRecover.length,

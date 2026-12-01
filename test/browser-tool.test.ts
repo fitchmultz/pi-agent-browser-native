@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
+import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
 
 const tempDirs: string[] = [];
@@ -69,6 +71,16 @@ process.stdin.on("end", () => {
 			error: null,
 		}));
 		process.exit(0);
+	}
+	if (args.includes("streamed")) {
+		const fd = args.includes("fail") ? 2 : 1;
+		const write = text => fs.writeSync(fd, text);
+		if (fd === 1) write('{"success":true,"data":{"token":"field-secret","text":"');
+		for (let i=0;i<32;i++) write("x".repeat(32764) + " ");
+		write("Bea"); write("rer split-secret-credential");
+		if (fd === 1) write('","lifecycle":{"unused":true}}}');
+		else write("\\nCookie: session=private-value\\nlast line\\n");
+		process.exit(fd === 1 ? 0 : 1);
 	}
 	if (args.includes("huge")) {
 		console.log(JSON.stringify({
@@ -262,6 +274,62 @@ describe("agent_browser tool execution", () => {
 		);
 		assert.equal(emptyRes.isError, false);
 		assert.equal(emptyRes.content[0]?.type === "text" ? emptyRes.content[0].text : "", "(empty)");
+	});
+
+	it("streams large stdout and stderr, redacts split credentials, and keeps results bounded", async () => {
+		const credentials =
+			"a".repeat(41) +
+			" Bearer split-credential 😀 https://user:pw@example.com/?token=private Cookie: value=hidden\nend";
+		for (let cut = 1; cut < credentials.length; cut++) {
+			assert.equal(
+				[...redactChunks([credentials.slice(0, cut), credentials.slice(cut)])].join(""),
+				redactText(credentials),
+			);
+		}
+		const dir = mkdtempSync(join(tmpdir(), "piab-stream-"));
+		tempDirs.push(dir);
+		process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, join(dir, "calls"));
+		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+		const tool = createBrowserTool(makePi(), { freshSessions: new Set() });
+		const path = join(dir, "out.json");
+		const res = await tool.execute(
+			"big",
+			{ args: ["--json", "streamed"], outputPath: path },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		assert.equal(res.isError, false);
+		assert.ok(JSON.stringify(res).length < 8192);
+		assert.equal(
+			JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "").outputPath,
+			path,
+		);
+		const json = JSON.parse(readFileSync(path, "utf8"));
+		assert.equal(json.data.token, "[REDACTED]");
+		assert.equal(json.data.lifecycle, undefined);
+		assert.equal(json.data.text, ("x".repeat(32764) + " ").repeat(32) + "Bearer [REDACTED]");
+		const fail = await tool.execute(
+			"bad",
+			{ args: ["streamed", "fail"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		assert.equal(fail.isError, true);
+		assert.equal(fail.structuredContent, undefined);
+		assert.ok(fail.details?.outputPath);
+		try {
+			assert.match(fail.content[0]?.type === "text" ? fail.content[0].text : "", /of 3 lines/);
+			const saved = readFileSync(fail.details.outputPath, "utf8");
+			assert.ok(saved.endsWith("Bearer [REDACTED]\nCookie: [REDACTED]\nlast line\n"));
+			assert.doesNotMatch(saved, /split-secret|private-value/);
+		} finally {
+			rmSync(fail.details.outputPath, { force: true });
+		}
+		const preview = await runAgentBrowser({ args: ["streamed"], cwd: dir });
+		assert.match(preview.stdout, /^\{"success":true/);
+		assert.ok(Buffer.byteLength(preview.stdout) < 8192);
 	});
 
 	it("keeps explicit --json parseable and reports ENOENT clearly", async () => {

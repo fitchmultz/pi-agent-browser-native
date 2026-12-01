@@ -1,10 +1,88 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
+const CAPTURE_BYTES = 256 * 1024;
+
+export interface FileOutput {
+	readonly fd: number;
+	readonly bytes: number;
+	readonly lines: number;
+}
+
+export interface SpillResult {
+	readonly path: string;
+	readonly head: string;
+	readonly bytes: number;
+	readonly lines: number;
+	readonly ok: boolean;
+	readonly screenshots?: string[];
+}
+
+class OutputCapture {
+	private chunks: Buffer[] = [];
+	private bytes = 0;
+	private newlines = 0;
+	private endsInNewline = false;
+	private fd: number | undefined;
+
+	append(chunk: Buffer): void {
+		this.bytes += chunk.length;
+		for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) this.newlines++;
+		this.endsInNewline = chunk.at(-1) === 10;
+		if (this.fd === undefined && this.bytes <= CAPTURE_BYTES) {
+			this.chunks.push(chunk);
+			return;
+		}
+		if (this.fd === undefined) {
+			const path = join(tmpdir(), `pi-agent-browser-${randomUUID()}`);
+			this.fd = openSync(path, "wx+", 0o600);
+			// Raw credentials must never be left in a named spill or a crash artifact.
+			unlinkSync(path);
+			for (const buffered of this.chunks) this.write(buffered);
+			this.chunks = [];
+		}
+		this.write(chunk);
+	}
+
+	private write(chunk: Buffer): void {
+		const fd = this.fd;
+		if (fd === undefined) throw new Error("Missing output file");
+		// Complete this chunk before accepting another; the child's pipe provides backpressure.
+		for (let n = 0; n < chunk.length;) n += writeSync(fd, chunk, n, chunk.length - n);
+	}
+
+	result(): string | FileOutput {
+		return this.fd === undefined
+			? Buffer.concat(this.chunks).toString("utf8")
+			: { fd: this.fd, bytes: this.bytes, lines: this.newlines + Number(!this.endsInNewline) };
+	}
+
+	preview(result: string | FileOutput): string {
+		if (typeof result === "string") return result;
+		const head = Buffer.alloc(4096);
+		const n = readSync(result.fd, head, 0, head.length, 0);
+		return `${head.toString("utf8", 0, n)}\n[Output truncated: ${result.bytes} bytes, ${result.lines} lines]`;
+	}
+
+	close(): void {
+		if (this.fd !== undefined) closeSync(this.fd);
+	}
+}
 
 export interface RunProcessOptions {
 	readonly args: readonly string[];
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly stdin?: string;
+	readonly renderOverflow?: (
+		stdout: string | FileOutput,
+		stderr: string | FileOutput,
+		exitCode: number,
+	) => SpillResult | undefined;
 	readonly timeoutMs?: number;
 	readonly signal?: AbortSignal;
 }
@@ -16,6 +94,7 @@ export interface RunProcessResult {
 	readonly timedOut: boolean;
 	readonly aborted: boolean;
 	readonly spawnError?: string;
+	readonly spill?: SpillResult;
 }
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -88,8 +167,8 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			...(combinedSignal ? { signal: combinedSignal, killSignal: "SIGTERM" } : {}),
 		});
 
-		const stdoutChunks: Buffer[] = [];
-		const stderrChunks: Buffer[] = [];
+		const stdout = new OutputCapture();
+		const stderr = new OutputCapture();
 		let settled = false;
 		let exitTimer: NodeJS.Timeout | undefined;
 
@@ -103,22 +182,56 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			}
 			const aborted = Boolean(options.signal?.aborted);
 			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
-			resolvePromise({
-				stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-				stderr: Buffer.concat(stderrChunks).toString("utf8"),
-				exitCode,
-				timedOut,
-				aborted,
-				...(spawnError !== undefined ? { spawnError } : {}),
-			});
+			try {
+				const out = stdout.result(),
+					err = stderr.result();
+				const spill =
+					!spawnError && (typeof out !== "string" || typeof err !== "string")
+						? options.renderOverflow?.(out, err, exitCode)
+						: undefined;
+				resolvePromise({
+					stdout: stdout.preview(out),
+					stderr: stderr.preview(err),
+					exitCode,
+					timedOut,
+					aborted,
+					...(spill ? { spill } : {}),
+					...(spawnError !== undefined ? { spawnError } : {}),
+				});
+			} catch (error) {
+				resolvePromise({
+					stdout: "",
+					stderr: "",
+					exitCode: 1,
+					timedOut,
+					aborted,
+					spawnError:
+						error instanceof SyntaxError
+							? "Could not decode oversized browser output."
+							: error instanceof Error
+								? error.message
+								: String(error),
+				});
+			} finally {
+				stdout.close();
+				stderr.close();
+			}
 		};
 
-		child.stdout.on("data", (chunk: Buffer) => {
-			stdoutChunks.push(chunk);
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			stderrChunks.push(chunk);
-		});
+		for (const [pipe, capture] of [
+			[child.stdout, stdout],
+			[child.stderr, stderr],
+		] as const) {
+			pipe.on("data", (chunk: Buffer) => {
+				if (settled) return;
+				try {
+					capture.append(chunk);
+				} catch (error) {
+					child.kill();
+					finish(1, error instanceof Error ? error.message : String(error));
+				}
+			});
+		}
 		child.stdin.on("error", () => {
 			// Ignore EPIPE if child closes stdin early.
 		});

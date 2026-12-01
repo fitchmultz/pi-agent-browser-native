@@ -26,11 +26,13 @@ import {
 	withBackgroundEnv,
 	type RunProcessResult,
 } from "./process.js";
+import { renderOverflow } from "./spill.js";
 import { redactArgv, redactText, redactValue } from "./redact.js";
 import {
 	isDirectoryAvailable,
 	planSessionRoute,
 	resolveExecutionCwd,
+	resolveOwnerPid,
 	resolveRootSessionId,
 	type SessionMode,
 } from "./session.js";
@@ -401,7 +403,11 @@ export function createBrowserTool(
 			});
 			const parsed = parseArgv(params.args);
 			const sessionMode: SessionMode = params.sessionMode ?? "auto";
-			const rootId = resolveRootSessionId(ctx.sessionManager?.getSessionId?.());
+			const rootId = resolveRootSessionId(
+				ctx.sessionManager?.getSessionId?.(),
+				process.env,
+				resolveOwnerPid(ctx),
+			);
 			const route = planSessionRoute({
 				parsed,
 				config: config.browser,
@@ -462,6 +468,31 @@ export function createBrowserTool(
 				return [...prefix, ...params.args];
 			};
 
+			const overflow: NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]> = (
+				out,
+				err,
+				code,
+			) =>
+				renderOverflow(out, err, code, {
+					json: useJsonEnvelope,
+					explicitJson: parsed.explicitJson,
+					cwd,
+					maxScreenshots: MAX_BATCH_IMAGES,
+					...(parsed.command === "batch" || parsed.command === "screenshot"
+						? {
+								screenshot: (path: string | undefined, batch: boolean) => {
+									return collectScreenshotPaths(
+										"screenshot",
+										path ?? (batch ? undefined : parsed.screenshotPath),
+										undefined,
+										cwd,
+									)[0];
+								},
+							}
+						: {}),
+					...(params.outputPath ? { outputPath: params.outputPath } : {}),
+				});
+
 			let proc: RunProcessResult;
 			try {
 				if (route.kind === "shared" && route.sessionName) {
@@ -472,6 +503,7 @@ export function createBrowserTool(
 						...(signal ? { signal } : {}),
 					});
 					await ensureSessionAttachedToSharedHost({
+						ownerPid: resolveOwnerPid(ctx),
 						sessionName: route.sessionName,
 						host,
 						cwd,
@@ -481,6 +513,7 @@ export function createBrowserTool(
 					});
 					proc = await runAgentBrowser({
 						args: buildEffectiveArgs(),
+						renderOverflow: overflow,
 						cwd,
 						env: childEnv,
 						...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
@@ -500,6 +533,7 @@ export function createBrowserTool(
 							...(signal ? { signal } : {}),
 						});
 						await ensureSessionAttachedToSharedHost({
+							ownerPid: resolveOwnerPid(ctx),
 							sessionName: route.sessionName,
 							host: refreshedHost,
 							cwd,
@@ -510,6 +544,7 @@ export function createBrowserTool(
 						});
 						proc = await runAgentBrowser({
 							args: buildEffectiveArgs(),
+							renderOverflow: overflow,
 							cwd,
 							env: childEnv,
 							...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
@@ -520,6 +555,7 @@ export function createBrowserTool(
 				} else {
 					proc = await runAgentBrowser({
 						args: buildEffectiveArgs(),
+						renderOverflow: overflow,
 						cwd,
 						env: childEnv,
 						...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
@@ -564,7 +600,9 @@ export function createBrowserTool(
 				const reason = proc.aborted
 					? "Browser command aborted."
 					: `Browser command timed out after ${timeoutMs}ms.`;
-				const extra = redactText((proc.stderr || proc.stdout).trim());
+				const extra = proc.spill
+					? `Full output saved to ${proc.spill.path}.`
+					: redactText((proc.stderr || proc.stdout).trim());
 				const text = extra ? `${reason}\n${extra}` : reason;
 				return {
 					isError: true,
@@ -576,7 +614,50 @@ export function createBrowserTool(
 						exitCode: proc.exitCode,
 						timedOut: proc.timedOut,
 						aborted: proc.aborted,
+						...(proc.spill ? { outputPath: proc.spill.path } : {}),
 						args: redactedArgs,
+					},
+				};
+			}
+
+			if (proc.spill) {
+				const { path, head, bytes, lines, ok } = proc.spill;
+				const preview = truncateHead(head, {
+					maxBytes: DEFAULT_MAX_BYTES,
+					maxLines: DEFAULT_MAX_LINES,
+				});
+				const text = parsed.explicitJson
+					? bytes <= DEFAULT_MAX_BYTES && lines <= DEFAULT_MAX_LINES && !params.outputPath
+						? head
+						: JSON.stringify({ success: ok, outputPath: path, bytes, lines })
+					: params.outputPath
+						? `Saved output (${formatSize(bytes)}) to ${path}\n\n${head.slice(0, 800)}`
+						: `${preview.content}\n\n[Output truncated: showing ${preview.outputLines} of ${lines} lines (${formatSize(preview.outputBytes)} of ${formatSize(bytes)}); full output saved to ${path}]`;
+				const common = {
+					...(parsed.command ? { command: parsed.command } : {}),
+					...(route.sessionName ? { session: route.sessionName } : {}),
+					exitCode: proc.exitCode,
+					outputPath: path,
+				};
+				const paths = proc.spill.screenshots ?? [];
+				return {
+					isError: !ok,
+					content: [{ type: "text", text }, ...loadImageAttachments(paths)],
+					...(ok
+						? {
+								structuredContent: {
+									ok,
+									...common,
+									...(paths[0] ? { screenshotPath: paths[0] } : {}),
+								},
+							}
+						: {}),
+					details: {
+						...common,
+						...(paths.length ? { screenshotPaths: paths } : {}),
+						mode: route.effectiveMode,
+						args: redactedArgs,
+						...(parsed.isInspection ? { inspection: true } : {}),
 					},
 				};
 			}
@@ -605,7 +686,9 @@ export function createBrowserTool(
 									ok: true,
 									...(parsed.command ? { command: parsed.command } : {}),
 									exitCode: proc.exitCode,
-									text: rawText,
+									...(savedPath && Buffer.byteLength(rawText) > DEFAULT_MAX_BYTES
+										? {}
+										: { text: rawText }),
 									...(savedPath ? { outputPath: savedPath } : {}),
 								},
 							}),
@@ -664,7 +747,15 @@ export function createBrowserTool(
 				cwd,
 			);
 			const content: (TextContent | ImageContent)[] = [
-				{ type: "text", text: visibleText.length > 0 ? visibleText : "(empty)" },
+				{
+					type: "text",
+					text:
+						parsed.explicitJson && savedPath
+							? JSON.stringify({ success: ok, outputPath: savedPath })
+							: visibleText.length > 0
+								? visibleText
+								: "(empty)",
+				},
 				...images,
 			];
 
@@ -678,7 +769,10 @@ export function createBrowserTool(
 								...(parsed.command ? { command: parsed.command } : {}),
 								...(route.sessionName ? { session: route.sessionName } : {}),
 								exitCode: proc.exitCode,
-								...(redactedData !== undefined ? { data: toJsonValue(redactedData) } : {}),
+								...(redactedData !== undefined &&
+								!(savedPath && Buffer.byteLength(JSON.stringify(redactedData)) > DEFAULT_MAX_BYTES)
+									? { data: toJsonValue(redactedData) }
+									: {}),
 								...(savedPath ? { outputPath: savedPath } : {}),
 								...(screenshotPaths[0] ? { screenshotPath: screenshotPaths[0] } : {}),
 							},
