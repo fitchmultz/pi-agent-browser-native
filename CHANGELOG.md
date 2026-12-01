@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.50 - 2026-12-01
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(focus): default background mode on non-headed CDP calls (PAB-213) (#468) ([0a7a23c](https://github.com/fitchmultz/pi-agent-browser-native/commit/0a7a23cbc00b966c11756d6e45b704ab7ee585bb))
+
+### What's Changed
+
+- feat(focus): default background mode on non-headed CDP calls (PAB-213) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/468
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.49...v0.9.50
+
 ## 0.9.49 - 2026-11-30
 
 <!-- npm-release:unreleased:start -->
