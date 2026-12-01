@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.52 - 2026-12-01
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(errors): preserve upstream error code and clarify watchdog timeout (ABR-201) (#470) ([de3ac0d](https://github.com/fitchmultz/pi-agent-browser-native/commit/de3ac0d3a2790e38c9ac97a3c40d42b6e6e2bb8e))
+
+### What's Changed
+
+- fix(errors): preserve upstream error code and clarify watchdog timeout (ABR-201) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/470
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.51...v0.9.52
+
 ## 0.9.51 - 2026-12-01
 
 <!-- npm-release:unreleased:start -->
