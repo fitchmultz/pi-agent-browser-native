@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { resolveWatchdogTimeoutMs } from "../extensions/agent-browser/lib/process.js";
 
 const tempDirs: string[] = [];
 
@@ -467,5 +468,13 @@ if (args.includes("sleep-long")) {
 		const watchdogText = watchdog.content[0]?.type === "text" ? watchdog.content[0].text : "";
 		assert.match(watchdogText, /Browser wrapper timed out after 120ms/u);
 		assert.match(watchdogText, /may still have run in the daemon/u);
+
+		assert.equal(resolveWatchdogTimeoutMs(undefined, undefined), 60_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 45_000), 60_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 300_000), 315_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 585_000), 600_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 600_000), 615_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 700_000), 615_000);
+		assert.equal(resolveWatchdogTimeoutMs(25_000, 600_000), 25_000);
 	});
 });

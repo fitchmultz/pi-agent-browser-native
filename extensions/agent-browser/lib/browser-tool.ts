@@ -21,7 +21,7 @@ import {
 	BROWSER_TOOL_DESCRIPTION,
 } from "./guidance.js";
 import {
-	DEFAULT_TIMEOUT_MS,
+	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 	withBackgroundEnv,
 	type RunProcessResult,
@@ -46,8 +46,6 @@ import {
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_BATCH_IMAGES = 4;
-/** Headroom over `eval --timeout` (upstream IPC read margin in `cli/src/connection.rs` is +10s, plus 5s for CLI spawn/flush). */
-const EVAL_WATCHDOG_MARGIN_MS = 15_000;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
 	".png": "image/png",
@@ -425,15 +423,7 @@ export function createBrowserTool(
 			});
 
 			const redactedArgs = redactArgv(params.args);
-			const explicitEvalTimeoutMs = parsed.evalTimeoutMs;
-			const timeoutMs =
-				params.timeoutMs ??
-				(explicitEvalTimeoutMs !== undefined
-					? Math.min(
-							600_000,
-							Math.max(DEFAULT_TIMEOUT_MS, explicitEvalTimeoutMs + EVAL_WATCHDOG_MARGIN_MS),
-						)
-					: DEFAULT_TIMEOUT_MS);
+			const timeoutMs = resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs);
 
 			// Track process-owned fresh sessions for clean shutdown cleanup.
 			if (route.isFresh && route.sessionName) {
