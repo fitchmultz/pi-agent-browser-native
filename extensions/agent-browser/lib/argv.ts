@@ -59,6 +59,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	all: { type: "boolean" },
 	headed: { type: "boolean" },
 	background: { type: "boolean" },
+	debug: { type: "boolean" },
 	"auto-connect": { type: "boolean" },
 	"no-auto-connect": { type: "boolean" },
 	"ignore-https-errors": { type: "boolean" },
@@ -67,12 +68,26 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	webgpu: { type: "boolean" },
 	"no-webmcp": { type: "boolean" },
 	"pin-tab": { type: "boolean" },
+	"no-pin-tab": { type: "boolean" },
+	"no-ca-cert": { type: "boolean" },
+	"use-system-ca": { type: "boolean" },
+	annotate: { type: "boolean" },
+	"content-boundaries": { type: "boolean" },
+	"confirm-interactive": { type: "boolean" },
+	"no-auto-dialog": { type: "boolean" },
 	relaunch: { type: "boolean" },
+	verbose: { type: "boolean", short: "v" },
+	quiet: { type: "boolean", short: "q" },
+	offline: { type: "boolean" },
+	quick: { type: "boolean" },
+	fix: { type: "boolean" },
 };
 
 const OPTIONAL_BOOL_FLAGS = new Set([
+	"json",
 	"headed",
 	"background",
+	"debug",
 	"auto-connect",
 	"no-auto-connect",
 	"ignore-https-errors",
@@ -81,7 +96,19 @@ const OPTIONAL_BOOL_FLAGS = new Set([
 	"webgpu",
 	"no-webmcp",
 	"pin-tab",
+	"no-pin-tab",
+	"no-ca-cert",
+	"use-system-ca",
+	"annotate",
+	"content-boundaries",
+	"confirm-interactive",
+	"no-auto-dialog",
 	"relaunch",
+	"verbose",
+	"quiet",
+	"offline",
+	"quick",
+	"fix",
 ]);
 
 /** Launch/attach flags where the caller explicitly requests non-shared browser semantics. */
@@ -228,10 +255,6 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			isInspection = true;
 			continue;
 		}
-		if (name === "json") {
-			explicitJson = true;
-			continue;
-		}
 		if (name === "all") {
 			explicitCloseAll = true;
 			continue;
@@ -264,6 +287,10 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			}
 		}
 
+		if (name === "json") {
+			explicitJson = boolEnabled;
+			continue;
+		}
 		if (name === "headed") {
 			explicitHeaded = boolEnabled;
 			continue;
