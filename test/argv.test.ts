@@ -98,6 +98,54 @@ describe("parseArgv", () => {
 		);
 		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
 	});
+
+	it("extracts eval --timeout from the parsed eval command without matching earlier option values", () => {
+		assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
+		assert.equal(parseArgv(["eval", "-b", "--timeout=45000", "MSsx"]).evalTimeoutMs, 45_000);
+		assert.equal(parseArgv(["eval", "--stdin", "--timeout", "75000"]).evalTimeoutMs, 75_000);
+		assert.equal(
+			parseArgv(["--session", "eval", "eval", "--timeout", "80000", "1+1"]).evalTimeoutMs,
+			80_000,
+		);
+		assert.equal(parseArgv(["eval", "--json", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
+		assert.equal(
+			parseArgv(["eval", "--json", "true", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(
+			parseArgv(["eval", "--debug", "false", "--verbose", "true", "--timeout", "90000", "1+1"])
+				.evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(
+			parseArgv(["eval", "--session", "s1", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(
+			parseArgv(["eval", "--headers", '{"X":"Y"}', "--timeout", "90000", "1+1"]).evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(
+			parseArgv([
+				"eval",
+				"--max-output",
+				"1000",
+				"--action-policy",
+				"allow",
+				"--timeout",
+				"90000",
+				"1+1",
+			]).evalTimeoutMs,
+			90_000,
+		);
+		assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).subcommand, "1+1");
+		assert.equal(
+			parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
+			undefined,
+		);
+		assert.equal(parseArgv(["eval", "--", "--timeout", "80000"]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["eval", "--timeout", "0", "1+1"]).evalTimeoutMs, undefined);
+	});
 });
 
 describe("redaction", () => {

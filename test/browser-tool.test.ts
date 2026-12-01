@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { resolveWatchdogTimeoutMs } from "../extensions/agent-browser/lib/process.js";
 
 const tempDirs: string[] = [];
 
@@ -411,5 +412,69 @@ describe("agent_browser tool execution", () => {
 		assert.equal(records[1]?.backgroundEnv, undefined);
 		assert.equal(records[2]?.backgroundEnv, undefined);
 		assert.equal(records[3]?.backgroundEnv, "0");
+	});
+
+	it("preserves upstream error code in --json output and clarifies wrapper watchdog timeout", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-tool-timeout-"));
+		tempDirs.push(dir);
+		const bin = join(dir, "fake-timeout-browser.mjs");
+		writeFileSync(
+			bin,
+			`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("sleep-long")) {
+  setTimeout(() => {}, 5000);
+} else {
+  console.log(JSON.stringify({
+    success: false,
+    data: null,
+    code: "outcome_unknown",
+    error: "Timed out after 30s waiting for daemon response (the command reached the daemon but no response came back; it may or may not have run, so it was not retried)",
+  }));
+  process.exit(1);
+}
+`,
+		);
+		chmodSync(bin, 0o755);
+		process.env.PI_AGENT_BROWSER_BIN = bin;
+		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+
+		const tool = createBrowserTool(makePi(), { freshSessions: new Set() });
+
+		const jsonErr = await tool.execute(
+			"t1",
+			{ args: ["--json", "eval", "1+1"] },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		assert.equal(jsonErr.isError, true);
+		const payload = JSON.parse(
+			jsonErr.content[0]?.type === "text" ? jsonErr.content[0].text : "{}",
+		) as { code?: string; error?: string };
+		assert.equal(payload.code, "outcome_unknown");
+		assert.match(payload.error ?? "", /may or may not have run/u);
+		assert.equal(jsonErr.details.errorCode, "outcome_unknown");
+
+		const watchdog = await tool.execute(
+			"t2",
+			{ args: ["eval", "--timeout", "90000", "sleep-long"], timeoutMs: 120 },
+			undefined,
+			undefined,
+			makeCtx(dir),
+		);
+		assert.equal(watchdog.isError, true);
+		assert.equal(watchdog.details.timedOut, true);
+		const watchdogText = watchdog.content[0]?.type === "text" ? watchdog.content[0].text : "";
+		assert.match(watchdogText, /Browser wrapper timed out after 120ms/u);
+		assert.match(watchdogText, /may still have run in the daemon/u);
+
+		assert.equal(resolveWatchdogTimeoutMs(undefined, undefined), 60_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 45_000), 60_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 300_000), 315_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 585_000), 600_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 600_000), 615_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 700_000), 615_000);
+		assert.equal(resolveWatchdogTimeoutMs(25_000, 600_000), 25_000);
 	});
 });

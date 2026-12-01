@@ -21,7 +21,7 @@ import {
 	BROWSER_TOOL_DESCRIPTION,
 } from "./guidance.js";
 import {
-	DEFAULT_TIMEOUT_MS,
+	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 	withBackgroundEnv,
 	type RunProcessResult,
@@ -117,6 +117,7 @@ export interface AgentBrowserDetails {
 	readonly inspection?: boolean;
 	readonly timedOut?: boolean;
 	readonly aborted?: boolean;
+	readonly errorCode?: string;
 	readonly outputPath?: string;
 	readonly screenshotPaths?: readonly string[];
 	readonly args: readonly string[];
@@ -126,6 +127,7 @@ interface ParsedEnvelope {
 	readonly ok: boolean;
 	readonly data: unknown;
 	readonly error: string | undefined;
+	readonly code: string | undefined;
 	readonly warning: string | undefined;
 	readonly isBatch: boolean;
 }
@@ -172,6 +174,7 @@ function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
 			ok: !failed,
 			data: cleaned,
 			error: failed ? "One or more batch steps failed." : undefined,
+			code: undefined,
 			warning: undefined,
 			isBatch: true,
 		};
@@ -180,12 +183,15 @@ function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
 		const cleanedData = stripLifecycleNoise(parsed.data);
 		const error =
 			typeof parsed.error === "string" && parsed.error.length > 0 ? parsed.error : undefined;
+		const code =
+			typeof parsed.code === "string" && parsed.code.length > 0 ? parsed.code : undefined;
 		const warning =
 			typeof parsed.warning === "string" && parsed.warning.length > 0 ? parsed.warning : undefined;
 		return {
 			ok: parsed.success,
 			data: cleanedData,
 			error,
+			code,
 			warning,
 			isBatch: false,
 		};
@@ -417,7 +423,7 @@ export function createBrowserTool(
 			});
 
 			const redactedArgs = redactArgv(params.args);
-			const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+			const timeoutMs = resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs);
 
 			// Track process-owned fresh sessions for clean shutdown cleanup.
 			if (route.isFresh && route.sessionName) {
@@ -599,7 +605,7 @@ export function createBrowserTool(
 			if (proc.aborted || proc.timedOut) {
 				const reason = proc.aborted
 					? "Browser command aborted."
-					: `Browser command timed out after ${timeoutMs}ms.`;
+					: `Browser wrapper timed out after ${timeoutMs}ms (CLI terminated; the command may still have run in the daemon).`;
 				const extra = proc.spill
 					? `Full output saved to ${proc.spill.path}.`
 					: redactText((proc.stderr || proc.stdout).trim());
@@ -721,6 +727,7 @@ export function createBrowserTool(
 								success: envelope.ok,
 								data: redactedData ?? null,
 								error: envelope.error ? redactText(envelope.error) : null,
+								...(envelope.code ? { code: envelope.code } : {}),
 								...(envelope.warning ? { warning: redactText(envelope.warning) } : {}),
 							};
 					fullText = JSON.stringify(payload, null, 2);
@@ -783,6 +790,7 @@ export function createBrowserTool(
 					...(route.sessionName ? { session: route.sessionName } : {}),
 					mode: route.effectiveMode,
 					exitCode: proc.exitCode,
+					...(envelope?.code ? { errorCode: envelope.code } : {}),
 					...(savedPath ? { outputPath: savedPath } : {}),
 					...(screenshotPaths.length > 0 ? { screenshotPaths } : {}),
 					args: redactedArgs,

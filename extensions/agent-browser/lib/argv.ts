@@ -32,6 +32,16 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	"restore-check-url": { type: "string" },
 	"restore-check-text": { type: "string" },
 	"restore-check-selector": { type: "string" },
+	"restore-check-fn": { type: "string" },
+	headers: { type: "string" },
+	"max-output": { type: "string" },
+	"action-policy": { type: "string" },
+	"confirm-actions": { type: "string" },
+	"input-mode": { type: "string" },
+	"screenshot-dir": { type: "string" },
+	"screenshot-quality": { type: "string" },
+	"screenshot-format": { type: "string" },
+	model: { type: "string" },
 	capture: { type: "string" },
 	enable: { type: "string" },
 	"ca-cert": { type: "string" },
@@ -40,6 +50,8 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	format: { type: "string" },
 	quality: { type: "string" },
 	clip: { type: "string" },
+	// Per-command timeout flag (e.g. `eval --timeout <ms>`) so its value stays paired with the option.
+	timeout: { type: "string" },
 	// Boolean flags inspected by the wrapper.
 	help: { type: "boolean", short: "h" },
 	version: { type: "boolean", short: "V" },
@@ -47,6 +59,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	all: { type: "boolean" },
 	headed: { type: "boolean" },
 	background: { type: "boolean" },
+	debug: { type: "boolean" },
 	"auto-connect": { type: "boolean" },
 	"no-auto-connect": { type: "boolean" },
 	"ignore-https-errors": { type: "boolean" },
@@ -55,12 +68,26 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	webgpu: { type: "boolean" },
 	"no-webmcp": { type: "boolean" },
 	"pin-tab": { type: "boolean" },
+	"no-pin-tab": { type: "boolean" },
+	"no-ca-cert": { type: "boolean" },
+	"use-system-ca": { type: "boolean" },
+	annotate: { type: "boolean" },
+	"content-boundaries": { type: "boolean" },
+	"confirm-interactive": { type: "boolean" },
+	"no-auto-dialog": { type: "boolean" },
 	relaunch: { type: "boolean" },
+	verbose: { type: "boolean", short: "v" },
+	quiet: { type: "boolean", short: "q" },
+	offline: { type: "boolean" },
+	quick: { type: "boolean" },
+	fix: { type: "boolean" },
 };
 
 const OPTIONAL_BOOL_FLAGS = new Set([
+	"json",
 	"headed",
 	"background",
+	"debug",
 	"auto-connect",
 	"no-auto-connect",
 	"ignore-https-errors",
@@ -69,7 +96,19 @@ const OPTIONAL_BOOL_FLAGS = new Set([
 	"webgpu",
 	"no-webmcp",
 	"pin-tab",
+	"no-pin-tab",
+	"no-ca-cert",
+	"use-system-ca",
+	"annotate",
+	"content-boundaries",
+	"confirm-interactive",
+	"no-auto-dialog",
 	"relaunch",
+	"verbose",
+	"quiet",
+	"offline",
+	"quick",
+	"fix",
 ]);
 
 /** Launch/attach flags where the caller explicitly requests non-shared browser semantics. */
@@ -119,6 +158,7 @@ export interface ParsedArgv {
 	readonly bypassesSharedHost: boolean;
 	readonly bypassesProfileDefault: boolean;
 	readonly screenshotPath: string | undefined;
+	readonly evalTimeoutMs: number | undefined;
 }
 
 function isStatelessLocalCommand(
@@ -182,10 +222,16 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 	let explicitCloseAll = false;
 	let bypassesFromOtherFlags = false;
 	let screenshotPath: string | undefined;
+	let evalTimeoutMs: number | undefined;
+	let sawOptionTerminator = false;
 
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
-		if (!token || token.kind === "option-terminator") {
+		if (!token) {
+			continue;
+		}
+		if (token.kind === "option-terminator") {
+			sawOptionTerminator = true;
 			continue;
 		}
 		if (token.kind === "positional") {
@@ -209,12 +255,19 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			isInspection = true;
 			continue;
 		}
-		if (name === "json") {
-			explicitJson = true;
-			continue;
-		}
 		if (name === "all") {
 			explicitCloseAll = true;
+			continue;
+		}
+		if (
+			name === "timeout" &&
+			command === "eval" &&
+			subcommand === undefined &&
+			!sawOptionTerminator &&
+			value !== undefined
+		) {
+			const ms = Number(value);
+			evalTimeoutMs = Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 			continue;
 		}
 
@@ -234,6 +287,10 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			}
 		}
 
+		if (name === "json") {
+			explicitJson = boolEnabled;
+			continue;
+		}
 		if (name === "headed") {
 			explicitHeaded = boolEnabled;
 			continue;
@@ -294,5 +351,6 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		bypassesSharedHost,
 		bypassesProfileDefault: bypassesSharedHost,
 		screenshotPath,
+		evalTimeoutMs,
 	};
 }
