@@ -476,6 +476,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	readonly host: SharedHostInfo;
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
+	readonly background?: boolean;
 	readonly forceReattach?: boolean;
 	readonly signal?: AbortSignal;
 }): Promise<void> {
@@ -538,7 +539,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 
 	// Attach with `--idle-timeout 0` (per `agent-browser --help`: 0 disables idle auto-shutdown)
 	// because the wrapper owns this pinned tab's lifetime and closes it explicitly on `close`.
-	const attachEnv = withBackgroundEnv(env, true);
+	const attachEnv = withBackgroundEnv(env, options.background ?? true);
 	const attachResult = await runAgentBrowser({
 		args: [
 			"--session",

@@ -451,10 +451,9 @@ export function createBrowserTool(
 
 			// Build effective upstream argv: prepend route flags + `--json` unless plain-text inspection.
 			const useJsonEnvelope = !parsed.isInspection && !parsed.isStatelessLocal;
-			const childEnv = withBackgroundEnv(
-				process.env,
-				useJsonEnvelope && !parsed.explicitHeaded && parsed.explicitBackground !== false,
-			);
+			const enableBackground =
+				useJsonEnvelope && !parsed.explicitHeaded && parsed.explicitBackground !== false;
+			const childEnv = withBackgroundEnv(process.env, enableBackground);
 			const buildEffectiveArgs = (): string[] => {
 				const prefix = [...route.injectedFlags];
 				if (useJsonEnvelope && !parsed.explicitJson) {
@@ -477,6 +476,7 @@ export function createBrowserTool(
 						host,
 						cwd,
 						env: childEnv,
+						background: enableBackground,
 						...(signal ? { signal } : {}),
 					});
 					proc = await runAgentBrowser({
@@ -504,6 +504,7 @@ export function createBrowserTool(
 							host: refreshedHost,
 							cwd,
 							env: childEnv,
+							background: enableBackground,
 							forceReattach: true,
 							...(signal ? { signal } : {}),
 						});
