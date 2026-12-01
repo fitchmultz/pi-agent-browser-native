@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	utimesSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	SessionShutdownEvent,
+} from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "../extensions/agent-browser/index.js";
+import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import { afterEach, describe, it } from "node:test";
 import {
-	clearSharedBrowserCache,
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
@@ -43,6 +58,15 @@ async function startMockCdpServer(): Promise<{
 					Browser: "Brave/158",
 					webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser",
 				}),
+			);
+			return;
+		}
+		if (req.url === "/json/list") {
+			res.end(
+				JSON.stringify([
+					{ type: "page", id: "T_ORPHAN" },
+					{ type: "page", id: "T_FAIL" },
+				]),
 			);
 			return;
 		}
@@ -86,7 +110,7 @@ if (profileIdx !== -1 && args.includes("open")) {
 }
 if (args.includes("session") && args.includes("info")) {
 	const active = process.env.FAKE_DAEMON_ACTIVE === "1";
-	console.log(JSON.stringify({ success: true, data: { active, runtime: active ? { browserLaunched: true } : null } }));
+	console.log(JSON.stringify({ success: true, data: { active, pid: process.ppid, runtime: active ? { browserLaunched: true } : null } }));
 	process.exit(0);
 }
 if (args.includes("tab") && args.includes("new")) {
@@ -109,7 +133,6 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 }
 
 afterEach(async () => {
-	clearSharedBrowserCache();
 	const toClose = servers.splice(0, servers.length);
 	await Promise.all(toClose.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
 	while (tempDirs.length > 0) {
@@ -121,6 +144,81 @@ afterEach(async () => {
 });
 
 describe("shared persistent browser orchestration", () => {
+	it("holds a root tab across worker replacement and until the last live consumer quits", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-owner-"));
+		tempDirs.push(cwd);
+		const log = join(cwd, "calls.jsonl");
+		const cdp = await startMockCdpServer();
+		const env = {
+			...process.env,
+			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			PI_INTERCOM_ROOT_SESSION_ID: "",
+			PI_INTERCOM_PARENT_SESSION_ID: "",
+			PI_SUBAGENT_CHILD: "0",
+		};
+		const host = await ensureSharedHost({ config: { mode: "shared", idleTimeoutMs: 0 }, cwd, env });
+		const id = "working-session",
+			sessionName = buildRootSessionName(id);
+		const marker = join(cwd, ".pi-tabs", sessionName + ".json");
+		type Shutdown = (
+			event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
+			ctx: ExtensionContext,
+		) => Promise<void>;
+		function worker(): Shutdown {
+			let shutdown: Shutdown | undefined;
+			agentBrowserExtension(
+				{
+					registerCommand() {},
+					registerTool() {},
+					on(event: string, fn: Shutdown) {
+						if (event === "session_shutdown") shutdown = fn;
+					},
+				} as unknown as ExtensionAPI,
+				{ env },
+			);
+			assert.ok(shutdown);
+			return shutdown;
+		}
+		const root = {
+			cwd,
+			managedHost: { owner: { pid: process.ppid } },
+			sessionManager: { getSessionId: () => id },
+		} as unknown as ExtensionContext;
+		const child = { cwd, sessionManager: root.sessionManager } as unknown as ExtensionContext;
+		const attach = (pid: number) =>
+			ensureSessionAttachedToSharedHost({ sessionName, host, cwd, env, ownerPid: pid });
+		mkdirSync(join(cwd, ".pi-tabs"), { recursive: true });
+		writeFileSync(marker, "{");
+		writeFileSync(marker + ".lock", "");
+		utimesSync(marker + ".lock", new Date(0), new Date(0));
+		await Promise.all([attach(process.pid), attach(process.ppid)]);
+		assert.equal(readFileSync(log, "utf8").split('"tab","new"').length - 1, 1);
+		const kept = async (event: Parameters<Shutdown>[0]) => {
+			await worker()(event, root);
+			assert.deepEqual(
+				new Set(JSON.parse(readFileSync(marker, "utf8")).owners),
+				new Set([process.pid, process.ppid]),
+			);
+		};
+		await kept({ type: "session_shutdown", reason: "reload" });
+		await kept({ type: "session_shutdown", reason: "quit", disposition: "handoff" });
+		await kept({ type: "session_shutdown", reason: "quit", disposition: "provisional" });
+		await worker()({ type: "session_shutdown", reason: "quit", disposition: "release" }, root);
+		assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")).owners, [process.pid]);
+		assert.deepEqual(cdp.closedTargets, []);
+		await worker()({ type: "session_shutdown", reason: "quit" }, child);
+		assert.deepEqual(cdp.closedTargets, ["T2"]);
+		assert.equal(existsSync(marker), false);
+		const daemonCloses = readFileSync(log, "utf8")
+			.trim()
+			.split("\n")
+			.filter((line) => line.includes(sessionName) && line.includes('"close"'));
+		assert.equal(daemonCloses.length, 1);
+		assert.ok(!daemonCloses[0]?.includes('"tab","close"'));
+	});
+
 	it("launches host once, fast-paths subsequent calls, allocates private pinned tabs, and closes only agent tab", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-shared-unit-"));
 		tempDirs.push(dir);
@@ -147,7 +245,7 @@ describe("shared persistent browser orchestration", () => {
 		assert.equal(host2.port, port);
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterLaunch);
 
-		// First attach opens a new pinned tab on the shared CDP port with `--idle-timeout 0`.
+		// First attach opens a new pinned tab on the shared CDP port with an explicit positive idle timeout.
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-aaa",
 			host: host1,
@@ -160,12 +258,12 @@ describe("shared persistent browser orchestration", () => {
 				(line) =>
 					line.includes(`"--cdp","${port}"`) &&
 					line.includes('"--pin-tab"') &&
-					line.includes('"--idle-timeout","0"') &&
+					line.includes('"--idle-timeout","1800000"') &&
 					line.includes('"backgroundEnv":"1"'),
 			),
 		);
 
-		// Second attach in same process hits cache with zero spawns.
+		// A live recorded daemon avoids any subprocess on subsequent attaches.
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-aaa",
 			host: host1,
@@ -174,9 +272,9 @@ describe("shared persistent browser orchestration", () => {
 		});
 		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, callsAfterAttach.length);
 
-		// If the recorded daemon PID is dead, reattach closes the recorded orphan targetId directly via
-		// Chromium's loopback CDP PUT /json/close/<targetId> (zero subprocesses for dead-daemon cleanup).
-		clearSharedBrowserCache();
+		// Recover a legacy profile-local marker after its daemon exits.
+		mkdirSync(join(host1.profileDir, ".pi-tabs"), { recursive: true });
+
 		writeFileSync(
 			join(host1.profileDir, ".pi-tabs", "pi-root-dead.json"),
 			JSON.stringify({ port, pid: 99_999_999, targetId: "T_ORPHAN", updatedAt: Date.now() }),
@@ -190,8 +288,8 @@ describe("shared persistent browser orchestration", () => {
 		const callsAfterDeadReattach = readFileSync(logPath, "utf8").trim().split("\n");
 		const reattachCalls = callsAfterDeadReattach.slice(callsAfterAttach.length);
 		assert.ok(
-			cdp.closedTargets.includes("T_ORPHAN"),
-			"dead-daemon reattach must close recorded orphan targetId via CDP HTTP PUT /json/close",
+			!cdp.closedTargets.includes("T_ORPHAN"),
+			"reattach must preserve the existing target",
 		);
 		assert.ok(
 			!reattachCalls.some((l) => l.includes('"tab","close"')),
@@ -200,9 +298,11 @@ describe("shared persistent browser orchestration", () => {
 		assert.ok(
 			reattachCalls.some(
 				(l) =>
-					l.includes('"pi-root-dead"') && l.includes('"--pin-tab"') && l.includes('"tab","new"'),
+					l.includes('"pi-root-dead"') &&
+					l.includes('"--pin-tab"') &&
+					l.includes('"tab","T_ORPHAN"'),
 			),
-			"reattach must open new pinned tab after closing orphan",
+			"reattach must select the recorded tab",
 		);
 
 		// When CDP close fails on a live host, closeSharedAttachedSession reports closed:false and preserves marker.
@@ -315,8 +415,8 @@ describe("shared persistent browser orchestration", () => {
 			true,
 		);
 
-		// Simulated subagent (cleared in-memory cache, active daemon) reuses parent's tab via marker + session info!
-		clearSharedBrowserCache();
+		// A second consumer can reuse the recorded daemon without a subprocess.
+
 		await ensureSessionAttachedToSharedHost({
 			sessionName: "pi-root-aaa",
 			host: host1,
@@ -325,8 +425,7 @@ describe("shared persistent browser orchestration", () => {
 		});
 		const callsAfterSubagent = readFileSync(logPath, "utf8").trim().split("\n");
 		const subagentCalls = callsAfterSubagent.slice(callsAfterDeadReattach.length);
-		assert.equal(subagentCalls.length, 1);
-		assert.ok(subagentCalls[0]?.includes('"session","info"'));
+		assert.equal(subagentCalls.length, 0);
 
 		// Closing agent session closes ONLY its tab + daemon, NEVER pi-shared-browser.
 		const closeRes = await closeSharedAttachedSession({
@@ -340,7 +439,8 @@ describe("shared persistent browser orchestration", () => {
 			.trim()
 			.split("\n")
 			.slice(callsAfterSubagent.length);
-		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"tab","close"')));
+		assert.ok(!closeCalls.some((l) => l.includes('"tab","close"')));
+		assert.ok(cdp.closedTargets.includes("T2"));
 		assert.ok(closeCalls.some((l) => l.includes('"pi-root-aaa"') && l.includes('"close"')));
 		assert.ok(!closeCalls.some((l) => l.includes('"pi-shared-browser"')));
 

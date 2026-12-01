@@ -5,6 +5,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { ParsedArgv } from "./argv.js";
 import type { BrowserConfig, BrowserMode } from "./config.js";
 
+export function resolveOwnerPid(
+	ctx: ExtensionContext & { managedHost?: { owner?: { pid?: number } } },
+): number {
+	return ctx.managedHost?.owner?.pid ?? process.pid;
+}
+
 export type SessionMode = "auto" | "fresh";
 
 export interface SessionRoute {
@@ -22,6 +28,7 @@ export interface SessionRoute {
 export function resolveRootSessionId(
 	sessionId: string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
+	ownerPid = process.pid,
 ): string {
 	const intercomRoot = env.PI_INTERCOM_ROOT_SESSION_ID?.trim();
 	const intercomParent = env.PI_INTERCOM_PARENT_SESSION_ID?.trim();
@@ -38,7 +45,7 @@ export function resolveRootSessionId(
 	if (envSession && envSession.length > 0) {
 		return envSession;
 	}
-	return `pid-${process.pid}`;
+	return `pid-${ownerPid}`;
 }
 
 export function buildRootSessionName(rootId: string): string {

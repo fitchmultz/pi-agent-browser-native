@@ -1,8 +1,13 @@
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	SessionShutdownEvent,
+} from "@earendil-works/pi-coding-agent";
 import { createBrowserTool, type BrowserToolRuntime } from "./lib/browser-tool.js";
 import { loadConfig } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
-import { openSharedAuthWindow } from "./lib/shared-browser.js";
+import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
+import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -40,6 +45,16 @@ function parseAuthCommandArgs(raw: string): {
 		...(profile ? { profile } : {}),
 		headless,
 	};
+}
+
+function keepsRootAttachment(
+	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
+): boolean {
+	return (
+		event.reason === "reload" ||
+		(event.reason === "quit" &&
+			(event.disposition === "handoff" || event.disposition === "provisional"))
+	);
 }
 
 export interface AgentBrowserExtensionOptions {
@@ -109,9 +124,7 @@ export default function agentBrowserExtension(
 		},
 	});
 
-	pi.on("session_shutdown", async (_event, ctx) => {
-		// Only close ephemeral `sessionMode: "fresh"` sessions spawned by this process.
-		// Persistent shared host & root sessions remain alive across restarts/subagents.
+	pi.on("session_shutdown", async (event, ctx) => {
 		const sessions = [...runtime.freshSessions];
 		runtime.freshSessions.clear();
 		await Promise.all(
@@ -123,5 +136,16 @@ export default function agentBrowserExtension(
 				}).catch(() => undefined),
 			),
 		);
+		if (keepsRootAttachment(event)) return;
+		const ownerPid = resolveOwnerPid(ctx);
+		const result = await closeSharedAttachedSession({
+			sessionName: buildRootSessionName(
+				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),
+			),
+			cwd: ctx.cwd,
+			ownerPid,
+			env,
+		});
+		if (!result.closed) ctx.ui.notify(result.stderr || result.stdout, "warning");
 	});
 }

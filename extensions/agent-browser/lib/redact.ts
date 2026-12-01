@@ -1,4 +1,4 @@
-const SENSITIVE_KEY_PATTERN =
+export const SENSITIVE_KEY_PATTERN =
 	/^(?:cookie|cookies|set-cookie|authorization|proxy-authorization|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|private[_-]?key|session[_-]?key|csrf[_-]?token|xsrf[_-]?token|samlrequest|samlresponse|relaystate|x-api-key|x-auth-token)$/iu;
 
 const SENSITIVE_QUERY_KEYS = new Set([
@@ -63,6 +63,100 @@ export function redactText(text: string): string {
 			/(\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)([^\r\n]+)/giu,
 			`$1${REDACTED}`,
 		);
+}
+
+/** Redact an unbounded string without treating pipe, UTF-8, or JSON escape boundaries as delimiters. */
+export function* redactChunks(chunks: Iterable<string>): Generator<string> {
+	yield* redactStage(redactStage(redactStage(chunks, "bearer"), "url"), "header");
+}
+
+function* redactStage(
+	chunks: Iterable<string>,
+	stage: "bearer" | "url" | "header",
+): Generator<string> {
+	const input = chunks[Symbol.iterator]();
+	let buf = "",
+		previous = "",
+		done = false;
+	function fill(min: number): void {
+		while (!done && buf.length < min) {
+			const next = input.next();
+			if (next.done) done = true;
+			else buf += next.value;
+		}
+	}
+	function take(n: number): string {
+		if (
+			n < buf.length &&
+			/[\uD800-\uDBFF]/u.test(buf.charAt(n - 1)) &&
+			/[\uDC00-\uDFFF]/u.test(buf.charAt(n))
+		)
+			n--;
+		const part = buf.slice(0, n);
+		buf = buf.slice(n);
+		if (part) previous = part.slice(-1);
+		return part;
+	}
+	function* until(end: RegExp): Generator<string> {
+		while (true) {
+			fill(1);
+			const i = buf.search(end);
+			if (i !== 0 && buf) yield take(i < 0 ? buf.length : i);
+			if (i >= 0 || done) return;
+		}
+	}
+	const prefix =
+		stage === "bearer"
+			? /\b(?:Bearer|Basic)/gu
+			: stage === "url"
+				? /https?:\/\//gu
+				: /\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)/giu;
+	while (true) {
+		fill(32);
+		if (!buf) return;
+		prefix.lastIndex = previous.length;
+		const match = prefix.exec(previous + buf);
+		const safe = done ? buf.length : buf.length - 16;
+		const index = match ? match.index - previous.length : safe;
+		if (!match || index >= safe) {
+			yield take(safe);
+			continue;
+		}
+		if (index) yield take(index);
+		const word = take(match[0].length);
+		if (stage === "url") {
+			let url = word,
+				oversized = false;
+			for (const part of until(/[\s"'<>]/u)) {
+				if (url.length + part.length <= 64 * 1024) url += part;
+				else oversized = true;
+			}
+			yield oversized ? REDACTED : redactUrl(url);
+		} else if (stage === "bearer") {
+			yield word;
+			fill(1);
+			if (!/^\s/u.test(buf)) continue;
+			yield* until(/\S/u);
+			fill(8);
+			if (/^[A-Za-z0-9._~+/=-]{8}/u.test(buf)) {
+				for (const _ of until(/[^A-Za-z0-9._~+/=-]/u)) {
+					/* discard the credential */
+				}
+				yield REDACTED;
+			}
+		} else {
+			yield word;
+			yield* until(/\S/u);
+			if (!buf.startsWith(":")) continue;
+			yield take(1);
+			yield* until(/\S/u);
+			if (!buf) continue;
+			for (const _ of until(/[\r\n]/u)) {
+				/* discard the header value */
+			}
+			yield REDACTED;
+		}
+	}
 }
 
 /** Deep-redact sensitive keys and credential patterns in parsed JSON data for model visibility. */

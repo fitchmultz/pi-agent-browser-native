@@ -3,7 +3,7 @@
 Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
 
 - **Thin native passthrough:** Passes your `args` directly to `agent-browser --json` with zero hidden probes, zero wrapper-owned command blocks, and zero runtime npm dependencies.
-- **Persistent shared Brave auth:** All Pi sessions and subagents share one persistent headless Brave (or macOS Google Chrome / `agent-browser`'s installed Chromium) browser in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 0`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
+- **Persistent shared Brave auth:** All Pi sessions and subagents share one persistent headless Brave (or macOS Google Chrome / `agent-browser`'s installed Chromium) browser in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
 - **Native screenshots & structured outputs:** Screenshots attach directly as images, `outputPath` writes full results to disk, large outputs truncate via Pi's built-in `truncateHead` (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`) and spill cleanly to disk, sensitive tokens/cookies are redacted from model-visible output, and `structuredContent` works cleanly in Pi codemode.
 - **Optional Exa `deep` web search:** When an Exa or Brave API key is configured, `agent_browser_web_search` provides Exa `deep` (with free cited synthesis), `deep-lite`, `auto`, and `lite` search, with Brave fallback.
 
@@ -35,7 +35,7 @@ By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived 
    - Inside Pi: `/browser-auth https://github.com`
    - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://github.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
 2. **Every Pi session & subagent reuses that auth automatically:**
-   - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 0`), and subagents spawned by that root session share its pinned tab.
+   - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 1800000`), and subagents spawned by that root session share its pinned tab. The attached daemon disconnects after 30 idle minutes. Returning to the same live host reuses the tab. Reloading or restarting Pi keeps it; the last owner to quit closes the recorded tab without closing the shared browser.
    - Cookies, `localStorage`, and `IndexedDB` are shared live and survive restarts.
    - Closing an agent session closes only its own tab — the shared browser stays running.
    - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `npx --package pi-agent-browser-native pi-agent-browser auth --headless`.
