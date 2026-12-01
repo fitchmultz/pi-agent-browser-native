@@ -117,6 +117,7 @@ export interface AgentBrowserDetails {
 	readonly inspection?: boolean;
 	readonly timedOut?: boolean;
 	readonly aborted?: boolean;
+	readonly errorCode?: string;
 	readonly outputPath?: string;
 	readonly screenshotPaths?: readonly string[];
 	readonly args: readonly string[];
@@ -126,6 +127,7 @@ interface ParsedEnvelope {
 	readonly ok: boolean;
 	readonly data: unknown;
 	readonly error: string | undefined;
+	readonly code: string | undefined;
 	readonly warning: string | undefined;
 	readonly isBatch: boolean;
 }
@@ -172,6 +174,7 @@ function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
 			ok: !failed,
 			data: cleaned,
 			error: failed ? "One or more batch steps failed." : undefined,
+			code: undefined,
 			warning: undefined,
 			isBatch: true,
 		};
@@ -180,15 +183,40 @@ function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
 		const cleanedData = stripLifecycleNoise(parsed.data);
 		const error =
 			typeof parsed.error === "string" && parsed.error.length > 0 ? parsed.error : undefined;
+		const code =
+			typeof parsed.code === "string" && parsed.code.length > 0 ? parsed.code : undefined;
 		const warning =
 			typeof parsed.warning === "string" && parsed.warning.length > 0 ? parsed.warning : undefined;
 		return {
 			ok: parsed.success,
 			data: cleanedData,
 			error,
+			code,
 			warning,
 			isBatch: false,
 		};
+	}
+	return undefined;
+}
+
+/** Extract explicit `eval --timeout <ms>` so the default wrapper watchdog grants headroom. */
+function parseEvalTimeoutMs(args: readonly string[]): number | undefined {
+	const evalIndex = args.indexOf("eval");
+	if (evalIndex === -1) return undefined;
+	for (let i = evalIndex + 1; i < args.length; i++) {
+		const token = args[i];
+		if (token === "--") break;
+		if (token === "-b" || token === "--base64" || token === "--stdin") continue;
+		if (token === "--timeout") {
+			const raw = args[i + 1];
+			const ms = raw ? Number(raw) : Number.NaN;
+			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+		}
+		if (token?.startsWith("--timeout=")) {
+			const ms = Number(token.slice("--timeout=".length));
+			return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+		}
+		break;
 	}
 	return undefined;
 }
@@ -417,7 +445,13 @@ export function createBrowserTool(
 			});
 
 			const redactedArgs = redactArgv(params.args);
-			const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+			const explicitEvalTimeoutMs =
+				parsed.command === "eval" ? parseEvalTimeoutMs(params.args) : undefined;
+			const timeoutMs =
+				params.timeoutMs ??
+				(explicitEvalTimeoutMs !== undefined
+					? Math.min(600_000, Math.max(DEFAULT_TIMEOUT_MS, explicitEvalTimeoutMs + 15_000))
+					: DEFAULT_TIMEOUT_MS);
 
 			// Track process-owned fresh sessions for clean shutdown cleanup.
 			if (route.isFresh && route.sessionName) {
@@ -599,7 +633,7 @@ export function createBrowserTool(
 			if (proc.aborted || proc.timedOut) {
 				const reason = proc.aborted
 					? "Browser command aborted."
-					: `Browser command timed out after ${timeoutMs}ms.`;
+					: `Browser wrapper timed out after ${timeoutMs}ms (CLI terminated; the command may still have run in the daemon).`;
 				const extra = proc.spill
 					? `Full output saved to ${proc.spill.path}.`
 					: redactText((proc.stderr || proc.stdout).trim());
@@ -721,6 +755,7 @@ export function createBrowserTool(
 								success: envelope.ok,
 								data: redactedData ?? null,
 								error: envelope.error ? redactText(envelope.error) : null,
+								...(envelope.code ? { code: envelope.code } : {}),
 								...(envelope.warning ? { warning: redactText(envelope.warning) } : {}),
 							};
 					fullText = JSON.stringify(payload, null, 2);
@@ -783,6 +818,7 @@ export function createBrowserTool(
 					...(route.sessionName ? { session: route.sessionName } : {}),
 					mode: route.effectiveMode,
 					exitCode: proc.exitCode,
+					...(envelope?.code ? { errorCode: envelope.code } : {}),
 					...(savedPath ? { outputPath: savedPath } : {}),
 					...(screenshotPaths.length > 0 ? { screenshotPaths } : {}),
 					args: redactedArgs,
