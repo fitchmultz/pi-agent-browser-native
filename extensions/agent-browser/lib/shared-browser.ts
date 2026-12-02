@@ -23,7 +23,7 @@ import {
 	readLiveProcessMarker,
 	resolveDirectBrowserExecutable,
 	runSharedAuthWindowLocked,
-	shouldUseDirectHeadlessHost,
+	shouldUseDirectSharedBrowser,
 	startAgentBrowserHostProcess,
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
@@ -241,7 +241,7 @@ async function startSharedHostProcess(options: {
 
 	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 	const directBin = resolveDirectBrowserExecutable(config, env);
-	if (shouldUseDirectHeadlessHost(directBin, config.idleTimeoutMs, env, cwd)) {
+	if (shouldUseDirectSharedBrowser(directBin, config.idleTimeoutMs, env, cwd)) {
 		await stopSharedHostLocked({
 			profileDir,
 			hostSession,

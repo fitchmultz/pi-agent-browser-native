@@ -537,7 +537,7 @@ function formatFailureDetail(stderr: string, stdout: string, exitCode: number): 
 	return combined.length > 0 ? combined : `exit ${exitCode}`;
 }
 
-export function shouldUseDirectHeadlessHost(
+export function shouldUseDirectSharedBrowser(
 	directBin: string | undefined,
 	idleTimeoutMs: number,
 	env: NodeJS.ProcessEnv,
@@ -618,9 +618,15 @@ export async function runSharedAuthWindowLocked(options: {
 	readonly isAlive: (pid: number) => boolean;
 }): Promise<OpenSharedAuthResult> {
 	const directBin = resolveDirectBrowserExecutable(options.config, options.env);
+	const useDirect = shouldUseDirectSharedBrowser(
+		directBin,
+		options.config.idleTimeoutMs,
+		options.env,
+		options.cwd,
+	);
 	if (options.headed) {
 		await stopSharedHostLocked(options);
-		if (directBin !== undefined) {
+		if (useDirect) {
 			return openDirectCleanAuthWindow({
 				directBin,
 				hostSession: options.hostSession,
@@ -636,9 +642,7 @@ export async function runSharedAuthWindowLocked(options: {
 
 	await closeLiveAuthWindow(options.profileDir, options.isAlive);
 	await stopSharedHostLocked(options);
-	if (
-		shouldUseDirectHeadlessHost(directBin, options.config.idleTimeoutMs, options.env, options.cwd)
-	) {
+	if (useDirect) {
 		const endpoint = await startDirectHeadlessHost({
 			executablePath: directBin,
 			profileDir: options.profileDir,

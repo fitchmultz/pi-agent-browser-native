@@ -2,11 +2,9 @@ import { exec, execSync } from "node:child_process";
 import {
 	closeSync,
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
-	readlinkSync,
 	readSync,
 	realpathSync,
 	writeFileSync,
@@ -190,32 +188,18 @@ function isSnapLauncherPath(candidate: string): boolean {
 	);
 }
 
-function isSnapSymlinkChain(filePath: string): boolean {
-	let current = filePath;
-	for (let hop = 0; hop < 16; hop++) {
-		if (isSnapLauncherPath(current)) {
-			return true;
-		}
-		try {
-			if (!lstatSync(current).isSymbolicLink()) {
-				return isSnapLauncherPath(realpathSync(current));
-			}
-			current = resolve(dirname(current), readlinkSync(current));
-		} catch {
-			return false;
-		}
-	}
-	return false;
-}
-
 /**
  * Detect snap-confined Linux browser shims (for example Ubuntu's `chromium-browser` transition
- * script or `/snap/bin/...` symlinks, which chain to `/usr/bin/snap`). Strictly confined snaps
+ * script or `/snap/bin/...` symlinks, which resolve to `/usr/bin/snap`). Strictly confined snaps
  * cannot access hidden `~/.pi` profile directories under snapd's `home` interface.
  */
 export function isSnapWrappedExecutable(filePath: string): boolean {
-	if (isSnapSymlinkChain(filePath)) {
-		return true;
+	try {
+		if (isSnapLauncherPath(realpathSync(filePath))) {
+			return true;
+		}
+	} catch {
+		return false;
 	}
 	let fd: number | undefined;
 	try {

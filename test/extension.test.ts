@@ -48,7 +48,20 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		try {
 			const res = spawnSync(shim, [], { encoding: "utf8" });
 			assert.match(res.stdout, /Node\.js version/);
+			assert.match(
+				res.stdout,
+				/(Detected browser for shared auth host:|AGENT_BROWSER_EXECUTABLE_PATH set:|No unconfined Brave\/Chrome\/Chromium detected)/u,
+			);
 			assert.match(res.stdout, /Doctor (checks passed|found setup failures)\./);
+
+			const overrideRes = spawnSync(shim, [], {
+				encoding: "utf8",
+				env: { ...process.env, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
+			});
+			assert.match(
+				overrideRes.stdout,
+				/AGENT_BROWSER_EXECUTABLE_PATH set: \/custom\/google-chrome/,
+			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

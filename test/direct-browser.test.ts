@@ -254,7 +254,22 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
 				assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
 
-				// Positive idleTimeoutMs delegates headless host to agent-browser --idle-timeout without --args.
+				// Positive idleTimeoutMs delegates BOTH headed /browser-auth and headless host to agent-browser
+				// so both share the same keychain mode and honor --idle-timeout without --args.
+				const idleAuth = await openSharedAuthWindow({
+					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+					cwd: dir,
+					env,
+				});
+				assert.equal(idleAuth.cleanAuth, false);
+				assert.equal(idleAuth.headed, true);
+				assert.equal(idleAuth.port, cdp.port);
+				await stopSharedHost({
+					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+					cwd: dir,
+					env,
+				});
+
 				const idleHost = await ensureSharedHost({
 					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
 					cwd: dir,
@@ -262,10 +277,9 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				});
 				assert.equal(idleHost.port, cdp.port);
 				const agentCalls = parseLaunchEntries(agentLogPath);
-				const idleOpen = agentCalls.find((c) => c.args.includes("open"));
+				const idleOpen = agentCalls.find((c) => c.args.includes("45000"));
 				assert.ok(idleOpen !== undefined);
 				assert.ok(idleOpen.args.includes("--idle-timeout"));
-				assert.ok(idleOpen.args.includes("45000"));
 				assert.ok(!idleOpen.args.includes("--args"));
 
 				// Immediate non-zero exit rejects BOTH headed openSharedAuthWindow and headless ensureSharedHost.
@@ -523,17 +537,32 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				executablePath: fakeBrowser,
 			};
 			try {
+				// Authenticated proxy delegates BOTH headless host and headed sign-in to agent-browser
+				// so proxy credentials work and both share the same keychain mode.
 				const host = await ensureSharedHost({ config: credConfig, cwd: dir, env: credEnv });
 				assert.equal(host.port, cdp.port);
 				assert.equal(existsSync(browserLog), false);
 				assert.equal(existsSync(agentLog), true);
 
-				await openSharedAuthWindow({ config: credConfig, cwd: dir, env: credEnv });
+				const delegatedAuth = await openSharedAuthWindow({
+					config: credConfig,
+					cwd: dir,
+					env: credEnv,
+				});
+				assert.equal(delegatedAuth.cleanAuth, false);
+				assert.equal(delegatedAuth.headed, true);
+				assert.equal(delegatedAuth.port, cdp.port);
+				assert.equal(existsSync(browserLog), false);
+
+				// Unauthenticated proxy still launches direct clean auth with normalized --proxy-server.
+				const unauthEnv: NodeJS.ProcessEnv = {
+					...credEnv,
+					AGENT_BROWSER_PROXY: "http://plain-proxy.corp:8080/",
+				};
+				await openSharedAuthWindow({ config: credConfig, cwd: dir, env: unauthEnv });
 				const entries = await waitForLaunchEntries(browserLog, 1);
 				const joinedArgs = (entries[0]?.args ?? []).join(" ");
-				assert.ok(joinedArgs.includes("--proxy-server=http://auth-proxy.corp:8080"));
-				assert.ok(!joinedArgs.includes("alice"));
-				assert.ok(!joinedArgs.includes("s3cr3t"));
+				assert.ok(joinedArgs.includes("--proxy-server=http://plain-proxy.corp:8080"));
 			} finally {
 				killLoggedPids(browserLog);
 			}
@@ -546,8 +575,10 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-cli-auth-"));
 			tempDirs.push(dir);
 			const logPath = join(dir, "cli-browser.jsonl");
+			const agentLogPath = join(dir, "cli-agent.jsonl");
 			const cdp = await startMockCdpServer();
 			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port, 150);
+			const fakeAgent = makeFakeAgentBin(dir, agentLogPath, cdp.port);
 
 			const globalConfig = join(dir, "config.json");
 			writeFileSync(
@@ -559,8 +590,15 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const cliScript = resolvePath("scripts/config-cli.mjs");
 			const env: NodeJS.ProcessEnv = {
 				...process.env,
+				PI_AGENT_BROWSER_BIN: fakeAgent,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
 				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+				PI_AGENT_BROWSER_CONFIG: "",
+				AGENT_BROWSER_CONFIG: "",
+				AGENT_BROWSER_PROXY: "",
+				HTTP_PROXY: "",
+				HTTPS_PROXY: "",
+				ALL_PROXY: "",
 			};
 
 			try {
@@ -572,6 +610,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.match(authOut.stdout, /Opened clean sign-in browser/u);
 				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
 				assert.equal(existsSync(`${profileDir}.lock`), false);
+				assert.equal(existsSync(agentLogPath), true);
 
 				const headlessOut = await execFileAsync(
 					process.execPath,
