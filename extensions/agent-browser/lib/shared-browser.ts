@@ -215,11 +215,20 @@ function resolveDirectBrowserExecutable(
 	return detectPreferredBrowserExecutable(env);
 }
 
-const MIN_DEV_SHM_BYTES = 128 * 1024 * 1024;
+const MIN_DEV_SHM_AVAILABLE_BYTES = 256 * 1024 * 1024;
+
+function readProc1Cgroup(): string | undefined {
+	try {
+		return readFileSync("/proc/1/cgroup", "utf8");
+	} catch {
+		return undefined;
+	}
+}
 
 /**
- * Mirror `agent-browser` 0.45.0 (`chrome.rs`) Linux sandbox/shared-memory guards so direct
- * launches work in root, CI, Docker/Podman, and low-`/dev/shm` Linux containers.
+ * Mirror `agent-browser` 0.45.0 (`cli/src/native/cdp/chrome.rs`) Linux sandbox and `/dev/shm`
+ * guards so direct browser launches work in root, CI, Docker/Podman/Kubernetes/LXC, and small or
+ * uninspectable `/dev/shm` environments.
  */
 export function buildLinuxContainerBrowserFlags(
 	env: NodeJS.ProcessEnv = process.env,
@@ -227,7 +236,8 @@ export function buildLinuxContainerBrowserFlags(
 		readonly platform?: NodeJS.Platform;
 		readonly euid?: number;
 		readonly hasContainerMarker?: boolean;
-		readonly devShmBytes?: number;
+		readonly proc1Cgroup?: string | null;
+		readonly devShmAvailableBytes?: number | null;
 	} = {},
 ): string[] {
 	const platform = probe.platform ?? process.platform;
@@ -237,26 +247,169 @@ export function buildLinuxContainerBrowserFlags(
 	const flags: string[] = [];
 	const euid =
 		probe.euid ?? (typeof process.geteuid === "function" ? process.geteuid() : undefined);
+	const cgroupText =
+		probe.proc1Cgroup === undefined ? readProc1Cgroup() : (probe.proc1Cgroup ?? undefined);
+	const hasContainerCgroup =
+		cgroupText !== undefined &&
+		(cgroupText.includes("docker") ||
+			cgroupText.includes("kubepods") ||
+			cgroupText.includes("lxc"));
 	const inContainer =
-		probe.hasContainerMarker ??
-		(existsSync("/.dockerenv") ||
-			existsSync("/run/.containerenv") ||
-			Boolean(env.KUBERNETES_SERVICE_HOST));
-	if (euid === 0 || Boolean(env.CI) || inContainer) {
+		(probe.hasContainerMarker ??
+			(existsSync("/.dockerenv") ||
+				existsSync("/run/.containerenv") ||
+				Boolean(env.KUBERNETES_SERVICE_HOST))) ||
+		hasContainerCgroup;
+	const shouldDisableSandbox = euid === 0 || Boolean(env.CI) || inContainer;
+	if (shouldDisableSandbox) {
 		flags.push("--no-sandbox");
 	}
-	let devShmBytes = probe.devShmBytes;
-	if (devShmBytes === undefined) {
+	let devShmAvailableBytes: number | undefined;
+	if (probe.devShmAvailableBytes !== undefined) {
+		devShmAvailableBytes = probe.devShmAvailableBytes ?? undefined;
+	} else {
 		try {
 			const stats = statfsSync("/dev/shm");
-			devShmBytes = stats.bsize * stats.blocks;
+			devShmAvailableBytes = stats.bavail * stats.bsize;
 		} catch {
-			// /dev/shm unavailable; skip check.
+			devShmAvailableBytes = undefined;
 		}
 	}
-	if (devShmBytes !== undefined && devShmBytes < MIN_DEV_SHM_BYTES) {
+	if (
+		devShmAvailableBytes !== undefined
+			? devShmAvailableBytes < MIN_DEV_SHM_AVAILABLE_BYTES
+			: shouldDisableSandbox
+	) {
 		flags.push("--disable-dev-shm-usage");
 	}
+	return flags;
+}
+
+function splitAgentBrowserArgs(raw: string): string[] {
+	const delimiter = raw.includes("\n") ? /\r?\n/u : ",";
+	return raw
+		.split(delimiter)
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.length > 0);
+}
+
+interface UpstreamLaunchConfig {
+	args?: string[];
+	proxy?: string;
+	proxyBypass?: string;
+	userAgent?: string;
+	ignoreHttpsErrors?: boolean;
+}
+
+function readAgentBrowserJsonConfig(path: string): UpstreamLaunchConfig {
+	if (!existsSync(path)) {
+		return {};
+	}
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!isRecord(parsed)) {
+			return {};
+		}
+		const out: UpstreamLaunchConfig = {};
+		if (typeof parsed.args === "string" && parsed.args.trim().length > 0) {
+			out.args = splitAgentBrowserArgs(parsed.args);
+		} else if (Array.isArray(parsed.args)) {
+			out.args = parsed.args
+				.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+				.map((item) => item.trim());
+		}
+		if (typeof parsed.proxy === "string" && parsed.proxy.trim().length > 0) {
+			out.proxy = parsed.proxy.trim();
+		}
+		if (typeof parsed.proxyBypass === "string" && parsed.proxyBypass.trim().length > 0) {
+			out.proxyBypass = parsed.proxyBypass.trim();
+		}
+		if (typeof parsed.userAgent === "string" && parsed.userAgent.trim().length > 0) {
+			out.userAgent = parsed.userAgent.trim();
+		}
+		if (typeof parsed.ignoreHttpsErrors === "boolean") {
+			out.ignoreHttpsErrors = parsed.ignoreHttpsErrors;
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+	if (!value) {
+		return false;
+	}
+	const normalized = value.trim().toLowerCase();
+	return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+/**
+ * Forward upstream `agent-browser` launch configuration (`agent-browser.json` and
+ * `AGENT_BROWSER_ARGS`, `AGENT_BROWSER_PROXY`, `AGENT_BROWSER_PROXY_BYPASS`/`NO_PROXY`,
+ * `AGENT_BROWSER_USER_AGENT`, `AGENT_BROWSER_IGNORE_HTTPS_ERRORS`) to direct Chrome/Brave spawns.
+ */
+export function buildUpstreamLaunchFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): string[] {
+	const homeDir = env.HOME;
+	const layers: UpstreamLaunchConfig[] = [];
+	if (homeDir) {
+		layers.push(readAgentBrowserJsonConfig(join(homeDir, ".agent-browser", "config.json")));
+	}
+	if (cwd) {
+		layers.push(readAgentBrowserJsonConfig(join(cwd, "agent-browser.json")));
+	}
+	if (env.AGENT_BROWSER_CONFIG && env.AGENT_BROWSER_CONFIG.trim().length > 0) {
+		layers.push(readAgentBrowserJsonConfig(env.AGENT_BROWSER_CONFIG.trim()));
+	}
+	const merged: UpstreamLaunchConfig = {};
+	for (const layer of layers) {
+		if (layer.args !== undefined) merged.args = layer.args;
+		if (layer.proxy !== undefined) merged.proxy = layer.proxy;
+		if (layer.proxyBypass !== undefined) merged.proxyBypass = layer.proxyBypass;
+		if (layer.userAgent !== undefined) merged.userAgent = layer.userAgent;
+		if (layer.ignoreHttpsErrors !== undefined) merged.ignoreHttpsErrors = layer.ignoreHttpsErrors;
+	}
+
+	const proxy =
+		env.AGENT_BROWSER_PROXY && env.AGENT_BROWSER_PROXY.trim().length > 0
+			? env.AGENT_BROWSER_PROXY.trim()
+			: merged.proxy;
+	const proxyBypass =
+		env.AGENT_BROWSER_PROXY_BYPASS && env.AGENT_BROWSER_PROXY_BYPASS.trim().length > 0
+			? env.AGENT_BROWSER_PROXY_BYPASS.trim()
+			: env.NO_PROXY && env.NO_PROXY.trim().length > 0
+				? env.NO_PROXY.trim()
+				: merged.proxyBypass;
+	const userAgent =
+		env.AGENT_BROWSER_USER_AGENT && env.AGENT_BROWSER_USER_AGENT.trim().length > 0
+			? env.AGENT_BROWSER_USER_AGENT.trim()
+			: merged.userAgent;
+	const ignoreHttpsErrors =
+		env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS !== undefined
+			? isTruthyEnvFlag(env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS)
+			: (merged.ignoreHttpsErrors ?? false);
+	const extraArgs =
+		env.AGENT_BROWSER_ARGS && env.AGENT_BROWSER_ARGS.trim().length > 0
+			? splitAgentBrowserArgs(env.AGENT_BROWSER_ARGS)
+			: (merged.args ?? []);
+
+	const flags: string[] = [];
+	if (proxy) {
+		flags.push(`--proxy-server=${proxy}`);
+		if (proxyBypass) {
+			flags.push(`--proxy-bypass-list=${proxyBypass}`);
+		}
+	}
+	if (userAgent) {
+		flags.push(`--user-agent=${userAgent}`);
+	}
+	if (ignoreHttpsErrors) {
+		flags.push("--ignore-certificate-errors");
+	}
+	flags.push(...extraArgs);
 	return flags;
 }
 
@@ -414,6 +567,7 @@ async function spawnDetachedBrowser(
 	executablePath: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
+	options: { readonly verifyStayAliveMs?: number } = {},
 ): Promise<number> {
 	return new Promise<number>((resolvePromise, rejectPromise) => {
 		const child = spawn(executablePath, [...args], {
@@ -422,13 +576,35 @@ async function spawnDetachedBrowser(
 			detached: true,
 		});
 		let settled = false;
+		let settleTimer: ReturnType<typeof setTimeout> | undefined;
+		const cleanup = (): void => {
+			if (settleTimer) {
+				clearTimeout(settleTimer);
+				settleTimer = undefined;
+			}
+			child.removeListener("error", finishError);
+			child.removeListener("exit", onExit);
+		};
 		const finishError = (err: Error): void => {
 			if (!settled) {
 				settled = true;
+				cleanup();
 				rejectPromise(err);
 			}
 		};
+		const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+			if (!settled && (code !== 0 || signal !== null)) {
+				finishError(
+					new Error(
+						`Browser executable (${executablePath}) exited immediately (${signal ? `signal ${signal}` : `code ${code}`}).`,
+					),
+				);
+			}
+		};
 		child.once("error", finishError);
+		if (options.verifyStayAliveMs && options.verifyStayAliveMs > 0) {
+			child.once("exit", onExit);
+		}
 		child.once("spawn", () => {
 			if (settled) {
 				return;
@@ -438,10 +614,23 @@ async function spawnDetachedBrowser(
 				finishError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
 				return;
 			}
-			settled = true;
-			child.removeListener("error", finishError);
 			child.unref();
-			resolvePromise(pid);
+			const verifyMs = options.verifyStayAliveMs ?? 0;
+			if (verifyMs <= 0) {
+				settled = true;
+				cleanup();
+				resolvePromise(pid);
+				return;
+			}
+			// Keep timer ref'd briefly for headed auth (no DevToolsActivePort to poll) so immediate
+			// launch crashes reject cleanly instead of writing a dead PID to `.pi-auth.json`.
+			settleTimer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					cleanup();
+					resolvePromise(pid);
+				}
+			}, verifyMs);
 		});
 	});
 }
@@ -486,6 +675,7 @@ async function waitForDirectHostEndpoint(
 async function startDirectHeadlessHost(
 	executablePath: string,
 	profileDir: string,
+	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal?: AbortSignal,
 ): Promise<HostEndpoint> {
@@ -500,6 +690,7 @@ async function startDirectHeadlessHost(
 		"--hide-scrollbars",
 		"--window-size=1280,720",
 		...buildLinuxContainerBrowserFlags(env),
+		...buildUpstreamLaunchFlags(env, cwd),
 		"about:blank",
 	];
 	const pid = await spawnDetachedBrowser(executablePath, args, env);
@@ -595,7 +786,13 @@ export async function ensureSharedHost(options: {
 		// Positive `idleTimeoutMs` delegates headless host lifecycle to `agent-browser --idle-timeout`.
 		if (directBin && options.config.idleTimeoutMs === 0) {
 			await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
-			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env, options.signal);
+			const endpoint = await startDirectHeadlessHost(
+				directBin,
+				profileDir,
+				options.cwd,
+				env,
+				options.signal,
+			);
 			return { ...endpoint, profileDir, hostSession, profileLabel };
 		}
 
@@ -994,6 +1191,7 @@ export async function openSharedAuthWindow(options: {
 					"--no-first-run",
 					"--no-default-browser-check",
 					...buildLinuxContainerBrowserFlags(env),
+					...buildUpstreamLaunchFlags(env, options.cwd),
 					...(requestedUrl ? [requestedUrl] : []),
 				];
 				if (existingAuth) {
@@ -1009,7 +1207,9 @@ export async function openSharedAuthWindow(options: {
 					};
 				}
 
-				const pid = await spawnDetachedBrowser(directBin, authArgs, env);
+				const pid = await spawnDetachedBrowser(directBin, authArgs, env, {
+					verifyStayAliveMs: LOCK_POLL_MS,
+				});
 				writeProcessMarker(authMarkerPath(profileDir), { pid, executablePath: directBin });
 				return {
 					hostSession,
@@ -1082,7 +1282,7 @@ export async function openSharedAuthWindow(options: {
 		await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
 
 		if (directBin && options.config.idleTimeoutMs === 0) {
-			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env);
+			const endpoint = await startDirectHeadlessHost(directBin, profileDir, options.cwd, env);
 			return {
 				hostSession,
 				profileDir,

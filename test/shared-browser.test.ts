@@ -25,6 +25,7 @@ import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js
 import { afterEach, describe, it } from "node:test";
 import {
 	buildLinuxContainerBrowserFlags,
+	buildUpstreamLaunchFlags,
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
@@ -544,6 +545,11 @@ setInterval(() => {}, 60_000);
 			// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
 			PI_AGENT_BROWSER_BIN: fakeAgentBin,
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+			AGENT_BROWSER_ARGS: "--lang=en-US,--disable-gpu",
+			AGENT_BROWSER_PROXY: "http://proxy.internal:8080",
+			NO_PROXY: "localhost,127.0.0.1",
+			AGENT_BROWSER_USER_AGENT: "CustomAgent/1.0",
+			AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "1",
 		};
 		const config = {
 			mode: "shared" as const,
@@ -590,6 +596,12 @@ setInterval(() => {}, 60_000);
 			const authArgs = launches1[0]?.args ?? [];
 			assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
 			assert.ok(authArgs.includes("https://accounts.google.com"));
+			assert.ok(authArgs.includes("--lang=en-US"));
+			assert.ok(authArgs.includes("--disable-gpu"));
+			assert.ok(authArgs.includes("--proxy-server=http://proxy.internal:8080"));
+			assert.ok(authArgs.includes("--proxy-bypass-list=localhost,127.0.0.1"));
+			assert.ok(authArgs.includes("--user-agent=CustomAgent/1.0"));
+			assert.ok(authArgs.includes("--ignore-certificate-errors"));
 			assert.ok(!authArgs.some((a) => a.startsWith("--remote-debugging-port")));
 			assert.ok(!authArgs.includes("--enable-automation"));
 			assert.ok(!authArgs.includes("--use-mock-keychain"));
@@ -624,6 +636,9 @@ setInterval(() => {}, 60_000);
 			assert.ok(hostArgs.includes("--remote-debugging-port=0"));
 			assert.ok(hostArgs.includes("--headless=new"));
 			assert.ok(hostArgs.includes("--disable-blink-features=AutomationControlled"));
+			assert.ok(hostArgs.includes("--lang=en-US"));
+			assert.ok(hostArgs.includes("--proxy-server=http://proxy.internal:8080"));
+			assert.ok(hostArgs.includes("--ignore-certificate-errors"));
 			assert.ok(!hostArgs.includes("--use-mock-keychain"));
 			assert.ok(!hostArgs.includes("--password-store=basic"));
 
@@ -659,15 +674,25 @@ setInterval(() => {}, 60_000);
 			assert.ok(idleOpen?.args.includes("45000"));
 			assert.ok(!idleOpen?.args.includes("--args"));
 
-			// 6. Immediate exit from a failing browser executable rejects ensureSharedHost cleanly.
+			// 6. Immediate non-zero exit rejects BOTH headed openSharedAuthWindow AND headless ensureSharedHost.
 			const failingBrowser = join(dir, "failing-chrome");
 			writeFileSync(failingBrowser, "#!/usr/bin/env node\nprocess.exit(1);\n");
 			chmodSync(failingBrowser, 0o755);
 			await assert.rejects(
 				() =>
+					openSharedAuthWindow({
+						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+						profileOverride: "failing-auth-profile",
+						cwd: dir,
+						env,
+					}),
+				/exited immediately/i,
+			);
+			await assert.rejects(
+				() =>
 					ensureSharedHost({
 						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
-						profileOverride: "failing-profile",
+						profileOverride: "failing-host-profile",
 						cwd: dir,
 						env,
 					}),
@@ -688,9 +713,13 @@ setInterval(() => {}, 60_000);
 		}
 	});
 
-	it("computes Linux root/container sandbox and /dev/shm flags for direct launches", () => {
+	it("computes Linux root/container sandbox, cgroup, and 256 MiB available /dev/shm flags for direct launches", () => {
+		const MiB = 1024 * 1024;
 		assert.deepEqual(
-			buildLinuxContainerBrowserFlags({ CI: "1" }, { platform: "darwin", euid: 0, devShmBytes: 1 }),
+			buildLinuxContainerBrowserFlags(
+				{ CI: "1" },
+				{ platform: "darwin", euid: 0, devShmAvailableBytes: 1 },
+			),
 			[],
 		);
 		assert.deepEqual(
@@ -700,18 +729,68 @@ setInterval(() => {}, 60_000);
 					platform: "linux",
 					euid: 1000,
 					hasContainerMarker: false,
-					devShmBytes: 256 * 1024 * 1024,
+					proc1Cgroup: "0::/user.slice",
+					devShmAvailableBytes: 256 * MiB,
 				},
 			),
 			[],
 		);
+		// 128 MiB and 255 MiB available both trigger --disable-dev-shm-usage (< 256 MiB upstream threshold).
 		assert.deepEqual(
 			buildLinuxContainerBrowserFlags(
 				{},
-				{ platform: "linux", euid: 0, hasContainerMarker: false, devShmBytes: 64 * 1024 * 1024 },
+				{
+					platform: "linux",
+					euid: 1000,
+					hasContainerMarker: false,
+					proc1Cgroup: null,
+					devShmAvailableBytes: 128 * MiB,
+				},
+			),
+			["--disable-dev-shm-usage"],
+		);
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{
+					platform: "linux",
+					euid: 1000,
+					hasContainerMarker: false,
+					proc1Cgroup: null,
+					devShmAvailableBytes: 255 * MiB,
+				},
+			),
+			["--disable-dev-shm-usage"],
+		);
+		// Root + low /dev/shm.
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{
+					platform: "linux",
+					euid: 0,
+					hasContainerMarker: false,
+					proc1Cgroup: null,
+					devShmAvailableBytes: 64 * MiB,
+				},
 			),
 			["--no-sandbox", "--disable-dev-shm-usage"],
 		);
+		// Cgroup-only container detection (no /.dockerenv, no /run/.containerenv, no KUBERNETES_SERVICE_HOST).
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{
+					platform: "linux",
+					euid: 1000,
+					hasContainerMarker: false,
+					proc1Cgroup: "0::/kubepods.slice/kubepods-besteffort.slice/pod123",
+					devShmAvailableBytes: 512 * MiB,
+				},
+			),
+			["--no-sandbox"],
+		);
+		// Uninspectable /dev/shm (null) falls back to container/CI/root markers.
 		assert.deepEqual(
 			buildLinuxContainerBrowserFlags(
 				{ CI: "true" },
@@ -719,17 +798,53 @@ setInterval(() => {}, 60_000);
 					platform: "linux",
 					euid: 1000,
 					hasContainerMarker: false,
-					devShmBytes: 256 * 1024 * 1024,
+					proc1Cgroup: null,
+					devShmAvailableBytes: null,
 				},
 			),
-			["--no-sandbox"],
+			["--no-sandbox", "--disable-dev-shm-usage"],
 		);
+	});
+
+	it("forwards agent-browser.json and newline/comma AGENT_BROWSER_ARGS launch config to direct launches", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-upstream-flags-"));
+		tempDirs.push(dir);
+		writeFileSync(
+			join(dir, "agent-browser.json"),
+			JSON.stringify({
+				args: "--lang=fr-FR,--mute-audio",
+				proxy: "http://cfg-proxy:3128",
+				proxyBypass: "internal.local",
+				userAgent: "CfgUA/1",
+				ignoreHttpsErrors: true,
+			}),
+		);
+		assert.deepEqual(buildUpstreamLaunchFlags({ HOME: dir }, dir), [
+			"--proxy-server=http://cfg-proxy:3128",
+			"--proxy-bypass-list=internal.local",
+			"--user-agent=CfgUA/1",
+			"--ignore-certificate-errors",
+			"--lang=fr-FR",
+			"--mute-audio",
+		]);
+		// Newline-delimited AGENT_BROWSER_ARGS preserves embedded commas inside a flag value.
 		assert.deepEqual(
-			buildLinuxContainerBrowserFlags(
-				{},
-				{ platform: "linux", euid: 1000, hasContainerMarker: true, devShmBytes: 256 * 1024 * 1024 },
+			buildUpstreamLaunchFlags(
+				{
+					HOME: dir,
+					AGENT_BROWSER_ARGS:
+						"--host-resolver-rules=MAP a 127.0.0.1,MAP b 127.0.0.1\n--disable-gpu",
+					AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "false",
+				},
+				dir,
 			),
-			["--no-sandbox"],
+			[
+				"--proxy-server=http://cfg-proxy:3128",
+				"--proxy-bypass-list=internal.local",
+				"--user-agent=CfgUA/1",
+				"--host-resolver-rules=MAP a 127.0.0.1,MAP b 127.0.0.1",
+				"--disable-gpu",
+			],
 		);
 	});
 
