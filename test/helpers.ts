@@ -51,7 +51,11 @@ export async function createTestExtensionContext(
 	const runner = await createTestRunner(cwd, sessionId);
 	const ctx = runner.createContext();
 	if (ownerPid !== undefined) {
-		return Object.assign(ctx, { managedHost: { owner: { pid: ownerPid } } });
+		Object.defineProperty(ctx, "managedHost", {
+			value: { owner: { pid: ownerPid } },
+			configurable: true,
+			enumerable: true,
+		});
 	}
 	return ctx;
 }
