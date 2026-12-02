@@ -285,12 +285,39 @@ export function buildLinuxContainerBrowserFlags(
 	return flags;
 }
 
+/**
+ * Port of `agent-browser` 0.45.0 (`cli/src/flags.rs` `split_launch_args`):
+ * newlines always split; commas split only when the next non-space characters start with `--`,
+ * preserving commas inside flag values such as `--disable-features=A,B` or `--window-size=1280,720`.
+ */
 function splitAgentBrowserArgs(raw: string): string[] {
-	const delimiter = raw.includes("\n") ? /\r?\n/u : ",";
-	return raw
-		.split(delimiter)
-		.map((entry) => entry.trim())
-		.filter((entry) => entry.length > 0);
+	const result: string[] = [];
+	for (const line of raw.split(/\r?\n/u)) {
+		let current = "";
+		for (let i = 0; i < line.length; i++) {
+			const ch = line[i] ?? "";
+			if (
+				ch === "," &&
+				line
+					.slice(i + 1)
+					.trimStart()
+					.startsWith("--")
+			) {
+				const trimmed = current.trim();
+				if (trimmed.length > 0) {
+					result.push(trimmed);
+				}
+				current = "";
+				continue;
+			}
+			current += ch;
+		}
+		const trimmed = current.trim();
+		if (trimmed.length > 0) {
+			result.push(trimmed);
+		}
+	}
+	return result;
 }
 
 interface UpstreamLaunchConfig {
@@ -301,7 +328,15 @@ interface UpstreamLaunchConfig {
 	ignoreHttpsErrors?: boolean;
 }
 
-function readAgentBrowserJsonConfig(path: string): UpstreamLaunchConfig {
+/**
+ * Read an `agent-browser` JSON config file. When `projectAllowlistOnly` is true (automatic
+ * `<cwd>/agent-browser.json` discovery), honor upstream's `PROJECT_CONFIG_ALLOWED_KEYS` trust
+ * boundary and ignore launch-sensitive keys (`args`, `proxy`, `proxyBypass`, `ignoreHttpsErrors`).
+ */
+function readAgentBrowserJsonConfig(
+	path: string,
+	projectAllowlistOnly: boolean,
+): UpstreamLaunchConfig {
 	if (!existsSync(path)) {
 		return {};
 	}
@@ -311,6 +346,12 @@ function readAgentBrowserJsonConfig(path: string): UpstreamLaunchConfig {
 			return {};
 		}
 		const out: UpstreamLaunchConfig = {};
+		if (typeof parsed.userAgent === "string" && parsed.userAgent.trim().length > 0) {
+			out.userAgent = parsed.userAgent.trim();
+		}
+		if (projectAllowlistOnly) {
+			return out;
+		}
 		if (typeof parsed.args === "string" && parsed.args.trim().length > 0) {
 			out.args = splitAgentBrowserArgs(parsed.args);
 		} else if (Array.isArray(parsed.args)) {
@@ -323,9 +364,6 @@ function readAgentBrowserJsonConfig(path: string): UpstreamLaunchConfig {
 		}
 		if (typeof parsed.proxyBypass === "string" && parsed.proxyBypass.trim().length > 0) {
 			out.proxyBypass = parsed.proxyBypass.trim();
-		}
-		if (typeof parsed.userAgent === "string" && parsed.userAgent.trim().length > 0) {
-			out.userAgent = parsed.userAgent.trim();
 		}
 		if (typeof parsed.ignoreHttpsErrors === "boolean") {
 			out.ignoreHttpsErrors = parsed.ignoreHttpsErrors;
@@ -344,25 +382,71 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
 	return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
+function firstNonEmpty(...values: ReadonlyArray<string | undefined>): string | undefined {
+	for (const value of values) {
+		if (value && value.trim().length > 0) {
+			return value.trim();
+		}
+	}
+	return undefined;
+}
+
 /**
- * Forward upstream `agent-browser` launch configuration (`agent-browser.json` and
- * `AGENT_BROWSER_ARGS`, `AGENT_BROWSER_PROXY`, `AGENT_BROWSER_PROXY_BYPASS`/`NO_PROXY`,
- * `AGENT_BROWSER_USER_AGENT`, `AGENT_BROWSER_IGNORE_HTTPS_ERRORS`) to direct Chrome/Brave spawns.
+ * Strip embedded credentials from a proxy URL so secrets never appear in browser argv (`/proc/cmdline`),
+ * returning the server-only value and whether proxy credentials were present.
  */
-export function buildUpstreamLaunchFlags(
+function sanitizeProxyServer(rawProxy: string): {
+	readonly server: string;
+	readonly hasCredentials: boolean;
+} {
+	if (!rawProxy.includes("://")) {
+		return { server: rawProxy, hasCredentials: false };
+	}
+	try {
+		const parsed = new URL(rawProxy);
+		const hasCredentials = parsed.username.length > 0 || parsed.password.length > 0;
+		if (!hasCredentials) {
+			return { server: rawProxy, hasCredentials: false };
+		}
+		const server = `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+		return { server, hasCredentials: true };
+	} catch {
+		return { server: rawProxy, hasCredentials: false };
+	}
+}
+
+export interface UpstreamLaunchFlagsResult {
+	readonly flags: string[];
+	readonly hasProxyAuth: boolean;
+}
+
+/**
+ * Resolve upstream `agent-browser` launch configuration for direct browser spawns, matching
+ * `agent-browser` 0.45.0 (`cli/src/flags.rs`) precedence and security boundaries:
+ * - Explicit `AGENT_BROWSER_CONFIG` replaces automatic discovery (does not merge home/project).
+ * - Automatic `<cwd>/agent-browser.json` is untrusted for `args`/`proxy`/`proxyBypass`/`ignoreHttpsErrors`.
+ * - Proxy falls back to `HTTP(S)_PROXY`/`ALL_PROXY` (upper/lower); bypass follows
+ *   `AGENT_BROWSER_PROXY_BYPASS` -> config `proxyBypass` -> `NO_PROXY` -> `no_proxy`.
+ * - Proxy credentials are never placed into browser argv (`hasProxyAuth` signals callers to
+ *   delegate headless hosts to `agent-browser`'s CDP proxy-auth daemon).
+ */
+export function resolveUpstreamLaunchFlags(
 	env: NodeJS.ProcessEnv = process.env,
 	cwd?: string,
-): string[] {
-	const homeDir = env.HOME;
+): UpstreamLaunchFlagsResult {
 	const layers: UpstreamLaunchConfig[] = [];
-	if (homeDir) {
-		layers.push(readAgentBrowserJsonConfig(join(homeDir, ".agent-browser", "config.json")));
-	}
-	if (cwd) {
-		layers.push(readAgentBrowserJsonConfig(join(cwd, "agent-browser.json")));
-	}
-	if (env.AGENT_BROWSER_CONFIG && env.AGENT_BROWSER_CONFIG.trim().length > 0) {
-		layers.push(readAgentBrowserJsonConfig(env.AGENT_BROWSER_CONFIG.trim()));
+	const explicitConfig = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
+	if (explicitConfig) {
+		layers.push(readAgentBrowserJsonConfig(explicitConfig, false));
+	} else {
+		if (env.HOME) {
+			layers.push(
+				readAgentBrowserJsonConfig(join(env.HOME, ".agent-browser", "config.json"), false),
+			);
+		}
+		if (cwd) {
+			layers.push(readAgentBrowserJsonConfig(join(cwd, "agent-browser.json"), true));
+		}
 	}
 	const merged: UpstreamLaunchConfig = {};
 	for (const layer of layers) {
@@ -373,20 +457,23 @@ export function buildUpstreamLaunchFlags(
 		if (layer.ignoreHttpsErrors !== undefined) merged.ignoreHttpsErrors = layer.ignoreHttpsErrors;
 	}
 
-	const proxy =
-		env.AGENT_BROWSER_PROXY && env.AGENT_BROWSER_PROXY.trim().length > 0
-			? env.AGENT_BROWSER_PROXY.trim()
-			: merged.proxy;
-	const proxyBypass =
-		env.AGENT_BROWSER_PROXY_BYPASS && env.AGENT_BROWSER_PROXY_BYPASS.trim().length > 0
-			? env.AGENT_BROWSER_PROXY_BYPASS.trim()
-			: env.NO_PROXY && env.NO_PROXY.trim().length > 0
-				? env.NO_PROXY.trim()
-				: merged.proxyBypass;
-	const userAgent =
-		env.AGENT_BROWSER_USER_AGENT && env.AGENT_BROWSER_USER_AGENT.trim().length > 0
-			? env.AGENT_BROWSER_USER_AGENT.trim()
-			: merged.userAgent;
+	const rawProxy = firstNonEmpty(
+		env.AGENT_BROWSER_PROXY,
+		merged.proxy,
+		env.HTTP_PROXY,
+		env.http_proxy,
+		env.HTTPS_PROXY,
+		env.https_proxy,
+		env.ALL_PROXY,
+		env.all_proxy,
+	);
+	const proxyBypass = firstNonEmpty(
+		env.AGENT_BROWSER_PROXY_BYPASS,
+		merged.proxyBypass,
+		env.NO_PROXY,
+		env.no_proxy,
+	);
+	const userAgent = firstNonEmpty(env.AGENT_BROWSER_USER_AGENT, merged.userAgent);
 	const ignoreHttpsErrors =
 		env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS !== undefined
 			? isTruthyEnvFlag(env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS)
@@ -397,8 +484,13 @@ export function buildUpstreamLaunchFlags(
 			: (merged.args ?? []);
 
 	const flags: string[] = [];
-	if (proxy) {
-		flags.push(`--proxy-server=${proxy}`);
+	let hasProxyAuth = false;
+	if (rawProxy) {
+		const sanitized = sanitizeProxyServer(rawProxy);
+		hasProxyAuth =
+			sanitized.hasCredentials ||
+			Boolean(firstNonEmpty(env.AGENT_BROWSER_PROXY_USERNAME, env.AGENT_BROWSER_PROXY_PASSWORD));
+		flags.push(`--proxy-server=${sanitized.server}`);
 		if (proxyBypass) {
 			flags.push(`--proxy-bypass-list=${proxyBypass}`);
 		}
@@ -410,7 +502,14 @@ export function buildUpstreamLaunchFlags(
 		flags.push("--ignore-certificate-errors");
 	}
 	flags.push(...extraArgs);
-	return flags;
+	return { flags, hasProxyAuth };
+}
+
+export function buildUpstreamLaunchFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): string[] {
+	return resolveUpstreamLaunchFlags(env, cwd).flags;
 }
 
 function authMarkerPath(profileDir: string): string {
@@ -783,8 +882,10 @@ export async function ensureSharedHost(options: {
 
 		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 		const directBin = resolveDirectBrowserExecutable(options.config, env);
-		// Positive `idleTimeoutMs` delegates headless host lifecycle to `agent-browser --idle-timeout`.
-		if (directBin && options.config.idleTimeoutMs === 0) {
+		const { hasProxyAuth } = resolveUpstreamLaunchFlags(env, options.cwd);
+		// Positive `idleTimeoutMs` or authenticated proxies delegate headless host lifecycle to
+		// `agent-browser` (`--idle-timeout` / CDP proxy-auth daemon).
+		if (directBin && options.config.idleTimeoutMs === 0 && !hasProxyAuth) {
 			await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
 			const endpoint = await startDirectHeadlessHost(
 				directBin,
@@ -1281,7 +1382,8 @@ export async function openSharedAuthWindow(options: {
 
 		await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
 
-		if (directBin && options.config.idleTimeoutMs === 0) {
+		const { hasProxyAuth } = resolveUpstreamLaunchFlags(env, options.cwd);
+		if (directBin && options.config.idleTimeoutMs === 0 && !hasProxyAuth) {
 			const endpoint = await startDirectHeadlessHost(directBin, profileDir, options.cwd, env);
 			return {
 				hostSession,

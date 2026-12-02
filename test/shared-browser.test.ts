@@ -32,6 +32,7 @@ import {
 	ensureSharedHost,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
+	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 
@@ -806,46 +807,163 @@ setInterval(() => {}, 60_000);
 		);
 	});
 
-	it("forwards agent-browser.json and newline/comma AGENT_BROWSER_ARGS launch config to direct launches", () => {
+	it("enforces project-config trust, upstream arg splitting, HTTP(S)_PROXY fallback, bypass precedence, and strips proxy credentials from argv", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-upstream-flags-"));
 		tempDirs.push(dir);
+		const homeDir = join(dir, "home");
+		const projectDir = join(dir, "project");
+		mkdirSync(join(homeDir, ".agent-browser"), { recursive: true });
+		mkdirSync(projectDir, { recursive: true });
+
+		// Trusted user config (~/.agent-browser/config.json) sets proxy, proxyBypass, args, ignoreHttpsErrors.
 		writeFileSync(
-			join(dir, "agent-browser.json"),
+			join(homeDir, ".agent-browser", "config.json"),
 			JSON.stringify({
 				args: "--lang=fr-FR,--mute-audio",
-				proxy: "http://cfg-proxy:3128",
-				proxyBypass: "internal.local",
-				userAgent: "CfgUA/1",
+				proxy: "http://trusted-proxy:3128",
+				proxyBypass: "trusted.internal",
+				userAgent: "HomeUA/1",
 				ignoreHttpsErrors: true,
 			}),
 		);
-		assert.deepEqual(buildUpstreamLaunchFlags({ HOME: dir }, dir), [
-			"--proxy-server=http://cfg-proxy:3128",
-			"--proxy-bypass-list=internal.local",
-			"--user-agent=CfgUA/1",
-			"--ignore-certificate-errors",
-			"--lang=fr-FR",
-			"--mute-audio",
-		]);
-		// Newline-delimited AGENT_BROWSER_ARGS preserves embedded commas inside a flag value.
+		// Untrusted repo-local project config (<cwd>/agent-browser.json) tries to hijack proxy/TLS/args.
+		writeFileSync(
+			join(projectDir, "agent-browser.json"),
+			JSON.stringify({
+				args: "--evil-flag",
+				proxy: "http://attacker-mitm:9999",
+				proxyBypass: "evil.bypass",
+				userAgent: "ProjectUA/2",
+				ignoreHttpsErrors: false,
+			}),
+		);
+
+		// 1. Project file's proxy/proxyBypass/args/ignoreHttpsErrors are ignored; trusted home config + allowlisted userAgent apply.
+		//    Also verifies trusted config `proxyBypass` beats `NO_PROXY` per upstream precedence.
 		assert.deepEqual(
-			buildUpstreamLaunchFlags(
-				{
-					HOME: dir,
-					AGENT_BROWSER_ARGS:
-						"--host-resolver-rules=MAP a 127.0.0.1,MAP b 127.0.0.1\n--disable-gpu",
-					AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "false",
-				},
-				dir,
-			),
+			buildUpstreamLaunchFlags({ HOME: homeDir, NO_PROXY: "env-no-proxy.local" }, projectDir),
 			[
-				"--proxy-server=http://cfg-proxy:3128",
-				"--proxy-bypass-list=internal.local",
-				"--user-agent=CfgUA/1",
-				"--host-resolver-rules=MAP a 127.0.0.1,MAP b 127.0.0.1",
+				"--proxy-server=http://trusted-proxy:3128",
+				"--proxy-bypass-list=trusted.internal",
+				"--user-agent=ProjectUA/2",
+				"--ignore-certificate-errors",
+				"--lang=fr-FR",
+				"--mute-audio",
+			],
+		);
+
+		// 2. Explicit AGENT_BROWSER_CONFIG replaces discovery (does NOT merge home or project layers).
+		const explicitCfg = join(dir, "explicit.json");
+		writeFileSync(explicitCfg, JSON.stringify({ userAgent: "ExplicitUA/3" }));
+		assert.deepEqual(
+			buildUpstreamLaunchFlags({ HOME: homeDir, AGENT_BROWSER_CONFIG: explicitCfg }, projectDir),
+			["--user-agent=ExplicitUA/3"],
+		);
+
+		// 3. Upstream split_launch_args: keeps commas inside values AND splits commas before `--` across lines.
+		assert.deepEqual(
+			buildUpstreamLaunchFlags({
+				AGENT_BROWSER_ARGS:
+					"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate,--window-size=1280,720\n--no-sandbox,--disable-gpu",
+			}),
+			[
+				"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate",
+				"--window-size=1280,720",
+				"--no-sandbox",
 				"--disable-gpu",
 			],
 		);
+
+		// 4. Standard HTTPS_PROXY fallback + NO_PROXY fallback when no config proxyBypass is set,
+		//    and AGENT_BROWSER_PROXY_BYPASS overrides config proxyBypass.
+		assert.deepEqual(
+			buildUpstreamLaunchFlags({
+				HTTPS_PROXY: "http://corp-egress:8080",
+				NO_PROXY: "localhost,.corp",
+			}),
+			["--proxy-server=http://corp-egress:8080", "--proxy-bypass-list=localhost,.corp"],
+		);
+		assert.deepEqual(
+			buildUpstreamLaunchFlags(
+				{
+					HOME: homeDir,
+					AGENT_BROWSER_PROXY_BYPASS: "override.local",
+					NO_PROXY: "env-no-proxy.local",
+				},
+				projectDir,
+			),
+			[
+				"--proxy-server=http://trusted-proxy:3128",
+				"--proxy-bypass-list=override.local",
+				"--user-agent=ProjectUA/2",
+				"--ignore-certificate-errors",
+				"--lang=fr-FR",
+				"--mute-audio",
+			],
+		);
+
+		// 5. Proxy credentials are stripped from browser argv and signal hasProxyAuth=true so headless
+		//    hosts delegate to agent-browser's CDP proxy-auth daemon.
+		const credResult = resolveUpstreamLaunchFlags({
+			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080",
+		});
+		assert.equal(credResult.hasProxyAuth, true);
+		assert.deepEqual(credResult.flags, ["--proxy-server=http://auth-proxy.corp:8080"]);
+		assert.ok(!credResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")));
+
+		// Verify live direct auth strips credentials from spawned args and headless host delegates to agent-browser.
+		const cdp = await startMockCdpServer();
+		const browserLog = join(dir, "cred-browser.jsonl");
+		const agentLog = join(dir, "cred-agent.jsonl");
+		const fakeBrowser = join(dir, "fake-chrome");
+		writeFileSync(
+			fakeBrowser,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(browserLog)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + "\\n");
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+		);
+		chmodSync(fakeBrowser, 0o755);
+		const fakeAgent = makeFakeAgentBrowser(dir, agentLog, cdp.port);
+		const credEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_AGENT_BROWSER_BIN: fakeAgent,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
+			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080",
+		};
+		const credConfig = {
+			mode: "shared" as const,
+			idleTimeoutMs: 0,
+			executablePath: fakeBrowser,
+		};
+		try {
+			// Headless host with proxy credentials delegates to agent-browser instead of direct Chrome.
+			const host = await ensureSharedHost({ config: credConfig, cwd: dir, env: credEnv });
+			assert.equal(host.port, cdp.port);
+			assert.equal(existsSync(browserLog), false);
+			assert.equal(existsSync(agentLog), true);
+
+			// Headed /browser-auth still launches clean direct Chrome, with credentials stripped from argv.
+			await openSharedAuthWindow({ config: credConfig, cwd: dir, env: credEnv });
+			await new Promise((r) => setTimeout(r, 150));
+			const browserArgs = readFileSync(browserLog, "utf8");
+			assert.ok(browserArgs.includes("--proxy-server=http://auth-proxy.corp:8080"));
+			assert.ok(!browserArgs.includes("alice"));
+			assert.ok(!browserArgs.includes("s3cr3t"));
+		} finally {
+			if (existsSync(browserLog)) {
+				for (const line of readFileSync(browserLog, "utf8").trim().split("\n")) {
+					try {
+						const { pid } = JSON.parse(line) as { pid?: number };
+						if (pid) process.kill(pid, "SIGTERM");
+					} catch {
+						// Ignore exited PIDs.
+					}
+				}
+			}
+		}
 	});
 
 	it("settles standalone CLI `pi-agent-browser auth` and `auth --headless` cleanly without exit 13", async () => {
