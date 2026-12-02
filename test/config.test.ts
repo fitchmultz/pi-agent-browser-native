@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
@@ -175,8 +175,19 @@ nodeDescribe("config loading and precedence", () => {
 		const fakeElf = join(dir, "brave-bin");
 		writeFileSync(fakeElf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]));
 
+		// Real Ubuntu snap symlink chain: /usr/bin/chromium -> /snap/bin/chromium -> /usr/bin/snap
+		mkdirSync(join(dir, "usr", "bin"), { recursive: true });
+		mkdirSync(join(dir, "snap", "bin"), { recursive: true });
+		const snapElf = join(dir, "usr", "bin", "snap");
+		writeFileSync(snapElf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]));
+		const snapBinLink = join(dir, "snap", "bin", "chromium");
+		symlinkSync(snapElf, snapBinLink);
+		const usrChromiumLink = join(dir, "usr", "bin", "chromium");
+		symlinkSync(snapBinLink, usrChromiumLink);
+
 		assert.equal(isSnapWrappedExecutable(snapRunShim), true);
 		assert.equal(isSnapWrappedExecutable(snapBinShim), true);
+		assert.equal(isSnapWrappedExecutable(usrChromiumLink), true);
 		assert.equal(isSnapWrappedExecutable(regularWrapper), false);
 		assert.equal(isSnapWrappedExecutable(fakeElf), false);
 	});

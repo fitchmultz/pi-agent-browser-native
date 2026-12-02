@@ -596,7 +596,13 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const profileRoot = join(dir, "profiles");
 			const profileDir = join(profileRoot, "profile");
 			mkdirSync(profileDir, { recursive: true });
-			const env: NodeJS.ProcessEnv = { ...process.env, PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot };
+			const agentLog = join(dir, "recycled-agent.jsonl");
+			const fakeAgent = makeFakeAgentBin(dir, agentLog, 0);
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				PI_AGENT_BROWSER_BIN: fakeAgent,
+				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+			};
 			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
 
 			const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
@@ -622,6 +628,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 
 				await stopSharedHost({ config, cwd: dir, env });
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
+				assert.equal(existsSync(agentLog), true);
 
 				// The unrelated live process must still be alive (never SIGTERMed).
 				assert.doesNotThrow(() => {
