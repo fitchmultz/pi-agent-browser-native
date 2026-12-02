@@ -20,13 +20,18 @@ Thin native Pi integration for `agent-browser` plus optional Exa/Brave companion
 - `extensions/agent-browser/lib/shared-browser.ts` — Shared host bootstrap, PID-verified root ownership, idle-safe pinned tab attachment (`--idle-timeout 1800000`), stale-CDP & detached-browser recovery, and headed `/browser-auth` flow.
 - `extensions/agent-browser/lib/process.ts` — `child_process.spawn` wrapper using Node's native `AbortSignal.any`/`timeout` + `killSignal` and short exit-stdio grace handling.
 - `extensions/agent-browser/lib/redact.ts` — Secret redaction for model-visible text, JSON, URLs, and argv.
-- `extensions/agent-browser/lib/browser-tool.ts` — `agent_browser` tool execution, native screenshot attachment, Pi `truncateHead` spill, `outputPath`, non-empty text guarantee, and `structuredContent`.
-- `extensions/agent-browser/lib/exa.ts`, `brave.ts`, `web-search-tool.ts` — TypeBox-validated Exa `deep`/`deep-lite`/`auto`/`lite` with free grounded synthesis & `SearchNoticeOutput` parsing, Brave fallback with Brave-only 1.1s rate limiting, source-free HTTP/JSON errors, URL dedupe, and `agent_browser_web_search` tool.
+- `extensions/agent-browser/lib/browser-tool.ts` — `agent_browser` tool schema, routing, shared-host attach/retry execution, and lifecycle orchestration.
+- `extensions/agent-browser/lib/browser-output.ts` — Upstream JSON/batch envelope parsing, native screenshot attachment, Pi `truncateHead` spill, `outputPath`, non-empty text guarantee, and `structuredContent`.
+- `extensions/agent-browser/lib/exa.ts`, `brave.ts`, `web-search-format.ts`, `web-search-tool.ts` — TypeBox-validated Exa `deep`/`deep-lite`/`auto`/`lite` with free grounded synthesis & `SearchNoticeOutput` parsing, Brave fallback with Brave-only 1.1s rate limiting, source-free HTTP/JSON errors, URL dedupe/sanitization/spill formatting, and `agent_browser_web_search` tool.
 - `extensions/agent-browser/lib/guidance.ts` — Short tool descriptions, prompt snippets, and prompt guidelines (<1.5 KiB total).
+
+## Code Quality Standard
+
+Follow the canonical [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md). The canonical acceptance command is `npm run verify` (use `npm run lint:agent` for compact lint output). Repository adoption and exception records live in `docs/code-quality.md`.
 
 ## Verification Commands
 
-- `npm run verify` — Build (`esbuild`), `oxfmt --check`, `oxlint --type-aware`, `tsc --noEmit`, and unit/fake-upstream tests (~1.5s).
+- `npm run verify` — Build (`esbuild`), `oxfmt --check`, `oxlint --deny-warnings .` (`tsrs` type-aware backend), `tsc --noEmit`, and unit/fake-upstream tests (~1.5s).
 - `npm run check:compat` — Pi host compatibility receipt, tests, typecheck, and isolated external-consumer tarball install + Pi load/execute smoke (`scripts/verify-package.mjs --smoke-pi`).
 - `npm run test:real` — Opt-in real `agent-browser` integration test (concurrent isolated tabs, literal `fill "|"` pipe, cookie + `localStorage` + `IndexedDB` persistence across host restart, screenshot attachment, and `fresh` isolation).
 - `npm run doctor` — Checks Node, Pi, `agent-browser`, and browser binary prerequisites.

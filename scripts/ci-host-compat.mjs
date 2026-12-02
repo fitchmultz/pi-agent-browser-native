@@ -12,13 +12,16 @@ assert.ok(
 	mode === "full" || mode === "smoke" || mode === "install",
 	"Mode must be full, smoke, or install",
 );
-assert.ok(automationPath && automationPath.length > 0, "Pass the pinned automation checkout");
 assert.ok(
-	flavor !== "fork" || (target && target.length > 0),
+	automationPath !== undefined && automationPath.length > 0,
+	"Pass the pinned automation checkout",
+);
+assert.ok(
+	flavor !== "fork" || (target !== undefined && target.length > 0),
 	"Fork requires the built package directory",
 );
 
-const hostTarget = target && target.length > 0 ? target : "latest";
+const hostTarget = target !== undefined && target.length > 0 ? target : "latest";
 const source = process.cwd();
 const automation = resolve(automationPath);
 const common = await loadCommonAutomation(automation);
@@ -56,7 +59,11 @@ try {
 	const selected = hosts.selectDevelopmentHost(source, host, env);
 	const receipt = { flavor, provenance: host.provenance, ...selected };
 	console.log(JSON.stringify(receipt));
-	const evidence = process.env.PI_COMPAT_EVIDENCE_DIR || join(source, ".artifacts", "ci-host");
+	const envEvidence = process.env.PI_COMPAT_EVIDENCE_DIR;
+	const evidence =
+		envEvidence !== undefined && envEvidence.length > 0
+			? envEvidence
+			: join(source, ".artifacts", "ci-host");
 	mkdirSync(evidence, { recursive: true });
 	common.writeJson(join(evidence, "host.json"), receipt);
 	Object.assign(env, {

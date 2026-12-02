@@ -1,7 +1,9 @@
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
+	ExtensionHandler,
 	SessionShutdownEvent,
+	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool, type BrowserToolRuntime } from "./lib/browser-tool.js";
 import { loadConfig } from "./lib/config.js";
@@ -13,6 +15,10 @@ import {
 	hasConfiguredSearchProvider,
 	type WebSearchToolOptions,
 } from "./lib/web-search-tool.js";
+
+function nonEmpty(value: string | undefined): string | undefined {
+	return value !== undefined && value.length > 0 ? value : undefined;
+}
 
 function parseAuthCommandArgs(raw: string): {
 	readonly url?: string;
@@ -40,13 +46,20 @@ function parseAuthCommandArgs(raw: string): {
 			url = token;
 		}
 	}
+	return buildAuthCommandResult(nonEmpty(url), nonEmpty(profile), headless);
+}
+
+function buildAuthCommandResult(
+	url: string | undefined,
+	profile: string | undefined,
+	headless: boolean,
+): { readonly url?: string; readonly profile?: string; readonly headless: boolean } {
 	return {
-		...(url ? { url } : {}),
-		...(profile ? { profile } : {}),
+		...(url !== undefined ? { url } : {}),
+		...(profile !== undefined ? { profile } : {}),
 		headless,
 	};
 }
-
 function keepsRootAttachment(
 	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
 ): boolean {
@@ -62,8 +75,18 @@ export interface AgentBrowserExtensionOptions {
 	readonly webSearch?: WebSearchToolOptions;
 }
 
+export interface AgentBrowserExtensionAPI {
+	readonly registerTool: ExtensionAPI["registerTool"];
+	readonly registerCommand: ExtensionAPI["registerCommand"];
+	readonly events: ExtensionAPI["events"];
+	readonly on: {
+		(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
+		(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
+	};
+}
+
 export default function agentBrowserExtension(
-	pi: ExtensionAPI,
+	pi: AgentBrowserExtensionAPI,
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
@@ -107,12 +130,12 @@ export default function agentBrowserExtension(
 			try {
 				const result = await openSharedAuthWindow({
 					config: config.browser,
-					...(parsed.profile ? { profileOverride: parsed.profile } : {}),
-					...(parsed.url ? { url: parsed.url } : {}),
+					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
+					...(parsed.url !== undefined ? { url: parsed.url } : {}),
 					headless: parsed.headless,
 					cwd: ctx.cwd,
 				});
-				const profileFlag = parsed.profile ? ` --profile ${parsed.profile}` : "";
+				const profileFlag = parsed.profile !== undefined ? ` --profile ${parsed.profile}` : "";
 				const message = result.headed
 					? `Opened headed shared browser (${result.hostSession}, profile ${result.profileDir}) at ${result.url}. Sign in once and all agents will reuse it. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`
 					: `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
@@ -136,7 +159,9 @@ export default function agentBrowserExtension(
 				}).catch(() => undefined),
 			),
 		);
-		if (keepsRootAttachment(event)) return;
+		if (keepsRootAttachment(event)) {
+			return;
+		}
 		const ownerPid = resolveOwnerPid(ctx);
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(
@@ -146,6 +171,8 @@ export default function agentBrowserExtension(
 			ownerPid,
 			env,
 		});
-		if (!result.closed) ctx.ui.notify(result.stderr || result.stdout, "warning");
+		if (!result.closed) {
+			ctx.ui.notify(result.stderr.length > 0 ? result.stderr : result.stdout, "warning");
+		}
 	});
 }

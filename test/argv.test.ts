@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
 	redactArgv,
@@ -7,9 +7,10 @@ import {
 	redactUrl,
 	redactValue,
 } from "../extensions/agent-browser/lib/redact.js";
+import { expectRecord } from "./helpers.js";
 
-describe("parseArgv", () => {
-	it("accepts shell-like literal characters without rewriting", () => {
+nodeDescribe("parseArgv", () => {
+	nodeIt("accepts shell-like literal characters without rewriting", () => {
 		const parsed = parseArgv(["fill", "#field", "|"]);
 		assert.equal(parsed.command, "fill");
 		assert.equal(parsed.subcommand, "#field");
@@ -17,21 +18,21 @@ describe("parseArgv", () => {
 		assert.equal(parsed.isInspection, false);
 	});
 
-	it("stops flag scanning at -- so operand flags stay literal", () => {
+	nodeIt("stops flag scanning at -- so operand flags stay literal", () => {
 		const parsed = parseArgv(["open", "--", "--draft"]);
 		assert.equal(parsed.command, "open");
 		assert.equal(parsed.subcommand, "--draft");
 		assert.equal(parsed.bypassesSharedHost, false);
 	});
 
-	it("treats wait --state as a wait predicate rather than launch storage state", () => {
+	nodeIt("treats wait --state as a wait predicate rather than launch storage state", () => {
 		const parsed = parseArgv(["wait", "#btn", "--state", "visible"]);
 		assert.equal(parsed.command, "wait");
 		assert.equal(parsed.bypassesSharedHost, false);
 		assert.equal(parsed.bypassesProfileDefault, false);
 	});
 
-	it("bypasses shared host and profile defaults for conflicting launch flags", () => {
+	nodeIt("bypasses shared host and profile defaults for conflicting launch flags", () => {
 		for (const args of [
 			["--state", "auth.json", "open", "https://example.com"],
 			["--allowed-domains", "example.com", "open", "https://example.com"],
@@ -52,7 +53,7 @@ describe("parseArgv", () => {
 		}
 	});
 
-	it("handles optional boolean values on --headed", () => {
+	nodeIt("handles optional boolean values on --headed", () => {
 		assert.equal(parseArgv(["--headed", "open", "https://example.com"]).explicitHeaded, true);
 		assert.equal(
 			parseArgv(["--headed", "false", "open", "https://example.com"]).explicitHeaded,
@@ -64,7 +65,7 @@ describe("parseArgv", () => {
 		);
 	});
 
-	it("handles optional boolean values on --background without bypassing shared host", () => {
+	nodeIt("handles optional boolean values on --background without bypassing shared host", () => {
 		const enabled = parseArgv(["--background", "open", "https://example.com"]);
 		assert.equal(enabled.explicitBackground, true);
 		assert.equal(enabled.command, "open");
@@ -81,7 +82,7 @@ describe("parseArgv", () => {
 		assert.equal(inlineDisabled.subcommand, "new");
 	});
 
-	it("classifies inspection, stateless local, and close commands", () => {
+	nodeIt("classifies inspection, stateless local, and close commands", () => {
 		assert.equal(parseArgv(["--version"]).isInspection, true);
 		assert.equal(parseArgv(["open", "--help"]).isInspection, true);
 		assert.equal(parseArgv(["skills", "list"]).isStatelessLocal, true);
@@ -90,7 +91,7 @@ describe("parseArgv", () => {
 		assert.equal(parseArgv(["close", "--all"]).isCloseAll, true);
 	});
 
-	it("extracts screenshot output path around command options", () => {
+	nodeIt("extracts screenshot output path around command options", () => {
 		assert.equal(parseArgv(["screenshot", "shot.png"]).screenshotPath, "shot.png");
 		assert.equal(
 			parseArgv(["screenshot", "--full", "--selector", "#main", "out/page.png"]).screenshotPath,
@@ -99,57 +100,63 @@ describe("parseArgv", () => {
 		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
 	});
 
-	it("extracts eval --timeout from the parsed eval command without matching earlier option values", () => {
-		assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
-		assert.equal(parseArgv(["eval", "-b", "--timeout=45000", "MSsx"]).evalTimeoutMs, 45_000);
-		assert.equal(parseArgv(["eval", "--stdin", "--timeout", "75000"]).evalTimeoutMs, 75_000);
-		assert.equal(
-			parseArgv(["--session", "eval", "eval", "--timeout", "80000", "1+1"]).evalTimeoutMs,
-			80_000,
-		);
-		assert.equal(parseArgv(["eval", "--json", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
-		assert.equal(
-			parseArgv(["eval", "--json", "true", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-			90_000,
-		);
-		assert.equal(
-			parseArgv(["eval", "--debug", "false", "--verbose", "true", "--timeout", "90000", "1+1"])
-				.evalTimeoutMs,
-			90_000,
-		);
-		assert.equal(
-			parseArgv(["eval", "--session", "s1", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-			90_000,
-		);
-		assert.equal(
-			parseArgv(["eval", "--headers", '{"X":"Y"}', "--timeout", "90000", "1+1"]).evalTimeoutMs,
-			90_000,
-		);
-		assert.equal(
-			parseArgv([
-				"eval",
-				"--max-output",
-				"1000",
-				"--action-policy",
-				"allow",
-				"--timeout",
-				"90000",
-				"1+1",
-			]).evalTimeoutMs,
-			90_000,
-		);
-		assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).subcommand, "1+1");
-		assert.equal(
-			parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
-			undefined,
-		);
-		assert.equal(parseArgv(["eval", "--", "--timeout", "80000"]).evalTimeoutMs, undefined);
-		assert.equal(parseArgv(["eval", "--timeout", "0", "1+1"]).evalTimeoutMs, undefined);
-	});
+	nodeIt(
+		"extracts eval --timeout from the parsed eval command without matching earlier option values",
+		() => {
+			assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
+			assert.equal(parseArgv(["eval", "-b", "--timeout=45000", "MSsx"]).evalTimeoutMs, 45_000);
+			assert.equal(parseArgv(["eval", "--stdin", "--timeout", "75000"]).evalTimeoutMs, 75_000);
+			assert.equal(
+				parseArgv(["--session", "eval", "eval", "--timeout", "80000", "1+1"]).evalTimeoutMs,
+				80_000,
+			);
+			assert.equal(
+				parseArgv(["eval", "--json", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv(["eval", "--json", "true", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv(["eval", "--debug", "false", "--verbose", "true", "--timeout", "90000", "1+1"])
+					.evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv(["eval", "--session", "s1", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv(["eval", "--headers", '{"X":"Y"}', "--timeout", "90000", "1+1"]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv([
+					"eval",
+					"--max-output",
+					"1000",
+					"--action-policy",
+					"allow",
+					"--timeout",
+					"90000",
+					"1+1",
+				]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).subcommand, "1+1");
+			assert.equal(
+				parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
+				undefined,
+			);
+			assert.equal(parseArgv(["eval", "--", "--timeout", "80000"]).evalTimeoutMs, undefined);
+			assert.equal(parseArgv(["eval", "--timeout", "0", "1+1"]).evalTimeoutMs, undefined);
+		},
+	);
 });
 
-describe("redaction", () => {
-	it("redacts sensitive URL query params and userinfo", () => {
+nodeDescribe("redaction", () => {
+	nodeIt("redacts sensitive URL query params and userinfo", () => {
 		const url = redactUrl("https://alice:hunter2@example.com/cb?code=secret123&page=2&token=abc");
 		assert.ok(!url.includes("hunter2"));
 		assert.ok(!url.includes("secret123"));
@@ -157,22 +164,28 @@ describe("redaction", () => {
 		assert.ok(url.includes("page=2"));
 	});
 
-	it("redacts bearer tokens, cookie values, and sensitive argv values while keeping ordinary fields", () => {
-		const text = redactText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
-		assert.ok(!text.includes("eyJhbGci"));
+	nodeIt(
+		"redacts bearer tokens, cookie values, and sensitive argv values while keeping ordinary fields",
+		() => {
+			const text = redactText("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
+			assert.ok(!text.includes("eyJhbGci"));
 
-		const data = redactValue({
-			title: "Dashboard",
-			session: "pi-root-abc",
-			cookies: [{ name: "sid", value: "top-secret-cookie", domain: "example.com" }],
-			password: "my-password",
-		}) as Record<string, unknown>;
-		assert.equal(data.title, "Dashboard");
-		assert.equal(data.session, "pi-root-abc");
-		assert.equal(data.password, "[REDACTED]");
-		assert.deepEqual(data.cookies, [{ name: "sid", value: "[REDACTED]", domain: "example.com" }]);
+			const data = expectRecord(
+				redactValue({
+					title: "Dashboard",
+					session: "pi-root-abc",
+					cookies: [{ name: "sid", value: "top-secret-cookie", domain: "example.com" }],
+					password: "my-password",
+				}),
+				"redacted value",
+			);
+			assert.equal(data.title, "Dashboard");
+			assert.equal(data.session, "pi-root-abc");
+			assert.equal(data.password, "[REDACTED]");
+			assert.deepEqual(data.cookies, [{ name: "sid", value: "[REDACTED]", domain: "example.com" }]);
 
-		const argv = redactArgv(["cookies", "set", "sid", "super-secret", "--password", "pw123"]);
-		assert.deepEqual(argv, ["cookies", "set", "sid", "[REDACTED]", "--password", "[REDACTED]"]);
-	});
+			const argv = redactArgv(["cookies", "set", "sid", "super-secret", "--password", "pw123"]);
+			assert.deepEqual(argv, ["cookies", "set", "sid", "[REDACTED]", "--password", "[REDACTED]"]);
+		},
+	);
 });

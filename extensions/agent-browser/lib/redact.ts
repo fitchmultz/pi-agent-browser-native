@@ -70,93 +70,154 @@ export function* redactChunks(chunks: Iterable<string>): Generator<string> {
 	yield* redactStage(redactStage(redactStage(chunks, "bearer"), "url"), "header");
 }
 
-function* redactStage(
-	chunks: Iterable<string>,
-	stage: "bearer" | "url" | "header",
-): Generator<string> {
-	const input = chunks[Symbol.iterator]();
-	let buf = "",
-		previous = "",
-		done = false;
-	function fill(min: number): void {
-		while (!done && buf.length < min) {
-			const next = input.next();
-			if (next.done) done = true;
-			else buf += next.value;
+type RedactStageName = "bearer" | "url" | "header";
+
+function stagePrefix(stage: RedactStageName): RegExp {
+	if (stage === "bearer") {
+		return /\b(?:Bearer|Basic)/gu;
+	}
+	if (stage === "url") {
+		return /https?:\/\//gu;
+	}
+	return /\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)/giu;
+}
+
+class ChunkCursor {
+	private readonly input: Iterator<string>;
+	buf = "";
+	previous = "";
+	done = false;
+
+	constructor(chunks: Iterable<string>) {
+		this.input = chunks[Symbol.iterator]();
+	}
+
+	fill(min: number): void {
+		while (!this.done && this.buf.length < min) {
+			const next = this.input.next();
+			if (next.done === true) {
+				this.done = true;
+			} else {
+				this.buf += next.value;
+			}
 		}
 	}
-	function take(n: number): string {
+
+	take(requested: number): string {
+		let count = requested;
 		if (
-			n < buf.length &&
-			/[\uD800-\uDBFF]/u.test(buf.charAt(n - 1)) &&
-			/[\uDC00-\uDFFF]/u.test(buf.charAt(n))
-		)
-			n--;
-		const part = buf.slice(0, n);
-		buf = buf.slice(n);
-		if (part) previous = part.slice(-1);
+			count < this.buf.length &&
+			/[\uD800-\uDBFF]/u.test(this.buf.charAt(count - 1)) &&
+			/[\uDC00-\uDFFF]/u.test(this.buf.charAt(count))
+		) {
+			count -= 1;
+		}
+		const part = this.buf.slice(0, count);
+		this.buf = this.buf.slice(count);
+		if (part.length > 0) {
+			this.previous = part.slice(-1);
+		}
 		return part;
 	}
-	function* until(end: RegExp): Generator<string> {
+
+	*until(end: RegExp): Generator<string> {
 		while (true) {
-			fill(1);
-			const i = buf.search(end);
-			if (i !== 0 && buf) yield take(i < 0 ? buf.length : i);
-			if (i >= 0 || done) return;
+			this.fill(1);
+			const i = this.buf.search(end);
+			if (i !== 0 && this.buf.length > 0) {
+				yield this.take(i < 0 ? this.buf.length : i);
+			}
+			if (i >= 0 || this.done) {
+				return;
+			}
 		}
 	}
-	const prefix =
-		stage === "bearer"
-			? /\b(?:Bearer|Basic)/gu
-			: stage === "url"
-				? /https?:\/\//gu
-				: /\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)/giu;
+}
+
+function* redactUrlMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	let url = word;
+	let oversized = false;
+	for (const part of cursor.until(/[\s"'<>]/u)) {
+		if (url.length + part.length <= 64 * 1024) {
+			url += part;
+		} else {
+			oversized = true;
+		}
+	}
+	yield oversized ? REDACTED : redactUrl(url);
+}
+
+function* redactBearerMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	yield word;
+	cursor.fill(1);
+	if (!/^\s/u.test(cursor.buf)) {
+		return;
+	}
+	yield* cursor.until(/\S/u);
+	cursor.fill(8);
+	if (/^[A-Za-z0-9._~+/=-]{8}/u.test(cursor.buf)) {
+		for (const _ of cursor.until(/[^A-Za-z0-9._~+/=-]/u)) {
+			/* discard the credential */
+		}
+		yield REDACTED;
+	}
+}
+
+function* redactHeaderMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	yield word;
+	yield* cursor.until(/\S/u);
+	if (!cursor.buf.startsWith(":")) {
+		return;
+	}
+	yield cursor.take(1);
+	yield* cursor.until(/\S/u);
+	if (cursor.buf.length === 0) {
+		return;
+	}
+	for (const _ of cursor.until(/[\r\n]/u)) {
+		/* discard the header value */
+	}
+	yield REDACTED;
+}
+
+function* redactStage(chunks: Iterable<string>, stage: RedactStageName): Generator<string> {
+	const cursor = new ChunkCursor(chunks);
+	const prefix = stagePrefix(stage);
 	while (true) {
-		fill(32);
-		if (!buf) return;
-		prefix.lastIndex = previous.length;
-		const match = prefix.exec(previous + buf);
-		const safe = done ? buf.length : buf.length - 16;
-		const index = match ? match.index - previous.length : safe;
+		cursor.fill(32);
+		if (cursor.buf.length === 0) {
+			return;
+		}
+		prefix.lastIndex = cursor.previous.length;
+		const match = prefix.exec(cursor.previous + cursor.buf);
+		const safe = cursor.done ? cursor.buf.length : cursor.buf.length - 16;
+		const index = match ? match.index - cursor.previous.length : safe;
 		if (!match || index >= safe) {
-			yield take(safe);
+			yield cursor.take(safe);
 			continue;
 		}
-		if (index) yield take(index);
-		const word = take(match[0].length);
+		if (index > 0) {
+			yield cursor.take(index);
+		}
+		const word = cursor.take(match[0].length);
 		if (stage === "url") {
-			let url = word,
-				oversized = false;
-			for (const part of until(/[\s"'<>]/u)) {
-				if (url.length + part.length <= 64 * 1024) url += part;
-				else oversized = true;
-			}
-			yield oversized ? REDACTED : redactUrl(url);
+			yield* redactUrlMatch(cursor, word);
 		} else if (stage === "bearer") {
-			yield word;
-			fill(1);
-			if (!/^\s/u.test(buf)) continue;
-			yield* until(/\S/u);
-			fill(8);
-			if (/^[A-Za-z0-9._~+/=-]{8}/u.test(buf)) {
-				for (const _ of until(/[^A-Za-z0-9._~+/=-]/u)) {
-					/* discard the credential */
-				}
-				yield REDACTED;
-			}
+			yield* redactBearerMatch(cursor, word);
 		} else {
-			yield word;
-			yield* until(/\S/u);
-			if (!buf.startsWith(":")) continue;
-			yield take(1);
-			yield* until(/\S/u);
-			if (!buf) continue;
-			for (const _ of until(/[\r\n]/u)) {
-				/* discard the header value */
-			}
-			yield REDACTED;
+			yield* redactHeaderMatch(cursor, word);
 		}
 	}
+}
+
+function redactObjectEntry(key: string, entry: unknown, depth: number): unknown {
+	if (!SENSITIVE_KEY_PATTERN.test(key)) {
+		return redactValue(entry, depth + 1);
+	}
+	if (key.toLowerCase() === "cookies" && Array.isArray(entry)) {
+		return entry.map((cookie) => redactCookieEntry(cookie));
+	}
+	return REDACTED;
 }
 
 /** Deep-redact sensitive keys and credential patterns in parsed JSON data for model visibility. */
@@ -175,15 +236,7 @@ export function redactValue(value: unknown, depth = 0): unknown {
 	}
 	const out: Record<string, unknown> = {};
 	for (const [key, entry] of Object.entries(value)) {
-		if (SENSITIVE_KEY_PATTERN.test(key)) {
-			if (key.toLowerCase() === "cookies" && Array.isArray(entry)) {
-				out[key] = entry.map((cookie) => redactCookieEntry(cookie));
-			} else {
-				out[key] = REDACTED;
-			}
-		} else {
-			out[key] = redactValue(entry, depth + 1);
-		}
+		out[key] = redactObjectEntry(key, entry, depth);
 	}
 	return out;
 }
@@ -197,6 +250,30 @@ function redactCookieEntry(entry: unknown): unknown {
 		out[key] = key.toLowerCase() === "value" ? REDACTED : val;
 	}
 	return out;
+}
+
+function redactInlineSecretFlag(token: string): string | undefined {
+	const eqIdx = token.indexOf("=");
+	if (eqIdx === -1) {
+		return undefined;
+	}
+	const flag = token.slice(0, eqIdx);
+	return SENSITIVE_VALUE_FLAGS.has(flag) ? `${flag}=${REDACTED}` : undefined;
+}
+
+function isPositionalSecretArg(out: readonly string[], i: number, token: string): boolean {
+	if (token.startsWith("-")) {
+		return false;
+	}
+	if (i >= 3 && out[i - 3] === "cookies" && out[i - 2] === "set") {
+		return true;
+	}
+	return (
+		i >= 4 &&
+		out[i - 4] === "storage" &&
+		(out[i - 3] === "local" || out[i - 3] === "session") &&
+		out[i - 2] === "set"
+	);
 }
 
 /** Redact credential-bearing arguments before echoing argv into logs or details. */
@@ -218,26 +295,15 @@ export function redactArgv(args: readonly string[]): string[] {
 			}
 			continue;
 		}
-		if (!afterEndOfOptions && token.includes("=")) {
-			const eqIdx = token.indexOf("=");
-			const flag = token.slice(0, eqIdx);
-			if (SENSITIVE_VALUE_FLAGS.has(flag)) {
-				out.push(`${flag}=${REDACTED}`);
+		if (!afterEndOfOptions) {
+			const redactedInline = redactInlineSecretFlag(token);
+			if (redactedInline !== undefined) {
+				out.push(redactedInline);
 				continue;
 			}
 		}
 		// Redact `cookies set <name> <value>` and `storage local|session set <key> <value>` values.
-		if (i >= 3 && out[i - 3] === "cookies" && out[i - 2] === "set" && !token.startsWith("-")) {
-			out.push(REDACTED);
-			continue;
-		}
-		if (
-			i >= 4 &&
-			out[i - 4] === "storage" &&
-			(out[i - 3] === "local" || out[i - 3] === "session") &&
-			out[i - 2] === "set" &&
-			!token.startsWith("-")
-		) {
+		if (isPositionalSecretArg(out, i, token)) {
 			out.push(REDACTED);
 			continue;
 		}

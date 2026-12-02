@@ -31,7 +31,9 @@ class OutputCapture {
 
 	append(chunk: Buffer): void {
 		this.bytes += chunk.length;
-		for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) this.newlines++;
+		for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) {
+			this.newlines++;
+		}
 		this.endsInNewline = chunk.at(-1) === 10;
 		if (this.fd === undefined && this.bytes <= CAPTURE_BYTES) {
 			this.chunks.push(chunk);
@@ -42,7 +44,9 @@ class OutputCapture {
 			this.fd = openSync(path, "wx+", 0o600);
 			// Raw credentials must never be left in a named spill or a crash artifact.
 			unlinkSync(path);
-			for (const buffered of this.chunks) this.write(buffered);
+			for (const buffered of this.chunks) {
+				this.write(buffered);
+			}
 			this.chunks = [];
 		}
 		this.write(chunk);
@@ -50,9 +54,13 @@ class OutputCapture {
 
 	private write(chunk: Buffer): void {
 		const fd = this.fd;
-		if (fd === undefined) throw new Error("Missing output file");
+		if (fd === undefined) {
+			throw new Error("Missing output file");
+		}
 		// Complete this chunk before accepting another; the child's pipe provides backpressure.
-		for (let n = 0; n < chunk.length;) n += writeSync(fd, chunk, n, chunk.length - n);
+		for (let n = 0; n < chunk.length;) {
+			n += writeSync(fd, chunk, n, chunk.length - n);
+		}
 	}
 
 	result(): string | FileOutput {
@@ -62,14 +70,18 @@ class OutputCapture {
 	}
 
 	preview(result: string | FileOutput): string {
-		if (typeof result === "string") return result;
+		if (typeof result === "string") {
+			return result;
+		}
 		const head = Buffer.alloc(4096);
 		const n = readSync(result.fd, head, 0, head.length, 0);
 		return `${head.toString("utf8", 0, n)}\n[Output truncated: ${result.bytes} bytes, ${result.lines} lines]`;
 	}
 
 	close(): void {
-		if (this.fd !== undefined) closeSync(this.fd);
+		if (this.fd !== undefined) {
+			closeSync(this.fd);
+		}
 	}
 }
 
@@ -108,8 +120,12 @@ export function resolveWatchdogTimeoutMs(
 	explicitTimeoutMs: number | undefined,
 	evalTimeoutMs: number | undefined,
 ): number {
-	if (explicitTimeoutMs !== undefined) return explicitTimeoutMs;
-	if (evalTimeoutMs === undefined) return DEFAULT_TIMEOUT_MS;
+	if (explicitTimeoutMs !== undefined) {
+		return explicitTimeoutMs;
+	}
+	if (evalTimeoutMs === undefined) {
+		return DEFAULT_TIMEOUT_MS;
+	}
 	return Math.min(
 		MAX_DERIVED_EVAL_WATCHDOG_MS,
 		Math.max(DEFAULT_TIMEOUT_MS, evalTimeoutMs + EVAL_WATCHDOG_MARGIN_MS),
@@ -120,7 +136,7 @@ const EXIT_STDIO_GRACE_MS = 250;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string {
 	const override = env.PI_AGENT_BROWSER_BIN?.trim();
-	return override && override.length > 0 ? override : "agent-browser";
+	return override !== undefined && override.length > 0 ? override : "agent-browser";
 }
 
 /**
@@ -137,6 +153,38 @@ export function withBackgroundEnv(
 		return base;
 	}
 	return { ...base, AGENT_BROWSER_BACKGROUND: "1" };
+}
+
+function formatOverflowError(error: unknown): string {
+	if (error instanceof SyntaxError) {
+		return "Could not decode oversized browser output.";
+	}
+	return error instanceof Error ? error.message : String(error);
+}
+
+function buildFinalResult(
+	stdout: OutputCapture,
+	stderr: OutputCapture,
+	options: RunProcessOptions,
+	exitCode: number,
+	flags: { readonly aborted: boolean; readonly timedOut: boolean; readonly spawnError?: string },
+): RunProcessResult {
+	const out = stdout.result();
+	const err = stderr.result();
+	const hasSpawnError = flags.spawnError !== undefined && flags.spawnError.length > 0;
+	const spill =
+		!hasSpawnError && (typeof out !== "string" || typeof err !== "string")
+			? options.renderOverflow?.(out, err, exitCode)
+			: undefined;
+	return {
+		stdout: stdout.preview(out),
+		stderr: stderr.preview(err),
+		exitCode,
+		timedOut: flags.timedOut,
+		aborted: flags.aborted,
+		...(spill !== undefined ? { spill } : {}),
+		...(flags.spawnError !== undefined ? { spawnError: flags.spawnError } : {}),
+	};
 }
 
 /**
@@ -160,7 +208,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 	const binary = getAgentBrowserBinary(env);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-	if (options.signal?.aborted) {
+	if (options.signal?.aborted === true) {
 		return Promise.resolve({
 			stdout: "",
 			stderr: "Aborted before launch.",
@@ -199,40 +247,27 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			}
 			const aborted = Boolean(options.signal?.aborted);
 			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
+			let result: RunProcessResult;
 			try {
-				const out = stdout.result(),
-					err = stderr.result();
-				const spill =
-					!spawnError && (typeof out !== "string" || typeof err !== "string")
-						? options.renderOverflow?.(out, err, exitCode)
-						: undefined;
-				resolvePromise({
-					stdout: stdout.preview(out),
-					stderr: stderr.preview(err),
-					exitCode,
-					timedOut,
+				result = buildFinalResult(stdout, stderr, options, exitCode, {
 					aborted,
-					...(spill ? { spill } : {}),
+					timedOut,
 					...(spawnError !== undefined ? { spawnError } : {}),
 				});
 			} catch (error) {
-				resolvePromise({
+				result = {
 					stdout: "",
 					stderr: "",
 					exitCode: 1,
 					timedOut,
 					aborted,
-					spawnError:
-						error instanceof SyntaxError
-							? "Could not decode oversized browser output."
-							: error instanceof Error
-								? error.message
-								: String(error),
-				});
+					spawnError: formatOverflowError(error),
+				};
 			} finally {
 				stdout.close();
 				stderr.close();
 			}
+			resolvePromise(result);
 		};
 
 		for (const [pipe, capture] of [
@@ -240,7 +275,9 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			[child.stderr, stderr],
 		] as const) {
 			pipe.on("data", (chunk: Buffer) => {
-				if (settled) return;
+				if (settled) {
+					return;
+				}
 				try {
 					capture.append(chunk);
 				} catch (error) {
@@ -256,7 +293,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 
 		child.once("error", (error: NodeJS.ErrnoException) => {
 			if (error.name === "AbortError") {
-				finish(options.signal?.aborted ? 130 : 124);
+				finish(options.signal?.aborted === true ? 130 : 124);
 				return;
 			}
 			if (error.code === "ENOENT") {
@@ -270,7 +307,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 
 		child.once("exit", (code, sig) => {
-			const resolvedCode = code ?? (sig ? 128 : 1);
+			const resolvedCode = code ?? (sig !== null ? 128 : 1);
 			exitTimer = setTimeout(() => {
 				child.stdout.destroy();
 				child.stderr.destroy();
@@ -280,7 +317,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 
 		child.once("close", (code, sig) => {
-			finish(code ?? (sig ? 128 : 1));
+			finish(code ?? (sig !== null ? 128 : 1));
 		});
 	});
 }

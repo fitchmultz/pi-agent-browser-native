@@ -141,6 +141,12 @@ const SHARED_HOST_BYPASS_FLAGS = new Set([
 ]);
 
 const CLOSE_COMMANDS = new Set(["close", "quit", "exit"]);
+const STATELESS_ROOT_COMMANDS = new Set(["skills", "install"]);
+const STATELESS_SUBCOMMANDS = new Map<string, ReadonlySet<string>>([
+	["session", new Set(["list", "id"])],
+	["auth", new Set(["list", "show", "save", "delete"])],
+	["state", new Set(["list", "show", "clean", "clear", "rename"])],
+]);
 
 export interface ParsedArgv {
 	readonly command: string | undefined;
@@ -168,32 +174,179 @@ function isStatelessLocalCommand(
 	if (command === undefined) {
 		return false;
 	}
-	if (command === "skills" || command === "install") {
+	if (STATELESS_ROOT_COMMANDS.has(command)) {
 		return true;
 	}
-	if (command === "session" && (subcommand === "list" || subcommand === "id")) {
-		return true;
+	const allowed = STATELESS_SUBCOMMANDS.get(command);
+	return allowed !== undefined && subcommand !== undefined && allowed.has(subcommand);
+}
+
+type ParsedToken = ReturnType<
+	typeof parseArgs<{
+		options: typeof PARSE_OPTIONS;
+		strict: false;
+		allowPositionals: true;
+		tokens: true;
+	}>
+>["tokens"][number];
+type OptionToken = Extract<ParsedToken, { readonly kind: "option" }>;
+
+function resolveOptionalBoolFlag(
+	name: string,
+	tokenIndex: number,
+	args: readonly string[],
+	nextToken: ParsedToken | undefined,
+): { readonly enabled: boolean; readonly consumedNext: boolean } {
+	if (!OPTIONAL_BOOL_FLAGS.has(name)) {
+		return { enabled: true, consumedNext: false };
+	}
+	const rawToken = args[tokenIndex] ?? "";
+	const eqIdx = rawToken.indexOf("=");
+	if (eqIdx > 0) {
+		return { enabled: rawToken.slice(eqIdx + 1) !== "false", consumedNext: false };
 	}
 	if (
-		command === "auth" &&
-		(subcommand === "list" ||
-			subcommand === "show" ||
-			subcommand === "save" ||
-			subcommand === "delete")
+		nextToken?.kind === "positional" &&
+		(nextToken.value === "true" || nextToken.value === "false")
 	) {
-		return true;
+		return { enabled: nextToken.value === "true", consumedNext: true };
 	}
+	return { enabled: true, consumedNext: false };
+}
+
+interface ScanState {
+	command: string | undefined;
+	subcommand: string | undefined;
+	commandIndex: number;
+	isInspection: boolean;
+	explicitSession: string | undefined;
+	explicitJson: boolean;
+	explicitEngine: string | undefined;
+	explicitHeaded: boolean;
+	explicitBackground: boolean | undefined;
+	explicitAutoConnect: boolean;
+	explicitCloseAll: boolean;
+	bypassesFromOtherFlags: boolean;
+	screenshotPath: string | undefined;
+	evalTimeoutMs: number | undefined;
+	sawOptionTerminator: boolean;
+}
+
+function createScanState(): ScanState {
+	return {
+		command: undefined,
+		subcommand: undefined,
+		commandIndex: -1,
+		isInspection: false,
+		explicitSession: undefined,
+		explicitJson: false,
+		explicitEngine: undefined,
+		explicitHeaded: false,
+		explicitBackground: undefined,
+		explicitAutoConnect: false,
+		explicitCloseAll: false,
+		bypassesFromOtherFlags: false,
+		screenshotPath: undefined,
+		evalTimeoutMs: undefined,
+		sawOptionTerminator: false,
+	};
+}
+
+function patchPositional(
+	state: Readonly<ScanState>,
+	value: string,
+	index: number,
+): Partial<ScanState> {
+	const command = state.command ?? value;
+	const commandIndex = state.command === undefined ? index : state.commandIndex;
+	const subcommand =
+		state.command !== undefined && state.subcommand === undefined ? value : state.subcommand;
+	let screenshotPath = state.screenshotPath;
+	if (command === "screenshot" && index > commandIndex && screenshotPath === undefined) {
+		screenshotPath = value.length > 0 ? value : undefined;
+	}
+	return { command, commandIndex, subcommand, screenshotPath };
+}
+
+function patchBoolOption(name: string, enabled: boolean): Partial<ScanState> | undefined {
+	switch (name) {
+		case "json":
+			return { explicitJson: enabled };
+		case "headed":
+			return { explicitHeaded: enabled };
+		case "background":
+			return { explicitBackground: enabled };
+		case "auto-connect":
+			return { explicitAutoConnect: enabled };
+		case "no-auto-connect":
+			return { explicitAutoConnect: !enabled, bypassesFromOtherFlags: true };
+		default:
+			return undefined;
+	}
+}
+
+function patchValueOrBypassOption(
+	state: Readonly<ScanState>,
+	name: string,
+	value: string | undefined,
+): Partial<ScanState> {
+	if (name === "session" && value !== undefined) {
+		return { explicitSession: value, bypassesFromOtherFlags: true };
+	}
+	if (name === "engine" && value !== undefined) {
+		const lower = value.toLowerCase();
+		const nonChrome = lower !== "chrome" && lower !== "chromium";
+		return {
+			explicitEngine: value,
+			bypassesFromOtherFlags: state.bypassesFromOtherFlags || nonChrome,
+		};
+	}
+	// `wait --state <visible|hidden|...>` is a wait predicate, not launch storage state.
+	if (name === "state" && state.command === "wait") {
+		return {};
+	}
+	return SHARED_HOST_BYPASS_FLAGS.has(name) ? { bypassesFromOtherFlags: true } : {};
+}
+
+function parseEvalTimeout(
+	state: Readonly<ScanState>,
+	value: string | undefined,
+): number | undefined {
 	if (
-		command === "state" &&
-		(subcommand === "list" ||
-			subcommand === "show" ||
-			subcommand === "clean" ||
-			subcommand === "clear" ||
-			subcommand === "rename")
+		state.command !== "eval" ||
+		state.subcommand !== undefined ||
+		state.sawOptionTerminator ||
+		value === undefined
 	) {
-		return true;
+		return state.evalTimeoutMs;
 	}
-	return false;
+	const ms = Number(value);
+	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+}
+
+function patchOption(
+	state: Readonly<ScanState>,
+	token: OptionToken,
+	args: readonly string[],
+	nextToken: ParsedToken | undefined,
+): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
+	const name = token.name;
+	const value = typeof token.value === "string" ? token.value : undefined;
+	if (name === "help" || name === "version") {
+		return { patch: { isInspection: true }, consumedNext: false };
+	}
+	if (name === "all") {
+		return { patch: { explicitCloseAll: true }, consumedNext: false };
+	}
+	if (name === "timeout") {
+		return {
+			patch: { evalTimeoutMs: parseEvalTimeout(state, value) },
+			consumedNext: false,
+		};
+	}
+	const { enabled, consumedNext } = resolveOptionalBoolFlag(name, token.index, args, nextToken);
+	const patch = patchBoolOption(name, enabled) ?? patchValueOrBypassOption(state, name, value);
+	return { patch, consumedNext };
 }
 
 /**
@@ -208,149 +361,43 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		allowPositionals: true,
 		tokens: true,
 	});
-
-	let command: string | undefined;
-	let subcommand: string | undefined;
-	let commandIndex = -1;
-	let isInspection = false;
-	let explicitSession: string | undefined;
-	let explicitJson = false;
-	let explicitEngine: string | undefined;
-	let explicitHeaded = false;
-	let explicitBackground: boolean | undefined;
-	let explicitAutoConnect = false;
-	let explicitCloseAll = false;
-	let bypassesFromOtherFlags = false;
-	let screenshotPath: string | undefined;
-	let evalTimeoutMs: number | undefined;
-	let sawOptionTerminator = false;
-
+	const state = createScanState();
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
 		if (!token) {
 			continue;
 		}
 		if (token.kind === "option-terminator") {
-			sawOptionTerminator = true;
-			continue;
-		}
-		if (token.kind === "positional") {
-			if (command === undefined) {
-				command = token.value;
-				commandIndex = token.index;
-			} else if (subcommand === undefined) {
-				subcommand = token.value;
+			state.sawOptionTerminator = true;
+		} else if (token.kind === "positional") {
+			Object.assign(state, patchPositional(state, token.value, token.index));
+		} else {
+			const updated = patchOption(state, token, args, tokens[i + 1]);
+			Object.assign(state, updated.patch);
+			if (updated.consumedNext) {
+				i += 1;
 			}
-			if (command === "screenshot" && token.index > commandIndex && screenshotPath === undefined) {
-				screenshotPath = token.value.length > 0 ? token.value : undefined;
-			}
-			continue;
-		}
-
-		// `token.kind === "option"`
-		const name = token.name;
-		const value = typeof token.value === "string" ? token.value : undefined;
-
-		if (name === "help" || name === "version") {
-			isInspection = true;
-			continue;
-		}
-		if (name === "all") {
-			explicitCloseAll = true;
-			continue;
-		}
-		if (
-			name === "timeout" &&
-			command === "eval" &&
-			subcommand === undefined &&
-			!sawOptionTerminator &&
-			value !== undefined
-		) {
-			const ms = Number(value);
-			evalTimeoutMs = Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-			continue;
-		}
-
-		// Handle both `--flag=false` inline values and optional separated `true`/`false` tokens.
-		let boolEnabled = true;
-		if (OPTIONAL_BOOL_FLAGS.has(name)) {
-			const rawToken = args[token.index] ?? "";
-			const eqIdx = rawToken.indexOf("=");
-			if (eqIdx > 0) {
-				boolEnabled = rawToken.slice(eqIdx + 1) !== "false";
-			} else {
-				const next = tokens[i + 1];
-				if (next?.kind === "positional" && (next.value === "true" || next.value === "false")) {
-					boolEnabled = next.value === "true";
-					i += 1;
-				}
-			}
-		}
-
-		if (name === "json") {
-			explicitJson = boolEnabled;
-			continue;
-		}
-		if (name === "headed") {
-			explicitHeaded = boolEnabled;
-			continue;
-		}
-		if (name === "background") {
-			explicitBackground = boolEnabled;
-			continue;
-		}
-		if (name === "auto-connect") {
-			explicitAutoConnect = boolEnabled;
-			continue;
-		}
-		if (name === "no-auto-connect") {
-			explicitAutoConnect = !boolEnabled;
-			bypassesFromOtherFlags = true;
-			continue;
-		}
-		if (name === "session" && value !== undefined) {
-			explicitSession = value;
-			bypassesFromOtherFlags = true;
-			continue;
-		}
-		if (name === "engine" && value !== undefined) {
-			explicitEngine = value;
-			const lower = value.toLowerCase();
-			if (lower !== "chrome" && lower !== "chromium") {
-				bypassesFromOtherFlags = true;
-			}
-			continue;
-		}
-		// `wait --state <visible|hidden|...>` is a wait predicate, not launch storage state.
-		if (name === "state" && command === "wait") {
-			continue;
-		}
-		if (SHARED_HOST_BYPASS_FLAGS.has(name)) {
-			bypassesFromOtherFlags = true;
 		}
 	}
-
-	const bypassesSharedHost = bypassesFromOtherFlags || explicitHeaded || explicitAutoConnect;
-
-	const isClose = command !== undefined && CLOSE_COMMANDS.has(command);
-	const isCloseAll = isClose && explicitCloseAll;
-
+	const bypassesSharedHost =
+		state.bypassesFromOtherFlags || state.explicitHeaded || state.explicitAutoConnect;
+	const isClose = state.command !== undefined && CLOSE_COMMANDS.has(state.command);
 	return {
-		command,
-		subcommand,
-		commandIndex,
-		isInspection,
-		isStatelessLocal: isStatelessLocalCommand(command, subcommand),
+		command: state.command,
+		subcommand: state.subcommand,
+		commandIndex: state.commandIndex,
+		isInspection: state.isInspection,
+		isStatelessLocal: isStatelessLocalCommand(state.command, state.subcommand),
 		isClose,
-		isCloseAll,
-		explicitSession,
-		explicitJson,
-		explicitEngine,
-		explicitHeaded,
-		explicitBackground,
+		isCloseAll: isClose && state.explicitCloseAll,
+		explicitSession: state.explicitSession,
+		explicitJson: state.explicitJson,
+		explicitEngine: state.explicitEngine,
+		explicitHeaded: state.explicitHeaded,
+		explicitBackground: state.explicitBackground,
 		bypassesSharedHost,
 		bypassesProfileDefault: bypassesSharedHost,
-		screenshotPath,
-		evalTimeoutMs,
+		screenshotPath: state.screenshotPath,
+		evalTimeoutMs: state.evalTimeoutMs,
 	};
 }
