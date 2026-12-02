@@ -286,13 +286,17 @@ export function buildLinuxContainerBrowserFlags(
 }
 
 /**
- * Port of `agent-browser` 0.45.0 (`cli/src/flags.rs` `split_launch_args`):
- * newlines always split; commas split only when the next non-space characters start with `--`,
- * preserving commas inside flag values such as `--disable-features=A,B` or `--window-size=1280,720`.
+ * Port of `agent-browser` 0.45.0 (`cli/src/flags.rs` `split_launch_args` + `push_launch_arg`):
+ * `\n` and `\r` always split; commas split only when the next non-space characters start with `--`;
+ * each resulting token trims leading/trailing commas and whitespace.
  */
+function trimArgToken(token: string): string {
+	return token.replace(/^[,\s]+|[,\s]+$/gu, "");
+}
+
 function splitAgentBrowserArgs(raw: string): string[] {
 	const result: string[] = [];
-	for (const line of raw.split(/\r?\n/u)) {
+	for (const line of raw.split(/[\r\n]+/u)) {
 		let current = "";
 		for (let i = 0; i < line.length; i++) {
 			const ch = line[i] ?? "";
@@ -303,7 +307,7 @@ function splitAgentBrowserArgs(raw: string): string[] {
 					.trimStart()
 					.startsWith("--")
 			) {
-				const trimmed = current.trim();
+				const trimmed = trimArgToken(current);
 				if (trimmed.length > 0) {
 					result.push(trimmed);
 				}
@@ -312,7 +316,7 @@ function splitAgentBrowserArgs(raw: string): string[] {
 			}
 			current += ch;
 		}
-		const trimmed = current.trim();
+		const trimmed = trimArgToken(current);
 		if (trimmed.length > 0) {
 			result.push(trimmed);
 		}
@@ -391,28 +395,38 @@ function firstNonEmpty(...values: ReadonlyArray<string | undefined>): string | u
 	return undefined;
 }
 
+function trimProxyTrailingSlashes(server: string): string {
+	const trimmed = server.replace(/\/+$/u, "");
+	return trimmed.endsWith(":") ? server : trimmed;
+}
+
 /**
- * Strip embedded credentials from a proxy URL so secrets never appear in browser argv (`/proc/cmdline`),
- * returning the server-only value and whether proxy credentials were present.
+ * String-based proxy sanitizer matching `agent-browser` 0.45.0 (`cli/src/session_settings/proxy.rs`
+ * + `cli/src/native/cdp/chrome.rs`): strips embedded userinfo even when the port/host fails strict
+ * `new URL()` parsing so credentials never appear in browser argv, and trims trailing slashes so
+ * Chromium does not fail with `net::ERR_NO_SUPPORTED_PROXIES`.
  */
 function sanitizeProxyServer(rawProxy: string): {
 	readonly server: string;
 	readonly hasCredentials: boolean;
 } {
-	if (!rawProxy.includes("://")) {
-		return { server: rawProxy, hasCredentials: false };
+	const schemeIdx = rawProxy.indexOf("://");
+	const scheme = schemeIdx >= 0 ? rawProxy.slice(0, schemeIdx + 3) : "";
+	const afterScheme = schemeIdx >= 0 ? rawProxy.slice(schemeIdx + 3) : rawProxy;
+	const slashIdx = afterScheme.indexOf("/");
+	const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+	const atIdx = authority.lastIndexOf("@");
+	if (atIdx >= 0) {
+		const hostAndRest = afterScheme.slice(atIdx + 1);
+		return {
+			server: trimProxyTrailingSlashes(`${scheme}${hostAndRest}`),
+			hasCredentials: true,
+		};
 	}
-	try {
-		const parsed = new URL(rawProxy);
-		const hasCredentials = parsed.username.length > 0 || parsed.password.length > 0;
-		if (!hasCredentials) {
-			return { server: rawProxy, hasCredentials: false };
-		}
-		const server = `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-		return { server, hasCredentials: true };
-	} catch {
-		return { server: rawProxy, hasCredentials: false };
-	}
+	return {
+		server: trimProxyTrailingSlashes(rawProxy),
+		hasCredentials: false,
+	};
 }
 
 export interface UpstreamLaunchFlagsResult {

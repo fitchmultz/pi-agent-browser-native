@@ -860,28 +860,36 @@ setInterval(() => {}, 60_000);
 			["--user-agent=ExplicitUA/3"],
 		);
 
-		// 3. Upstream split_launch_args: keeps commas inside values AND splits commas before `--` across lines.
+		// 3. Upstream split_launch_args: keeps commas inside values, splits commas before `--`,
+		//    trims trailing commas, and splits lone `\r`.
 		assert.deepEqual(
 			buildUpstreamLaunchFlags({
 				AGENT_BROWSER_ARGS:
-					"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate,--window-size=1280,720\n--no-sandbox,--disable-gpu",
+					"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate,--window-size=1280,720\n--no-sandbox,--disable-gpu,\r--lang=en-US, ",
 			}),
 			[
 				"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate",
 				"--window-size=1280,720",
 				"--no-sandbox",
 				"--disable-gpu",
+				"--lang=en-US",
 			],
 		);
 
-		// 4. Standard HTTPS_PROXY fallback + NO_PROXY fallback when no config proxyBypass is set,
-		//    and AGENT_BROWSER_PROXY_BYPASS overrides config proxyBypass.
+		// 4. Standard HTTPS_PROXY fallback trims trailing slashes (avoiding ERR_NO_SUPPORTED_PROXIES),
+		//    NO_PROXY fallback applies when no config proxyBypass is set, and AGENT_BROWSER_PROXY_BYPASS overrides config proxyBypass.
 		assert.deepEqual(
 			buildUpstreamLaunchFlags({
-				HTTPS_PROXY: "http://corp-egress:8080",
+				HTTPS_PROXY: "http://corp-egress:8080/",
 				NO_PROXY: "localhost,.corp",
 			}),
 			["--proxy-server=http://corp-egress:8080", "--proxy-bypass-list=localhost,.corp"],
+		);
+		assert.deepEqual(
+			buildUpstreamLaunchFlags({
+				AGENT_BROWSER_PROXY: "http://127.0.0.1:7890///",
+			}),
+			["--proxy-server=http://127.0.0.1:7890"],
 		);
 		assert.deepEqual(
 			buildUpstreamLaunchFlags(
@@ -902,14 +910,21 @@ setInterval(() => {}, 60_000);
 			],
 		);
 
-		// 5. Proxy credentials are stripped from browser argv and signal hasProxyAuth=true so headless
-		//    hosts delegate to agent-browser's CDP proxy-auth daemon.
+		// 5. Proxy credentials are stripped from browser argv (including trailing slashes and malformed
+		//    ports that `new URL()` rejects) and signal hasProxyAuth=true so headless hosts delegate.
 		const credResult = resolveUpstreamLaunchFlags({
-			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080",
+			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080///",
 		});
 		assert.equal(credResult.hasProxyAuth, true);
 		assert.deepEqual(credResult.flags, ["--proxy-server=http://auth-proxy.corp:8080"]);
 		assert.ok(!credResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")));
+
+		const malformedCredResult = resolveUpstreamLaunchFlags({
+			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@proxy:abc/",
+		});
+		assert.equal(malformedCredResult.hasProxyAuth, true);
+		assert.deepEqual(malformedCredResult.flags, ["--proxy-server=http://proxy:abc"]);
+		assert.ok(!malformedCredResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")));
 
 		// Verify live direct auth strips credentials from spawned args and headless host delegates to agent-browser.
 		const cdp = await startMockCdpServer();
