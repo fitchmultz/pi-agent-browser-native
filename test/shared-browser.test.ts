@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -12,7 +13,8 @@ import {
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
+import { promisify } from "node:util";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -22,6 +24,7 @@ import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import { afterEach, describe, it } from "node:test";
 import {
+	buildLinuxContainerBrowserFlags,
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
@@ -30,6 +33,8 @@ import {
 	openSharedAuthWindow,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -153,6 +158,7 @@ describe("shared persistent browser orchestration", () => {
 		const cdp = await startMockCdpServer();
 		const env = {
 			...process.env,
+			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
 			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -231,6 +237,8 @@ describe("shared persistent browser orchestration", () => {
 		const { AGENT_BROWSER_BACKGROUND: _ignoredBg, ...cleanProcessEnv } = process.env;
 		const env: NodeJS.ProcessEnv = {
 			...cleanProcessEnv,
+			AGENT_BROWSER_ARGS: "--disable-gpu",
+			AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),
 			PI_AGENT_BROWSER_BIN: fakeBin,
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
 		};
@@ -239,6 +247,17 @@ describe("shared persistent browser orchestration", () => {
 		const host1 = await ensureSharedHost({ config, cwd: dir, env });
 		assert.equal(host1.port, port);
 		assert.equal(host1.hostSession, "pi-shared-browser");
+		const hostLaunchCalls = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { args: string[] });
+		const hostOpen = hostLaunchCalls.find((c) => c.args.includes("open"));
+		assert.ok(hostOpen?.args.includes("--idle-timeout"));
+		assert.ok(hostOpen?.args.includes("60000"));
+		assert.ok(
+			!hostOpen?.args.includes("--args"),
+			"fallback host launch must not pass --args and clobber AGENT_BROWSER_ARGS/config args",
+		);
 
 		const callsAfterLaunch = readFileSync(logPath, "utf8").trim().split("\n").length;
 
@@ -518,8 +537,12 @@ setInterval(() => {}, 60_000);
 		);
 		chmodSync(fakeBrowser, 0o755);
 
+		const agentLogPath = join(dir, "agent-browser-calls.jsonl");
+		const fakeAgentBin = makeFakeAgentBrowser(dir, agentLogPath, cdp.port);
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
+			// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
+			PI_AGENT_BROWSER_BIN: fakeAgentBin,
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
 		};
 		const config = {
@@ -598,8 +621,162 @@ setInterval(() => {}, 60_000);
 			await stopSharedHost({ config, cwd: dir, env });
 			assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
 			assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
+
+			// 5. Positive browser.idleTimeoutMs delegates headless host launch to agent-browser --idle-timeout
+			//    without clobbering AGENT_BROWSER_ARGS.
+			const idleConfig = {
+				mode: "shared" as const,
+				idleTimeoutMs: 45_000,
+				executablePath: fakeBrowser,
+			};
+			const idleHost = await ensureSharedHost({
+				config: idleConfig,
+				cwd: dir,
+				env: { ...env, AGENT_BROWSER_ARGS: "--lang=en-US" },
+			});
+			assert.equal(idleHost.port, cdp.port);
+			const agentCalls = readFileSync(agentLogPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { args: string[] });
+			const idleOpen = agentCalls.find((c) => c.args.includes("open"));
+			assert.ok(idleOpen?.args.includes("--idle-timeout"));
+			assert.ok(idleOpen?.args.includes("45000"));
+			assert.ok(!idleOpen?.args.includes("--args"));
+
+			// 6. Immediate non-zero exit from a failing browser executable rejects openSharedAuthWindow cleanly.
+			const failingBrowser = join(dir, "failing-chrome");
+			writeFileSync(failingBrowser, "#!/usr/bin/env node\nprocess.exit(1);\n");
+			chmodSync(failingBrowser, 0o755);
+			await assert.rejects(
+				() =>
+					openSharedAuthWindow({
+						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+						cwd: dir,
+						env,
+					}),
+				/exited immediately/i,
+			);
 		} finally {
 			// Ensure no fake browser process lingers on assertion failure.
+			if (existsSync(logPath)) {
+				for (const line of readFileSync(logPath, "utf8").trim().split("\n")) {
+					try {
+						const { pid } = JSON.parse(line) as { pid?: number };
+						if (pid) process.kill(pid, "SIGTERM");
+					} catch {
+						// Ignore already-exited PIDs.
+					}
+				}
+			}
+		}
+	});
+
+	it("computes Linux root/container sandbox and /dev/shm flags for direct launches", () => {
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags({ CI: "1" }, { platform: "darwin", euid: 0, devShmBytes: 1 }),
+			[],
+		);
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{
+					platform: "linux",
+					euid: 1000,
+					hasContainerMarker: false,
+					devShmBytes: 256 * 1024 * 1024,
+				},
+			),
+			[],
+		);
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{ platform: "linux", euid: 0, hasContainerMarker: false, devShmBytes: 64 * 1024 * 1024 },
+			),
+			["--no-sandbox", "--disable-dev-shm-usage"],
+		);
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{ CI: "true" },
+				{
+					platform: "linux",
+					euid: 1000,
+					hasContainerMarker: false,
+					devShmBytes: 256 * 1024 * 1024,
+				},
+			),
+			["--no-sandbox"],
+		);
+		assert.deepEqual(
+			buildLinuxContainerBrowserFlags(
+				{},
+				{ platform: "linux", euid: 1000, hasContainerMarker: true, devShmBytes: 256 * 1024 * 1024 },
+			),
+			["--no-sandbox"],
+		);
+	});
+
+	it("settles standalone CLI `pi-agent-browser auth` and `auth --headless` cleanly without exit 13", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-cli-auth-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "cli-browser.jsonl");
+		const cdp = await startMockCdpServer();
+		const fakeBrowser = join(dir, "fake-chrome");
+		writeFileSync(
+			fakeBrowser,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
+const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
+if (args.includes("--remote-debugging-port=0") && dataDir) {
+	fs.mkdirSync(dataDir, { recursive: true });
+	setTimeout(() => {
+		fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser\\n");
+	}, 150);
+}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+		);
+		chmodSync(fakeBrowser, 0o755);
+
+		const globalConfig = join(dir, "config.json");
+		writeFileSync(
+			globalConfig,
+			JSON.stringify({ browser: { mode: "shared", executablePath: fakeBrowser } }),
+		);
+		const profileRoot = join(dir, "profiles");
+		const profileDir = join(profileRoot, "profile");
+		const cliScript = resolvePath("scripts/config-cli.mjs");
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
+			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		};
+
+		try {
+			const authOut = await execFileAsync(
+				process.execPath,
+				[cliScript, "auth", "https://accounts.google.com"],
+				{ cwd: dir, env },
+			);
+			assert.match(authOut.stdout, /Opened clean sign-in browser/);
+			assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
+			assert.equal(existsSync(`${profileDir}.lock`), false);
+
+			const headlessOut = await execFileAsync(process.execPath, [cliScript, "auth", "--headless"], {
+				cwd: dir,
+				env,
+			});
+			assert.match(headlessOut.stdout, /Switched shared browser/);
+			assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
+			assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+			assert.equal(existsSync(`${profileDir}.lock`), false);
+		} finally {
 			if (existsSync(logPath)) {
 				for (const line of readFileSync(logPath, "utf8").trim().split("\n")) {
 					try {

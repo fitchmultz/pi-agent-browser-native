@@ -5,6 +5,7 @@ import {
 	openSync,
 	readFileSync,
 	renameSync,
+	statfsSync,
 	statSync,
 	rmSync,
 	unlinkSync,
@@ -120,8 +121,8 @@ function isLockStale(lockPath: string): boolean {
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolvePromise) => {
-		const timer = setTimeout(resolvePromise, ms);
-		timer.unref();
+		// Keep timer ref'd so standalone CLI top-level `await` cannot exit 13 mid-poll.
+		setTimeout(resolvePromise, ms);
 	});
 }
 
@@ -176,8 +177,8 @@ function resolveExecutable(config: BrowserConfig, env: NodeJS.ProcessEnv): strin
 
 /**
  * Resolve a local browser executable for direct spawning (clean no-CDP sign-in and real-keychain
- * persistent host). Returns undefined when a test overrides `PI_AGENT_BROWSER_BIN` without setting
- * an explicit `config.executablePath`, or when no local browser binary is installed on disk.
+ * persistent host). Returns undefined when no local browser binary exists on disk (e.g. relying
+ * on `agent-browser`'s managed browser binary).
  */
 function resolveDirectBrowserExecutable(
 	config: BrowserConfig,
@@ -189,15 +190,57 @@ function resolveDirectBrowserExecutable(
 		}
 		return config.executablePath;
 	}
-	if (env.PI_AGENT_BROWSER_BIN && env.PI_AGENT_BROWSER_BIN.length > 0) {
-		return undefined;
-	}
 	if (env.AGENT_BROWSER_EXECUTABLE_PATH && env.AGENT_BROWSER_EXECUTABLE_PATH.length > 0) {
 		return existsSync(env.AGENT_BROWSER_EXECUTABLE_PATH)
 			? env.AGENT_BROWSER_EXECUTABLE_PATH
 			: undefined;
 	}
 	return detectPreferredBrowserExecutable(env);
+}
+
+const MIN_DEV_SHM_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Mirror `agent-browser` 0.45.0 (`chrome.rs`) Linux sandbox/shared-memory guards so direct
+ * launches work in root, CI, Docker/Podman, and low-`/dev/shm` Linux containers.
+ */
+export function buildLinuxContainerBrowserFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	probe: {
+		readonly platform?: NodeJS.Platform;
+		readonly euid?: number;
+		readonly hasContainerMarker?: boolean;
+		readonly devShmBytes?: number;
+	} = {},
+): string[] {
+	const platform = probe.platform ?? process.platform;
+	if (platform !== "linux") {
+		return [];
+	}
+	const flags: string[] = [];
+	const euid =
+		probe.euid ?? (typeof process.geteuid === "function" ? process.geteuid() : undefined);
+	const inContainer =
+		probe.hasContainerMarker ??
+		(existsSync("/.dockerenv") ||
+			existsSync("/run/.containerenv") ||
+			Boolean(env.KUBERNETES_SERVICE_HOST));
+	if (euid === 0 || Boolean(env.CI) || inContainer) {
+		flags.push("--no-sandbox");
+	}
+	let devShmBytes = probe.devShmBytes;
+	if (devShmBytes === undefined) {
+		try {
+			const stats = statfsSync("/dev/shm");
+			devShmBytes = stats.bsize * stats.blocks;
+		} catch {
+			// /dev/shm unavailable; skip check.
+		}
+	}
+	if (devShmBytes !== undefined && devShmBytes < MIN_DEV_SHM_BYTES) {
+		flags.push("--disable-dev-shm-usage");
+	}
+	return flags;
 }
 
 function authMarkerPath(profileDir: string): string {
@@ -298,7 +341,6 @@ async function closeHostViaCdp(endpoint: HostEndpoint): Promise<boolean> {
 			}
 			finish(sent);
 		}, CDP_CLOSE_TIMEOUT_MS);
-		timer.unref();
 		const ws = new WebSocket(wsUrl);
 		ws.addEventListener("open", () => {
 			sent = true;
@@ -364,32 +406,50 @@ async function spawnDetachedBrowser(
 		});
 		let settled = false;
 		let readyTimer: ReturnType<typeof setTimeout> | undefined;
-		const finishError = (err: Error): void => {
+		const cleanup = (): void => {
+			if (readyTimer) {
+				clearTimeout(readyTimer);
+				readyTimer = undefined;
+			}
+			child.removeListener("error", onError);
+			child.removeListener("exit", onExit);
+		};
+		const onError = (err: Error): void => {
 			if (!settled) {
 				settled = true;
-				if (readyTimer) {
-					clearTimeout(readyTimer);
-				}
+				cleanup();
 				rejectPromise(err);
 			}
 		};
-		child.once("error", finishError);
+		const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+			// Exit code 0 is expected when forwarding a URL to an existing browser via ProcessSingleton.
+			if (!settled && (code !== 0 || signal !== null)) {
+				settled = true;
+				cleanup();
+				rejectPromise(
+					new Error(
+						`Browser executable (${executablePath}) exited immediately (${signal ? `signal ${signal}` : `code ${code}`}).`,
+					),
+				);
+			}
+		};
+		child.once("error", onError);
+		child.once("exit", onExit);
 		child.once("spawn", () => {
 			const pid = child.pid;
 			if (pid === undefined) {
-				finishError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
+				onError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
 				return;
 			}
 			child.unref();
-			// Brief tick to surface immediate launch failures cleanly.
+			// Keep timer ref'd for 50ms so standalone CLI top-level `await` cannot exit 13 before settling.
 			readyTimer = setTimeout(() => {
 				if (!settled) {
 					settled = true;
-					child.removeListener("error", finishError);
+					cleanup();
 					resolvePromise(pid);
 				}
 			}, 50);
-			readyTimer.unref();
 		});
 	});
 }
@@ -447,6 +507,7 @@ async function startDirectHeadlessHost(
 		"--disable-blink-features=AutomationControlled",
 		"--hide-scrollbars",
 		"--window-size=1280,720",
+		...buildLinuxContainerBrowserFlags(env),
 		"about:blank",
 	];
 	const pid = await spawnDetachedBrowser(executablePath, args, env);
@@ -474,7 +535,7 @@ function buildHostLaunchArgs(
 	if (headed) {
 		args.push("--headed");
 	}
-	args.push("--args", "--disable-blink-features=AutomationControlled");
+	// Do not pass `--args` here so upstream `AGENT_BROWSER_ARGS` and `agent-browser.json` args remain intact.
 	// Per `agent-browser --help`: `--idle-timeout 0` disables auto-shutdown so persistent auth stays alive.
 	args.push("--idle-timeout", String(headed ? 0 : idleTimeoutMs));
 	args.push("--json", "open", url);
@@ -539,7 +600,8 @@ export async function ensureSharedHost(options: {
 
 		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 		const directBin = resolveDirectBrowserExecutable(options.config, env);
-		if (directBin) {
+		// Positive `idleTimeoutMs` delegates headless host lifecycle to `agent-browser --idle-timeout`.
+		if (directBin && options.config.idleTimeoutMs === 0) {
 			await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
 			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env, options.signal);
 			return { ...endpoint, profileDir, hostSession, profileLabel };
@@ -939,6 +1001,7 @@ export async function openSharedAuthWindow(options: {
 					`--user-data-dir=${profileDir}`,
 					"--no-first-run",
 					"--no-default-browser-check",
+					...buildLinuxContainerBrowserFlags(env),
 					...(requestedUrl ? [requestedUrl] : []),
 				];
 				if (existingAuth) {
@@ -1026,7 +1089,7 @@ export async function openSharedAuthWindow(options: {
 
 		await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
 
-		if (directBin) {
+		if (directBin && options.config.idleTimeoutMs === 0) {
 			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env);
 			return {
 				hostSession,
