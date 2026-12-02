@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.53 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: adopt strict Oxlint and Oxfmt standard v5.8 (#474) ([f70c5f1](https://github.com/fitchmultz/pi-agent-browser-native/commit/f70c5f115d1e96d93bab17f6a4ac2e21c45bbbec))
+
+### What's Changed
+
+- chore: adopt strict Oxlint and Oxfmt standard v5.8 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/474
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.52...v0.9.53
+
 ## 0.9.52 - 2026-12-01
 
 <!-- npm-release:unreleased:start -->
