@@ -91,7 +91,11 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			undefined,
 			ctxA,
 		);
-		assert.equal(openA.isError, false);
+		assert.equal(
+			openA.isError,
+			false,
+			openA.content[0]?.type === "text" ? openA.content[0].text : "",
+		);
 
 		const fillPipe = await tool.execute(
 			"r2",

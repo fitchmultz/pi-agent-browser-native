@@ -551,6 +551,27 @@ setInterval(() => {}, 60_000);
 			executablePath: fakeBrowser,
 		};
 
+		const waitForLaunches = async (
+			expectedCount: number,
+			deadline = Date.now() + 5_000,
+		): Promise<Array<{ pid: number; args: string[] }>> => {
+			if (existsSync(logPath)) {
+				const lines = readFileSync(logPath, "utf8")
+					.trim()
+					.split("\n")
+					.filter(Boolean)
+					.map((l) => JSON.parse(l) as { pid: number; args: string[] });
+				if (lines.length >= expectedCount) {
+					return lines;
+				}
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out waiting for ${expectedCount} fake browser launch log entries`);
+			}
+			await new Promise((r) => setTimeout(r, 25));
+			return waitForLaunches(expectedCount, deadline);
+		};
+
 		try {
 			// 1. `/browser-auth` opens clean stock browser: NO --remote-debugging-port, NO mock keychain, NO --disable-sync.
 			const auth = await openSharedAuthWindow({
@@ -564,10 +585,7 @@ setInterval(() => {}, 60_000);
 			assert.equal(auth.port, undefined);
 			assert.ok(typeof auth.pid === "number" && auth.pid > 0);
 
-			const launches1 = readFileSync(logPath, "utf8")
-				.trim()
-				.split("\n")
-				.map((l) => JSON.parse(l) as { pid: number; args: string[] });
+			const launches1 = await waitForLaunches(1);
 			assert.equal(launches1.length, 1);
 			const authArgs = launches1[0]?.args ?? [];
 			assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
@@ -600,10 +618,7 @@ setInterval(() => {}, 60_000);
 			assert.equal(headless.headed, false);
 			assert.equal(headless.port, cdp.port);
 
-			const launches2 = readFileSync(logPath, "utf8")
-				.trim()
-				.split("\n")
-				.map((l) => JSON.parse(l) as { pid: number; args: string[] });
+			const launches2 = await waitForLaunches(2);
 			assert.equal(launches2.length, 2);
 			const hostArgs = launches2[1]?.args ?? [];
 			assert.ok(hostArgs.includes("--remote-debugging-port=0"));
@@ -644,18 +659,19 @@ setInterval(() => {}, 60_000);
 			assert.ok(idleOpen?.args.includes("45000"));
 			assert.ok(!idleOpen?.args.includes("--args"));
 
-			// 6. Immediate non-zero exit from a failing browser executable rejects openSharedAuthWindow cleanly.
+			// 6. Immediate exit from a failing browser executable rejects ensureSharedHost cleanly.
 			const failingBrowser = join(dir, "failing-chrome");
 			writeFileSync(failingBrowser, "#!/usr/bin/env node\nprocess.exit(1);\n");
 			chmodSync(failingBrowser, 0o755);
 			await assert.rejects(
 				() =>
-					openSharedAuthWindow({
+					ensureSharedHost({
 						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+						profileOverride: "failing-profile",
 						cwd: dir,
 						env,
 					}),
-				/exited immediately/i,
+				/exited before DevToolsActivePort/i,
 			);
 		} finally {
 			// Ensure no fake browser process lingers on assertion failure.

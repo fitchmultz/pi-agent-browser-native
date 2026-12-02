@@ -45,10 +45,27 @@ interface ProcessMarkerRecord {
 	readonly executablePath?: string;
 }
 
+/**
+ * Persistent shared browser orchestration.
+ *
+ * Why direct browser launches are used when a local Brave/Chrome/Chromium binary is available:
+ * `agent-browser` 0.45.0 (`cli/src/native/cdp/chrome.rs`) unconditionally injects
+ * `--remote-debugging-port=0` (sets `navigator.webdriver = true`, rejected by Google Sign-In),
+ * `--disable-sync`, `--password-store=basic`, and `--use-mock-keychain`. Cookies written with the
+ * real OS keychain during a clean sign-in cannot be decrypted if the headless host later launches
+ * with `--use-mock-keychain`. Launching both `/browser-auth` (stock browser, no CDP) and the
+ * default (`idleTimeoutMs === 0`) persistent headless host directly keeps both on the real OS
+ * keychain with zero Keychain prompts on signed macOS Chrome/Brave bundles. Positive
+ * `browser.idleTimeoutMs` delegates headless host lifecycle to `agent-browser --idle-timeout`
+ * rather than adding a custom idle-watchdog daemon.
+ */
+
 const LOCK_POLL_MS = 100;
 /** Localhost loopback TCP connect/refuse settles in <5ms; 1s absorbs cold CI startup jitter. */
 const CDP_PROBE_TIMEOUT_MS = 1_000;
-const DIRECT_HOST_READY_TIMEOUT_MS = 15_000;
+/** Match `ensureSharedHost`'s 30s upstream launch budget for cold browser startup on slower CI VMs. */
+const DIRECT_HOST_READY_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
+/** Match `shared-browser`'s existing 5s host-close grace window for graceful profile flush. */
 const PROCESS_EXIT_TIMEOUT_MS = 5_000;
 const CDP_CLOSE_TIMEOUT_MS = 3_000;
 
@@ -405,51 +422,26 @@ async function spawnDetachedBrowser(
 			detached: true,
 		});
 		let settled = false;
-		let readyTimer: ReturnType<typeof setTimeout> | undefined;
-		const cleanup = (): void => {
-			if (readyTimer) {
-				clearTimeout(readyTimer);
-				readyTimer = undefined;
-			}
-			child.removeListener("error", onError);
-			child.removeListener("exit", onExit);
-		};
-		const onError = (err: Error): void => {
+		const finishError = (err: Error): void => {
 			if (!settled) {
 				settled = true;
-				cleanup();
 				rejectPromise(err);
 			}
 		};
-		const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-			// Exit code 0 is expected when forwarding a URL to an existing browser via ProcessSingleton.
-			if (!settled && (code !== 0 || signal !== null)) {
-				settled = true;
-				cleanup();
-				rejectPromise(
-					new Error(
-						`Browser executable (${executablePath}) exited immediately (${signal ? `signal ${signal}` : `code ${code}`}).`,
-					),
-				);
-			}
-		};
-		child.once("error", onError);
-		child.once("exit", onExit);
+		child.once("error", finishError);
 		child.once("spawn", () => {
-			const pid = child.pid;
-			if (pid === undefined) {
-				onError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
+			if (settled) {
 				return;
 			}
+			const pid = child.pid;
+			if (pid === undefined) {
+				finishError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
+				return;
+			}
+			settled = true;
+			child.removeListener("error", finishError);
 			child.unref();
-			// Keep timer ref'd for 50ms so standalone CLI top-level `await` cannot exit 13 before settling.
-			readyTimer = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					cleanup();
-					resolvePromise(pid);
-				}
-			}, 50);
+			resolvePromise(pid);
 		});
 	});
 }
