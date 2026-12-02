@@ -26,7 +26,9 @@ import {
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
+	inspectSharedHostStatus,
 	openSharedAuthWindow,
+	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 
 const tempDirs: string[] = [];
@@ -486,5 +488,128 @@ describe("shared persistent browser orchestration", () => {
 		);
 		assert.equal(optOutAttach?.backgroundEnv, undefined);
 		assert.equal(envZeroAttach?.backgroundEnv, "0");
+	});
+
+	it("launches /browser-auth cleanly without remote debugging or mock keychain and switches cleanly to direct headless host", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-direct-auth-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "browser-launches.jsonl");
+		const cdp = await startMockCdpServer();
+
+		// Fake local browser binary: writes args to logPath, writes DevToolsActivePort when launched
+		// with --remote-debugging-port=0, and stays alive until SIGTERM.
+		const fakeBrowser = join(dir, "fake-chrome");
+		writeFileSync(
+			fakeBrowser,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
+const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
+if (args.includes("--remote-debugging-port=0") && dataDir) {
+	fs.mkdirSync(dataDir, { recursive: true });
+	fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser\\n");
+}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+		);
+		chmodSync(fakeBrowser, 0o755);
+
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+		};
+		const config = {
+			mode: "shared" as const,
+			idleTimeoutMs: 0,
+			executablePath: fakeBrowser,
+		};
+
+		try {
+			// 1. `/browser-auth` opens clean stock browser: NO --remote-debugging-port, NO mock keychain, NO --disable-sync.
+			const auth = await openSharedAuthWindow({
+				config,
+				cwd: dir,
+				env,
+				url: "https://accounts.google.com",
+			});
+			assert.equal(auth.headed, true);
+			assert.equal(auth.cleanAuth, true);
+			assert.equal(auth.port, undefined);
+			assert.ok(typeof auth.pid === "number" && auth.pid > 0);
+
+			const launches1 = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as { pid: number; args: string[] });
+			assert.equal(launches1.length, 1);
+			const authArgs = launches1[0]?.args ?? [];
+			assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
+			assert.ok(authArgs.includes("https://accounts.google.com"));
+			assert.ok(!authArgs.some((a) => a.startsWith("--remote-debugging-port")));
+			assert.ok(!authArgs.includes("--enable-automation"));
+			assert.ok(!authArgs.includes("--use-mock-keychain"));
+			assert.ok(!authArgs.includes("--password-store=basic"));
+			assert.ok(!authArgs.includes("--disable-sync"));
+
+			// 2. While sign-in window is open, status reports authWindowPid and ensureSharedHost fails clearly.
+			const statusDuringAuth = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(statusDuringAuth.running, false);
+			assert.equal(statusDuringAuth.authWindowPid, auth.pid);
+
+			await assert.rejects(
+				() => ensureSharedHost({ config, cwd: dir, env }),
+				/sign-in window is currently open/i,
+			);
+
+			// 3. `/browser-auth --headless` gracefully exits sign-in window and starts direct headless host
+			//    with --remote-debugging-port=0, --headless=new, --disable-blink-features=AutomationControlled,
+			//    and NO --use-mock-keychain so real OS keychain cookies remain readable.
+			const headless = await openSharedAuthWindow({
+				config,
+				cwd: dir,
+				env,
+				headless: true,
+			});
+			assert.equal(headless.headed, false);
+			assert.equal(headless.port, cdp.port);
+
+			const launches2 = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as { pid: number; args: string[] });
+			assert.equal(launches2.length, 2);
+			const hostArgs = launches2[1]?.args ?? [];
+			assert.ok(hostArgs.includes("--remote-debugging-port=0"));
+			assert.ok(hostArgs.includes("--headless=new"));
+			assert.ok(hostArgs.includes("--disable-blink-features=AutomationControlled"));
+			assert.ok(!hostArgs.includes("--use-mock-keychain"));
+			assert.ok(!hostArgs.includes("--password-store=basic"));
+
+			const statusAfterHeadless = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(statusAfterHeadless.running, true);
+			assert.equal(statusAfterHeadless.port, cdp.port);
+			assert.equal(statusAfterHeadless.authWindowPid, undefined);
+
+			// 4. stopSharedHost cleanly shuts down the direct host and clears markers.
+			await stopSharedHost({ config, cwd: dir, env });
+			assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
+			assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
+		} finally {
+			// Ensure no fake browser process lingers on assertion failure.
+			if (existsSync(logPath)) {
+				for (const line of readFileSync(logPath, "utf8").trim().split("\n")) {
+					try {
+						const { pid } = JSON.parse(line) as { pid?: number };
+						if (pid) process.kill(pid, "SIGTERM");
+					} catch {
+						// Ignore already-exited PIDs.
+					}
+				}
+			}
+		}
 	});
 });

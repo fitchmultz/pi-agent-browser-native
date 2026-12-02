@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -36,9 +37,19 @@ interface AttachedSessionRecord extends HostEndpoint {
 	readonly owners: number[];
 }
 
+interface ProcessMarkerRecord {
+	readonly pid: number;
+	readonly port?: number;
+	readonly browserId?: string;
+	readonly executablePath?: string;
+}
+
 const LOCK_POLL_MS = 100;
 /** Localhost loopback TCP connect/refuse settles in <5ms; 1s absorbs cold CI startup jitter. */
 const CDP_PROBE_TIMEOUT_MS = 1_000;
+const DIRECT_HOST_READY_TIMEOUT_MS = 15_000;
+const PROCESS_EXIT_TIMEOUT_MS = 5_000;
+const CDP_CLOSE_TIMEOUT_MS = 3_000;
 
 function readEndpoint(profileDir: string): HostEndpoint | undefined {
 	const portFile = join(profileDir, "DevToolsActivePort");
@@ -163,6 +174,291 @@ function resolveExecutable(config: BrowserConfig, env: NodeJS.ProcessEnv): strin
 	return detectPreferredBrowserExecutable(env);
 }
 
+/**
+ * Resolve a local browser executable for direct spawning (clean no-CDP sign-in and real-keychain
+ * persistent host). Returns undefined when a test overrides `PI_AGENT_BROWSER_BIN` without setting
+ * an explicit `config.executablePath`, or when no local browser binary is installed on disk.
+ */
+function resolveDirectBrowserExecutable(
+	config: BrowserConfig,
+	env: NodeJS.ProcessEnv,
+): string | undefined {
+	if (config.executablePath && config.executablePath.length > 0) {
+		if (!existsSync(config.executablePath)) {
+			throw new Error(`Configured browser executable not found: ${config.executablePath}`);
+		}
+		return config.executablePath;
+	}
+	if (env.PI_AGENT_BROWSER_BIN && env.PI_AGENT_BROWSER_BIN.length > 0) {
+		return undefined;
+	}
+	if (env.AGENT_BROWSER_EXECUTABLE_PATH && env.AGENT_BROWSER_EXECUTABLE_PATH.length > 0) {
+		return existsSync(env.AGENT_BROWSER_EXECUTABLE_PATH)
+			? env.AGENT_BROWSER_EXECUTABLE_PATH
+			: undefined;
+	}
+	return detectPreferredBrowserExecutable(env);
+}
+
+function authMarkerPath(profileDir: string): string {
+	return join(profileDir, ".pi-auth.json");
+}
+
+function hostMarkerPath(profileDir: string): string {
+	return join(profileDir, ".pi-host.json");
+}
+
+function readLiveProcessMarker(path: string): ProcessMarkerRecord | undefined {
+	if (!existsSync(path)) {
+		return undefined;
+	}
+	try {
+		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!isRecord(raw) || typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) {
+			rmSync(path, { force: true });
+			return undefined;
+		}
+		if (!isProcessAlive(raw.pid)) {
+			rmSync(path, { force: true });
+			return undefined;
+		}
+		return {
+			pid: raw.pid,
+			...(typeof raw.port === "number" ? { port: raw.port } : {}),
+			...(typeof raw.browserId === "string" ? { browserId: raw.browserId } : {}),
+			...(typeof raw.executablePath === "string" ? { executablePath: raw.executablePath } : {}),
+		};
+	} catch {
+		rmSync(path, { force: true });
+		return undefined;
+	}
+}
+
+function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
+	const temp = `${path}.${process.pid}.tmp`;
+	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
+	renameSync(temp, path);
+}
+
+async function waitForProcessExit(pid: number, deadline: number): Promise<boolean> {
+	if (!isProcessAlive(pid)) {
+		return true;
+	}
+	if (Date.now() >= deadline) {
+		return false;
+	}
+	await sleep(LOCK_POLL_MS);
+	return waitForProcessExit(pid, deadline);
+}
+
+async function fetchCdpBrowserWebSocketUrl(port: number): Promise<string | undefined> {
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+			signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+		});
+		if (!response.ok) {
+			await response.body?.cancel();
+			return undefined;
+		}
+		const payload: unknown = await response.json();
+		return isRecord(payload) && typeof payload.webSocketDebuggerUrl === "string"
+			? payload.webSocketDebuggerUrl
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Gracefully shut down a CDP browser host via `Browser.close` over Node's native WebSocket so
+ * Chromium flushes all cookies, localStorage, and IndexedDB to disk cleanly before exiting.
+ */
+async function closeHostViaCdp(endpoint: HostEndpoint): Promise<boolean> {
+	const wsUrl =
+		(await fetchCdpBrowserWebSocketUrl(endpoint.port)) ??
+		(endpoint.browserId ? `ws://127.0.0.1:${endpoint.port}${endpoint.browserId}` : undefined);
+	if (!wsUrl) {
+		return false;
+	}
+	return new Promise<boolean>((resolvePromise) => {
+		let settled = false;
+		let sent = false;
+		const finish = (ok: boolean): void => {
+			if (!settled) {
+				settled = true;
+				clearTimeout(timer);
+				resolvePromise(ok);
+			}
+		};
+		const timer = setTimeout(() => {
+			try {
+				ws.close();
+			} catch {
+				// Ignore close errors on timeout.
+			}
+			finish(sent);
+		}, CDP_CLOSE_TIMEOUT_MS);
+		timer.unref();
+		const ws = new WebSocket(wsUrl);
+		ws.addEventListener("open", () => {
+			sent = true;
+			ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+		});
+		ws.addEventListener("close", () => finish(sent));
+		ws.addEventListener("error", () => finish(sent));
+	});
+}
+
+async function stopSharedHostLocked(
+	profileDir: string,
+	hostSession: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<void> {
+	const hostRecord = readLiveProcessMarker(hostMarkerPath(profileDir));
+	const endpoint = readEndpoint(profileDir);
+
+	if (hostRecord) {
+		const closedViaCdp =
+			endpoint && (await probeCdpPort(endpoint.port)) ? await closeHostViaCdp(endpoint) : false;
+		const exitedAfterCdp = closedViaCdp
+			? await waitForProcessExit(hostRecord.pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS)
+			: !isProcessAlive(hostRecord.pid);
+		if (!exitedAfterCdp) {
+			try {
+				process.kill(hostRecord.pid, "SIGTERM");
+			} catch {
+				// Process already exited.
+			}
+			await waitForProcessExit(hostRecord.pid, Date.now() + 3_000);
+		}
+		rmSync(hostMarkerPath(profileDir), { force: true });
+		rmSync(join(profileDir, "DevToolsActivePort"), { force: true });
+		return;
+	}
+
+	// Legacy or fallback host started via `agent-browser --session <hostSession>`.
+	await runAgentBrowser({
+		args: ["--session", hostSession, "close"],
+		cwd,
+		env,
+		timeoutMs: 10_000,
+	});
+	if (endpoint && (await probeCdpPort(endpoint.port))) {
+		await closeHostViaCdp(endpoint);
+		await sleep(250);
+	}
+	rmSync(join(profileDir, "DevToolsActivePort"), { force: true });
+}
+
+async function spawnDetachedBrowser(
+	executablePath: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+): Promise<number> {
+	return new Promise<number>((resolvePromise, rejectPromise) => {
+		const child = spawn(executablePath, [...args], {
+			env,
+			stdio: "ignore",
+			detached: true,
+		});
+		let settled = false;
+		let readyTimer: ReturnType<typeof setTimeout> | undefined;
+		const finishError = (err: Error): void => {
+			if (!settled) {
+				settled = true;
+				if (readyTimer) {
+					clearTimeout(readyTimer);
+				}
+				rejectPromise(err);
+			}
+		};
+		child.once("error", finishError);
+		child.once("spawn", () => {
+			const pid = child.pid;
+			if (pid === undefined) {
+				finishError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
+				return;
+			}
+			child.unref();
+			// Brief tick to surface immediate launch failures cleanly.
+			readyTimer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					child.removeListener("error", finishError);
+					resolvePromise(pid);
+				}
+			}, 50);
+			readyTimer.unref();
+		});
+	});
+}
+
+async function waitForDirectHostEndpoint(
+	pid: number,
+	executablePath: string,
+	profileDir: string,
+	deadline: number,
+	signal?: AbortSignal,
+): Promise<HostEndpoint> {
+	signal?.throwIfAborted();
+	const endpoint = readEndpoint(profileDir);
+	if (endpoint && (await probeCdpPort(endpoint.port))) {
+		writeProcessMarker(hostMarkerPath(profileDir), {
+			pid,
+			port: endpoint.port,
+			...(endpoint.browserId ? { browserId: endpoint.browserId } : {}),
+			executablePath,
+		});
+		return endpoint;
+	}
+	if (!isProcessAlive(pid)) {
+		throw new Error(
+			`Shared persistent browser (${executablePath}) exited before DevToolsActivePort in ${profileDir} became ready.`,
+		);
+	}
+	if (Date.now() >= deadline) {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			// Ignore cleanup errors.
+		}
+		throw new Error(
+			`Timed out waiting for shared persistent browser (${executablePath}) DevToolsActivePort in ${profileDir}.`,
+		);
+	}
+	await sleep(LOCK_POLL_MS);
+	return waitForDirectHostEndpoint(pid, executablePath, profileDir, deadline, signal);
+}
+
+async function startDirectHeadlessHost(
+	executablePath: string,
+	profileDir: string,
+	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
+): Promise<HostEndpoint> {
+	rmSync(join(profileDir, "DevToolsActivePort"), { force: true });
+	const args = [
+		`--user-data-dir=${profileDir}`,
+		"--remote-debugging-port=0",
+		"--headless=new",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-blink-features=AutomationControlled",
+		"--hide-scrollbars",
+		"--window-size=1280,720",
+		"about:blank",
+	];
+	const pid = await spawnDetachedBrowser(executablePath, args, env);
+	return waitForDirectHostEndpoint(
+		pid,
+		executablePath,
+		profileDir,
+		Date.now() + DIRECT_HOST_READY_TIMEOUT_MS,
+		signal,
+	);
+}
+
 function buildHostLaunchArgs(
 	hostSession: string,
 	profileDir: string,
@@ -178,10 +474,29 @@ function buildHostLaunchArgs(
 	if (headed) {
 		args.push("--headed");
 	}
+	args.push("--args", "--disable-blink-features=AutomationControlled");
 	// Per `agent-browser --help`: `--idle-timeout 0` disables auto-shutdown so persistent auth stays alive.
 	args.push("--idle-timeout", String(headed ? 0 : idleTimeoutMs));
 	args.push("--json", "open", url);
 	return args;
+}
+
+/** Gracefully stop the persistent shared browser host for a profile so cookies and storage flush cleanly. */
+export async function stopSharedHost(options: {
+	readonly config: BrowserConfig;
+	readonly profileOverride?: string;
+	readonly cwd: string;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const env = options.env ?? process.env;
+	const { profileDir, hostSession } = resolveSharedProfileDir(
+		options.config,
+		options.profileOverride,
+		env,
+	);
+	await withProfileLock(`${profileDir}.lock`, async () => {
+		await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
+	});
 }
 
 /**
@@ -214,7 +529,22 @@ export async function ensureSharedHost(options: {
 			return { ...rechecked, profileDir, hostSession, profileLabel };
 		}
 
+		const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir));
+		if (liveAuth) {
+			throw new Error(
+				`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
+					`Finish signing in and quit that browser (Cmd+Q), or run /browser-auth --headless so agents can attach.`,
+			);
+		}
+
 		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+		const directBin = resolveDirectBrowserExecutable(options.config, env);
+		if (directBin) {
+			await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
+			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env, options.signal);
+			return { ...endpoint, profileDir, hostSession, profileLabel };
+		}
+
 		const stalePortFile = join(profileDir, "DevToolsActivePort");
 		if (existsSync(stalePortFile)) {
 			rmSync(stalePortFile, { force: true });
@@ -564,8 +894,10 @@ export async function closeSharedAttachedSession(options: {
 }
 
 /**
- * Open (or restart into headed mode) the shared persistent browser so the user can sign into sites once.
- * Passing `headless: true` restarts it back to headless mode while preserving all persisted logins.
+ * Open the shared persistent browser in clean sign-in mode (no `--remote-debugging-port`, no
+ * automation flags, real OS keychain) so Google, passkeys/Touch ID, Cloudflare, and Okta accept
+ * the sign-in once for all agents. Passing `headless: true` closes the sign-in window and starts
+ * the persistent headless CDP host on the exact same profile so every agent reuses the saved logins.
  */
 export async function openSharedAuthWindow(options: {
 	readonly config: BrowserConfig;
@@ -577,49 +909,148 @@ export async function openSharedAuthWindow(options: {
 }): Promise<{
 	readonly hostSession: string;
 	readonly profileDir: string;
-	readonly port: number;
+	readonly port?: number;
+	readonly pid?: number;
 	readonly headed: boolean;
-	readonly url: string;
+	readonly cleanAuth: boolean;
+	readonly url?: string;
 }> {
 	const env = options.env ?? process.env;
 	const headed = options.headless !== true;
-	const url = options.url && options.url.trim().length > 0 ? options.url.trim() : "about:blank";
+	const requestedUrl =
+		options.url && options.url.trim().length > 0 ? options.url.trim() : undefined;
 	const { profileDir, hostSession } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
 		env,
 	);
-	const executablePath = resolveExecutable(options.config, env);
+	const directBin = resolveDirectBrowserExecutable(options.config, env);
 
 	const lockPath = `${profileDir}.lock`;
 	return withProfileLock(lockPath, async () => {
 		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-		await runAgentBrowser({
-			args: ["--session", hostSession, "close"],
-			cwd: options.cwd,
-			env,
-			timeoutMs: 10_000,
-		});
-		const stalePortFile = join(profileDir, "DevToolsActivePort");
-		if (existsSync(stalePortFile)) {
-			rmSync(stalePortFile, { force: true });
+		if (headed) {
+			await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
+
+			if (directBin) {
+				const existingAuth = readLiveProcessMarker(authMarkerPath(profileDir));
+				const authArgs = [
+					`--user-data-dir=${profileDir}`,
+					"--no-first-run",
+					"--no-default-browser-check",
+					...(requestedUrl ? [requestedUrl] : []),
+				];
+				if (existingAuth) {
+					// Bring the existing sign-in browser forward (or open a new window/tab via ProcessSingleton).
+					await spawnDetachedBrowser(directBin, authArgs, env);
+					return {
+						hostSession,
+						profileDir,
+						pid: existingAuth.pid,
+						headed: true,
+						cleanAuth: true,
+						...(requestedUrl ? { url: requestedUrl } : {}),
+					};
+				}
+
+				const pid = await spawnDetachedBrowser(directBin, authArgs, env);
+				writeProcessMarker(authMarkerPath(profileDir), { pid, executablePath: directBin });
+				return {
+					hostSession,
+					profileDir,
+					pid,
+					headed: true,
+					cleanAuth: true,
+					...(requestedUrl ? { url: requestedUrl } : {}),
+				};
+			}
+
+			// Fallback when no direct local browser binary is available (or in fake-bin unit tests).
+			const fallbackUrl = requestedUrl ?? "about:blank";
+			const launchArgs = buildHostLaunchArgs(
+				hostSession,
+				profileDir,
+				resolveExecutable(options.config, env),
+				options.config.idleTimeoutMs,
+				true,
+				fallbackUrl,
+			);
+			const result = await runAgentBrowser({
+				args: launchArgs,
+				cwd: options.cwd,
+				env: { ...env, AGENT_BROWSER_BACKGROUND: "0" },
+				timeoutMs: 30_000,
+			});
+			if (result.spawnError) {
+				throw new Error(result.spawnError);
+			}
+			if (result.exitCode !== 0) {
+				const detail = (result.stderr || result.stdout).trim();
+				throw new Error(
+					`Failed to open shared auth browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
+				);
+			}
+			const port = readEndpoint(profileDir)?.port;
+			if (port === undefined || !(await probeCdpPort(port))) {
+				throw new Error(
+					`Shared auth browser launched (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
+				);
+			}
+			return {
+				hostSession,
+				profileDir,
+				port,
+				headed: true,
+				cleanAuth: false,
+				url: fallbackUrl,
+			};
 		}
 
+		// Switching back to background headless mode: gracefully close any live sign-in window first.
+		const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir));
+		if (liveAuth) {
+			try {
+				process.kill(liveAuth.pid, "SIGTERM");
+			} catch {
+				// Already exited.
+			}
+			const exited = await waitForProcessExit(liveAuth.pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS);
+			if (!exited) {
+				throw new Error(
+					`Sign-in browser (PID ${liveAuth.pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
+				);
+			}
+			rmSync(authMarkerPath(profileDir), { force: true });
+		}
+
+		await stopSharedHostLocked(profileDir, hostSession, options.cwd, env);
+
+		if (directBin) {
+			const endpoint = await startDirectHeadlessHost(directBin, profileDir, env);
+			return {
+				hostSession,
+				profileDir,
+				port: endpoint.port,
+				headed: false,
+				cleanAuth: false,
+				...(requestedUrl ? { url: requestedUrl } : {}),
+			};
+		}
+
+		const fallbackUrl = requestedUrl ?? "about:blank";
 		const launchArgs = buildHostLaunchArgs(
 			hostSession,
 			profileDir,
-			executablePath,
+			resolveExecutable(options.config, env),
 			options.config.idleTimeoutMs,
-			headed,
-			url,
+			false,
+			fallbackUrl,
 		);
-		// Interactive headed auth explicitly wants the sign-in window visible in front of the user.
-		const authEnv = headed ? { ...env, AGENT_BROWSER_BACKGROUND: "0" } : env;
 		const result = await runAgentBrowser({
 			args: launchArgs,
 			cwd: options.cwd,
-			env: authEnv,
+			env,
 			timeoutMs: 30_000,
 		});
 		if (result.spawnError) {
@@ -628,18 +1059,23 @@ export async function openSharedAuthWindow(options: {
 		if (result.exitCode !== 0) {
 			const detail = (result.stderr || result.stdout).trim();
 			throw new Error(
-				`Failed to open shared auth browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
+				`Failed to switch shared browser (${hostSession}) to headless mode: ${detail || `exit ${result.exitCode}`}`,
 			);
 		}
-
 		const port = readEndpoint(profileDir)?.port;
 		if (port === undefined || !(await probeCdpPort(port))) {
 			throw new Error(
-				`Shared auth browser launched (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
+				`Shared headless browser launched (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 			);
 		}
-
-		return { hostSession, profileDir, port, headed, url };
+		return {
+			hostSession,
+			profileDir,
+			port,
+			headed: false,
+			cleanAuth: false,
+			url: fallbackUrl,
+		};
 	});
 }
 
@@ -650,6 +1086,7 @@ export async function inspectSharedHostStatus(
 ): Promise<{
 	readonly running: boolean;
 	readonly port?: number;
+	readonly authWindowPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
@@ -661,11 +1098,13 @@ export async function inspectSharedHostStatus(
 		env,
 	);
 	const executablePath = resolveExecutable(config, env);
+	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir));
 	const port = readEndpoint(profileDir)?.port;
 	const running = port !== undefined && (await probeCdpPort(port));
 	return {
 		running,
 		...(running ? { port } : {}),
+		...(liveAuth ? { authWindowPid: liveAuth.pid } : {}),
 		profileDir,
 		hostSession,
 		profileLabel,

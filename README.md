@@ -29,16 +29,16 @@ npx --package pi-agent-browser-native pi-agent-browser status
 
 ## Shared Persistent Auth
 
-By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave (auto-detected on macOS and Linux, falling back to Google Chrome on macOS and then `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
+By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave, Google Chrome, or Chromium (auto-detected on macOS and Linux, falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
 
-1. **Sign in once** (interactive headed window):
-   - Inside Pi: `/browser-auth https://github.com`
-   - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://github.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
+1. **Sign in once** (clean interactive browser — no `--remote-debugging-port`, no automation flags, real OS keychain so Google Sign-In, Passkeys/Touch ID, Cloudflare, and Okta work normally):
+   - Inside Pi: `/browser-auth https://accounts.google.com`
+   - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://accounts.google.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
+   - When you finish signing in, quit that browser window (`Cmd+Q`) or run `/browser-auth --headless` so agents can attach to the saved profile in headless mode.
 2. **Every Pi session & subagent reuses that auth automatically:**
+   - The persistent headless host runs the same profile with the real OS keychain and `--disable-blink-features=AutomationControlled`, so cookies, `localStorage`, and `IndexedDB` saved during sign-in decrypt and survive restarts.
    - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 1800000`), and subagents spawned by that root session share its pinned tab. The attached daemon disconnects after 30 idle minutes. Returning to the same live host reuses the tab. Reloading or restarting Pi keeps it; the last owner to quit closes the recorded tab without closing the shared browser.
-   - Cookies, `localStorage`, and `IndexedDB` are shared live and survive restarts.
    - Closing an agent session closes only its own tab — the shared browser stays running.
-   - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `npx --package pi-agent-browser-native pi-agent-browser auth --headless`.
    - Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
 3. **Need a clean unauthenticated run or direct upstream launch?**
    - Pass `sessionMode: "fresh"` on any `agent_browser` call for a disposable, unauthenticated browser session.

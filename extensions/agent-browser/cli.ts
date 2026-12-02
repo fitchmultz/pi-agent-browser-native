@@ -82,9 +82,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 		});
 		if (res.headed) {
 			const profileFlag = values.profile ? ` --profile ${values.profile}` : "";
-			console.log(
-				`Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}\n  URL:     ${res.url}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`,
-			);
+			const urlLine = res.url ? `\n  URL:     ${res.url}` : "";
+			if (res.cleanAuth) {
+				console.log(
+					`Opened clean sign-in browser (no remote debugging / automation flags)\n  Profile: ${res.profileDir}${urlLine}\n\nSign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run \`pi-agent-browser auth${profileFlag} --headless\` when done so every Pi agent reuses these logins.`,
+				);
+			} else {
+				console.log(
+					`Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}${urlLine}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`,
+				);
+			}
 		} else {
 			console.log(
 				`Switched shared browser (${res.hostSession}) back to headless mode.\n  Profile: ${res.profileDir}`,
@@ -116,10 +123,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 		if (values.json) {
 			console.log(JSON.stringify(payload, null, 2));
 		} else {
+			const sharedStatus = host.authWindowPid
+				? `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`
+				: host.running
+					? `running (CDP port ${host.port})`
+					: "stopped (starts on first call)";
 			console.log(`Browser mode:      ${config.browser.mode}`);
-			console.log(
-				`Shared browser:    ${host.running ? `running (CDP port ${host.port})` : "stopped (starts on first call)"}`,
-			);
+			console.log(`Shared browser:    ${sharedStatus}`);
 			console.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);
 			console.log(`Browser binary:    ${host.executablePath ?? "(agent-browser default)"}`);
 			console.log(

@@ -163,7 +163,7 @@ export function expandHome(input: string): string {
 	return input;
 }
 
-/** Detect Brave Browser on macOS/Linux when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
+/** Detect Brave, Chrome, or Chromium on macOS/Linux when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
 export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
@@ -175,8 +175,16 @@ export function detectPreferredBrowserExecutable(
 			? [
 					"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 					"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+					"/Applications/Chromium.app/Contents/MacOS/Chromium",
 				]
-			: ["/usr/bin/brave-browser", "/usr/bin/brave-browser-stable"];
+			: [
+					"/usr/bin/brave-browser",
+					"/usr/bin/brave-browser-stable",
+					"/usr/bin/google-chrome",
+					"/usr/bin/google-chrome-stable",
+					"/usr/bin/chromium",
+					"/usr/bin/chromium-browser",
+				];
 	for (const candidate of candidates) {
 		if (existsSync(candidate)) {
 			return candidate;

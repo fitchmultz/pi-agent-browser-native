@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { loadConfig } from "../extensions/agent-browser/lib/config.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
+import { stopSharedHost } from "../extensions/agent-browser/lib/shared-browser.js";
 
 const ENABLED = process.env.PI_AGENT_BROWSER_REAL_UPSTREAM === "1";
 
@@ -43,10 +45,8 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 
 	after(async () => {
 		// Clean up test-owned shared host & sessions.
-		await runAgentBrowser({
-			args: ["--session", "pi-shared-browser-real-test", "close"],
-			cwd: tempDir,
-		});
+		const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
+		await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(tempDir, { recursive: true, force: true });
@@ -216,7 +216,8 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		);
 		runtime.freshSessions.clear();
 
-		// Close A & B, restart shared host, and verify C still has all 3 auth stores persisted!
+		// Close A & B, gracefully restart shared host, and verify C still has all 3 auth stores persisted
+		// with navigator.webdriver === false!
 		await tool.execute(
 			"r10",
 			{ args: ["close"], profile: "real-test" },
@@ -231,10 +232,8 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 			undefined,
 			ctxB,
 		);
-		await runAgentBrowser({
-			args: ["--session", "pi-shared-browser-real-test", "close"],
-			cwd: tempDir,
-		});
+		const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
+		await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
 
 		const ctxC = makeCtx("real-agent-C");
 		await tool.execute(
@@ -259,7 +258,7 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 						};
 						r.onerror = () => rej(r.error);
 					});
-					return JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('pi_ls'), idb });
+					return JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('pi_ls'), idb, webdriver: navigator.webdriver });
 				})()`,
 			},
 			undefined,
@@ -268,9 +267,19 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		);
 		assert.equal(readC.isError, false);
 		const cText = readC.content[0]?.type === "text" ? readC.content[0].text : "";
+		const outer = JSON.parse(cText) as { result?: string };
+		const inner = JSON.parse(outer.result ?? "{}") as {
+			cookie?: string;
+			ls?: string;
+			idb?: string;
+			webdriver?: boolean;
+		};
 		assert.ok(
-			cText.includes("pi_auth=alive") && cText.includes("ls_ok") && cText.includes("idb_ok"),
-			`Expected persisted auth, got: ${cText}`,
+			inner.cookie?.includes("pi_auth=alive") &&
+				inner.ls === "ls_ok" &&
+				inner.idb === "idb_ok" &&
+				inner.webdriver === false,
+			`Expected persisted auth + webdriver=false, got: ${cText}`,
 		);
 
 		// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
