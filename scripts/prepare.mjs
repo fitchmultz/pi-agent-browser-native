@@ -33,8 +33,9 @@ function cleanNpmEnv() {
 /** @param {readonly string[]} args */
 async function runNpm(args) {
 	const opts = { cwd: process.cwd(), env: cleanNpmEnv(), maxBuffer: 20 * 1024 * 1024 };
-	if (process.env.npm_execpath) {
-		await execFile(process.execPath, [process.env.npm_execpath, ...args], opts);
+	const npmExecPath = process.env.npm_execpath;
+	if (npmExecPath !== undefined && npmExecPath.length > 0) {
+		await execFile(process.execPath, [npmExecPath, ...args], opts);
 		return;
 	}
 	await execFile("npm", [...args], opts);

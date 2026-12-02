@@ -9,14 +9,32 @@ function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** @param {unknown} value
+ * @returns {value is (...args: readonly unknown[]) => unknown}
+ */
+function isCallable(value) {
+	return typeof value === "function";
+}
+
+/** @param {unknown} value
+ * @returns {value is NodeJS.ProcessEnv & { PATH: string }}
+ */
+function isProcessEnv(value) {
+	return (
+		isRecord(value) &&
+		typeof value.PATH === "string" &&
+		Object.values(value).every((entry) => entry === undefined || typeof entry === "string")
+	);
+}
+
 /** @param {unknown} mod
  * @param {string} name
  */
 export function readOperation(mod, name) {
 	assert.ok(isRecord(mod), "Expected a module namespace.");
 	const op = mod[name];
-	assert.ok(typeof op === "function", `Module must export function ${name}.`);
-	return /** @type {(...args: readonly unknown[]) => unknown} */ (op);
+	assert.ok(isCallable(op), `Module must export function ${name}.`);
+	return op;
 }
 
 /** @param {string} directory */
@@ -34,10 +52,10 @@ export async function loadCommonAutomation(directory) {
 		isolatedEnvironment(root) {
 			const env = isolatedEnvironment(root);
 			assert.ok(
-				isRecord(env) && typeof env.PATH === "string",
+				isProcessEnv(env),
 				"Shared automation must return a process environment with PATH.",
 			);
-			return /** @type {NodeJS.ProcessEnv & { PATH: string }} */ (env);
+			return env;
 		},
 		/** @param {string} command
 		 * @param {readonly string[]} args

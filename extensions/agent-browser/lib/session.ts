@@ -21,6 +21,15 @@ export interface SessionRoute {
 	readonly injectedFlags: readonly string[];
 }
 
+function nonEmptyTrimmed(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+	return value !== undefined && value.length > 0 ? value : undefined;
+}
+
 /**
  * Derive a stable root Pi session identifier shared by a parent session and all of its subagents,
  * while isolating unrelated root Pi sessions.
@@ -30,22 +39,17 @@ export function resolveRootSessionId(
 	env: NodeJS.ProcessEnv = process.env,
 	ownerPid = process.pid,
 ): string {
-	const intercomRoot = env.PI_INTERCOM_ROOT_SESSION_ID?.trim();
-	const intercomParent = env.PI_INTERCOM_PARENT_SESSION_ID?.trim();
-	if (intercomRoot && intercomParent && intercomRoot === intercomParent) {
+	const intercomRoot = nonEmptyTrimmed(env.PI_INTERCOM_ROOT_SESSION_ID);
+	const intercomParent = nonEmptyTrimmed(env.PI_INTERCOM_PARENT_SESSION_ID);
+	if (intercomRoot !== undefined && intercomRoot === intercomParent) {
 		return intercomRoot;
 	}
-	if (env.PI_SUBAGENT_CHILD === "1" && env.PI_SUBAGENT_ROOT_SESSION_ID?.trim()) {
-		return env.PI_SUBAGENT_ROOT_SESSION_ID.trim();
+	const subagentRoot =
+		env.PI_SUBAGENT_CHILD === "1" ? nonEmptyTrimmed(env.PI_SUBAGENT_ROOT_SESSION_ID) : undefined;
+	if (subagentRoot !== undefined) {
+		return subagentRoot;
 	}
-	if (sessionId && sessionId.trim().length > 0) {
-		return sessionId.trim();
-	}
-	const envSession = env.PI_SESSION_ID?.trim();
-	if (envSession && envSession.length > 0) {
-		return envSession;
-	}
-	return `pid-${ownerPid}`;
+	return nonEmptyTrimmed(sessionId) ?? nonEmptyTrimmed(env.PI_SESSION_ID) ?? `pid-${ownerPid}`;
 }
 
 export function buildRootSessionName(rootId: string): string {
@@ -71,7 +75,7 @@ export function resolveExecutionCwd(
 	};
 	pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);
 	const reply = request.result;
-	if (reply && typeof reply === "object" && !Array.isArray(reply) && "cwd" in reply) {
+	if (typeof reply === "object" && reply !== null && !Array.isArray(reply) && "cwd" in reply) {
 		const candidate = reply.cwd;
 		if (typeof candidate === "string" && isAbsolute(candidate) && !candidate.includes("\0")) {
 			return candidate;
@@ -86,6 +90,78 @@ export function isDirectoryAvailable(dirPath: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+function buildProfileOrEphemeralRoute(
+	mode: "profile" | "ephemeral",
+	rootName: string,
+	parsed: ParsedArgv,
+	config: BrowserConfig,
+): SessionRoute {
+	const flags = ["--session", rootName];
+	const executablePath = nonEmpty(config.executablePath);
+	const isProfile = mode === "profile" && !parsed.bypassesProfileDefault;
+	if (isProfile) {
+		const profileName = nonEmpty(config.defaultProfile?.name);
+		const profilePolicy = config.defaultProfile?.policy ?? "always";
+		if (profileName !== undefined && profilePolicy === "always") {
+			flags.push("--profile", profileName, "--restore", rootName);
+		}
+	}
+	if (executablePath !== undefined) {
+		flags.push("--executable-path", executablePath);
+	}
+	return {
+		kind: "direct",
+		sessionName: rootName,
+		isFresh: false,
+		effectiveMode: isProfile ? "profile" : "ephemeral",
+		injectedFlags: flags,
+	};
+}
+
+function planConfiguredModeRoute(
+	mode: BrowserMode,
+	rootName: string,
+	parsed: ParsedArgv,
+	config: BrowserConfig,
+): SessionRoute {
+	if (mode === "shared") {
+		return {
+			kind: "shared",
+			sessionName: rootName,
+			isFresh: false,
+			effectiveMode: "shared",
+			injectedFlags: ["--session", rootName],
+		};
+	}
+	if (mode === "auto-connect") {
+		return {
+			kind: "direct",
+			sessionName: rootName,
+			isFresh: false,
+			effectiveMode: "auto-connect",
+			injectedFlags: ["--session", rootName, "--auto-connect", "--pin-tab"],
+		};
+	}
+	return buildProfileOrEphemeralRoute(mode, rootName, parsed, config);
+}
+
+function buildDirectSessionRoute(
+	explicitSession: string | undefined,
+	fallbackName: string,
+	isFresh: boolean,
+	effectiveMode: BrowserMode | "bypass",
+): SessionRoute {
+	const sessionName = explicitSession ?? fallbackName;
+	const injectedFlags = explicitSession !== undefined ? [] : ["--session", sessionName];
+	return {
+		kind: "direct",
+		sessionName,
+		isFresh,
+		effectiveMode,
+		injectedFlags,
+	};
 }
 
 /**
@@ -126,83 +202,27 @@ export function planSessionRoute(options: {
 	}
 
 	// Explicit sessionMode: "fresh" always launches an isolated ephemeral browser.
+	const explicitSession = nonEmpty(parsed.explicitSession);
 	if (sessionMode === "fresh") {
-		const sessionName = parsed.explicitSession ?? buildFreshSessionName(rootSessionId);
-		const injectedFlags = parsed.explicitSession ? [] : ["--session", sessionName];
-		return {
-			kind: "direct",
-			sessionName,
-			isFresh: true,
-			effectiveMode: "ephemeral",
-			injectedFlags,
-		};
+		return buildDirectSessionRoute(
+			explicitSession,
+			buildFreshSessionName(rootSessionId),
+			true,
+			"ephemeral",
+		);
 	}
 
 	// Explicit --session or any custom launch/attach flag bypasses wrapper defaults completely.
-	if (parsed.explicitSession || parsed.bypassesSharedHost) {
-		const sessionName = parsed.explicitSession ?? buildRootSessionName(rootSessionId);
-		const injectedFlags = parsed.explicitSession ? [] : ["--session", sessionName];
-		return {
-			kind: "direct",
-			sessionName,
-			isFresh: false,
-			effectiveMode: "bypass",
-			injectedFlags,
-		};
+	if (explicitSession !== undefined || parsed.bypassesSharedHost) {
+		return buildDirectSessionRoute(
+			explicitSession,
+			buildRootSessionName(rootSessionId),
+			false,
+			"bypass",
+		);
 	}
 
 	const rootName = buildRootSessionName(rootSessionId);
-	const mode = options.profileOverride ? "shared" : config.mode;
-
-	if (mode === "shared") {
-		return {
-			kind: "shared",
-			sessionName: rootName,
-			isFresh: false,
-			effectiveMode: "shared",
-			injectedFlags: ["--session", rootName],
-		};
-	}
-
-	if (mode === "auto-connect") {
-		return {
-			kind: "direct",
-			sessionName: rootName,
-			isFresh: false,
-			effectiveMode: "auto-connect",
-			injectedFlags: ["--session", rootName, "--auto-connect", "--pin-tab"],
-		};
-	}
-
-	if (mode === "profile" && !parsed.bypassesProfileDefault) {
-		const profileName = config.defaultProfile?.name;
-		const profilePolicy = config.defaultProfile?.policy ?? "always";
-		const flags = ["--session", rootName];
-		if (profileName && profilePolicy === "always") {
-			flags.push("--profile", profileName, "--restore", rootName);
-		}
-		if (config.executablePath) {
-			flags.push("--executable-path", config.executablePath);
-		}
-		return {
-			kind: "direct",
-			sessionName: rootName,
-			isFresh: false,
-			effectiveMode: "profile",
-			injectedFlags: flags,
-		};
-	}
-
-	// Ephemeral mode: plain native agent-browser with a stable root session name.
-	const flags = ["--session", rootName];
-	if (config.executablePath) {
-		flags.push("--executable-path", config.executablePath);
-	}
-	return {
-		kind: "direct",
-		sessionName: rootName,
-		isFresh: false,
-		effectiveMode: "ephemeral",
-		injectedFlags: flags,
-	};
+	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
+	return planConfiguredModeRoute(mode, rootName, parsed, config);
 }

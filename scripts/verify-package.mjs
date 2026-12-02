@@ -51,7 +51,7 @@ function runNpm(cwd, args) {
 /** @param {string} tempDir */
 function getTarballPath(tempDir) {
 	const override = process.env.PI_AGENT_BROWSER_RELEASE_TARBALL?.trim();
-	if (override) {
+	if (override !== undefined && override.length > 0) {
 		assert.ok(existsSync(override), `Retained tarball not found: ${override}`);
 		return resolve(override);
 	}
@@ -71,6 +71,88 @@ function listTarballEntries(tarball) {
 		.split(/\r?\n/u)
 		.map((line) => line.replace(/^package\//u, "").trim())
 		.filter((line) => line.length > 0);
+}
+
+/** @param {string} workDir
+ * @param {string} tarball
+ */
+async function runPackagedPiSmoke(workDir, tarball) {
+	const consumerDir = join(workDir, "consumer");
+	const agentDir = join(workDir, "agent-dir");
+	const fakeBinDir = join(workDir, "fake-bin");
+	mkdirSync(consumerDir, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(fakeBinDir, { recursive: true });
+
+	writeFileSync(
+		join(consumerDir, "package.json"),
+		JSON.stringify({ name: "piab-smoke-consumer", private: true, version: "0.0.0" }),
+	);
+	runNpm(consumerDir, [
+		"install",
+		tarball,
+		"--omit=dev",
+		"--omit=peer",
+		"--ignore-scripts",
+		"--legacy-peer-deps",
+		"--no-audit",
+		"--no-fund",
+	]);
+
+	const installedPkgDir = join(consumerDir, "node_modules", "pi-agent-browser-native");
+	/** @type {unknown} */
+	const manifest = JSON.parse(readFileSync(join(installedPkgDir, "package.json"), "utf8"));
+	assert.ok(
+		typeof manifest === "object" && manifest !== null && !("dependencies" in manifest),
+		"Published package must have zero runtime dependencies",
+	);
+
+	const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
+	const fakeBin = join(fakeBinDir, "agent-browser");
+	writeFileSync(
+		fakeBin,
+		`#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log(${JSON.stringify(fakeVersion)}); process.exit(0); }\nprocess.exit(1);\n`,
+	);
+	chmodSync(fakeBin, 0o755);
+
+	const prevPath = process.env.PATH ?? "";
+	process.env.PATH = `${fakeBinDir}${delimiter}${prevPath}`;
+	try {
+		const loader = new DefaultResourceLoader({
+			cwd: consumerDir,
+			agentDir,
+			noExtensions: true,
+			additionalExtensionPaths: [installedPkgDir],
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd: consumerDir,
+			agentDir,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(consumerDir),
+		});
+		try {
+			const tools = session.getAllTools();
+			const browserToolInfo = tools.find((t) => t.name === "agent_browser");
+			assert.ok(browserToolInfo, "Packaged extension did not register agent_browser");
+			const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
+			assert.ok(active, "Packaged agent_browser tool was not active");
+			const result = await active.execute("pkg-smoke-1", { args: ["--version"] });
+			const text = result.content
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("\n");
+			assert.ok(
+				text.includes(fakeVersion),
+				`Expected version output "${fakeVersion}", got: ${text}`,
+			);
+			console.log("✓ Packaged Pi smoke loaded and executed agent_browser cleanly.");
+		} finally {
+			session.dispose();
+		}
+	} finally {
+		process.env.PATH = prevPath;
+	}
 }
 
 const workDir = mkdtempSync(join(tmpdir(), "piab-pkg-verify-"));
@@ -93,82 +175,7 @@ try {
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
 
 	if (smokePi) {
-		const consumerDir = join(workDir, "consumer");
-		const agentDir = join(workDir, "agent-dir");
-		const fakeBinDir = join(workDir, "fake-bin");
-		mkdirSync(consumerDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-		mkdirSync(fakeBinDir, { recursive: true });
-
-		writeFileSync(
-			join(consumerDir, "package.json"),
-			JSON.stringify({ name: "piab-smoke-consumer", private: true, version: "0.0.0" }),
-		);
-		runNpm(consumerDir, [
-			"install",
-			tarball,
-			"--omit=dev",
-			"--omit=peer",
-			"--ignore-scripts",
-			"--legacy-peer-deps",
-			"--no-audit",
-			"--no-fund",
-		]);
-
-		const installedPkgDir = join(consumerDir, "node_modules", "pi-agent-browser-native");
-		const manifest = JSON.parse(readFileSync(join(installedPkgDir, "package.json"), "utf8"));
-		assert.equal(
-			manifest.dependencies,
-			undefined,
-			"Published package must have zero runtime dependencies",
-		);
-
-		const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
-		const fakeBin = join(fakeBinDir, "agent-browser");
-		writeFileSync(
-			fakeBin,
-			`#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log(${JSON.stringify(fakeVersion)}); process.exit(0); }\nprocess.exit(1);\n`,
-		);
-		chmodSync(fakeBin, 0o755);
-
-		const prevPath = process.env.PATH ?? "";
-		process.env.PATH = `${fakeBinDir}${delimiter}${prevPath}`;
-		try {
-			const loader = new DefaultResourceLoader({
-				cwd: consumerDir,
-				agentDir,
-				noExtensions: true,
-				additionalExtensionPaths: [installedPkgDir],
-			});
-			await loader.reload();
-			const { session } = await createAgentSession({
-				cwd: consumerDir,
-				agentDir,
-				resourceLoader: loader,
-				sessionManager: SessionManager.inMemory(consumerDir),
-			});
-			try {
-				const tools = session.getAllTools();
-				const browserToolInfo = tools.find((t) => t.name === "agent_browser");
-				assert.ok(browserToolInfo, "Packaged extension did not register agent_browser");
-				const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
-				assert.ok(active, "Packaged agent_browser tool was not active");
-				const result = await active.execute("pkg-smoke-1", { args: ["--version"] });
-				const text = result.content
-					.filter((b) => b.type === "text")
-					.map((b) => b.text)
-					.join("\n");
-				assert.ok(
-					text.includes(fakeVersion),
-					`Expected version output "${fakeVersion}", got: ${text}`,
-				);
-				console.log("✓ Packaged Pi smoke loaded and executed agent_browser cleanly.");
-			} finally {
-				session.dispose();
-			}
-		} finally {
-			process.env.PATH = prevPath;
-		}
+		await runPackagedPiSmoke(workDir, tarball);
 	}
 } finally {
 	rmSync(workDir, { recursive: true, force: true });

@@ -40,6 +40,19 @@ const LOCK_POLL_MS = 100;
 /** Localhost loopback TCP connect/refuse settles in <5ms; 1s absorbs cold CI startup jitter. */
 const CDP_PROBE_TIMEOUT_MS = 1_000;
 
+function hasText(value: string | undefined): value is string {
+	return value !== undefined && value.length > 0;
+}
+
+function isValidPort(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65_535;
+}
+
+function formatFailureDetail(stderr: string, stdout: string, exitCode: number): string {
+	const combined = (stderr.length > 0 ? stderr : stdout).trim();
+	return combined.length > 0 ? combined : `exit ${exitCode}`;
+}
+
 function readEndpoint(profileDir: string): HostEndpoint | undefined {
 	const portFile = join(profileDir, "DevToolsActivePort");
 	if (!existsSync(portFile)) {
@@ -47,13 +60,11 @@ function readEndpoint(profileDir: string): HostEndpoint | undefined {
 	}
 	try {
 		const [firstLine, browserId] = readFileSync(portFile, "utf8").trim().split(/\r?\n/u);
-		if (!firstLine) {
+		if (!hasText(firstLine)) {
 			return undefined;
 		}
 		const port = Number.parseInt(firstLine, 10);
-		return Number.isInteger(port) && port > 0 && port <= 65_535
-			? { port, ...(browserId ? { browserId } : {}) }
-			: undefined;
+		return isValidPort(port) ? { port, ...(hasText(browserId) ? { browserId } : {}) } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -88,8 +99,12 @@ export function isProcessAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		if (getErrorCode(error) === "ESRCH") return false;
-		if (getErrorCode(error) === "EPERM") return true;
+		if (getErrorCode(error) === "ESRCH") {
+			return false;
+		}
+		if (getErrorCode(error) === "EPERM") {
+			return true;
+		}
 		throw error;
 	}
 }
@@ -157,31 +172,89 @@ async function withProfileLock<T>(lockPath: string, fn: () => Promise<T>): Promi
 }
 
 function resolveExecutable(config: BrowserConfig, env: NodeJS.ProcessEnv): string | undefined {
-	if (config.executablePath && config.executablePath.length > 0) {
+	if (hasText(config.executablePath)) {
 		return config.executablePath;
 	}
 	return detectPreferredBrowserExecutable(env);
 }
 
-function buildHostLaunchArgs(
-	hostSession: string,
-	profileDir: string,
-	executablePath: string | undefined,
-	idleTimeoutMs: number,
-	headed: boolean,
-	url: string,
-): string[] {
-	const args = ["--session", hostSession, "--profile", profileDir];
-	if (executablePath) {
-		args.push("--executable-path", executablePath);
+interface HostLaunchOptions {
+	readonly hostSession: string;
+	readonly profileDir: string;
+	readonly executablePath: string | undefined;
+	readonly idleTimeoutMs: number;
+	readonly headed: boolean;
+	readonly url: string;
+}
+
+function buildHostLaunchArgs(options: HostLaunchOptions): string[] {
+	const args = ["--session", options.hostSession, "--profile", options.profileDir];
+	if (hasText(options.executablePath)) {
+		args.push("--executable-path", options.executablePath);
 	}
-	if (headed) {
+	if (options.headed) {
 		args.push("--headed");
 	}
 	// Per `agent-browser --help`: `--idle-timeout 0` disables auto-shutdown so persistent auth stays alive.
-	args.push("--idle-timeout", String(headed ? 0 : idleTimeoutMs));
-	args.push("--json", "open", url);
+	args.push("--idle-timeout", String(options.headed ? 0 : options.idleTimeoutMs));
+	args.push("--json", "open", options.url);
 	return args;
+}
+
+async function startSharedHostProcess(options: {
+	readonly hostSession: string;
+	readonly profileDir: string;
+	readonly config: BrowserConfig;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}): Promise<HostEndpoint> {
+	const { hostSession, profileDir, config, cwd, env } = options;
+	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+	const stalePortFile = join(profileDir, "DevToolsActivePort");
+	if (existsSync(stalePortFile)) {
+		rmSync(stalePortFile, { force: true });
+	}
+
+	// Close any lingering host daemon whose browser exited or crashed.
+	await runAgentBrowser({
+		args: ["--session", hostSession, "close"],
+		cwd,
+		env,
+		timeoutMs: 5_000,
+	});
+
+	const executablePath = resolveExecutable(config, env);
+	const launchArgs = buildHostLaunchArgs({
+		hostSession,
+		profileDir,
+		executablePath,
+		idleTimeoutMs: config.idleTimeoutMs,
+		headed: false,
+		url: "about:blank",
+	});
+	const result = await runAgentBrowser({
+		args: launchArgs,
+		cwd,
+		env,
+		timeoutMs: 30_000,
+		...(options.signal ? { signal: options.signal } : {}),
+	});
+	if (hasText(result.spawnError)) {
+		throw new Error(result.spawnError);
+	}
+	if (result.exitCode !== 0) {
+		const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
+		throw new Error(`Failed to start shared persistent browser (${hostSession}): ${detail}`);
+	}
+
+	const endpoint = readEndpoint(profileDir);
+	if (!endpoint || !(await probeCdpPort(endpoint.port))) {
+		throw new Error(
+			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
+		);
+	}
+	return endpoint;
 }
 
 /**
@@ -213,53 +286,14 @@ export async function ensureSharedHost(options: {
 		if (rechecked && (await probeCdpPort(rechecked.port))) {
 			return { ...rechecked, profileDir, hostSession, profileLabel };
 		}
-
-		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-		const stalePortFile = join(profileDir, "DevToolsActivePort");
-		if (existsSync(stalePortFile)) {
-			rmSync(stalePortFile, { force: true });
-		}
-
-		// Close any lingering host daemon whose browser exited or crashed.
-		await runAgentBrowser({
-			args: ["--session", hostSession, "close"],
-			cwd: options.cwd,
-			env,
-			timeoutMs: 5_000,
-		});
-
-		const executablePath = resolveExecutable(options.config, env);
-		const launchArgs = buildHostLaunchArgs(
+		const endpoint = await startSharedHostProcess({
 			hostSession,
 			profileDir,
-			executablePath,
-			options.config.idleTimeoutMs,
-			false,
-			"about:blank",
-		);
-		const result = await runAgentBrowser({
-			args: launchArgs,
+			config: options.config,
 			cwd: options.cwd,
 			env,
-			timeoutMs: 30_000,
 			...(options.signal ? { signal: options.signal } : {}),
 		});
-		if (result.spawnError) {
-			throw new Error(result.spawnError);
-		}
-		if (result.exitCode !== 0) {
-			const detail = (result.stderr || result.stdout).trim();
-			throw new Error(
-				`Failed to start shared persistent browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
-			);
-		}
-
-		const endpoint = readEndpoint(profileDir);
-		if (!endpoint || !(await probeCdpPort(endpoint.port))) {
-			throw new Error(
-				`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
-			);
-		}
 		return { ...endpoint, profileDir, hostSession, profileLabel };
 	});
 }
@@ -271,13 +305,7 @@ function markerPath(directory: string, sessionName: string): string {
 function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
 	try {
 		const record: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (
-			!isRecord(record) ||
-			typeof record.port !== "number" ||
-			!Number.isInteger(record.port) ||
-			record.port <= 0 ||
-			record.port > 65_535
-		) {
+		if (!isRecord(record) || !isValidPort(record.port)) {
 			return undefined;
 		}
 		return {
@@ -290,7 +318,9 @@ function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
 				: [],
 		};
 	} catch (error) {
-		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") return undefined;
+		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") {
+			return undefined;
+		}
 		throw error;
 	}
 }
@@ -319,44 +349,65 @@ function extractTargetId(stdout: string): string | undefined {
 	}
 }
 
-async function queryAttachedDaemonInfo(
-	sessionName: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<{ readonly active: boolean; readonly pid?: number; readonly cdpConnected: boolean }> {
-	const info = await runAgentBrowser({
-		args: ["--session", sessionName, "--json", "session", "info"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
-	const inactive = { active: false, cdpConnected: false };
-	if (info.exitCode !== 0) return inactive;
+interface DaemonInfo {
+	readonly active: boolean;
+	readonly pid?: number;
+	readonly cdpConnected: boolean;
+}
+
+const INACTIVE_DAEMON_INFO: DaemonInfo = { active: false, cdpConnected: false };
+
+function isCdpConnectedRuntime(runtime: unknown): boolean {
+	if (!isRecord(runtime)) {
+		return false;
+	}
+	const effectiveLaunch = isRecord(runtime.effectiveLaunch) ? runtime.effectiveLaunch : undefined;
+	// When attached via `--cdp`, effectiveLaunch.browserLaunched is false (or runtime.cdpUrl/cdpPort is set).
+	return (
+		typeof runtime.cdpUrl === "string" ||
+		typeof runtime.cdpPort === "number" ||
+		effectiveLaunch?.browserLaunched === false ||
+		runtime.browserLaunched === true
+	);
+}
+
+function parseDaemonInfoPayload(stdout: string): DaemonInfo {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(info.stdout);
+		parsed = JSON.parse(stdout);
 	} catch {
-		return inactive;
+		return INACTIVE_DAEMON_INFO;
 	}
 	if (!isRecord(parsed) || parsed.success !== true || !isRecord(parsed.data)) {
-		return inactive;
+		return INACTIVE_DAEMON_INFO;
 	}
 	const active = parsed.data.active === true;
 	const pid =
 		typeof parsed.data.pid === "number" && Number.isInteger(parsed.data.pid)
 			? parsed.data.pid
 			: undefined;
-	const runtime = parsed.data.runtime;
-	const effectiveLaunch =
-		isRecord(runtime) && isRecord(runtime.effectiveLaunch) ? runtime.effectiveLaunch : undefined;
-	// When attached via `--cdp`, effectiveLaunch.browserLaunched is false (or runtime.cdpUrl/cdpPort is set).
-	const cdpConnected =
-		isRecord(runtime) &&
-		(typeof runtime.cdpUrl === "string" ||
-			typeof runtime.cdpPort === "number" ||
-			effectiveLaunch?.browserLaunched === false ||
-			runtime.browserLaunched === true);
-	return { active, ...(pid !== undefined ? { pid } : {}), cdpConnected };
+	return {
+		active,
+		...(pid !== undefined ? { pid } : {}),
+		cdpConnected: isCdpConnectedRuntime(parsed.data.runtime),
+	};
+}
+
+async function queryAttachedDaemonInfo(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<DaemonInfo> {
+	const info = await runAgentBrowser({
+		args: ["--session", sessionName, "--json", "session", "info"],
+		cwd,
+		env,
+		timeoutMs: 5_000,
+	});
+	if (info.exitCode !== 0) {
+		return INACTIVE_DAEMON_INFO;
+	}
+	return parseDaemonInfoPayload(info.stdout);
 }
 
 /**
@@ -380,7 +431,9 @@ async function closeTargetViaCdp(
 		if (response.ok) {
 			return "closed";
 		}
-		if (response.status === 404 || !(await hasTarget(port, targetId))) return "not-found";
+		if (response.status === 404 || !(await hasTarget(port, targetId))) {
+			return "not-found";
+		}
 		return "failed";
 	} catch (error) {
 		return error instanceof Error && getErrorCode(error.cause) === "ECONNREFUSED"
@@ -411,7 +464,10 @@ async function disconnectDaemon(
 }
 
 async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
-	if (record.targetId && (await closeTargetViaCdp(record.port, record.targetId)) === "failed") {
+	if (
+		hasText(record.targetId) &&
+		(await closeTargetViaCdp(record.port, record.targetId)) === "failed"
+	) {
 		return {
 			closed: false,
 			stdout: "",
@@ -425,12 +481,161 @@ async function hasTarget(port: number, targetId: string): Promise<boolean> {
 	const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
 		signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
 	});
-	if (!res.ok) throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);
+	if (!res.ok) {
+		throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);
+	}
 	const targets: unknown = await res.json();
-	if (!Array.isArray(targets)) throw new Error("Invalid shared browser target list.");
+	if (!Array.isArray(targets)) {
+		throw new Error("Invalid shared browser target list.");
+	}
 	return targets.some(
 		(target: unknown) => isRecord(target) && target.type === "page" && target.id === targetId,
 	);
+}
+
+function isSameHost(prev: AttachedSessionRecord | undefined, host: SharedHostInfo): boolean {
+	if (!prev || prev.port !== host.port) {
+		return false;
+	}
+	return !hasText(prev.browserId) || prev.browserId === host.browserId;
+}
+
+async function resolveAttachmentLiveness(
+	prev: AttachedSessionRecord | undefined,
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<{ readonly alive: boolean; readonly cdpConnected: boolean | undefined }> {
+	if (prev?.pid !== undefined) {
+		return { alive: isProcessAlive(prev.pid), cdpConnected: undefined };
+	}
+	const info = await queryAttachedDaemonInfo(sessionName, cwd, env);
+	return { alive: info.active, cdpConnected: info.cdpConnected };
+}
+
+function refreshOwnersMarkerIfNeeded(
+	path: string,
+	legacy: string,
+	prev: AttachedSessionRecord,
+	owners: number[],
+): void {
+	if (!existsSync(path) || JSON.stringify(owners) !== JSON.stringify(prev.owners)) {
+		writeAttachedMarker(path, { ...prev, owners });
+		if (legacy !== path) {
+			rmSync(legacy, { force: true });
+		}
+	}
+}
+
+async function detachStaleAttachment(options: {
+	readonly prev: AttachedSessionRecord | undefined;
+	readonly sameHost: boolean;
+	readonly alive: boolean;
+	readonly forceReattach: boolean;
+	readonly sessionName: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<void> {
+	if (options.prev && !options.sameHost) {
+		const closed = await closeRecordedTarget(options.prev);
+		if (!closed.closed) {
+			throw new Error(closed.stderr);
+		}
+	}
+	if (options.alive || options.forceReattach) {
+		const closed = await disconnectDaemon(options.sessionName, options.cwd, options.env);
+		if (!closed.closed) {
+			throw new Error(closed.stderr.length > 0 ? closed.stderr : closed.stdout);
+		}
+	}
+}
+
+async function resolveReusableTarget(
+	prev: AttachedSessionRecord | undefined,
+	sameHost: boolean,
+	port: number,
+): Promise<string | undefined> {
+	if (!sameHost || !hasText(prev?.targetId)) {
+		return undefined;
+	}
+	return (await hasTarget(port, prev.targetId)) ? prev.targetId : undefined;
+}
+
+async function attachSessionTab(options: {
+	readonly sessionName: string;
+	readonly host: SharedHostInfo;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly background: boolean;
+	readonly existingTarget: string | undefined;
+	readonly signal?: AbortSignal;
+}): Promise<string | undefined> {
+	const { sessionName, host, cwd, env, background, existingTarget } = options;
+	const result = await runAgentBrowser({
+		args: [
+			"--session",
+			sessionName,
+			"--cdp",
+			String(host.port),
+			"--pin-tab",
+			"--idle-timeout",
+			"1800000",
+			"--json",
+			"tab",
+			...(existingTarget !== undefined ? [existingTarget] : ["new", "about:blank"]),
+		],
+		cwd,
+		env: withBackgroundEnv(env, background),
+		timeoutMs: 15_000,
+		...(options.signal ? { signal: options.signal } : {}),
+	});
+	if (result.exitCode !== 0) {
+		const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
+		throw new Error(result.spawnError ?? `Failed to attach session "${sessionName}": ${detail}`);
+	}
+	return existingTarget ?? extractTargetId(result.stdout);
+}
+
+function canReuseAttachment(
+	prev: AttachedSessionRecord | undefined,
+	sameHost: boolean,
+	liveness: { readonly alive: boolean; readonly cdpConnected: boolean | undefined },
+	forceReattach: boolean,
+): prev is AttachedSessionRecord {
+	return (
+		sameHost &&
+		prev !== undefined &&
+		prev.owners.length > 0 &&
+		liveness.alive &&
+		liveness.cdpConnected !== false &&
+		!forceReattach
+	);
+}
+
+async function persistAttachedMarker(options: {
+	readonly path: string;
+	readonly legacy: string;
+	readonly host: SharedHostInfo;
+	readonly owners: number[];
+	readonly targetId: string | undefined;
+	readonly sessionName: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const record: AttachedSessionRecord = {
+		port: options.host.port,
+		...(hasText(options.host.browserId) ? { browserId: options.host.browserId } : {}),
+		owners: options.owners,
+		...(hasText(options.targetId) ? { targetId: options.targetId } : {}),
+	};
+	writeAttachedMarker(options.path, record);
+	const { pid } = await queryAttachedDaemonInfo(options.sessionName, options.cwd, options.env);
+	if (pid !== undefined) {
+		writeAttachedMarker(options.path, { ...record, pid });
+	}
+	if (options.legacy !== options.path) {
+		rmSync(options.legacy, { force: true });
+	}
 }
 
 /** One daemon name per Pi root, including when its selected profile changes. */
@@ -454,73 +659,47 @@ export async function ensureSessionAttachedToSharedHost(options: {
 		const owners = [
 			...new Set([...(prev?.owners ?? []).filter(isProcessAlive), options.ownerPid ?? process.pid]),
 		];
-		const sameHost =
-			prev?.port === host.port && (!prev.browserId || prev.browserId === host.browserId);
-		const info =
-			prev?.pid === undefined ? await queryAttachedDaemonInfo(sessionName, cwd, env) : undefined;
-		const alive = prev?.pid !== undefined ? isProcessAlive(prev.pid) : info?.active;
+		const sameHost = isSameHost(prev, host);
+		const liveness = await resolveAttachmentLiveness(prev, sessionName, cwd, env);
+		const forceReattach = options.forceReattach === true;
 		// Reconnect legacy daemons once so they pick up the positive idle timeout.
-		if (
-			sameHost &&
-			prev.owners.length &&
-			alive &&
-			info?.cdpConnected !== false &&
-			!options.forceReattach
-		) {
-			if (!existsSync(path) || JSON.stringify(owners) !== JSON.stringify(prev.owners)) {
-				writeAttachedMarker(path, { ...prev, owners });
-				if (legacy !== path) rmSync(legacy, { force: true });
-			}
+		if (canReuseAttachment(prev, sameHost, liveness, forceReattach)) {
+			refreshOwnersMarkerIfNeeded(path, legacy, prev, owners);
 			return;
 		}
-		if (prev && !sameHost) {
-			const closed = await closeRecordedTarget(prev);
-			if (!closed.closed) throw new Error(closed.stderr);
-		}
-		if (alive || options.forceReattach) {
-			const closed = await disconnectDaemon(sessionName, cwd, env);
-			if (!closed.closed) throw new Error(closed.stderr || closed.stdout);
-		}
-		const existingTarget =
-			sameHost && prev.targetId && (await hasTarget(host.port, prev.targetId))
-				? prev.targetId
-				: undefined;
-		const result = await runAgentBrowser({
-			args: [
-				"--session",
-				sessionName,
-				"--cdp",
-				String(host.port),
-				"--pin-tab",
-				"--idle-timeout",
-				"1800000",
-				"--json",
-				"tab",
-				...(existingTarget ? [existingTarget] : ["new", "about:blank"]),
-			],
+		await detachStaleAttachment({
+			prev,
+			sameHost,
+			alive: liveness.alive,
+			forceReattach,
+			sessionName,
 			cwd,
-			env: withBackgroundEnv(env, options.background ?? true),
-			timeoutMs: 15_000,
+			env,
+		});
+		const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
+		const targetId = await attachSessionTab({
+			sessionName,
+			host,
+			cwd,
+			env,
+			background: options.background ?? true,
+			existingTarget,
 			...(options.signal ? { signal: options.signal } : {}),
 		});
-		if (result.exitCode !== 0) {
-			throw new Error(
-				result.spawnError ??
-					`Failed to attach session "${sessionName}": ${(result.stderr || result.stdout).trim()}`,
-			);
-		}
-		const targetId = existingTarget ?? extractTargetId(result.stdout);
-		const record = {
-			port: host.port,
-			...(host.browserId ? { browserId: host.browserId } : {}),
-			owners,
-			...(targetId ? { targetId } : {}),
-		};
-		writeAttachedMarker(path, record);
-		const { pid } = await queryAttachedDaemonInfo(sessionName, cwd, env);
-		if (pid !== undefined) writeAttachedMarker(path, { ...record, pid });
-		if (legacy !== path) rmSync(legacy, { force: true });
+		await persistAttachedMarker({ path, legacy, host, owners, targetId, sessionName, cwd, env });
 	});
+}
+
+async function isRecordedDaemonAlive(
+	record: AttachedSessionRecord,
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+	if (record.pid !== undefined) {
+		return isProcessAlive(record.pid);
+	}
+	return (await queryAttachedDaemonInfo(sessionName, cwd, env)).active;
 }
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
@@ -541,24 +720,29 @@ export async function closeSharedAttachedSession(options: {
 			resolveSharedProfileDir(options.config, options.profileOverride, env).profileDir,
 			sessionName,
 		);
-	if (!existsSync(path) && !(legacy && existsSync(legacy)) && !existsSync(`${path}.lock`))
+	const hasLegacy = hasText(legacy) && existsSync(legacy);
+	if (!existsSync(path) && !hasLegacy && !existsSync(`${path}.lock`)) {
 		return CLOSED;
+	}
 	return withProfileLock(`${path}.lock`, async () => {
-		const location = !existsSync(path) && legacy ? legacy : path;
+		const location = !existsSync(path) && hasText(legacy) ? legacy : path;
 		const record = readAttachedMarker(location);
-		if (!record) return CLOSED;
+		if (!record) {
+			return CLOSED;
+		}
 		const owners = record.owners.filter((pid) => pid !== ownerPid && isProcessAlive(pid));
 		if (ownerPid !== undefined) {
 			writeAttachedMarker(location, { ...record, owners });
-			if (owners.length) return CLOSED;
+			if (owners.length > 0) {
+				return CLOSED;
+			}
 		}
 		const target = await closeRecordedTarget(record);
-		const alive =
-			record.pid !== undefined
-				? isProcessAlive(record.pid)
-				: (await queryAttachedDaemonInfo(sessionName, cwd, env)).active;
+		const alive = await isRecordedDaemonAlive(record, sessionName, cwd, env);
 		const daemon = alive ? await disconnectDaemon(sessionName, cwd, env) : CLOSED;
-		if (target.closed && daemon.closed) rmSync(location, { force: true });
+		if (target.closed && daemon.closed) {
+			rmSync(location, { force: true });
+		}
 		return target.closed ? daemon : target;
 	});
 }
@@ -583,7 +767,8 @@ export async function openSharedAuthWindow(options: {
 }> {
 	const env = options.env ?? process.env;
 	const headed = options.headless !== true;
-	const url = options.url && options.url.trim().length > 0 ? options.url.trim() : "about:blank";
+	const trimmedUrl = options.url?.trim();
+	const url = hasText(trimmedUrl) ? trimmedUrl : "about:blank";
 	const { profileDir, hostSession } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
@@ -606,14 +791,14 @@ export async function openSharedAuthWindow(options: {
 			rmSync(stalePortFile, { force: true });
 		}
 
-		const launchArgs = buildHostLaunchArgs(
+		const launchArgs = buildHostLaunchArgs({
 			hostSession,
 			profileDir,
 			executablePath,
-			options.config.idleTimeoutMs,
+			idleTimeoutMs: options.config.idleTimeoutMs,
 			headed,
 			url,
-		);
+		});
 		// Interactive headed auth explicitly wants the sign-in window visible in front of the user.
 		const authEnv = headed ? { ...env, AGENT_BROWSER_BACKGROUND: "0" } : env;
 		const result = await runAgentBrowser({
@@ -622,14 +807,12 @@ export async function openSharedAuthWindow(options: {
 			env: authEnv,
 			timeoutMs: 30_000,
 		});
-		if (result.spawnError) {
+		if (hasText(result.spawnError)) {
 			throw new Error(result.spawnError);
 		}
 		if (result.exitCode !== 0) {
-			const detail = (result.stderr || result.stdout).trim();
-			throw new Error(
-				`Failed to open shared auth browser (${hostSession}): ${detail || `exit ${result.exitCode}`}`,
-			);
+			const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
+			throw new Error(`Failed to open shared auth browser (${hostSession}): ${detail}`);
 		}
 
 		const port = readEndpoint(profileDir)?.port;
@@ -669,7 +852,7 @@ export async function inspectSharedHostStatus(
 		profileDir,
 		hostSession,
 		profileLabel,
-		...(executablePath ? { executablePath } : {}),
+		...(hasText(executablePath) ? { executablePath } : {}),
 	};
 }
 
