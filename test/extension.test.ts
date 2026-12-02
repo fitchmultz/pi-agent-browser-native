@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -54,12 +54,26 @@ describe("agentBrowserExtension registration", () => {
 		);
 	});
 
-	it("runs pi-agent-browser-doctor when invoked through a POSIX npm bin symlink", () => {
+	it("runs pi-agent-browser-doctor when invoked through the platform npm bin entry", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-doctor-shim-"));
-		const shim = join(dir, "pi-agent-browser-doctor");
-		symlinkSync(resolve("scripts/doctor.mjs"), shim);
 		try {
-			const res = spawnSync(shim, [], { encoding: "utf8" });
+			const doctor = resolve("scripts/doctor.mjs");
+			const windows = process.platform === "win32";
+			const filename = windows ? "pi-agent-browser-doctor.cmd" : "pi-agent-browser-doctor";
+			const shim = join(dir, filename);
+			if (windows) {
+				writeFileSync(shim, '@"%PI_TEST_NODE%" "%PI_TEST_DOCTOR%"\r\n');
+			} else {
+				symlinkSync(doctor, shim);
+			}
+			const res = windows
+				? spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", filename], {
+						cwd: dir,
+						encoding: "utf8",
+						env: { ...process.env, PI_TEST_NODE: process.execPath, PI_TEST_DOCTOR: doctor },
+					})
+				: spawnSync(shim, [], { encoding: "utf8" });
+			assert.ifError(res.error);
 			assert.match(res.stdout, /Node\.js version/);
 			assert.match(res.stdout, /Doctor (checks passed|found setup failures)\./);
 		} finally {

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { restoreBrowserFixtures, writeBrowserFixture } from "./helpers/browser-fixture.mjs";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
@@ -114,14 +115,13 @@ process.stdin.on("end", () => {
 	}));
 });
 `;
-	writeFileSync(bin, script);
-	chmodSync(bin, 0o755);
-	return bin;
+	return writeBrowserFixture(bin, script);
 }
 
 const savedEnv = { ...process.env };
 
 afterEach(() => {
+	restoreBrowserFixtures();
 	process.env.PI_AGENT_BROWSER_BIN = savedEnv.PI_AGENT_BROWSER_BIN;
 	process.env.PI_AGENT_BROWSER_MODE = savedEnv.PI_AGENT_BROWSER_MODE;
 	process.env.AGENT_BROWSER_BACKGROUND = savedEnv.AGENT_BROWSER_BACKGROUND;
@@ -137,7 +137,7 @@ afterEach(() => {
 	while (tempDirs.length > 0) {
 		const d = tempDirs.pop();
 		if (d) {
-			rmSync(d, { recursive: true, force: true });
+			rmSync(d, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
 		}
 	}
 });
@@ -367,7 +367,10 @@ describe("agent_browser tool execution", () => {
 		);
 		assert.equal(missing.isError, true);
 		const missingText = missing.content[0]?.type === "text" ? missing.content[0].text : "";
-		assert.ok(missingText.includes("npm install -g agent-browser"));
+		assert.match(
+			missingText,
+			process.platform === "win32" ? /agent-browser\.exe/ : /npm install -g agent-browser/,
+		);
 	});
 
 	it("defaults AGENT_BROWSER_BACKGROUND=1 on non-headed calls and respects opt-outs", async () => {
@@ -418,7 +421,7 @@ describe("agent_browser tool execution", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-tool-timeout-"));
 		tempDirs.push(dir);
 		const bin = join(dir, "fake-timeout-browser.mjs");
-		writeFileSync(
+		writeBrowserFixture(
 			bin,
 			`#!/usr/bin/env node
 const args = process.argv.slice(2);
@@ -435,7 +438,6 @@ if (args.includes("sleep-long")) {
 }
 `,
 		);
-		chmodSync(bin, 0o755);
 		process.env.PI_AGENT_BROWSER_BIN = bin;
 		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
 

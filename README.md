@@ -27,6 +27,10 @@ npx --package pi-agent-browser-native pi-agent-browser-doctor
 npx --package pi-agent-browser-native pi-agent-browser status
 ```
 
+### Windows (best effort)
+
+Use the native `agent-browser.exe` (included in the upstream Windows x64 CLI package). Put its directory on `PATH` or set `PI_AGENT_BROWSER_BIN` to the full executable path before starting Pi. The npm `.cmd` shim is not used by the extension. Start with `sessionMode: "fresh"` for a disposable browser session. Windows is not a qualified release target.
+
 ## Shared Persistent Auth
 
 By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave (auto-detected on macOS and Linux, falling back to Google Chrome on macOS and then `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.

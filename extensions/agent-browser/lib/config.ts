@@ -106,7 +106,7 @@ export function sanitizeProfileName(name: string): string {
  * Opening a live browser directory concurrently from another process corrupts SQLite/Keychain DBs.
  */
 export function isLiveSystemBrowserDir(dirPath: string): boolean {
-	const normalized = resolve(dirPath).toLowerCase();
+	const normalized = resolve(dirPath).replaceAll("\\", "/").toLowerCase();
 	const forbiddenFragments = [
 		"/library/application support/bravesoftware/brave-browser",
 		"/library/application support/google/chrome",
@@ -114,6 +114,9 @@ export function isLiveSystemBrowserDir(dirPath: string): boolean {
 		"/.config/bravesoftware/brave-browser",
 		"/.config/google-chrome",
 		"/.config/chromium",
+		"/bravesoftware/brave-browser/user data",
+		"/google/chrome/user data",
+		"/chromium/user data",
 	];
 	return forbiddenFragments.some(
 		(fragment) => normalized.endsWith(fragment) || normalized.includes(`${fragment}/`),

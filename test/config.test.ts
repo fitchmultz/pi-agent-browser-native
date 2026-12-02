@@ -106,10 +106,7 @@ describe("config loading and precedence", () => {
 	it("resolves literal, $ENV, !command, and fallback secrets", () => {
 		assert.equal(resolveSecretValue("raw-key", "EXA_API_KEY", {}), "raw-key");
 		assert.equal(resolveSecretValue("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }), "from-env");
-		assert.equal(
-			resolveSecretValue("!printf secret-from-cmd", "EXA_API_KEY", {}),
-			"secret-from-cmd",
-		);
+		assert.equal(resolveSecretValue("!echo secret-from-cmd", "EXA_API_KEY", {}), "secret-from-cmd");
 		assert.equal(
 			resolveSecretValue(undefined, "EXA_API_KEY", { EXA_API_KEY: "fallback-key" }),
 			"fallback-key",
@@ -128,6 +125,14 @@ describe("config loading and precedence", () => {
 			true,
 		);
 		assert.equal(isLiveSystemBrowserDir("/Users/alice/.pi/agent-browser/profile"), false);
+		assert.equal(
+			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default"),
+			true,
+		);
+		assert.equal(
+			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser/User Data"),
+			true,
+		);
 
 		assert.throws(
 			() =>

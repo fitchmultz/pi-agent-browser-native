@@ -49,7 +49,8 @@ describe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED },
 		});
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
-		rmSync(tempDir, { recursive: true, force: true });
+		// Chromium can still release profile handles briefly after the daemon closes.
+		rmSync(tempDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
 		if (savedProfileRoot === undefined) {
 			delete process.env.PI_AGENT_BROWSER_PROFILE_ROOT;
 		} else {
