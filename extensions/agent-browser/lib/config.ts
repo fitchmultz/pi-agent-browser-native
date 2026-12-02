@@ -7,10 +7,11 @@ import {
 	readFileSync,
 	readSync,
 	realpathSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execAsync = promisify(exec);
@@ -73,11 +74,29 @@ interface RawConfigLayer {
 
 /** Per `agent-browser --help`: `0` disables idle auto-shutdown so the shared auth browser stays alive until closed. */
 export const DEFAULT_IDLE_TIMEOUT_MS = 0;
-const VALID_MODES = new Set<BrowserMode>(["shared", "auto-connect", "profile", "ephemeral"]);
-const VALID_PROVIDERS = new Set<WebSearchProvider>(["exa", "brave"]);
-const VALID_SEARCH_TYPES = new Set<ExaSearchType>(["deep", "deep-lite", "auto", "lite"]);
+export const VALID_BROWSER_MODES: readonly BrowserMode[] = [
+	"shared",
+	"auto-connect",
+	"profile",
+	"ephemeral",
+];
+export const VALID_PROFILE_POLICIES: readonly ("always" | "opt-in")[] = ["always", "opt-in"];
+export const VALID_SEARCH_PROVIDERS: readonly WebSearchProvider[] = ["exa", "brave"];
+export const VALID_SEARCH_TYPES: readonly ExaSearchType[] = ["deep", "deep-lite", "auto", "lite"];
+const VALID_MODES = new Set<BrowserMode>(VALID_BROWSER_MODES);
+const VALID_PROVIDERS = new Set<WebSearchProvider>(VALID_SEARCH_PROVIDERS);
+const VALID_SEARCH_TYPE_SET = new Set<ExaSearchType>(VALID_SEARCH_TYPES);
 
-const commandSecretCache = new Map<string, string | undefined>();
+let commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
+
+function getEnvSecretCache(env: NodeJS.ProcessEnv): Map<string, string> {
+	let cache = commandSecretCache.get(env);
+	if (cache === undefined) {
+		cache = new Map<string, string>();
+		commandSecretCache.set(env, cache);
+	}
+	return cache;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -220,30 +239,65 @@ export function isSnapWrappedExecutable(filePath: string): boolean {
 	}
 }
 
-/** Detect unconfined Brave, Chrome, or Chromium on macOS/Linux when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
+const DARWIN_BROWSER_CANDIDATES = [
+	"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+	"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+	"/Applications/Chromium.app/Contents/MacOS/Chromium",
+] as const;
+
+const UNIX_BROWSER_NAMES = [
+	"brave-browser",
+	"brave-browser-stable",
+	"google-chrome",
+	"google-chrome-stable",
+	"chromium",
+	"chromium-browser",
+] as const;
+
+function collectUnixBrowserSearchDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+	const dirs = new Set<string>();
+	if (hasText(env.PREFIX)) {
+		dirs.add(join(env.PREFIX, "bin"));
+	}
+	if (hasText(env.PATH)) {
+		for (const entry of env.PATH.split(delimiter)) {
+			if (entry.length > 0) {
+				dirs.add(entry);
+			}
+		}
+	}
+	if (platform === "linux") {
+		dirs.add("/usr/bin");
+	}
+	return [...dirs];
+}
+
+function isUsableUnixBrowserBinary(candidate: string): boolean {
+	try {
+		return statSync(candidate).isFile() && !isSnapWrappedExecutable(candidate);
+	} catch {
+		return false;
+	}
+}
+
+/** Detect unconfined Brave, Chrome, or Chromium on macOS/Linux/Android when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
 export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
 ): string | undefined {
 	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
 		return undefined; // Let agent-browser honor the explicit environment variable natively.
 	}
-	const isDarwin = process.platform === "darwin";
-	const candidates = isDarwin
-		? [
-				"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-				"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-				"/Applications/Chromium.app/Contents/MacOS/Chromium",
-			]
-		: [
-				"/usr/bin/brave-browser",
-				"/usr/bin/brave-browser-stable",
-				"/usr/bin/google-chrome",
-				"/usr/bin/google-chrome-stable",
-				"/usr/bin/chromium",
-			];
-	for (const candidate of candidates) {
-		if (existsSync(candidate) && (isDarwin || !isSnapWrappedExecutable(candidate))) {
-			return candidate;
+	if (platform === "darwin") {
+		return DARWIN_BROWSER_CANDIDATES.find((candidate) => existsSync(candidate));
+	}
+	const searchDirs = collectUnixBrowserSearchDirs(env, platform);
+	for (const name of UNIX_BROWSER_NAMES) {
+		for (const dir of searchDirs) {
+			const candidate = join(dir, name);
+			if (isUsableUnixBrowserBinary(candidate)) {
+				return candidate;
+			}
 		}
 	}
 	return undefined;
@@ -289,7 +343,7 @@ function parseSearchType(value: unknown): ExaSearchType | undefined {
 	if (typeof value !== "string") {
 		return undefined;
 	}
-	for (const candidate of VALID_SEARCH_TYPES) {
+	for (const candidate of VALID_SEARCH_TYPE_SET) {
 		if (candidate === value) {
 			return candidate;
 		}
@@ -301,10 +355,21 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function parseDefaultProfilePolicy(value: unknown): "always" | "opt-in" | undefined {
+	if (value === "always" || value === "opt-in") {
+		return value;
+	}
+	// Legacy configs used `"explicit-only"` to avoid auto-injecting the default profile.
+	if (value === "explicit-only") {
+		return "opt-in";
+	}
+	return undefined;
+}
+
 function parseDefaultProfile(raw: Record<string, unknown>): BrowserProfileConfig {
 	const name = nonEmptyString(raw.name);
 	const path = nonEmptyString(raw.path);
-	const policy = raw.policy === "always" || raw.policy === "opt-in" ? raw.policy : undefined;
+	const policy = parseDefaultProfilePolicy(raw.policy);
 	return {
 		...(name !== undefined ? { name } : {}),
 		...(path !== undefined ? { path } : {}),
@@ -415,28 +480,55 @@ type SecretDescriptor =
 	| { readonly kind: "value"; readonly value: string | undefined }
 	| { readonly kind: "command"; readonly command: string };
 
+function parseEnvVarReference(configured: string): string | undefined {
+	if (configured.startsWith("${")) {
+		if (!configured.endsWith("}")) {
+			return undefined;
+		}
+		const envName = configured.slice(2, -1).trim();
+		return envName.length > 0 ? envName : undefined;
+	}
+	const envName = configured.slice(1).trim();
+	return envName.length > 0 ? envName : undefined;
+}
+
+function resolveEnvSecret(configured: string, env: NodeJS.ProcessEnv): SecretDescriptor {
+	const envName = parseEnvVarReference(configured);
+	const val = envName !== undefined ? env[envName]?.trim() : undefined;
+	return { kind: "value", value: hasText(val) ? val : undefined };
+}
+
 function resolveSecretDescriptor(
 	configured: string | undefined,
 	fallbackEnvName: string,
 	env: NodeJS.ProcessEnv,
 ): SecretDescriptor {
-	if (!hasText(configured)) {
+	const trimmed = configured?.trim();
+	if (!hasText(trimmed)) {
 		const fallback = env[fallbackEnvName]?.trim();
 		return { kind: "value", value: hasText(fallback) ? fallback : undefined };
 	}
-	if (configured.startsWith("$")) {
-		const envName = configured.slice(1).trim();
-		const val = envName.length > 0 ? env[envName]?.trim() : undefined;
-		return { kind: "value", value: hasText(val) ? val : undefined };
+	if (trimmed.startsWith("$")) {
+		return resolveEnvSecret(trimmed, env);
 	}
-	if (configured.startsWith("!")) {
-		const command = configured.slice(1).trim();
+	if (trimmed.startsWith("!")) {
+		const command = trimmed.slice(1).trim();
 		return command.length > 0 ? { kind: "command", command } : { kind: "value", value: undefined };
 	}
-	return { kind: "value", value: configured };
+	return { kind: "value", value: trimmed };
 }
 
-/** Resolve Pi-style secret syntax: literal value, `$ENV_VAR`, or `!shell command`. */
+/** Check whether a configured secret or fallback env var is present without executing `!command`. */
+export function hasConfiguredSecretSource(
+	configured: string | undefined,
+	fallbackEnvName: string,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
+	return descriptor.kind === "command" || hasText(descriptor.value);
+}
+
+/** Resolve Pi-style secret syntax: literal value, `$ENV_VAR`, `${ENV_VAR}`, or `!shell command`. */
 export function resolveSecretValue(
 	configured: string | undefined,
 	fallbackEnvName: string,
@@ -446,46 +538,55 @@ export function resolveSecretValue(
 	if (descriptor.kind === "value") {
 		return descriptor.value;
 	}
-	if (commandSecretCache.has(descriptor.command)) {
-		return commandSecretCache.get(descriptor.command);
+	const cache = getEnvSecretCache(env);
+	const cached = cache.get(descriptor.command);
+	if (cached !== undefined) {
+		return cached;
 	}
 	try {
 		const out = execSync(descriptor.command, {
 			encoding: "utf8",
 			timeout: 10_000,
+			env,
 			stdio: ["ignore", "pipe", "ignore"],
 		}).trim();
-		const resolved = out.length > 0 ? out : undefined;
-		commandSecretCache.set(descriptor.command, resolved);
-		return resolved;
+		if (out.length > 0) {
+			cache.set(descriptor.command, out);
+			return out;
+		}
+		return undefined;
 	} catch {
-		commandSecretCache.set(descriptor.command, undefined);
 		return undefined;
 	}
 }
 
 async function runSecretCommandAsync(
 	command: string,
+	env: NodeJS.ProcessEnv,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	if (commandSecretCache.has(command)) {
-		return commandSecretCache.get(command);
+	const cache = getEnvSecretCache(env);
+	const cached = cache.get(command);
+	if (cached !== undefined) {
+		return cached;
 	}
 	try {
 		const { stdout } = await execAsync(command, {
 			encoding: "utf8",
 			timeout: 10_000,
+			env,
 			...(signal ? { signal } : {}),
 		});
 		const trimmed = stdout.trim();
-		const resolved = trimmed.length > 0 ? trimmed : undefined;
-		commandSecretCache.set(command, resolved);
-		return resolved;
+		if (trimmed.length > 0) {
+			cache.set(command, trimmed);
+			return trimmed;
+		}
+		return undefined;
 	} catch (error) {
 		if (signal?.aborted === true) {
 			throw new Error("Secret resolution aborted.", { cause: error });
 		}
-		commandSecretCache.set(command, undefined);
 		return undefined;
 	}
 }
@@ -504,15 +605,34 @@ export async function resolveSecretValueAsync(
 	if (descriptor.kind === "value") {
 		return descriptor.value;
 	}
-	return runSecretCommandAsync(descriptor.command, signal);
+	return runSecretCommandAsync(descriptor.command, env, signal);
 }
 
 export function clearSecretCache(): void {
-	commandSecretCache.clear();
+	commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
+}
+
+const CONFIG_ENUM_VALUES: Readonly<Record<string, readonly string[]>> = {
+	"browser.mode": VALID_BROWSER_MODES,
+	"browser.defaultProfile.policy": VALID_PROFILE_POLICIES,
+	"webSearch.preferredProvider": VALID_SEARCH_PROVIDERS,
+	"webSearch.defaultSearchType": VALID_SEARCH_TYPES,
+};
+
+/** Validate enum-constrained dotted config keys before mutating config JSON. */
+export function validateConfigValue(dottedKey: string, value: unknown): void {
+	if (value === undefined) {
+		return;
+	}
+	const allowed = CONFIG_ENUM_VALUES[dottedKey];
+	if (allowed !== undefined && (typeof value !== "string" || !allowed.includes(value))) {
+		throw new Error(`Invalid ${dottedKey}: expected one of ${allowed.join(", ")}.`);
+	}
 }
 
 /** Mutate a single dotted config key (e.g. `browser.mode` or `webSearch.defaultSearchType`). */
 export function setConfigKey(filePath: string, dottedKey: string, value: unknown): void {
+	validateConfigValue(dottedKey, value);
 	const dir = dirname(filePath);
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	let root: Record<string, unknown> = { version: 1 };

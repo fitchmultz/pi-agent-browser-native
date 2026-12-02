@@ -151,28 +151,87 @@ const BraveResponseSchema = Type.Object({
 let braveQueue: Promise<void> = Promise.resolve();
 let lastBraveRequestAt: number | undefined;
 
+function isAborted(signal?: AbortSignal): boolean {
+	return signal?.aborted === true;
+}
+
+function createBraveAbortError(cause?: unknown): Error {
+	return new Error("Brave search aborted.", cause !== undefined ? { cause } : undefined);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+	if (isAborted(signal)) {
+		return Promise.reject(createBraveAbortError(signal?.reason));
+	}
+	return new Promise<void>((resolvePromise, rejectPromise) => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			rejectPromise(createBraveAbortError(signal?.reason));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolvePromise();
+		}, ms);
+		timer.unref();
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+async function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+	if (!signal) {
+		await promise;
+		return;
+	}
+	if (signal.aborted) {
+		throw createBraveAbortError(signal.reason);
+	}
+	let onAbort: (() => void) | undefined;
+	const abortPromise = new Promise<never>((_resolve, rejectPromise) => {
+		onAbort = () => {
+			rejectPromise(createBraveAbortError(signal.reason));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		await Promise.race([promise, abortPromise]);
+	} finally {
+		if (onAbort !== undefined) {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+}
+
 /** Brave free/base tier enforces ~1 req/s; serialize Brave calls only using a monotonic clock so wall-clock steps never skip or stretch spacing. */
-function scheduleBraveSlot(minGapMs: number): Promise<void> {
+async function scheduleBraveSlot(minGapMs: number, signal?: AbortSignal): Promise<void> {
+	if (isAborted(signal)) {
+		throw createBraveAbortError(signal?.reason);
+	}
 	if (minGapMs <= 0) {
-		return Promise.resolve();
+		return;
 	}
 	const previous = braveQueue;
-	const run = (async (): Promise<void> => {
+	const slot = (async (): Promise<void> => {
 		await previous;
+		if (isAborted(signal)) {
+			return;
+		}
 		if (lastBraveRequestAt !== undefined) {
 			const elapsed = performance.now() - lastBraveRequestAt;
 			const waitMs = Math.max(0, minGapMs - elapsed);
 			if (waitMs > 0) {
-				await new Promise<void>((resolvePromise) => {
-					const timer = setTimeout(resolvePromise, waitMs);
-					timer.unref();
-				});
+				await sleepWithAbort(waitMs, signal);
 			}
+		}
+		if (isAborted(signal)) {
+			return;
 		}
 		lastBraveRequestAt = performance.now();
 	})();
-	braveQueue = run.catch(() => undefined);
-	return run;
+	braveQueue = slot.catch(() => undefined);
+	await awaitWithAbort(slot, signal);
+	if (isAborted(signal)) {
+		throw createBraveAbortError(signal?.reason);
+	}
 }
 
 export function resetBraveRateLimiter(): void {
@@ -344,7 +403,7 @@ function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
 }
 
 export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
-	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
+	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS, req.signal);
 	const url = buildBraveSearchUrl(req);
 	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
 	const raw = await fetchBraveJson(url, req.apiKey, timeoutMs, req.signal);

@@ -712,6 +712,40 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				} finally {
 					rmSync(lazyDir, { recursive: true, force: true });
 				}
+
+				// Aborting a queued Brave call during rate-limit wait rejects promptly without stalling later callers.
+				resetBraveRateLimiter();
+				const queuedTool = createWebSearchTool({
+					braveEndpoint: `http://127.0.0.1:${port}/web/search`,
+					braveRateLimitMs: 1_000,
+					env: isolatedEnv({ BRAVE_API_KEY: "test-brave-key" }),
+				});
+				const first = await queuedTool.execute(
+					"br1",
+					{ query: "first" },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(first.isError, false);
+				const abortCtrl = new AbortController();
+				setTimeout(() => {
+					abortCtrl.abort();
+				}, 30);
+				const started = performance.now();
+				const abortedCall = await queuedTool.execute(
+					"br2",
+					{ query: "second-aborted" },
+					abortCtrl.signal,
+					undefined,
+					ctx,
+				);
+				const elapsedMs = performance.now() - started;
+				assert.equal(abortedCall.isError, true);
+				assert.ok(
+					elapsedMs < 400,
+					`Expected prompt abort during Brave queue wait, took ${elapsedMs}ms`,
+				);
 			} finally {
 				if (spillPath !== undefined) {
 					rmSync(join(spillPath, ".."), { recursive: true, force: true });

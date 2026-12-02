@@ -59,14 +59,14 @@ Layers merge in order (later layers override earlier ones):
 | `webSearch.enabled`           | boolean                                     | `true`           | Set `false` to disable `agent_browser_web_search` even when keys are present. |
 | `webSearch.preferredProvider` | `"exa" \| "brave"`                          | `"exa"`          | Default provider when both keys resolve.                                      |
 | `webSearch.defaultSearchType` | `"deep" \| "deep-lite" \| "auto" \| "lite"` | `"deep"`         | Default Exa search mode when a call omits `searchType`.                       |
-| `webSearch.exaApiKey`         | secret string                               | `$EXA_API_KEY`   | Literal value, `$ENV_VAR`, or `!shell command`.                               |
-| `webSearch.braveApiKey`       | secret string                               | `$BRAVE_API_KEY` | Literal value, `$ENV_VAR`, or `!shell command`.                               |
+| `webSearch.exaApiKey`         | secret string                               | `$EXA_API_KEY`   | Literal value, `$ENV_VAR` / `${ENV_VAR}`, or `!shell command`.                |
+| `webSearch.braveApiKey`       | secret string                               | `$BRAVE_API_KEY` | Literal value, `$ENV_VAR` / `${ENV_VAR}`, or `!shell command`.                |
 
 ## Secret Resolution Syntax
 
 Secret fields (`webSearch.exaApiKey`, `webSearch.braveApiKey`) support Pi-standard resolution:
 
-- **`$ENV_VAR`** — reads `process.env.ENV_VAR` at call time.
+- **`$ENV_VAR` or `${ENV_VAR}`** — reads `process.env.ENV_VAR` at call time.
 - **`!command args...`** — executes the command with a 10-second timeout and uses trimmed stdout (e.g., `!doppler secrets get EXA_API_KEY --plain` or `!op read ...`).
 - **Literal string** — used directly (redacted in `pi-agent-browser status`).
 

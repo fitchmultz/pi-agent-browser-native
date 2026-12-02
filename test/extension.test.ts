@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { detectPreferredBrowserExecutable } from "../extensions/agent-browser/lib/config.js";
-import { createTestExtensionHarness } from "./helpers.js";
+import { createTestExtensionHarness, getFirstText } from "./helpers.js";
 
 nodeDescribe("agentBrowserExtension registration", () => {
 	nodeIt(
@@ -47,7 +52,12 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		const shim = join(dir, "pi-agent-browser-doctor");
 		symlinkSync(resolve("scripts/doctor.mjs"), shim);
 		try {
-			const cleanEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_BROWSER_EXECUTABLE_PATH: "" };
+			const cleanEnv: NodeJS.ProcessEnv = {
+				...process.env,
+				AGENT_BROWSER_EXECUTABLE_PATH: "",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-global-config.json"),
+				PI_AGENT_BROWSER_CONFIG: "",
+			};
 			const expectedBrowser = detectPreferredBrowserExecutable(cleanEnv);
 			const res = spawnSync(shim, [], { encoding: "utf8", env: cleanEnv });
 			assert.match(res.stdout, /Node\.js version/);
@@ -63,14 +73,110 @@ nodeDescribe("agentBrowserExtension registration", () => {
 
 			const overrideRes = spawnSync(shim, [], {
 				encoding: "utf8",
-				env: { ...process.env, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
+				env: { ...cleanEnv, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
 			});
 			assert.match(
 				overrideRes.stdout,
 				/AGENT_BROWSER_EXECUTABLE_PATH set: \/custom\/google-chrome/,
 			);
+
+			const helpRes = spawnSync(shim, ["--help"], { encoding: "utf8", env: cleanEnv });
+			assert.equal(helpRes.status, 0);
+			assert.match(helpRes.stdout, /PI_AGENT_BROWSER_BIN/);
+			assert.match(helpRes.stdout, /browser\.executablePath/);
+
+			// Doctor honors PI_AGENT_BROWSER_BIN and browser.executablePath from config.
+			const fakeBin = join(dir, "fake-ab");
+			writeFileSync(fakeBin, '#!/bin/sh\necho "agent-browser 0.45.0"\n');
+			chmodSync(fakeBin, 0o755);
+			const fakeBrowser = join(dir, "fake-chrome");
+			writeFileSync(fakeBrowser, "#!/bin/sh\n");
+			const cfgPath = join(dir, "cfg.json");
+			writeFileSync(cfgPath, JSON.stringify({ browser: { executablePath: fakeBrowser } }));
+			const customRes = spawnSync(shim, [], {
+				encoding: "utf8",
+				env: {
+					...cleanEnv,
+					PI_AGENT_BROWSER_BIN: fakeBin,
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
+				},
+			});
+			assert.ok(customRes.stdout.includes(`${fakeBin} version 0.45.0`));
+			assert.ok(customRes.stdout.includes(`browser.executablePath set: ${fakeBrowser}`));
+
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({ browser: { executablePath: join(dir, "missing-browser") } }),
+			);
+			const missingBrowserRes = spawnSync(shim, [], {
+				encoding: "utf8",
+				env: {
+					...cleanEnv,
+					PI_AGENT_BROWSER_BIN: fakeBin,
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
+				},
+			});
+			assert.equal(missingBrowserRes.status, 1);
+			assert.match(missingBrowserRes.stdout, /browser\.executablePath not found/u);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	nodeIt(
+		"forwards options.env into agent_browser tool and session_shutdown fresh cleanup",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
+			const logPath = join(dir, "calls.log");
+			const fakeBin = join(dir, "custom-ab");
+			writeFileSync(
+				fakeBin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, error: null }));
+`,
+			);
+			chmodSync(fakeBin, 0o755);
+			try {
+				const customEnv: NodeJS.ProcessEnv = {
+					...process.env,
+					PI_AGENT_BROWSER_BIN: fakeBin,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
+				};
+				const loader = new DefaultResourceLoader({
+					cwd: dir,
+					agentDir: dir,
+					noExtensions: true,
+					extensionFactories: [
+						(pi) => {
+							agentBrowserExtension(pi, { env: customEnv });
+						},
+					],
+				});
+				await loader.reload();
+				const { session } = await createAgentSession({
+					cwd: dir,
+					agentDir: dir,
+					resourceLoader: loader,
+					sessionManager: SessionManager.inMemory(dir),
+				});
+				try {
+					const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
+					assert.ok(active !== undefined, "agent_browser tool should be registered");
+					const res = await active.execute("e1", { args: ["get", "title"], sessionMode: "fresh" });
+					assert.equal(getFirstText(res.content), "FromCustomEnv");
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				} finally {
+					session.dispose();
+				}
+				const lines = readFileSync(logPath, "utf8").trim().split("\n");
+				assert.equal(lines.length, 2);
+				assert.match(lines[1] ?? "", /"close"/u);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
 });
