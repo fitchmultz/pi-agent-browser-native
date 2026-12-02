@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
 const CAPTURE_BYTES = 256 * 1024;
@@ -118,10 +118,26 @@ export function resolveWatchdogTimeoutMs(
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
 
-export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string {
+function getAgentBrowserBinary(env: NodeJS.ProcessEnv): string | undefined {
 	const override = env.PI_AGENT_BROWSER_BIN?.trim();
-	return override && override.length > 0 ? override : "agent-browser";
+	if (process.platform !== "win32") return override || "agent-browser";
+	if (override) return isAbsolute(override) ? override : undefined;
+
+	// Do not let Windows search the project working directory ahead of PATH.
+	const pathKey = Object.keys(env)
+		.toSorted()
+		.find((key) => key.toLowerCase() === "path");
+	for (const entry of (pathKey ? env[pathKey] : undefined)?.split(";") ?? []) {
+		const dir = entry.trim().replace(/^"(.*)"$/u, "$1");
+		if (!isAbsolute(dir)) continue;
+		const path = join(dir, "agent-browser.exe");
+		if (existsSync(path)) return path;
+	}
+	return undefined;
 }
+
+const WINDOWS_BINARY_HINT =
+	"Put the native agent-browser.exe on PATH or set PI_AGENT_BROWSER_BIN to its full path.";
 
 /**
  * Default `AGENT_BROWSER_BACKGROUND=1` for non-interactive automation calls so CDP-attached
@@ -144,18 +160,6 @@ export function withBackgroundEnv(
  * Resolves promptly even if a detached browser/daemon inherits stdio FDs.
  */
 export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessResult> {
-	if (process.platform === "win32") {
-		return Promise.resolve({
-			stdout: "",
-			stderr: "",
-			exitCode: 1,
-			timedOut: false,
-			aborted: false,
-			spawnError:
-				"pi-agent-browser-native supports macOS and Linux only; native Windows is not supported.",
-		});
-	}
-
 	const env = options.env ?? process.env;
 	const binary = getAgentBrowserBinary(env);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -167,6 +171,17 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			exitCode: 130,
 			timedOut: false,
 			aborted: true,
+		});
+	}
+
+	if (!binary) {
+		return Promise.resolve({
+			stdout: "",
+			stderr: "",
+			exitCode: 127,
+			timedOut: false,
+			aborted: false,
+			spawnError: WINDOWS_BINARY_HINT,
 		});
 	}
 
@@ -262,7 +277,9 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			if (error.code === "ENOENT") {
 				finish(
 					127,
-					`Could not find "${binary}" on PATH. Install it with: npm install -g agent-browser`,
+					process.platform === "win32"
+						? `Could not launch "${binary}". ${WINDOWS_BINARY_HINT}`
+						: `Could not find "${binary}" on PATH. Install it with: npm install -g agent-browser`,
 				);
 				return;
 			}

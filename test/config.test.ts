@@ -128,6 +128,14 @@ describe("config loading and precedence", () => {
 			true,
 		);
 		assert.equal(isLiveSystemBrowserDir("/Users/alice/.pi/agent-browser/profile"), false);
+		assert.equal(
+			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default"),
+			true,
+		);
+		assert.equal(
+			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser/User Data"),
+			true,
+		);
 
 		assert.throws(
 			() =>
