@@ -49,6 +49,21 @@ function parseTypedValue(key: string, raw: string): unknown {
 	return raw;
 }
 
+function formatCliAuthOutput(
+	res: Awaited<ReturnType<typeof openSharedAuthWindow>>,
+	profile: string | undefined,
+): string {
+	if (!res.headed) {
+		return `Switched shared browser (${res.hostSession}) back to headless mode.\n  Profile: ${res.profileDir}`;
+	}
+	const profileFlag = profile !== undefined && profile.length > 0 ? ` --profile ${profile}` : "";
+	const urlLine = res.url !== undefined && res.url.length > 0 ? `\n  URL:     ${res.url}` : "";
+	if (res.cleanAuth) {
+		return `Opened clean sign-in browser (no remote debugging / automation flags)\n  Profile: ${res.profileDir}${urlLine}\n\nSign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run \`pi-agent-browser auth${profileFlag} --headless\` when done so every Pi agent reuses these logins.`;
+	}
+	return `Opened delegated sign-in browser via agent-browser (${res.hostSession}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)\n  Profile: ${res.profileDir}${urlLine}\n\nUse an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean real-keychain sign-in.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`;
+}
+
 async function runAuthCommand(rest: readonly string[]): Promise<number> {
 	const { values, positionals } = parseArgs({
 		args: [...rest],
@@ -74,16 +89,7 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 		headless: values.headless,
 		cwd: process.cwd(),
 	});
-	if (res.headed) {
-		const profileFlag = profile !== undefined && profile.length > 0 ? ` --profile ${profile}` : "";
-		console.log(
-			`Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}\n  URL:     ${res.url}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`,
-		);
-	} else {
-		console.log(
-			`Switched shared browser (${res.hostSession}) back to headless mode.\n  Profile: ${res.profileDir}`,
-		);
-	}
+	console.log(formatCliAuthOutput(res, profile));
 	return 0;
 }
 
@@ -111,10 +117,12 @@ async function runStatusCommand(rest: readonly string[]): Promise<number> {
 		console.log(JSON.stringify(payload, null, 2));
 		return 0;
 	}
-	const hostStatus =
-		host.running && host.port !== undefined
-			? `running (CDP port ${host.port})`
-			: "stopped (starts on first call)";
+	let hostStatus = "stopped (starts on first call)";
+	if (host.authWindowPid !== undefined) {
+		hostStatus = `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`;
+	} else if (host.running && host.port !== undefined) {
+		hostStatus = `running (CDP port ${host.port})`;
+	}
 	console.log(`Browser mode:      ${config.browser.mode}`);
 	console.log(`Shared browser:    ${hostStatus}`);
 	console.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);

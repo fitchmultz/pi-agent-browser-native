@@ -153,6 +153,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const cdp = await startMockCdpServer();
 			const env = {
 				...process.env,
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -224,6 +225,8 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const { AGENT_BROWSER_BACKGROUND: _ignoredBg, ...cleanProcessEnv } = process.env;
 			const env: NodeJS.ProcessEnv = {
 				...cleanProcessEnv,
+				AGENT_BROWSER_ARGS: "--disable-gpu",
+				AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: fakeBin,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
 			};
@@ -232,6 +235,9 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const host1 = await ensureSharedHost({ config, cwd: dir, env });
 			assert.equal(host1.port, port);
 			assert.equal(host1.hostSession, "pi-shared-browser");
+			const launchLines = readFileSync(logPath, "utf8").trim().split("\n");
+			assert.ok(launchLines.some((line) => line.includes('"--idle-timeout","60000"')));
+			assert.ok(!launchLines.some((line) => line.includes('"--args"')));
 
 			const callsAfterLaunch = readFileSync(logPath, "utf8").trim().split("\n").length;
 

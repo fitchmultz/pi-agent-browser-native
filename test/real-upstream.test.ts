@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { loadConfig } from "../extensions/agent-browser/lib/config.js";
 import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
+import { stopSharedHost } from "../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
 	createTestEventsPi,
@@ -74,10 +76,8 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 
 	after(async () => {
 		// Clean up test-owned shared host & sessions.
-		await runAgentBrowser({
-			args: ["--session", "pi-shared-browser-real-test", "close"],
-			cwd: tempDir,
-		});
+		const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
+		await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
 		await closeServer(server);
 		rmSync(tempDir, { recursive: true, force: true });
 		if (savedProfileRoot === undefined) {
@@ -113,7 +113,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				undefined,
 				ctxA,
 			);
-			assert.equal(openA.isError, false);
+			assert.equal(openA.isError, false, getFirstText(openA.content));
 
 			const fillPipe = await tool.execute(
 				"r2",
@@ -250,10 +250,8 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				undefined,
 				ctxB,
 			);
-			await runAgentBrowser({
-				args: ["--session", "pi-shared-browser-real-test", "close"],
-				cwd: tempDir,
-			});
+			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
+			await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
 
 			const ctxC = await createTestToolContext(tempDir, "real-agent-C");
 			await tool.execute(
@@ -278,18 +276,27 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 						};
 						r.onerror = () => rej(r.error);
 					});
-					return JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('pi_ls'), idb });
+					return JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('pi_ls'), idb, webdriver: navigator.webdriver });
 				})()`,
 				},
 				undefined,
 				undefined,
 				ctxC,
 			);
-			assert.equal(readC.isError, false);
+			assert.equal(readC.isError, false, getFirstText(readC.content));
 			const cText = getFirstText(readC.content);
+			const outer = expectRecord(JSON.parse(cText), "readC response");
+			const inner = expectRecord(
+				JSON.parse(typeof outer.result === "string" ? outer.result : "{}"),
+				"readC inner payload",
+			);
 			assert.ok(
-				cText.includes("pi_auth=alive") && cText.includes("ls_ok") && cText.includes("idb_ok"),
-				`Expected persisted auth, got: ${cText}`,
+				typeof inner.cookie === "string" &&
+					inner.cookie.includes("pi_auth=alive") &&
+					inner.ls === "ls_ok" &&
+					inner.idb === "idb_ok" &&
+					inner.webdriver === false,
+				`Expected persisted auth + webdriver=false, got: ${cText}`,
 			);
 
 			// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must

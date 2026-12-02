@@ -85,6 +85,21 @@ export interface AgentBrowserExtensionAPI {
 	};
 }
 
+function formatBrowserAuthMessage(
+	result: Awaited<ReturnType<typeof openSharedAuthWindow>>,
+	profile: string | undefined,
+): string {
+	if (!result.headed) {
+		return `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
+	}
+	const profileFlag = profile !== undefined ? ` --profile ${profile}` : "";
+	const urlSuffix = result.url !== undefined && result.url.length > 0 ? ` at ${result.url}` : "";
+	if (result.cleanAuth) {
+		return `Opened clean sign-in browser (profile ${result.profileDir}, no remote debugging)${urlSuffix}. Sign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run /browser-auth${profileFlag} --headless when done and all agents will reuse those logins.`;
+	}
+	return `Opened delegated sign-in browser via agent-browser (${result.hostSession}, profile ${result.profileDir}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)${urlSuffix}. Use an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean sign-in. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`;
+}
+
 export default function agentBrowserExtension(
 	pi: AgentBrowserExtensionAPI,
 	options: AgentBrowserExtensionOptions = {},
@@ -135,11 +150,7 @@ export default function agentBrowserExtension(
 					headless: parsed.headless,
 					cwd: ctx.cwd,
 				});
-				const profileFlag = parsed.profile !== undefined ? ` --profile ${parsed.profile}` : "";
-				const message = result.headed
-					? `Opened headed shared browser (${result.hostSession}, profile ${result.profileDir}) at ${result.url}. Sign in once and all agents will reuse it. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`
-					: `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
-				ctx.ui.notify(message, "info");
+				ctx.ui.notify(formatBrowserAuthMessage(result, parsed.profile), "info");
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(`browser-auth failed: ${msg}`, "error");

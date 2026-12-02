@@ -1,5 +1,14 @@
 import { exec, execSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -169,22 +178,71 @@ export function expandHome(input: string): string {
 	return input;
 }
 
-/** Detect Brave Browser on macOS/Linux when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
+function isSnapLauncherPath(candidate: string): boolean {
+	return (
+		candidate.startsWith("/snap/") ||
+		candidate.includes("/snap/bin/") ||
+		candidate === "/usr/bin/snap" ||
+		candidate === "/bin/snap" ||
+		candidate.endsWith("/usr/bin/snap")
+	);
+}
+
+/**
+ * Detect snap-confined Linux browser shims (for example Ubuntu's `chromium-browser` transition
+ * script or `/snap/bin/...` symlinks, which resolve to `/usr/bin/snap`). Strictly confined snaps
+ * cannot access hidden `~/.pi` profile directories under snapd's `home` interface.
+ */
+export function isSnapWrappedExecutable(filePath: string): boolean {
+	try {
+		if (isSnapLauncherPath(realpathSync(filePath))) {
+			return true;
+		}
+	} catch {
+		return false;
+	}
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		const buf = Buffer.alloc(512);
+		const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+		if (bytesRead < 2 || buf[0] !== 0x23 || buf[1] !== 0x21) {
+			return false;
+		}
+		const head = buf.subarray(0, bytesRead).toString("utf8");
+		return /(?:^|[\s"'`])(?:\/snap\/|snap\s+run\b)/u.test(head);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			closeSync(fd);
+		}
+	}
+}
+
+/** Detect unconfined Brave, Chrome, or Chromium on macOS/Linux when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
 export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
 	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
 		return undefined; // Let agent-browser honor the explicit environment variable natively.
 	}
-	const candidates =
-		process.platform === "darwin"
-			? [
-					"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-					"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-				]
-			: ["/usr/bin/brave-browser", "/usr/bin/brave-browser-stable"];
+	const isDarwin = process.platform === "darwin";
+	const candidates = isDarwin
+		? [
+				"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+				"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+				"/Applications/Chromium.app/Contents/MacOS/Chromium",
+			]
+		: [
+				"/usr/bin/brave-browser",
+				"/usr/bin/brave-browser-stable",
+				"/usr/bin/google-chrome",
+				"/usr/bin/google-chrome-stable",
+				"/usr/bin/chromium",
+			];
 	for (const candidate of candidates) {
-		if (existsSync(candidate)) {
+		if (existsSync(candidate) && (isDarwin || !isSnapWrappedExecutable(candidate))) {
 			return candidate;
 		}
 	}

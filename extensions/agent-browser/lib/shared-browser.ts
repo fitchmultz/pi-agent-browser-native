@@ -17,7 +17,25 @@ import {
 	getSharedProfilesRoot,
 	resolveSharedProfileDir,
 } from "./config.js";
+import {
+	authMarkerPath,
+	type OpenSharedAuthResult,
+	readLiveProcessMarker,
+	resolveDirectBrowserExecutable,
+	runSharedAuthWindowLocked,
+	shouldUseDirectSharedBrowser,
+	startAgentBrowserHostProcess,
+	startDirectHeadlessHost,
+	stopSharedHostLocked,
+} from "./direct-browser.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser, withBackgroundEnv } from "./process.js";
+
+export {
+	buildLinuxContainerBrowserFlags,
+	buildUpstreamLaunchFlags,
+	type OpenSharedAuthResult,
+	resolveUpstreamLaunchFlags,
+} from "./direct-browser.js";
 
 interface HostEndpoint {
 	readonly port: number;
@@ -124,8 +142,8 @@ function isLockStale(lockPath: string): boolean {
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolvePromise) => {
-		const timer = setTimeout(resolvePromise, ms);
-		timer.unref();
+		// Keep timer ref'd so standalone CLI top-level `await` cannot exit 13 mid-poll.
+		setTimeout(resolvePromise, ms);
 	});
 }
 
@@ -178,27 +196,30 @@ function resolveExecutable(config: BrowserConfig, env: NodeJS.ProcessEnv): strin
 	return detectPreferredBrowserExecutable(env);
 }
 
-interface HostLaunchOptions {
-	readonly hostSession: string;
-	readonly profileDir: string;
-	readonly executablePath: string | undefined;
-	readonly idleTimeoutMs: number;
-	readonly headed: boolean;
-	readonly url: string;
-}
-
-function buildHostLaunchArgs(options: HostLaunchOptions): string[] {
-	const args = ["--session", options.hostSession, "--profile", options.profileDir];
-	if (hasText(options.executablePath)) {
-		args.push("--executable-path", options.executablePath);
-	}
-	if (options.headed) {
-		args.push("--headed");
-	}
-	// Per `agent-browser --help`: `--idle-timeout 0` disables auto-shutdown so persistent auth stays alive.
-	args.push("--idle-timeout", String(options.headed ? 0 : options.idleTimeoutMs));
-	args.push("--json", "open", options.url);
-	return args;
+/** Gracefully stop the persistent shared browser host so cookies and storage flush cleanly. */
+export async function stopSharedHost(options: {
+	readonly config: BrowserConfig;
+	readonly profileOverride?: string;
+	readonly cwd: string;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const env = options.env ?? process.env;
+	const { profileDir, hostSession } = resolveSharedProfileDir(
+		options.config,
+		options.profileOverride,
+		env,
+	);
+	await withProfileLock(`${profileDir}.lock`, async () => {
+		await stopSharedHostLocked({
+			profileDir,
+			hostSession,
+			cwd: options.cwd,
+			env,
+			readEndpoint,
+			probePort: probeCdpPort,
+			isAlive: isProcessAlive,
+		});
+	});
 }
 
 async function startSharedHostProcess(options: {
@@ -210,51 +231,43 @@ async function startSharedHostProcess(options: {
 	readonly signal?: AbortSignal;
 }): Promise<HostEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-	const stalePortFile = join(profileDir, "DevToolsActivePort");
-	if (existsSync(stalePortFile)) {
-		rmSync(stalePortFile, { force: true });
-	}
-
-	// Close any lingering host daemon whose browser exited or crashed.
-	await runAgentBrowser({
-		args: ["--session", hostSession, "close"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
-
-	const executablePath = resolveExecutable(config, env);
-	const launchArgs = buildHostLaunchArgs({
-		hostSession,
-		profileDir,
-		executablePath,
-		idleTimeoutMs: config.idleTimeoutMs,
-		headed: false,
-		url: "about:blank",
-	});
-	const result = await runAgentBrowser({
-		args: launchArgs,
-		cwd,
-		env,
-		timeoutMs: 30_000,
-		...(options.signal ? { signal: options.signal } : {}),
-	});
-	if (hasText(result.spawnError)) {
-		throw new Error(result.spawnError);
-	}
-	if (result.exitCode !== 0) {
-		const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
-		throw new Error(`Failed to start shared persistent browser (${hostSession}): ${detail}`);
-	}
-
-	const endpoint = readEndpoint(profileDir);
-	if (!endpoint || !(await probeCdpPort(endpoint.port))) {
+	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+	if (liveAuth !== undefined) {
 		throw new Error(
-			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
+			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
+				`Finish signing in and quit that browser (Cmd+Q), or run /browser-auth --headless so agents can attach.`,
 		);
 	}
-	return endpoint;
+
+	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+	const directBin = resolveDirectBrowserExecutable(config, env);
+	if (shouldUseDirectSharedBrowser(directBin, config.idleTimeoutMs, env, cwd)) {
+		await stopSharedHostLocked({
+			profileDir,
+			hostSession,
+			cwd,
+			env,
+			readEndpoint,
+			probePort: probeCdpPort,
+			isAlive: isProcessAlive,
+		});
+		return startDirectHeadlessHost({
+			executablePath: directBin,
+			profileDir,
+			cwd,
+			env,
+			readEndpoint,
+			probePort: probeCdpPort,
+			isAlive: isProcessAlive,
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
+		});
+	}
+
+	return startAgentBrowserHostProcess({
+		...options,
+		readEndpoint,
+		probePort: probeCdpPort,
+	});
 }
 
 /**
@@ -748,8 +761,10 @@ export async function closeSharedAttachedSession(options: {
 }
 
 /**
- * Open (or restart into headed mode) the shared persistent browser so the user can sign into sites once.
- * Passing `headless: true` restarts it back to headless mode while preserving all persisted logins.
+ * Open the shared persistent browser in clean sign-in mode (no `--remote-debugging-port`, no
+ * automation flags, real OS keychain) so Google, passkeys/Touch ID, Cloudflare, and Okta accept
+ * the sign-in once for all agents. Passing `headless: true` closes the sign-in window and starts
+ * the persistent headless CDP host on the exact same profile so every agent reuses the saved logins.
  */
 export async function openSharedAuthWindow(options: {
 	readonly config: BrowserConfig;
@@ -758,71 +773,30 @@ export async function openSharedAuthWindow(options: {
 	readonly headless?: boolean;
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
-}): Promise<{
-	readonly hostSession: string;
-	readonly profileDir: string;
-	readonly port: number;
-	readonly headed: boolean;
-	readonly url: string;
-}> {
+}): Promise<OpenSharedAuthResult> {
 	const env = options.env ?? process.env;
 	const headed = options.headless !== true;
 	const trimmedUrl = options.url?.trim();
-	const url = hasText(trimmedUrl) ? trimmedUrl : "about:blank";
+	const requestedUrl = hasText(trimmedUrl) ? trimmedUrl : undefined;
 	const { profileDir, hostSession } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
 		env,
 	);
-	const executablePath = resolveExecutable(options.config, env);
-
-	const lockPath = `${profileDir}.lock`;
-	return withProfileLock(lockPath, async () => {
+	return withProfileLock(`${profileDir}.lock`, async () => {
 		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-
-		await runAgentBrowser({
-			args: ["--session", hostSession, "close"],
-			cwd: options.cwd,
-			env,
-			timeoutMs: 10_000,
-		});
-		const stalePortFile = join(profileDir, "DevToolsActivePort");
-		if (existsSync(stalePortFile)) {
-			rmSync(stalePortFile, { force: true });
-		}
-
-		const launchArgs = buildHostLaunchArgs({
+		return runSharedAuthWindowLocked({
+			config: options.config,
 			hostSession,
 			profileDir,
-			executablePath,
-			idleTimeoutMs: options.config.idleTimeoutMs,
 			headed,
-			url,
-		});
-		// Interactive headed auth explicitly wants the sign-in window visible in front of the user.
-		const authEnv = headed ? { ...env, AGENT_BROWSER_BACKGROUND: "0" } : env;
-		const result = await runAgentBrowser({
-			args: launchArgs,
+			requestedUrl,
 			cwd: options.cwd,
-			env: authEnv,
-			timeoutMs: 30_000,
+			env,
+			readEndpoint,
+			probePort: probeCdpPort,
+			isAlive: isProcessAlive,
 		});
-		if (hasText(result.spawnError)) {
-			throw new Error(result.spawnError);
-		}
-		if (result.exitCode !== 0) {
-			const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
-			throw new Error(`Failed to open shared auth browser (${hostSession}): ${detail}`);
-		}
-
-		const port = readEndpoint(profileDir)?.port;
-		if (port === undefined || !(await probeCdpPort(port))) {
-			throw new Error(
-				`Shared auth browser launched (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
-			);
-		}
-
-		return { hostSession, profileDir, port, headed, url };
 	});
 }
 
@@ -833,6 +807,7 @@ export async function inspectSharedHostStatus(
 ): Promise<{
 	readonly running: boolean;
 	readonly port?: number;
+	readonly authWindowPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
@@ -844,11 +819,13 @@ export async function inspectSharedHostStatus(
 		env,
 	);
 	const executablePath = resolveExecutable(config, env);
+	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
 	const port = readEndpoint(profileDir)?.port;
 	const running = port !== undefined && (await probeCdpPort(port));
 	return {
 		running,
 		...(running ? { port } : {}),
+		...(liveAuth !== undefined ? { authWindowPid: liveAuth.pid } : {}),
 		profileDir,
 		hostSession,
 		profileLabel,

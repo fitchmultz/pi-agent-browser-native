@@ -3,7 +3,7 @@
 Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
 
 - **Thin native passthrough:** Passes your `args` directly to `agent-browser --json` with zero hidden probes, zero wrapper-owned command blocks, and zero runtime npm dependencies.
-- **Persistent shared Brave auth:** All Pi sessions and subagents share one persistent headless Brave (or macOS Google Chrome / `agent-browser`'s installed Chromium) browser in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
+- **Persistent shared browser auth:** All Pi sessions and subagents share one persistent headless Brave, Google Chrome, or unconfined Chromium browser (auto-detected on macOS and Linux, skipping snap-confined shims and falling back to `agent-browser`'s installed Chromium) in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
 - **Native screenshots & structured outputs:** Screenshots attach directly as images, `outputPath` writes full results to disk, large outputs truncate via Pi's built-in `truncateHead` (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`) and spill cleanly to disk, sensitive tokens/cookies are redacted from model-visible output, and `structuredContent` works cleanly in Pi codemode.
 - **Optional Exa `deep` web search:** When an Exa or Brave API key is configured, `agent_browser_web_search` provides Exa `deep` (with free cited synthesis), `deep-lite`, `auto`, and `lite` search, with Brave fallback.
 
@@ -29,16 +29,16 @@ npx --package pi-agent-browser-native pi-agent-browser status
 
 ## Shared Persistent Auth
 
-By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave (auto-detected on macOS and Linux, falling back to Google Chrome on macOS and then `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
+By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by unconfined Brave, Google Chrome, or Chromium (auto-detected on macOS and Linux, skipping snap-confined Linux shims such as Ubuntu's `chromium-browser` snap that cannot read hidden `~/.pi` profiles, and falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`. To use a specific browser binary, set `browser.executablePath`.
 
-1. **Sign in once** (interactive headed window):
-   - Inside Pi: `/browser-auth https://github.com`
-   - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://github.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
+1. **Sign in once** (when an unconfined local Brave, Google Chrome, or Chromium is available with default `browser.idleTimeoutMs: 0` and no authenticated proxy, `/browser-auth` opens a clean interactive browser with no `--remote-debugging-port`, no automation flags, and the real OS keychain so Google Sign-In, Passkeys/Touch ID, Cloudflare, and Okta work normally):
+   - Inside Pi: `/browser-auth https://accounts.google.com`
+   - From terminal: `npx --package pi-agent-browser-native pi-agent-browser auth https://accounts.google.com` (or `pi-agent-browser auth …` if installed globally via `npm install -g pi-agent-browser-native`)
+   - When you finish signing in, quit that browser window (`Cmd+Q`) or run `/browser-auth --headless` so agents can attach to the saved profile in headless mode.
 2. **Every Pi session & subagent reuses that auth automatically:**
+   - With an unconfined local browser, `browser.idleTimeoutMs: 0`, and no authenticated proxy, `/browser-auth` launches cleanly with the real OS keychain and the persistent headless host launches directly on the same profile with the real OS keychain and `--disable-blink-features=AutomationControlled`, so cookies, `localStorage`, and `IndexedDB` saved during sign-in decrypt and survive restarts. If no unconfined local browser is found, or if `browser.idleTimeoutMs > 0` or an authenticated proxy is configured, both `/browser-auth` and the shared host delegate to `agent-browser` (CDP + mock keychain, which Google Sign-In may reject) so sign-in and headless attach still share one consistent keychain mode.
    - Each Pi root session attaches in its own isolated pinned tab (`--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 1800000`), and subagents spawned by that root session share its pinned tab. The attached daemon disconnects after 30 idle minutes. Returning to the same live host reuses the tab. Reloading or restarting Pi keeps it; the last owner to quit closes the recorded tab without closing the shared browser.
-   - Cookies, `localStorage`, and `IndexedDB` are shared live and survive restarts.
    - Closing an agent session closes only its own tab — the shared browser stays running.
-   - To return the window to headless mode while keeping all logins: `/browser-auth --headless` or `npx --package pi-agent-browser-native pi-agent-browser auth --headless`.
    - Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
 3. **Need a clean unauthenticated run or direct upstream launch?**
    - Pass `sessionMode: "fresh"` on any `agent_browser` call for a disposable, unauthenticated browser session.
