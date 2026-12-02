@@ -59,7 +59,7 @@
 		"doctor": "node scripts/doctor.mjs",
 		"verify:package": "node scripts/verify-package.mjs --smoke-pi",
 		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm test",
-		"check:compat": "node scripts/compat-host.mjs && npm test && npm run typecheck && node scripts/verify-package.mjs --smoke-pi",
+		"check:compat": "node scripts/compat-host.mjs && npm run build && npm test && npm run typecheck && node scripts/verify-package.mjs --smoke-pi",
 		"prepublishOnly": "npm run verify && npm run verify:package && npm pack --dry-run"
 	},
 	"devDependencies": {
