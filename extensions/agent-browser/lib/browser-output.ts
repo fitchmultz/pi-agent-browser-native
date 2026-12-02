@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "./argv.js";
 import type { RunProcessResult } from "./process.js";
-import { redactText, redactValue } from "./redact.js";
+import { redactArgv, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -112,14 +112,33 @@ function stripLifecycleNoise(value: unknown): unknown {
 	return out;
 }
 
+function sanitizeBatchStep(step: unknown): unknown {
+	if (!isRecord(step) || !Array.isArray(step.command)) {
+		return step;
+	}
+	const tokens = step.command.filter((item): item is string => typeof item === "string");
+	return tokens.length === step.command.length ? { ...step, command: redactArgv(tokens) } : step;
+}
+
 function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
-	const cleaned = stripLifecycleNoise(parsed);
-	const failed = parsed.some((step) => isRecord(step) && nonEmptyString(step.error) !== undefined);
+	const cleaned = stripLifecycleNoise(parsed.map(sanitizeBatchStep));
+	let failed = false;
+	let firstCode: string | undefined;
+	for (const step of parsed) {
+		if (!isRecord(step)) {
+			continue;
+		}
+		const stepFailed = step.success === false || nonEmptyString(step.error) !== undefined;
+		if (stepFailed) {
+			failed = true;
+			firstCode ??= nonEmptyString(step.code);
+		}
+	}
 	return {
 		ok: !failed,
 		data: cleaned,
 		error: failed ? "One or more batch steps failed." : undefined,
-		code: undefined,
+		code: firstCode,
 		warning: undefined,
 		isBatch: true,
 	};
@@ -280,7 +299,7 @@ function writeSpillFile(content: string): string {
 	return filePath;
 }
 
-function applyOutputPathOrTruncate(
+export function applyOutputPathOrTruncate(
 	fullText: string,
 	outputPath: string | undefined,
 	cwd: string,
@@ -355,8 +374,9 @@ export function buildAbortedOrTimedOutResult(
 	const reason = proc.aborted
 		? "Browser command aborted."
 		: `Browser wrapper timed out after ${ctx.timeoutMs}ms (CLI terminated; the command may still have run in the daemon).`;
-	const extra = proc.spill
-		? `Full output saved to ${proc.spill.path}.`
+	const spillPath = proc.spill?.path;
+	const extra = hasText(spillPath)
+		? `Full output saved to ${spillPath}.`
 		: redactText(pickNonEmpty(proc.stderr, proc.stdout).trim());
 	const text = extra.length > 0 ? `${reason}\n${extra}` : reason;
 	return {
@@ -366,7 +386,7 @@ export function buildAbortedOrTimedOutResult(
 			...baseDetails(ctx, proc.exitCode),
 			timedOut: proc.timedOut,
 			aborted: proc.aborted,
-			...(proc.spill ? { outputPath: proc.spill.path } : {}),
+			...(hasText(spillPath) ? { outputPath: spillPath } : {}),
 		},
 	};
 }
@@ -377,17 +397,23 @@ function formatSpillText(
 ): string {
 	const { path, head, bytes, lines, ok } = spill;
 	const hasOutputPath = hasText(ctx.outputPath);
-	if (ctx.parsed.explicitJson) {
-		const fitsInline = bytes <= DEFAULT_MAX_BYTES && lines <= DEFAULT_MAX_LINES && !hasOutputPath;
-		return fitsInline ? head : JSON.stringify({ success: ok, outputPath: path, bytes, lines });
+	if (ctx.parsed.explicitJson === true) {
+		return hasText(path)
+			? JSON.stringify({ success: ok, outputPath: path, bytes, lines })
+			: pickNonEmpty(head, "(empty)");
 	}
-	if (hasOutputPath) {
+	if (hasOutputPath && hasText(path)) {
 		return `Saved output (${formatSize(bytes)}) to ${path}\n\n${head.slice(0, 800)}`;
 	}
 	const preview = truncateHead(head, {
 		maxBytes: DEFAULT_MAX_BYTES,
 		maxLines: DEFAULT_MAX_LINES,
 	});
+	const wasTruncated =
+		preview.truncated || bytes > preview.outputBytes || lines > preview.outputLines;
+	if (!wasTruncated || !hasText(path)) {
+		return pickNonEmpty(preview.content, "(empty)");
+	}
 	return `${preview.content}\n\n[Output truncated: showing ${preview.outputLines} of ${lines} lines (${formatSize(preview.outputBytes)} of ${formatSize(bytes)}); full output saved to ${path}]`;
 }
 
@@ -402,7 +428,7 @@ export function buildSpillResult(
 		...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
 		...(hasText(ctx.route.sessionName) ? { session: ctx.route.sessionName } : {}),
 		exitCode: proc.exitCode,
-		outputPath: spill.path,
+		...(hasText(spill.path) ? { outputPath: spill.path } : {}),
 	};
 	return {
 		isError: !spill.ok,
@@ -418,6 +444,7 @@ export function buildSpillResult(
 			: {}),
 		details: {
 			...common,
+			...(hasText(spill.errorCode) ? { errorCode: spill.errorCode } : {}),
 			...(paths.length > 0 ? { screenshotPaths: paths } : {}),
 			mode: ctx.route.effectiveMode,
 			args: ctx.redactedArgs,
@@ -494,6 +521,47 @@ function formatExplicitJsonText(
 	return JSON.stringify(payload, null, 2);
 }
 
+function formatBatchFailureStepLine(step: Record<string, unknown>, stepNumber: number): string {
+	const rawCmd = Array.isArray(step.command)
+		? step.command.filter((item): item is string => typeof item === "string")
+		: [];
+	const cmdLabel = rawCmd.length > 0 ? ` (${redactArgv(rawCmd).join(" ")})` : "";
+	const errText = nonEmptyString(step.error) ?? "Step failed";
+	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
+}
+
+function formatFailedBatchText(steps: readonly unknown[]): string {
+	const summaryLines: string[] = [];
+	for (let i = 0; i < steps.length; i++) {
+		const step = steps[i];
+		if (!isRecord(step)) {
+			continue;
+		}
+		if (step.success === false || nonEmptyString(step.error) !== undefined) {
+			summaryLines.push(formatBatchFailureStepLine(step, i + 1));
+		}
+	}
+	const header =
+		summaryLines.length > 0
+			? `One or more batch steps failed:\n${summaryLines.join("\n")}`
+			: "One or more batch steps failed.";
+	return `${header}\n\n${JSON.stringify(steps, null, 2)}`;
+}
+
+function formatJsonEnvelopeFailure(
+	proc: RunProcessResult,
+	envelope: ParsedEnvelope | undefined,
+	redactedData: unknown,
+): string {
+	if (envelope?.isBatch === true && Array.isArray(redactedData)) {
+		return formatFailedBatchText(redactedData);
+	}
+	const procFallback = pickNonEmpty(proc.stderr.trim(), proc.stdout.trim());
+	const errText =
+		envelope?.error ?? (procFallback.length > 0 ? procFallback : `Command exited ${proc.exitCode}`);
+	return redactText(errText);
+}
+
 function formatJsonEnvelopeText(
 	proc: RunProcessResult,
 	parsed: ParsedArgv,
@@ -501,15 +569,11 @@ function formatJsonEnvelopeText(
 	ok: boolean,
 	redactedData: unknown,
 ): string {
-	if (parsed.explicitJson) {
+	if (parsed.explicitJson === true) {
 		return formatExplicitJsonText(proc, envelope, redactedData);
 	}
 	if (!ok) {
-		const procFallback = pickNonEmpty(proc.stderr.trim(), proc.stdout.trim());
-		const errText =
-			envelope?.error ??
-			(procFallback.length > 0 ? procFallback : `Command exited ${proc.exitCode}`);
-		return redactText(errText);
+		return formatJsonEnvelopeFailure(proc, envelope, redactedData);
 	}
 	if (envelope) {
 		const rendered = formatCleanData(redactedData);
@@ -572,7 +636,7 @@ export function buildJsonEnvelopeResult(
 	const fullText = formatJsonEnvelopeText(proc, ctx.parsed, envelope, ok, redactedData);
 	const { visibleText, savedPath } = applyOutputPathOrTruncate(fullText, ctx.outputPath, ctx.cwd);
 	const text =
-		ctx.parsed.explicitJson && hasText(savedPath)
+		ctx.parsed.explicitJson === true && hasText(savedPath)
 			? JSON.stringify({ success: ok, outputPath: savedPath })
 			: pickNonEmpty(visibleText, "(empty)");
 	const content: (TextContent | ImageContent)[] = [

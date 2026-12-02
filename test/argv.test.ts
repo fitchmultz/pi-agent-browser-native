@@ -188,4 +188,102 @@ nodeDescribe("redaction", () => {
 			assert.deepEqual(argv, ["cookies", "set", "sid", "[REDACTED]", "--password", "[REDACTED]"]);
 		},
 	);
+
+	nodeIt("recursively redacts non-value sensitive fields inside cookies entries", () => {
+		const redacted = expectRecord(
+			redactValue({
+				cookies: [
+					{
+						name: "session_id",
+						value: "raw-cookie-val",
+						token: "secret-cookie-token",
+						url: "https://example.com/cb?access_token=tok123&ok=1",
+						domain: "example.com",
+					},
+				],
+			}),
+			"redacted cookies container",
+		);
+		assert.deepEqual(redacted.cookies, [
+			{
+				name: "session_id",
+				value: "[REDACTED]",
+				token: "[REDACTED]",
+				url: "https://example.com/cb?access_token=%5BREDACTED%5D&ok=1",
+				domain: "example.com",
+			},
+		]);
+	});
+});
+
+nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
+	nodeIt(
+		"handles optional --restore value, rejects unsupported = flags, and parses --json false",
+		() => {
+			// --restore takes an optional value in flags.rs: never consume a top-level command as its value.
+			const bareRestoreOpen = parseArgv(["--restore", "open", "https://example.com"]);
+			assert.equal(bareRestoreOpen.command, "open");
+			assert.equal(bareRestoreOpen.bypassesSharedHost, true);
+			assert.equal(parseArgv(["--restore", "close"]).isClose, true);
+			assert.equal(parseArgv(["--restore", "screenshot", "out.png"]).screenshotPath, "out.png");
+			assert.equal(
+				parseArgv(["--restore", "eval", "--timeout", "90000", "1+1"]).evalTimeoutMs,
+				90_000,
+			);
+			// Named restore key before the command IS consumed, and --restore=<key> works.
+			assert.equal(parseArgv(["--restore", "work", "open", "https://example.com"]).command, "open");
+			assert.equal(parseArgv(["--restore=work", "open", "https://example.com"]).command, "open");
+			assert.equal(
+				parseArgv(["--restore=work", "open", "https://example.com"]).bypassesSharedHost,
+				true,
+			);
+
+			// Real agent-browser only accepts = on --restore= and --background= (and eval --timeout=);
+			// --headed=false / --json=true are rejected by upstream as unknown commands, so treat as positional.
+			const badHeaded = parseArgv(["--headed=false", "open", "https://a.com"]);
+			assert.equal(badHeaded.command, "--headed=false");
+			assert.equal(badHeaded.explicitHeaded, false);
+			const badJson = parseArgv(["--json=true", "open", "https://a.com"]);
+			assert.equal(badJson.command, "--json=true");
+			assert.equal(badJson.explicitJson, undefined);
+			const badCdp = parseArgv(["--cdp=9222", "open", "https://a.com"]);
+			assert.equal(badCdp.command, "--cdp=9222");
+			assert.equal(badCdp.bypassesSharedHost, false);
+
+			// --background=true|false and space-separated --json true|false work.
+			assert.equal(
+				parseArgv(["--background=false", "open", "https://a.com"]).explicitBackground,
+				false,
+			);
+			assert.equal(
+				parseArgv(["--background=true", "open", "https://a.com"]).explicitBackground,
+				true,
+			);
+			assert.equal(parseArgv(["--json", "false", "open", "https://a.com"]).explicitJson, false);
+			assert.equal(parseArgv(["--json", "true", "open", "https://a.com"]).explicitJson, true);
+			assert.equal(parseArgv(["--json", "open", "https://a.com"]).explicitJson, true);
+			assert.equal(parseArgv(["open", "https://a.com"]).explicitJson, undefined);
+			assert.equal(
+				parseArgv(["--user-agent", "Mozilla/5.0", "open", "https://a.com"]).command,
+				"open",
+			);
+		},
+	);
+
+	nodeIt("parses screenshot --annotate/--screenshot-dir and eval --timeout=<ms>", () => {
+		assert.equal(
+			parseArgv(["screenshot", "--annotate", "--full", "out.png"]).screenshotPath,
+			"out.png",
+		);
+		assert.equal(
+			parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots"]).screenshotPath,
+			undefined,
+		);
+		assert.equal(
+			parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots", "shot.png"]).screenshotPath,
+			"shot.png",
+		);
+		assert.equal(parseArgv(["eval", "--timeout=15000", "1+1"]).evalTimeoutMs, 15_000);
+		assert.equal(parseArgv(["eval", "--timeout=nope", "1+1"]).evalTimeoutMs, undefined);
+	});
 });

@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import type { TabSyncUpdate } from "./tab-sync.js";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
 const CAPTURE_BYTES = 256 * 1024;
@@ -14,11 +16,14 @@ export interface FileOutput {
 }
 
 export interface SpillResult {
-	readonly path: string;
+	readonly path?: string;
 	readonly head: string;
 	readonly bytes: number;
 	readonly lines: number;
 	readonly ok: boolean;
+	readonly errorCode?: string;
+	readonly unexpectedLocalBrowser?: boolean;
+	readonly tabUpdates?: readonly TabSyncUpdate[];
 	readonly screenshots?: string[];
 }
 
@@ -75,7 +80,8 @@ class OutputCapture {
 		}
 		const head = Buffer.alloc(4096);
 		const n = readSync(result.fd, head, 0, head.length, 0);
-		return `${head.toString("utf8", 0, n)}\n[Output truncated: ${result.bytes} bytes, ${result.lines} lines]`;
+		const decoded = new StringDecoder("utf8").write(head.subarray(0, n));
+		return `${decoded}\n[Output truncated: ${result.bytes} bytes, ${result.lines} lines]`;
 	}
 
 	close(): void {

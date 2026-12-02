@@ -215,7 +215,7 @@ function redactObjectEntry(key: string, entry: unknown, depth: number): unknown 
 		return redactValue(entry, depth + 1);
 	}
 	if (key.toLowerCase() === "cookies" && Array.isArray(entry)) {
-		return entry.map((cookie) => redactCookieEntry(cookie));
+		return entry.map((cookie) => redactCookieEntry(cookie, depth + 1));
 	}
 	return REDACTED;
 }
@@ -241,13 +241,13 @@ export function redactValue(value: unknown, depth = 0): unknown {
 	return out;
 }
 
-function redactCookieEntry(entry: unknown): unknown {
+function redactCookieEntry(entry: unknown, depth: number): unknown {
 	if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
 		return REDACTED;
 	}
 	const out: Record<string, unknown> = {};
 	for (const [key, val] of Object.entries(entry)) {
-		out[key] = key.toLowerCase() === "value" ? REDACTED : val;
+		out[key] = key.toLowerCase() === "value" ? REDACTED : redactObjectEntry(key, val, depth);
 	}
 	return out;
 }

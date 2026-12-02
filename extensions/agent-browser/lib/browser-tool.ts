@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import type {
 	AgentToolResult,
 	ExtensionAPI,
@@ -7,6 +8,7 @@ import type {
 import { Type, type Static } from "typebox";
 import { parseArgv, type ParsedArgv } from "./argv.js";
 import {
+	applyOutputPathOrTruncate,
 	baseDetails,
 	buildAbortedOrTimedOutResult,
 	buildJsonEnvelopeResult,
@@ -47,6 +49,7 @@ import {
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
 	isStaleCdpError,
+	syncAttachedSessionTabs,
 } from "./shared-browser.js";
 import { renderOverflow } from "./spill.js";
 
@@ -109,11 +112,32 @@ export interface BrowserToolRuntime {
 	readonly freshSessions: Set<string>;
 }
 
+export interface BrowserToolOptions {
+	readonly env?: NodeJS.ProcessEnv;
+}
+
 interface CallContext extends BrowserOutputContext {
 	readonly params: AgentBrowserParams;
 	readonly config: BrowserConfig;
+	readonly env: NodeJS.ProcessEnv;
 	readonly ownerPid: number;
 	readonly signal?: AbortSignal;
+}
+
+function buildSharedCloseStructured(
+	ctx: CallContext,
+	sessionName: string,
+	rawText: string,
+	savedPath: string | undefined,
+): NonNullable<AgentToolResult<AgentBrowserDetails>["structuredContent"]> {
+	return {
+		ok: true,
+		command: ctx.parsed.command ?? "close",
+		session: sessionName,
+		exitCode: 0,
+		text: rawText,
+		...(hasText(savedPath) ? { outputPath: savedPath } : {}),
+	};
 }
 
 async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<AgentBrowserDetails>> {
@@ -123,23 +147,25 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		config: ctx.config,
 		...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 		cwd: ctx.cwd,
+		env: ctx.env,
 	});
 	const failureRaw = pickNonEmpty(closed.stderr, closed.stdout);
-	const text = closed.closed
+	const rawText = closed.closed
 		? `Closed session tab and disconnected ${sessionName} (shared persistent browser kept running).`
 		: redactText((failureRaw.length > 0 ? failureRaw : "Failed to close session.").trim());
+	const { visibleText, savedPath } = applyOutputPathOrTruncate(rawText, ctx.outputPath, ctx.cwd);
+	const text = pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session.");
 	const exitCode = closed.closed ? 0 : 1;
 	return {
 		isError: !closed.closed,
 		content: [{ type: "text", text }],
-		structuredContent: {
-			ok: closed.closed,
-			command: ctx.parsed.command ?? "close",
-			session: sessionName,
-			exitCode,
-			text,
+		...(closed.closed
+			? { structuredContent: buildSharedCloseStructured(ctx, sessionName, rawText, savedPath) }
+			: {}),
+		details: {
+			...baseDetails(ctx, exitCode),
+			...(hasText(savedPath) ? { outputPath: savedPath } : {}),
 		},
-		details: baseDetails(ctx, exitCode),
 	};
 }
 
@@ -151,7 +177,7 @@ function createOverflowRenderer(
 	return (out, err, code) =>
 		renderOverflow(out, err, code, {
 			json: useJsonEnvelope,
-			explicitJson: ctx.parsed.explicitJson,
+			explicitJson: ctx.parsed.explicitJson === true,
 			cwd: ctx.cwd,
 			maxScreenshots: MAX_BATCH_IMAGES,
 			...(isImageCommand
@@ -169,13 +195,47 @@ function createOverflowRenderer(
 		});
 }
 
-async function attachAndRunShared(
+function shouldReattachSharedCall(proc: RunProcessResult): boolean {
+	if (proc.aborted || proc.timedOut) {
+		return false;
+	}
+	if (proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) {
+		return true;
+	}
+	return (
+		proc.spill?.unexpectedLocalBrowser === true || didUnexpectedlyLaunchLocalBrowser(proc.stdout)
+	);
+}
+
+async function syncSharedTabsAfterRun(
 	ctx: CallContext,
 	sessionName: string,
-	runArgs: readonly string[],
-	childEnv: NodeJS.ProcessEnv,
-	overflow: NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]>,
-): Promise<RunProcessResult> {
+	proc: RunProcessResult,
+	useJsonEnvelope: boolean,
+): Promise<void> {
+	if (!useJsonEnvelope || proc.aborted || proc.timedOut || hasText(proc.spawnError)) {
+		return;
+	}
+	await syncAttachedSessionTabs({
+		sessionName,
+		parsed: ctx.parsed,
+		stdout: proc.stdout,
+		...(proc.spill?.tabUpdates !== undefined ? { spillUpdates: proc.spill.tabUpdates } : {}),
+		env: ctx.env,
+	});
+}
+
+interface SharedRunRequest {
+	readonly ctx: CallContext;
+	readonly sessionName: string;
+	readonly runArgs: readonly string[];
+	readonly childEnv: NodeJS.ProcessEnv;
+	readonly overflow: NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]>;
+	readonly useJsonEnvelope: boolean;
+}
+
+async function attachAndRunShared(req: SharedRunRequest): Promise<RunProcessResult> {
+	const { ctx, sessionName, runArgs, childEnv, overflow, useJsonEnvelope } = req;
 	const enableBackground =
 		!ctx.parsed.isInspection &&
 		!ctx.parsed.isStatelessLocal &&
@@ -186,6 +246,7 @@ async function attachAndRunShared(
 			config: ctx.config,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 			cwd: ctx.cwd,
+			env: ctx.env,
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
 		await ensureSessionAttachedToSharedHost({
@@ -211,30 +272,35 @@ async function attachAndRunShared(
 		});
 	await attach(false);
 	const proc = await runOnce();
-	const needsReattach =
-		(proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) ||
-		(proc.exitCode === 0 && didUnexpectedlyLaunchLocalBrowser(proc.stdout));
-	if (!needsReattach) {
+	if (!shouldReattachSharedCall(proc)) {
+		await syncSharedTabsAfterRun(ctx, sessionName, proc, useJsonEnvelope);
 		return proc;
 	}
+	if (hasText(proc.spill?.path) && !hasText(ctx.params.outputPath)) {
+		rmSync(proc.spill.path, { force: true });
+	}
 	await attach(true);
-	return runOnce();
+	const retried = await runOnce();
+	await syncSharedTabsAfterRun(ctx, sessionName, retried, useJsonEnvelope);
+	return retried;
 }
 
 function buildCallContext(
 	cwd: string,
 	params: AgentBrowserParams,
 	ctx: ExtensionToolContext,
+	env: NodeJS.ProcessEnv,
 	signal: AbortSignal | undefined,
 ): CallContext {
 	const config = loadConfig({
 		cwd,
 		isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+		env,
 	});
 	const parsed: ParsedArgv = parseArgv(params.args);
 	const sessionMode: SessionMode = params.sessionMode ?? "auto";
 	const ownerPid = resolveOwnerPid(ctx);
-	const rootId = resolveRootSessionId(ctx.sessionManager.getSessionId(), process.env, ownerPid);
+	const rootId = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
 	const route: SessionRoute = planSessionRoute({
 		parsed,
 		config: config.browser,
@@ -247,6 +313,7 @@ function buildCallContext(
 		route,
 		params,
 		config: config.browser,
+		env,
 		cwd,
 		ownerPid,
 		redactedArgs: redactArgv(params.args),
@@ -261,24 +328,26 @@ function runRoutedBrowserProcess(
 	useJsonEnvelope: boolean,
 ): Promise<RunProcessResult> {
 	const enableBackground =
-		useJsonEnvelope &&
+		!callCtx.parsed.isInspection &&
+		!callCtx.parsed.isStatelessLocal &&
 		!callCtx.parsed.explicitHeaded &&
 		callCtx.parsed.explicitBackground !== false;
-	const childEnv = withBackgroundEnv(process.env, enableBackground);
+	const childEnv = withBackgroundEnv(callCtx.env, enableBackground);
 	const effectiveArgs = [
 		...callCtx.route.injectedFlags,
-		...(useJsonEnvelope && !callCtx.parsed.explicitJson ? ["--json"] : []),
+		...(useJsonEnvelope && callCtx.parsed.explicitJson !== true ? ["--json"] : []),
 		...callCtx.params.args,
 	];
 	const overflow = createOverflowRenderer(callCtx, useJsonEnvelope);
 	if (callCtx.route.kind === "shared" && hasText(callCtx.route.sessionName)) {
-		return attachAndRunShared(
-			callCtx,
-			callCtx.route.sessionName,
-			effectiveArgs,
+		return attachAndRunShared({
+			ctx: callCtx,
+			sessionName: callCtx.route.sessionName,
+			runArgs: effectiveArgs,
 			childEnv,
 			overflow,
-		);
+			useJsonEnvelope,
+		});
 	}
 	return runAgentBrowser({
 		args: effectiveArgs,
@@ -335,7 +404,9 @@ function trackFreshSession(runtime: BrowserToolRuntime, callCtx: CallContext, ad
 export function createBrowserTool(
 	pi: Pick<ExtensionAPI, "events">,
 	runtime: BrowserToolRuntime,
+	options?: BrowserToolOptions,
 ): ToolDefinition<typeof AgentBrowserParamsSchema, AgentBrowserDetails> {
+	const env = options?.env ?? process.env;
 	return {
 		name: "agent_browser",
 		label: "Browser",
@@ -361,13 +432,16 @@ export function createBrowserTool(
 				};
 			}
 
-			const callCtx = buildCallContext(cwd, params, ctx, signal);
+			const callCtx = buildCallContext(cwd, params, ctx, env, signal);
 			trackFreshSession(runtime, callCtx, true);
 			if (isSharedCloseRoute(callCtx)) {
 				return executeSharedClose(callCtx);
 			}
 
-			const useJsonEnvelope = !callCtx.parsed.isInspection && !callCtx.parsed.isStatelessLocal;
+			const useJsonEnvelope =
+				!callCtx.parsed.isInspection &&
+				!callCtx.parsed.isStatelessLocal &&
+				callCtx.parsed.explicitJson !== false;
 			let proc: RunProcessResult;
 			try {
 				proc = await runRoutedBrowserProcess(callCtx, useJsonEnvelope);
