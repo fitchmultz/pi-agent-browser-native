@@ -34,53 +34,66 @@ export const options = {
  * }} ReleaseCandidate
  */
 
+const CANDIDATE_STRING_FIELDS = [
+	"repository",
+	"name",
+	"version",
+	"source",
+	"releaseSource",
+	"filename",
+	"sha256",
+];
+
+/** @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** @param {unknown} value */
+function hasForkRef(value) {
+	return isRecord(value) && typeof value.ref === "string";
+}
+
 /** @param {unknown} value
  * @returns {value is ReleaseCandidate}
  */
 function isReleaseCandidate(value) {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+	if (!isRecord(value)) {
 		return false;
 	}
-	const rec = /** @type {Record<string, unknown>} */ (value);
-	for (const key of [
-		"repository",
-		"name",
-		"version",
-		"source",
-		"releaseSource",
-		"filename",
-		"sha256",
-	]) {
-		if (typeof rec[key] !== "string") {
-			return false;
-		}
-	}
-	if (typeof rec.hosts !== "object" || rec.hosts === null || Array.isArray(rec.hosts)) {
+	if (!CANDIDATE_STRING_FIELDS.every((key) => typeof value[key] === "string")) {
 		return false;
 	}
-	const hosts = /** @type {Record<string, unknown>} */ (rec.hosts);
-	if (!isPreparedHost(hosts.official) || !isPreparedHost(hosts.fork)) {
+	if (!isRecord(value.hosts)) {
 		return false;
 	}
-	const forkProv = hosts.fork.provenance;
 	return (
-		typeof forkProv === "object" &&
-		forkProv !== null &&
-		!Array.isArray(forkProv) &&
-		"ref" in forkProv &&
-		typeof forkProv.ref === "string"
+		isPreparedHost(value.hosts.official) &&
+		isPreparedHost(value.hosts.fork) &&
+		hasForkRef(value.hosts.fork.provenance)
 	);
+}
+
+/** @param {Readonly<Record<string, string | undefined>>} values
+ * @param {string} key
+ */
+export function requireOption(values, key) {
+	const value = values[key];
+	assert.ok(value !== undefined && value.length > 0, `Missing --${key}`);
+	return value;
 }
 
 /** @param {Readonly<Record<string, string | undefined>>} values */
 export async function inspectCandidate(values) {
 	for (const key of Object.keys(options)) {
-		assert.ok(values[key] && values[key].length > 0, `Missing --${key}`);
+		requireOption(values, key);
 	}
-	const common = await loadCommonAutomation(/** @type {string} */ (values.automation));
-	const candidate = common.readJson(
-		join(resolve(/** @type {string} */ (values.artifact)), "release.json"),
-	);
+	const automationDir = requireOption(values, "automation");
+	const artifactDir = requireOption(values, "artifact");
+	const common = await loadCommonAutomation(automationDir);
+	const candidate = common.readJson(join(resolve(artifactDir), "release.json"));
 	assert.ok(
 		isReleaseCandidate(candidate),
 		"Candidate receipt is missing release or host identity fields.",
@@ -103,7 +116,7 @@ export async function inspectCandidate(values) {
 	assert.equal(candidate.hosts.official.version, values["official-version"]);
 	assert.equal(candidate.hosts.fork.provenance.ref, values["fork-ref"]);
 	assert.equal(basename(candidate.filename), candidate.filename);
-	const tarball = join(resolve(/** @type {string} */ (values.artifact)), candidate.filename);
+	const tarball = join(resolve(artifactDir), candidate.filename);
 	assert.equal(common.sha256(tarball), candidate.sha256, "Candidate tarball differs from receipt");
 	return { candidate, tarball, common, values };
 }

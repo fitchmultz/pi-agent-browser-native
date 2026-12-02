@@ -90,6 +90,31 @@ export const BRAVE_SEARCH_LANGS = new Set([
 	"vi",
 ]);
 
+function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveBraveLocaleLang(cleaned: string): string | undefined {
+	try {
+		const locale = new Intl.Locale(cleaned);
+		const lang = locale.language.toLowerCase();
+		if (lang === "zh") {
+			return locale.maximize().script?.toLowerCase() === "hant" ? "zh-hant" : "zh-hans";
+		}
+		const region = locale.region?.toLowerCase();
+		if (region !== undefined && region.length > 0 && BRAVE_SEARCH_LANGS.has(`${lang}-${region}`)) {
+			return `${lang}-${region}`;
+		}
+		return BRAVE_SEARCH_LANGS.has(lang) ? lang : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Normalize user-supplied `searchLang` (including BCP-47 tags like `en-US` -> `en`, `zh-TW` -> `zh-hant`) via native `Intl.Locale`. */
 export function normalizeBraveSearchLang(raw: string): string | undefined {
 	const cleaned = raw.trim().replace(/_/gu, "-");
@@ -100,20 +125,7 @@ export function normalizeBraveSearchLang(raw: string): string | undefined {
 	if (BRAVE_SEARCH_LANGS.has(lower)) {
 		return lower;
 	}
-	try {
-		const locale = new Intl.Locale(cleaned);
-		const lang = locale.language.toLowerCase();
-		const region = locale.region?.toLowerCase();
-		if (lang === "zh") {
-			return locale.maximize().script?.toLowerCase() === "hant" ? "zh-hant" : "zh-hans";
-		}
-		if (region && BRAVE_SEARCH_LANGS.has(`${lang}-${region}`)) {
-			return `${lang}-${region}`;
-		}
-		return BRAVE_SEARCH_LANGS.has(lang) ? lang : undefined;
-	} catch {
-		return undefined;
-	}
+	return resolveBraveLocaleLang(cleaned);
 }
 
 const BraveResultItemSchema = Type.Object({
@@ -144,7 +156,9 @@ function scheduleBraveSlot(minGapMs: number): Promise<void> {
 	if (minGapMs <= 0) {
 		return Promise.resolve();
 	}
-	const run = braveQueue.then(async () => {
+	const previous = braveQueue;
+	const run = (async (): Promise<void> => {
+		await previous;
 		if (lastBraveRequestAt !== undefined) {
 			const elapsed = performance.now() - lastBraveRequestAt;
 			const waitMs = Math.max(0, minGapMs - elapsed);
@@ -156,8 +170,7 @@ function scheduleBraveSlot(minGapMs: number): Promise<void> {
 			}
 		}
 		lastBraveRequestAt = performance.now();
-		return undefined;
-	});
+	})();
 	braveQueue = run.catch(() => undefined);
 	return run;
 }
@@ -195,9 +208,7 @@ function decodeBraveHtmlEntities(raw: string): string {
 		.trim();
 }
 
-export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
-	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
-
+function buildBraveSearchUrl(req: BraveSearchRequest): URL {
 	const clampedCount = Math.min(Math.max(1, req.count), BRAVE_MAX_RESULTS);
 	const url = new URL(req.endpoint ?? DEFAULT_BRAVE_ENDPOINT);
 	url.searchParams.set("q", req.query);
@@ -207,42 +218,69 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	if (req.offset !== undefined && req.offset > 0) {
 		url.searchParams.set("offset", String(req.offset));
 	}
-	if (req.country && req.country.trim().length === 2) {
-		url.searchParams.set("country", req.country.trim().toUpperCase());
+	const country = nonEmptyTrimmed(req.country);
+	if (country !== undefined && country.length === 2) {
+		url.searchParams.set("country", country.toUpperCase());
 	}
-	if (req.searchLang && req.searchLang.trim().length > 0) {
-		url.searchParams.set("search_lang", req.searchLang.trim());
+	const searchLang = nonEmptyTrimmed(req.searchLang);
+	if (searchLang !== undefined) {
+		url.searchParams.set("search_lang", searchLang);
 	}
-	if (req.freshness) {
+	if (req.freshness !== undefined) {
 		url.searchParams.set("freshness", req.freshness);
 	}
-	if (req.safesearch) {
+	if (req.safesearch !== undefined) {
 		url.searchParams.set("safesearch", req.safesearch);
 	}
+	return url;
+}
 
-	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
+function wrapBraveRequestError(
+	error: unknown,
+	callerSignal: AbortSignal | undefined,
+	timeoutSignal: AbortSignal,
+	timeoutMs: number,
+	fallbackMessage: string,
+): Error {
+	if (callerSignal?.aborted === true) {
+		return new Error("Brave search aborted.", { cause: error });
+	}
+	if (timeoutSignal.aborted) {
+		return new Error(`Brave search timed out after ${timeoutMs}ms.`, { cause: error });
+	}
+	return new Error(fallbackMessage, { cause: error });
+}
+
+async function fetchBraveJson(
+	url: URL,
+	apiKey: string,
+	timeoutMs: number,
+	callerSignal?: AbortSignal,
+): Promise<unknown> {
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
-	const combinedSignal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
+	const combinedSignal = callerSignal
+		? AbortSignal.any([callerSignal, timeoutSignal])
+		: timeoutSignal;
 
 	let response: Response;
 	try {
 		response = await fetch(url, {
 			method: "GET",
 			headers: {
-				"x-subscription-token": req.apiKey,
+				"x-subscription-token": apiKey,
 				accept: "application/json",
 				"user-agent": "pi-agent-browser-native",
 			},
 			signal: combinedSignal,
 		});
 	} catch (error) {
-		if (req.signal?.aborted) {
-			throw new Error("Brave search aborted.", { cause: error });
-		}
-		if (timeoutSignal.aborted) {
-			throw new Error(`Brave search timed out after ${timeoutMs}ms.`, { cause: error });
-		}
-		throw new Error("Brave search network request failed.", { cause: error });
+		throw wrapBraveRequestError(
+			error,
+			callerSignal,
+			timeoutSignal,
+			timeoutMs,
+			"Brave search network request failed.",
+		);
 	}
 
 	if (!response.ok) {
@@ -250,64 +288,76 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 		throw new Error(formatSearchHttpError("Brave", response.status));
 	}
 
-	let raw: unknown;
 	try {
-		raw = await response.json();
+		return await response.json();
 	} catch (error) {
-		if (req.signal?.aborted) {
-			throw new Error("Brave search aborted.", { cause: error });
-		}
-		if (timeoutSignal.aborted) {
-			throw new Error(`Brave search timed out after ${timeoutMs}ms.`, { cause: error });
-		}
-		throw new Error("Brave search returned invalid JSON.", { cause: error });
+		throw wrapBraveRequestError(
+			error,
+			callerSignal,
+			timeoutSignal,
+			timeoutMs,
+			"Brave search returned invalid JSON.",
+		);
 	}
+}
 
+function extractBraveSnippet(
+	description: string | null | undefined,
+	extraSnippets: readonly unknown[] | undefined,
+): string {
+	const parts: string[] = [];
+	if (typeof description === "string") {
+		const cleanedDesc = decodeBraveHtmlEntities(description);
+		if (cleanedDesc.length > 0) {
+			parts.push(cleanedDesc);
+		}
+	}
+	for (const extra of extraSnippets ?? []) {
+		if (typeof extra !== "string") {
+			continue;
+		}
+		const cleanedExtra = decodeBraveHtmlEntities(extra);
+		if (cleanedExtra.length > 0) {
+			parts.push(cleanedExtra);
+		}
+	}
+	return parts.join("\n");
+}
+
+function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
+	if (!Check(BraveResultItemSchema, item)) {
+		return undefined;
+	}
+	const itemUrl = nonEmptyTrimmed(item.url);
+	if (itemUrl === undefined) {
+		return undefined;
+	}
+	const cleanedTitle = typeof item.title === "string" ? decodeBraveHtmlEntities(item.title) : "";
+	const title = cleanedTitle.length > 0 ? cleanedTitle : itemUrl;
+	const publishedDate = nonEmptyTrimmed(item.page_age) ?? nonEmptyTrimmed(item.age);
+	return {
+		title,
+		url: itemUrl,
+		...(publishedDate !== undefined ? { publishedDate } : {}),
+		snippet: extractBraveSnippet(item.description, item.extra_snippets),
+	};
+}
+
+export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
+	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS);
+	const url = buildBraveSearchUrl(req);
+	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
+	const raw = await fetchBraveJson(url, req.apiKey, timeoutMs, req.signal);
 	if (!Check(BraveResponseSchema, raw)) {
 		throw new Error("Brave search returned an unexpected response shape.");
 	}
-
 	const results: WebSearchResultItem[] = [];
-	const webResults = raw.web?.results ?? [];
-
-	for (const item of webResults) {
-		if (!Check(BraveResultItemSchema, item) || item.url.trim().length === 0) {
-			continue;
+	for (const item of raw.web?.results ?? []) {
+		const parsed = parseBraveResultItem(item);
+		if (parsed !== undefined) {
+			results.push(parsed);
 		}
-		const itemUrl = item.url.trim();
-		const cleanedTitle = typeof item.title === "string" ? decodeBraveHtmlEntities(item.title) : "";
-		const title = cleanedTitle.length > 0 ? cleanedTitle : itemUrl;
-		const publishedDate =
-			typeof item.page_age === "string" && item.page_age.trim().length > 0
-				? item.page_age.trim()
-				: typeof item.age === "string" && item.age.trim().length > 0
-					? item.age.trim()
-					: undefined;
-		const parts: string[] = [];
-		if (typeof item.description === "string") {
-			const cleanedDesc = decodeBraveHtmlEntities(item.description);
-			if (cleanedDesc.length > 0) {
-				parts.push(cleanedDesc);
-			}
-		}
-		if (Array.isArray(item.extra_snippets)) {
-			for (const extra of item.extra_snippets) {
-				if (typeof extra === "string") {
-					const cleanedExtra = decodeBraveHtmlEntities(extra);
-					if (cleanedExtra.length > 0) {
-						parts.push(cleanedExtra);
-					}
-				}
-			}
-		}
-		results.push({
-			title,
-			url: itemUrl,
-			...(publishedDate ? { publishedDate } : {}),
-			snippet: parts.join("\n"),
-		});
 	}
-
 	return {
 		provider: "brave",
 		results,

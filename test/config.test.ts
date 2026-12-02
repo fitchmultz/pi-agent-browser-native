@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import {
 	clearSecretCache,
 	isLiveSystemBrowserDir,
@@ -24,14 +24,14 @@ afterEach(() => {
 	clearSecretCache();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop();
-		if (dir) {
+		if (dir !== undefined) {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
 });
 
-describe("config loading and precedence", () => {
-	it("defaults to shared browser mode and Exa deep web search", () => {
+nodeDescribe("config loading and precedence", () => {
+	nodeIt("defaults to shared browser mode and Exa deep web search", () => {
 		const dir = makeTempDir();
 		const cfg = loadConfig({
 			cwd: dir,
@@ -44,7 +44,7 @@ describe("config loading and precedence", () => {
 		assert.equal(cfg.webSearch.defaultSearchType, "deep");
 	});
 
-	it("stays backward-compatible with existing dotfiles config.json", () => {
+	nodeIt("stays backward-compatible with existing dotfiles config.json", () => {
 		const dir = makeTempDir();
 		const globalCfg = join(dir, "config.json");
 		writeFileSync(
@@ -71,7 +71,7 @@ describe("config loading and precedence", () => {
 		assert.equal(cfg.webSearch.exaApiKey, "$EXA_API_KEY");
 	});
 
-	it("skips project-local config when untrusted and merges it when trusted", () => {
+	nodeIt("skips project-local config when untrusted and merges it when trusted", () => {
 		const dir = makeTempDir();
 		const globalCfg = join(dir, "global.json");
 		const projectDir = join(dir, "repo");
@@ -103,7 +103,7 @@ describe("config loading and precedence", () => {
 		assert.equal(trusted.webSearch.defaultSearchType, "lite");
 	});
 
-	it("resolves literal, $ENV, !command, and fallback secrets", () => {
+	nodeIt("resolves literal, $ENV, !command, and fallback secrets", () => {
 		assert.equal(resolveSecretValue("raw-key", "EXA_API_KEY", {}), "raw-key");
 		assert.equal(resolveSecretValue("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }), "from-env");
 		assert.equal(
@@ -116,7 +116,7 @@ describe("config loading and precedence", () => {
 		);
 	});
 
-	it("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
+	nodeIt("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
 		assert.equal(
 			isLiveSystemBrowserDir(
 				"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default",
@@ -140,7 +140,7 @@ describe("config loading and precedence", () => {
 		);
 	});
 
-	it("resolves named shared profiles and round-trips setConfigKey", () => {
+	nodeIt("resolves named shared profiles and round-trips setConfigKey", () => {
 		const dir = makeTempDir();
 		const named = resolveSharedProfileDir(
 			{ mode: "shared", idleTimeoutMs: 1000 },

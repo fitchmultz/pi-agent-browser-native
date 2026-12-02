@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadHostAutomation } from "./automation-hosts.mjs";
-import { inspectCandidate, options, source } from "./release-artifact.mjs";
+import { inspectCandidate, options, requireOption, source } from "./release-artifact.mjs";
 
 const { values } = parseArgs({
 	options: {
@@ -15,25 +15,21 @@ const { values } = parseArgs({
 	},
 });
 
-const forkArtifact = values["fork-artifact"];
+const forkArtifact = requireOption(values, "fork-artifact");
 const hostFlavor = values.host;
-const outputPath = values.output;
-assert.ok(forkArtifact && forkArtifact.length > 0, "Missing --fork-artifact");
+const outputPath = requireOption(values, "output");
 assert.ok(hostFlavor === "official" || hostFlavor === "fork", "Host must be official or fork");
-assert.ok(outputPath && outputPath.length > 0, "Missing --output");
 
 const output = resolve(outputPath);
 mkdirSync(output, { recursive: true });
 const { candidate, tarball, common } = await inspectCandidate(values);
-const hosts = await loadHostAutomation(/** @type {string} */ (values.automation));
+const hosts = await loadHostAutomation(requireOption(values, "automation"));
 
 const env = common.isolatedEnvironment(join(output, "isolation"));
 const host = await hosts.prepareHost(
 	join(output, "host"),
 	hostFlavor,
-	hostFlavor === "official"
-		? /** @type {string} */ (values["official-version"])
-		: resolve(forkArtifact),
+	hostFlavor === "official" ? requireOption(values, "official-version") : resolve(forkArtifact),
 	env,
 );
 const expected = candidate.hosts[hostFlavor];
@@ -51,6 +47,7 @@ for (const key of /** @type {const} */ ([
 	);
 }
 const selected = hosts.selectDevelopmentHost(source, host, env);
+const executablePath = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
 const runtime = {
 	...env,
 	PI_COMPAT_HOST: hostFlavor,
@@ -59,8 +56,8 @@ const runtime = {
 	PI_HOST_INDEX: selected.index,
 	PI_HOST_CLI: selected.cli,
 	PI_AGENT_BROWSER_RELEASE_TARBALL: tarball,
-	...(process.env.AGENT_BROWSER_EXECUTABLE_PATH
-		? { AGENT_BROWSER_EXECUTABLE_PATH: process.env.AGENT_BROWSER_EXECUTABLE_PATH }
+	...(executablePath !== undefined && executablePath.length > 0
+		? { AGENT_BROWSER_EXECUTABLE_PATH: executablePath }
 		: {}),
 };
 

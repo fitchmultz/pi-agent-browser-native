@@ -1,6 +1,6 @@
 {
 	"name": "pi-agent-browser-native",
-	"version": "0.9.52",
+	"version": "0.9.53",
 	"description": "Fast, thin Pi extension exposing native agent-browser with persistent shared auth and Exa/Brave web search",
 	"keywords": [
 		"agent-browser",
@@ -49,8 +49,9 @@
 		"build": "node scripts/build.mjs",
 		"prepare": "node scripts/prepare.mjs",
 		"typecheck": "tsc --noEmit",
-		"lint": "oxlint --type-aware",
-		"lint:fix": "oxlint --type-aware --fix",
+		"lint": "oxlint --deny-warnings .",
+		"lint:agent": "oxlint --deny-warnings --format=agent .",
+		"lint:fix": "oxlint --fix .",
 		"format": "oxfmt --write .",
 		"format:check": "oxfmt --check .",
 		"test": "tsx --test \"test/**/*.test.ts\"",
@@ -67,9 +68,9 @@
 		"@earendil-works/pi-tui": "1.7.0",
 		"@types/node": "26.6.11",
 		"esbuild": "0.28.2",
-		"oxfmt": "0.80.0",
-		"oxlint": "1.95.0",
-		"oxlint-tsgolint": "7.0.2009",
+		"oxfmt": "0.81.0",
+		"oxlint": "1.96.0",
+		"tsrs": "7.1.0-beta.tsrs8",
 		"tsx": "4.23.15",
 		"typebox": "1.4.7",
 		"typescript": "7.0.2"

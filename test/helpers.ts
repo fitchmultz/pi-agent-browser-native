@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import type { Server } from "node:http";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import {
+	createEventBus,
+	createExtensionRuntime,
+	ExtensionRunner,
+	ModelRegistry,
+	ModelRuntime,
+	SessionManager,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ExtensionHandler,
+	type ExtensionToolContext,
+	type SessionShutdownEvent,
+	type SessionStartEvent,
+	type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
+import type { AgentBrowserExtensionAPI } from "../extensions/agent-browser/index.js";
+
+let cachedModelRegistry: Promise<ModelRegistry> | undefined;
+
+function getTestModelRegistry(): Promise<ModelRegistry> {
+	cachedModelRegistry ??= ModelRuntime.create({
+		refreshOnCreate: false,
+		modelsPath: null,
+	}).then((runtime) => new ModelRegistry(runtime));
+	return cachedModelRegistry;
+}
+
+export async function createTestRunner(cwd: string, sessionId: string): Promise<ExtensionRunner> {
+	const modelRegistry = await getTestModelRegistry();
+	const sessionManager = SessionManager.inMemory(cwd, { id: sessionId });
+	return new ExtensionRunner([], createExtensionRuntime(), cwd, sessionManager, modelRegistry);
+}
+
+export async function createTestToolContext(
+	cwd: string,
+	sessionId = "test-root-session-1",
+): Promise<ExtensionToolContext> {
+	const runner = await createTestRunner(cwd, sessionId);
+	return runner.createToolContext("test-call", undefined);
+}
+
+export async function createTestExtensionContext(
+	cwd: string,
+	sessionId: string,
+	ownerPid?: number,
+): Promise<ExtensionContext> {
+	const runner = await createTestRunner(cwd, sessionId);
+	const ctx = runner.createContext();
+	if (ownerPid !== undefined) {
+		Object.defineProperty(ctx, "managedHost", {
+			value: { owner: { pid: ownerPid } },
+			configurable: true,
+			enumerable: true,
+		});
+	}
+	return ctx;
+}
+
+export function createTestEventsPi(): Pick<ExtensionAPI, "events"> {
+	return { events: createEventBus() };
+}
+
+export interface RecordedToolInfo {
+	readonly name: string;
+	readonly description: string;
+	readonly promptSnippet?: string;
+	readonly promptGuidelines?: readonly string[];
+	readonly hasOutputSchema: boolean;
+}
+
+export type ShutdownTestHandler = (
+	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
+	ctx: ExtensionContext,
+) => Promise<void> | void;
+
+export interface TestExtensionHarness {
+	readonly pi: AgentBrowserExtensionAPI;
+	readonly tools: RecordedToolInfo[];
+	readonly commands: string[];
+	readonly events: string[];
+	readonly shutdownHandlers: ShutdownTestHandler[];
+}
+
+export function createTestExtensionHarness(): TestExtensionHarness {
+	const tools: RecordedToolInfo[] = [];
+	const commands: string[] = [];
+	const events: string[] = [];
+	const shutdownHandlers: ShutdownTestHandler[] = [];
+
+	function on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
+	function on(
+		event: "session_shutdown",
+		handler: ExtensionHandler<SessionShutdownEvent>,
+	): () => void;
+	function on(
+		...args:
+			| ["session_start", ExtensionHandler<SessionStartEvent>]
+			| ["session_shutdown", ExtensionHandler<SessionShutdownEvent>]
+	): () => void {
+		events.push(args[0]);
+		if (args[0] === "session_shutdown") {
+			const handler = args[1];
+			shutdownHandlers.push(async (ev, ctx) => {
+				await handler(ev, ctx);
+			});
+		}
+		return () => undefined;
+	}
+
+	const registerTool: AgentBrowserExtensionAPI["registerTool"] = <
+		TParams extends TSchema = TSchema,
+		TDetails = unknown,
+		TState = unknown,
+	>(
+		tool: ToolDefinition<TParams, TDetails, TState>,
+	): void => {
+		tools.push({
+			name: tool.name,
+			description: tool.description,
+			...(tool.promptSnippet !== undefined ? { promptSnippet: tool.promptSnippet } : {}),
+			...(tool.promptGuidelines !== undefined ? { promptGuidelines: tool.promptGuidelines } : {}),
+			hasOutputSchema: tool.outputSchema !== undefined,
+		});
+	};
+
+	const pi: AgentBrowserExtensionAPI = {
+		registerTool,
+		registerCommand: (name) => {
+			commands.push(name);
+		},
+		on,
+		events: createEventBus(),
+	};
+
+	return { pi, tools, commands, events, shutdownHandlers };
+}
+
+export async function listenOnLoopback(server: Server): Promise<number> {
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", () => {
+			resolve();
+		});
+	});
+	const address = server.address();
+	assert.ok(address !== null && typeof address === "object", "Expected TCP AddressInfo");
+	return address.port;
+}
+
+export async function closeServer(server: Server): Promise<void> {
+	server.closeAllConnections();
+	await new Promise<void>((resolve) => {
+		server.close(() => {
+			resolve();
+		});
+	});
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function expectRecord(value: unknown, label = "value"): Record<string, unknown> {
+	assert.ok(isRecord(value), `Expected ${label} to be an object record`);
+	return value;
+}
+
+export function parseJsonRecord(raw: string): Record<string, unknown> {
+	const parsed: unknown = JSON.parse(raw);
+	return expectRecord(parsed, "parsed JSON");
+}
+
+export function getFirstText(content: readonly (TextContent | ImageContent)[]): string {
+	const first = content[0];
+	return first?.type === "text" ? first.text : "";
+}

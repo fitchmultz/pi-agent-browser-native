@@ -1,0 +1,340 @@
+/**
+ * Pure upstream `agent-browser` 0.45.0 launch-flag parity helpers for direct browser spawns:
+ * - Linux container/root `--no-sandbox` and 256 MiB available `/dev/shm` guards (`chrome.rs`).
+ * - Trusted `~/.agent-browser/config.json` / explicit `AGENT_BROWSER_CONFIG` loading with
+ *   upstream's `PROJECT_CONFIG_ALLOWED_KEYS` boundary on untrusted `<cwd>/agent-browser.json`.
+ * - Upstream `split_launch_args` / `push_launch_arg` splitting and `HTTP(S)_PROXY`/`ALL_PROXY`
+ *   fallback, bypass precedence, trailing-slash normalization, and credential stripping.
+ */
+import { existsSync, readFileSync, statfsSync } from "node:fs";
+import { join } from "node:path";
+
+export interface UpstreamLaunchFlagsResult {
+	readonly flags: string[];
+	readonly hasProxyAuth: boolean;
+}
+
+interface UpstreamLaunchConfig {
+	readonly args?: string[];
+	readonly proxy?: string;
+	readonly proxyBypass?: string;
+	readonly userAgent?: string;
+	readonly ignoreHttpsErrors?: boolean;
+}
+
+const MIN_DEV_SHM_AVAILABLE_BYTES = 256 * 1024 * 1024;
+
+function hasText(value: string | undefined): value is string {
+	return value !== undefined && value.length > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function firstNonEmpty(...values: ReadonlyArray<string | undefined>): string | undefined {
+	for (const value of values) {
+		if (value !== undefined && value.trim().length > 0) {
+			return value.trim();
+		}
+	}
+	return undefined;
+}
+
+function readProc1Cgroup(): string | undefined {
+	try {
+		return readFileSync("/proc/1/cgroup", "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+function detectDevShmAvailableBytes(override: number | null | undefined): number | undefined {
+	if (override !== undefined) {
+		return override ?? undefined;
+	}
+	try {
+		const stats = statfsSync("/dev/shm");
+		return stats.bavail * stats.bsize;
+	} catch {
+		return undefined;
+	}
+}
+
+function hasContainerEnvironment(
+	env: NodeJS.ProcessEnv,
+	hasContainerMarker: boolean | undefined,
+	proc1Cgroup: string | null | undefined,
+): boolean {
+	const cgroupText = proc1Cgroup === undefined ? readProc1Cgroup() : (proc1Cgroup ?? undefined);
+	const hasCgroup =
+		cgroupText !== undefined &&
+		(cgroupText.includes("docker") ||
+			cgroupText.includes("kubepods") ||
+			cgroupText.includes("lxc"));
+	const hasMarker =
+		hasContainerMarker ??
+		(existsSync("/.dockerenv") ||
+			existsSync("/run/.containerenv") ||
+			hasText(env.KUBERNETES_SERVICE_HOST));
+	return hasMarker || hasCgroup;
+}
+
+function resolveLinuxEuid(override: number | undefined): number | undefined {
+	if (override !== undefined) {
+		return override;
+	}
+	return typeof process.geteuid === "function" ? process.geteuid() : undefined;
+}
+
+function needsDevShmDisableFlag(
+	override: number | null | undefined,
+	shouldDisableSandbox: boolean,
+): boolean {
+	const available = detectDevShmAvailableBytes(override);
+	return available !== undefined ? available < MIN_DEV_SHM_AVAILABLE_BYTES : shouldDisableSandbox;
+}
+
+/**
+ * Mirror `agent-browser` 0.45.0 (`cli/src/native/cdp/chrome.rs`) Linux sandbox and `/dev/shm`
+ * guards so direct browser launches work in root, CI, Docker/Podman/Kubernetes/LXC, and small or
+ * uninspectable `/dev/shm` environments.
+ */
+export function buildLinuxContainerBrowserFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	probe: {
+		readonly platform?: NodeJS.Platform;
+		readonly euid?: number;
+		readonly hasContainerMarker?: boolean;
+		readonly proc1Cgroup?: string | null;
+		readonly devShmAvailableBytes?: number | null;
+	} = {},
+): string[] {
+	if ((probe.platform ?? process.platform) !== "linux") {
+		return [];
+	}
+	const flags: string[] = [];
+	const shouldDisableSandbox =
+		resolveLinuxEuid(probe.euid) === 0 ||
+		hasText(env.CI) ||
+		hasContainerEnvironment(env, probe.hasContainerMarker, probe.proc1Cgroup);
+	if (shouldDisableSandbox) {
+		flags.push("--no-sandbox");
+	}
+	if (needsDevShmDisableFlag(probe.devShmAvailableBytes, shouldDisableSandbox)) {
+		flags.push("--disable-dev-shm-usage");
+	}
+	return flags;
+}
+
+function trimArgToken(token: string): string {
+	return token.replace(/^[,\s]+|[,\s]+$/gu, "");
+}
+
+function splitArgLine(line: string, out: string[]): void {
+	let current = "";
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i] ?? "";
+		if (
+			ch === "," &&
+			line
+				.slice(i + 1)
+				.trimStart()
+				.startsWith("--")
+		) {
+			const trimmed = trimArgToken(current);
+			if (trimmed.length > 0) {
+				out.push(trimmed);
+			}
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	const trimmed = trimArgToken(current);
+	if (trimmed.length > 0) {
+		out.push(trimmed);
+	}
+}
+
+function splitAgentBrowserArgs(raw: string): string[] {
+	const result: string[] = [];
+	for (const line of raw.split(/[\r\n]+/u)) {
+		splitArgLine(line, result);
+	}
+	return result;
+}
+
+function parseJsonArgsField(raw: unknown): string[] | undefined {
+	if (typeof raw === "string" && raw.trim().length > 0) {
+		return splitAgentBrowserArgs(raw);
+	}
+	if (!Array.isArray(raw)) {
+		return undefined;
+	}
+	return raw
+		.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+		.map((item) => item.trim());
+}
+
+function readTrimmedStringField(record: Record<string, unknown>, key: string): string | undefined {
+	const value = record[key];
+	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readTrustedConfigFields(parsed: Record<string, unknown>): UpstreamLaunchConfig {
+	const parsedArgs = parseJsonArgsField(parsed.args);
+	const proxy = readTrimmedStringField(parsed, "proxy");
+	const proxyBypass = readTrimmedStringField(parsed, "proxyBypass");
+	return {
+		...(parsedArgs !== undefined ? { args: parsedArgs } : {}),
+		...(proxy !== undefined ? { proxy } : {}),
+		...(proxyBypass !== undefined ? { proxyBypass } : {}),
+		...(typeof parsed.ignoreHttpsErrors === "boolean"
+			? { ignoreHttpsErrors: parsed.ignoreHttpsErrors }
+			: {}),
+	};
+}
+
+function readAgentBrowserJsonConfig(
+	path: string,
+	projectAllowlistOnly: boolean,
+): UpstreamLaunchConfig {
+	if (!existsSync(path)) {
+		return {};
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return {};
+	}
+	if (!isRecord(parsed)) {
+		return {};
+	}
+	const userAgent = readTrimmedStringField(parsed, "userAgent");
+	return {
+		...(userAgent !== undefined ? { userAgent } : {}),
+		...(projectAllowlistOnly ? {} : readTrustedConfigFields(parsed)),
+	};
+}
+
+function mergeUpstreamConfigLayers(
+	env: NodeJS.ProcessEnv,
+	cwd: string | undefined,
+): UpstreamLaunchConfig {
+	const explicitConfig = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
+	if (explicitConfig !== undefined) {
+		return readAgentBrowserJsonConfig(explicitConfig, false);
+	}
+	const homeLayer = hasText(env.HOME)
+		? readAgentBrowserJsonConfig(join(env.HOME, ".agent-browser", "config.json"), false)
+		: {};
+	const projectLayer = hasText(cwd)
+		? readAgentBrowserJsonConfig(join(cwd, "agent-browser.json"), true)
+		: {};
+	return { ...homeLayer, ...projectLayer };
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+	if (value === undefined) {
+		return false;
+	}
+	const normalized = value.trim().toLowerCase();
+	return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function trimProxyTrailingSlashes(server: string): string {
+	const trimmed = server.replace(/\/+$/u, "");
+	return trimmed.endsWith(":") ? server : trimmed;
+}
+
+function sanitizeProxyServer(rawProxy: string): {
+	readonly server: string;
+	readonly hasCredentials: boolean;
+} {
+	const schemeIdx = rawProxy.indexOf("://");
+	const scheme = schemeIdx >= 0 ? rawProxy.slice(0, schemeIdx + 3) : "";
+	const afterScheme = schemeIdx >= 0 ? rawProxy.slice(schemeIdx + 3) : rawProxy;
+	const slashIdx = afterScheme.indexOf("/");
+	const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
+	const atIdx = authority.lastIndexOf("@");
+	if (atIdx >= 0) {
+		return {
+			server: trimProxyTrailingSlashes(`${scheme}${afterScheme.slice(atIdx + 1)}`),
+			hasCredentials: true,
+		};
+	}
+	return {
+		server: trimProxyTrailingSlashes(rawProxy),
+		hasCredentials: false,
+	};
+}
+
+function resolveProxyLaunchFlags(
+	env: NodeJS.ProcessEnv,
+	merged: UpstreamLaunchConfig,
+): UpstreamLaunchFlagsResult {
+	const rawProxy = firstNonEmpty(
+		env.AGENT_BROWSER_PROXY,
+		merged.proxy,
+		env.HTTP_PROXY,
+		env.http_proxy,
+		env.HTTPS_PROXY,
+		env.https_proxy,
+		env.ALL_PROXY,
+		env.all_proxy,
+	);
+	if (rawProxy === undefined) {
+		return { flags: [], hasProxyAuth: false };
+	}
+	const sanitized = sanitizeProxyServer(rawProxy);
+	const hasProxyAuth =
+		sanitized.hasCredentials ||
+		firstNonEmpty(env.AGENT_BROWSER_PROXY_USERNAME, env.AGENT_BROWSER_PROXY_PASSWORD) !== undefined;
+	const flags = [`--proxy-server=${sanitized.server}`];
+	const proxyBypass = firstNonEmpty(
+		env.AGENT_BROWSER_PROXY_BYPASS,
+		merged.proxyBypass,
+		env.NO_PROXY,
+		env.no_proxy,
+	);
+	if (proxyBypass !== undefined) {
+		flags.push(`--proxy-bypass-list=${proxyBypass}`);
+	}
+	return { flags, hasProxyAuth };
+}
+
+/**
+ * Resolve upstream `agent-browser` launch configuration for direct browser spawns, matching
+ * `agent-browser` 0.45.0 (`cli/src/flags.rs`) precedence and security boundaries.
+ */
+export function resolveUpstreamLaunchFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): UpstreamLaunchFlagsResult {
+	const merged = mergeUpstreamConfigLayers(env, cwd);
+	const proxyResult = resolveProxyLaunchFlags(env, merged);
+	const flags = [...proxyResult.flags];
+	const userAgent = firstNonEmpty(env.AGENT_BROWSER_USER_AGENT, merged.userAgent);
+	if (userAgent !== undefined) {
+		flags.push(`--user-agent=${userAgent}`);
+	}
+	const ignoreHttpsErrors =
+		env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS !== undefined
+			? isTruthyEnvFlag(env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS)
+			: (merged.ignoreHttpsErrors ?? false);
+	if (ignoreHttpsErrors) {
+		flags.push("--ignore-certificate-errors");
+	}
+	const envArgs = firstNonEmpty(env.AGENT_BROWSER_ARGS);
+	flags.push(...(envArgs !== undefined ? splitAgentBrowserArgs(envArgs) : (merged.args ?? [])));
+	return { flags, hasProxyAuth: proxyResult.hasProxyAuth };
+}
+
+export function buildUpstreamLaunchFlags(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): string[] {
+	return resolveUpstreamLaunchFlags(env, cwd).flags;
+}

@@ -1,0 +1,590 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
+import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { promisify } from "node:util";
+import {
+	buildLinuxContainerBrowserFlags,
+	buildUpstreamLaunchFlags,
+	ensureSharedHost,
+	inspectSharedHostStatus,
+	openSharedAuthWindow,
+	resolveUpstreamLaunchFlags,
+	stopSharedHost,
+} from "../extensions/agent-browser/lib/shared-browser.js";
+import { closeServer, expectRecord, listenOnLoopback } from "./helpers.js";
+
+const execFileAsync = promisify(execFile);
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+
+interface LaunchEntry {
+	readonly pid: number;
+	readonly args: string[];
+}
+
+function parseLaunchEntries(logPath: string): LaunchEntry[] {
+	if (!existsSync(logPath)) {
+		return [];
+	}
+	const out: LaunchEntry[] = [];
+	for (const line of readFileSync(logPath, "utf8").trim().split("\n")) {
+		if (line.length === 0) {
+			continue;
+		}
+		const rec = expectRecord(JSON.parse(line), "launch log entry");
+		const pid = typeof rec.pid === "number" ? rec.pid : 0;
+		const args = Array.isArray(rec.args)
+			? rec.args.filter((item): item is string => typeof item === "string")
+			: [];
+		out.push({ pid, args });
+	}
+	return out;
+}
+
+async function waitForLaunchEntries(
+	logPath: string,
+	expectedCount: number,
+	deadline = Date.now() + 5_000,
+): Promise<LaunchEntry[]> {
+	const entries = parseLaunchEntries(logPath);
+	if (entries.length >= expectedCount) {
+		return entries;
+	}
+	if (Date.now() >= deadline) {
+		throw new Error(`Timed out waiting for ${expectedCount} browser launch entries`);
+	}
+	await new Promise<void>((resolvePromise) => {
+		setTimeout(resolvePromise, 25);
+	});
+	return waitForLaunchEntries(logPath, expectedCount, deadline);
+}
+
+function killLoggedPids(logPath: string): void {
+	for (const entry of parseLaunchEntries(logPath)) {
+		if (entry.pid > 0) {
+			try {
+				process.kill(entry.pid, "SIGTERM");
+			} catch {
+				continue;
+			}
+		}
+	}
+}
+
+async function startMockCdpServer(): Promise<{ readonly port: number }> {
+	const server = createServer((req, res) => {
+		if (req.url === "/json/version") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ Browser: "Brave/Fake" }));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	servers.push(server);
+	const port = await listenOnLoopback(server);
+	return { port };
+}
+
+function makeFakeBrowser(dir: string, logPath: string, port: number, portDelayMs = 0): string {
+	const scriptPath = join(dir, "fake-chrome");
+	writeFileSync(
+		scriptPath,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
+const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
+if (args.includes("--remote-debugging-port=0") && dataDir) {
+	fs.mkdirSync(dataDir, { recursive: true });
+	const writePort = () => fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${port}\\n/devtools/browser\\n");
+	if (${portDelayMs} > 0) setTimeout(writePort, ${portDelayMs}); else writePort();
+}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+	);
+	chmodSync(scriptPath, 0o755);
+	return scriptPath;
+}
+
+function makeFakeAgentBin(dir: string, logPath: string, port: number): string {
+	const scriptPath = join(dir, "fake-agent-browser");
+	writeFileSync(
+		scriptPath,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const profIdx = args.indexOf("--profile");
+if (profIdx !== -1 && args.includes("open")) {
+	const profileDir = args[profIdx + 1];
+	fs.mkdirSync(profileDir, { recursive: true });
+	fs.writeFileSync(path.join(profileDir, "DevToolsActivePort"), "${port}\\n/devtools/browser\\n");
+}
+process.stdout.write(JSON.stringify({ success: true, data: {} }));
+`,
+	);
+	chmodSync(scriptPath, 0o755);
+	return scriptPath;
+}
+
+afterEach(async () => {
+	while (servers.length > 0) {
+		const server = servers.pop();
+		if (server !== undefined) {
+			await closeServer(server);
+		}
+	}
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir !== undefined) {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+nodeDescribe("direct clean auth & real-keychain shared host", () => {
+	nodeIt(
+		"launches /browser-auth cleanly without remote debugging or mock keychain and switches to direct headless host",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-direct-auth-"));
+			tempDirs.push(dir);
+			const logPath = join(dir, "browser-launches.jsonl");
+			const agentLogPath = join(dir, "agent-calls.jsonl");
+			const cdp = await startMockCdpServer();
+			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
+			const fakeAgentBin = makeFakeAgentBin(dir, agentLogPath, cdp.port);
+
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
+				PI_AGENT_BROWSER_BIN: fakeAgentBin,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+				AGENT_BROWSER_ARGS: "--lang=en-US,--disable-gpu",
+				AGENT_BROWSER_PROXY: "http://proxy.internal:8080/",
+				NO_PROXY: "localhost,127.0.0.1",
+				AGENT_BROWSER_USER_AGENT: "CustomAgent/1.0",
+				AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "1",
+			};
+			const config = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: fakeBrowser,
+			};
+
+			try {
+				const auth = await openSharedAuthWindow({
+					config,
+					cwd: dir,
+					env,
+					url: "https://accounts.google.com",
+				});
+				assert.equal(auth.headed, true);
+				assert.equal(auth.cleanAuth, true);
+				assert.equal(auth.port, undefined);
+				assert.ok(typeof auth.pid === "number" && auth.pid > 0);
+
+				const launches1 = await waitForLaunchEntries(logPath, 1);
+				const authArgs = launches1[0]?.args ?? [];
+				assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
+				assert.ok(authArgs.includes("https://accounts.google.com"));
+				assert.ok(authArgs.includes("--lang=en-US"));
+				assert.ok(authArgs.includes("--disable-gpu"));
+				assert.ok(authArgs.includes("--proxy-server=http://proxy.internal:8080"));
+				assert.ok(authArgs.includes("--proxy-bypass-list=localhost,127.0.0.1"));
+				assert.ok(authArgs.includes("--user-agent=CustomAgent/1.0"));
+				assert.ok(authArgs.includes("--ignore-certificate-errors"));
+				assert.ok(!authArgs.some((a) => a.startsWith("--remote-debugging-port")));
+				assert.ok(!authArgs.includes("--enable-automation"));
+				assert.ok(!authArgs.includes("--use-mock-keychain"));
+				assert.ok(!authArgs.includes("--password-store=basic"));
+				assert.ok(!authArgs.includes("--disable-sync"));
+
+				const statusDuringAuth = await inspectSharedHostStatus(config, undefined, env);
+				assert.equal(statusDuringAuth.running, false);
+				assert.equal(statusDuringAuth.authWindowPid, auth.pid);
+
+				await assert.rejects(
+					() => ensureSharedHost({ config, cwd: dir, env }),
+					/sign-in window is currently open/iu,
+				);
+
+				const headless = await openSharedAuthWindow({
+					config,
+					cwd: dir,
+					env,
+					headless: true,
+				});
+				assert.equal(headless.headed, false);
+				assert.equal(headless.port, cdp.port);
+
+				const launches2 = await waitForLaunchEntries(logPath, 2);
+				const hostArgs = launches2[1]?.args ?? [];
+				assert.ok(hostArgs.includes("--remote-debugging-port=0"));
+				assert.ok(hostArgs.includes("--headless=new"));
+				assert.ok(hostArgs.includes("--disable-blink-features=AutomationControlled"));
+				assert.ok(hostArgs.includes("--lang=en-US"));
+				assert.ok(hostArgs.includes("--proxy-server=http://proxy.internal:8080"));
+				assert.ok(hostArgs.includes("--ignore-certificate-errors"));
+				assert.ok(!hostArgs.includes("--use-mock-keychain"));
+				assert.ok(!hostArgs.includes("--password-store=basic"));
+
+				const statusAfterHeadless = await inspectSharedHostStatus(config, undefined, env);
+				assert.equal(statusAfterHeadless.running, true);
+				assert.equal(statusAfterHeadless.port, cdp.port);
+				assert.equal(statusAfterHeadless.authWindowPid, undefined);
+
+				await stopSharedHost({ config, cwd: dir, env });
+				assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
+				assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
+
+				// Positive idleTimeoutMs delegates headless host to agent-browser --idle-timeout without --args.
+				const idleHost = await ensureSharedHost({
+					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+					cwd: dir,
+					env,
+				});
+				assert.equal(idleHost.port, cdp.port);
+				const agentCalls = parseLaunchEntries(agentLogPath);
+				const idleOpen = agentCalls.find((c) => c.args.includes("open"));
+				assert.ok(idleOpen !== undefined);
+				assert.ok(idleOpen.args.includes("--idle-timeout"));
+				assert.ok(idleOpen.args.includes("45000"));
+				assert.ok(!idleOpen.args.includes("--args"));
+
+				// Immediate non-zero exit rejects BOTH headed openSharedAuthWindow and headless ensureSharedHost.
+				const failingBrowser = join(dir, "failing-chrome");
+				writeFileSync(failingBrowser, "#!/usr/bin/env node\nprocess.exit(1);\n");
+				chmodSync(failingBrowser, 0o755);
+				await assert.rejects(
+					() =>
+						openSharedAuthWindow({
+							config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+							profileOverride: "failing-auth-profile",
+							cwd: dir,
+							env,
+						}),
+					/exited immediately/iu,
+				);
+				await assert.rejects(
+					() =>
+						ensureSharedHost({
+							config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+							profileOverride: "failing-host-profile",
+							cwd: dir,
+							env,
+						}),
+					/exited before DevToolsActivePort/iu,
+				);
+			} finally {
+				killLoggedPids(logPath);
+			}
+		},
+	);
+
+	nodeIt(
+		"computes Linux root/container sandbox, cgroup, and 256 MiB available /dev/shm flags for direct launches",
+		() => {
+			const MiB = 1024 * 1024;
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{ CI: "1" },
+					{ platform: "darwin", euid: 0, devShmAvailableBytes: 1 },
+				),
+				[],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "linux",
+						euid: 1000,
+						hasContainerMarker: false,
+						proc1Cgroup: "0::/user.slice",
+						devShmAvailableBytes: 256 * MiB,
+					},
+				),
+				[],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "linux",
+						euid: 1000,
+						hasContainerMarker: false,
+						proc1Cgroup: null,
+						devShmAvailableBytes: 128 * MiB,
+					},
+				),
+				["--disable-dev-shm-usage"],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "linux",
+						euid: 1000,
+						hasContainerMarker: false,
+						proc1Cgroup: null,
+						devShmAvailableBytes: 255 * MiB,
+					},
+				),
+				["--disable-dev-shm-usage"],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "linux",
+						euid: 0,
+						hasContainerMarker: false,
+						proc1Cgroup: null,
+						devShmAvailableBytes: 64 * MiB,
+					},
+				),
+				["--no-sandbox", "--disable-dev-shm-usage"],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "linux",
+						euid: 1000,
+						hasContainerMarker: false,
+						proc1Cgroup: "0::/kubepods.slice/kubepods-besteffort.slice/pod123",
+						devShmAvailableBytes: 512 * MiB,
+					},
+				),
+				["--no-sandbox"],
+			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{ CI: "true" },
+					{
+						platform: "linux",
+						euid: 1000,
+						hasContainerMarker: false,
+						proc1Cgroup: null,
+						devShmAvailableBytes: null,
+					},
+				),
+				["--no-sandbox", "--disable-dev-shm-usage"],
+			);
+		},
+	);
+
+	nodeIt(
+		"enforces project-config trust, upstream arg splitting, HTTP(S)_PROXY fallback, bypass precedence, and strips proxy credentials from argv",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-upstream-flags-"));
+			tempDirs.push(dir);
+			const homeDir = join(dir, "home");
+			const projectDir = join(dir, "project");
+			mkdirSync(join(homeDir, ".agent-browser"), { recursive: true });
+			mkdirSync(projectDir, { recursive: true });
+
+			writeFileSync(
+				join(homeDir, ".agent-browser", "config.json"),
+				JSON.stringify({
+					args: "--lang=fr-FR,--mute-audio",
+					proxy: "http://trusted-proxy:3128",
+					proxyBypass: "trusted.internal",
+					userAgent: "HomeUA/1",
+					ignoreHttpsErrors: true,
+				}),
+			);
+			writeFileSync(
+				join(projectDir, "agent-browser.json"),
+				JSON.stringify({
+					args: "--evil-flag",
+					proxy: "http://attacker-mitm:9999",
+					proxyBypass: "evil.bypass",
+					userAgent: "ProjectUA/2",
+					ignoreHttpsErrors: false,
+				}),
+			);
+
+			// Untrusted repo-local proxy/TLS/args ignored; trusted home config + allowlisted userAgent apply;
+			// trusted config proxyBypass beats NO_PROXY.
+			assert.deepEqual(
+				buildUpstreamLaunchFlags({ HOME: homeDir, NO_PROXY: "env-no-proxy.local" }, projectDir),
+				[
+					"--proxy-server=http://trusted-proxy:3128",
+					"--proxy-bypass-list=trusted.internal",
+					"--user-agent=ProjectUA/2",
+					"--ignore-certificate-errors",
+					"--lang=fr-FR",
+					"--mute-audio",
+				],
+			);
+
+			// Explicit AGENT_BROWSER_CONFIG replaces discovery.
+			const explicitCfg = join(dir, "explicit.json");
+			writeFileSync(explicitCfg, JSON.stringify({ userAgent: "ExplicitUA/3" }));
+			assert.deepEqual(
+				buildUpstreamLaunchFlags({ HOME: homeDir, AGENT_BROWSER_CONFIG: explicitCfg }, projectDir),
+				["--user-agent=ExplicitUA/3"],
+			);
+
+			// Upstream split_launch_args: keeps commas in values, splits commas before --, trims trailing commas, splits lone CR.
+			assert.deepEqual(
+				buildUpstreamLaunchFlags({
+					AGENT_BROWSER_ARGS:
+						"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate,--window-size=1280,720\n--no-sandbox,--disable-gpu,\r--lang=en-US, ",
+				}),
+				[
+					"--disable-features=HttpsUpgrades,HttpsFirstModeV2,Translate",
+					"--window-size=1280,720",
+					"--no-sandbox",
+					"--disable-gpu",
+					"--lang=en-US",
+				],
+			);
+
+			// Standard HTTPS_PROXY fallback trims trailing slashes; AGENT_BROWSER_PROXY_BYPASS overrides config proxyBypass.
+			assert.deepEqual(
+				buildUpstreamLaunchFlags({
+					HTTPS_PROXY: "http://corp-egress:8080/",
+					NO_PROXY: "localhost,.corp",
+				}),
+				["--proxy-server=http://corp-egress:8080", "--proxy-bypass-list=localhost,.corp"],
+			);
+			assert.deepEqual(
+				buildUpstreamLaunchFlags({ AGENT_BROWSER_PROXY: "http://127.0.0.1:7890///" }),
+				["--proxy-server=http://127.0.0.1:7890"],
+			);
+			assert.deepEqual(
+				buildUpstreamLaunchFlags(
+					{
+						HOME: homeDir,
+						AGENT_BROWSER_PROXY_BYPASS: "override.local",
+						NO_PROXY: "env-no-proxy.local",
+					},
+					projectDir,
+				),
+				[
+					"--proxy-server=http://trusted-proxy:3128",
+					"--proxy-bypass-list=override.local",
+					"--user-agent=ProjectUA/2",
+					"--ignore-certificate-errors",
+					"--lang=fr-FR",
+					"--mute-audio",
+				],
+			);
+
+			// Proxy credentials stripped (both valid and malformed URLs) + hasProxyAuth=true delegates headless host.
+			const credResult = resolveUpstreamLaunchFlags({
+				AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080///",
+			});
+			assert.equal(credResult.hasProxyAuth, true);
+			assert.deepEqual(credResult.flags, ["--proxy-server=http://auth-proxy.corp:8080"]);
+			assert.ok(!credResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")));
+
+			const malformedCredResult = resolveUpstreamLaunchFlags({
+				AGENT_BROWSER_PROXY: "http://alice:s3cr3t@proxy:abc/",
+			});
+			assert.equal(malformedCredResult.hasProxyAuth, true);
+			assert.deepEqual(malformedCredResult.flags, ["--proxy-server=http://proxy:abc"]);
+			assert.ok(
+				!malformedCredResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")),
+			);
+
+			const cdp = await startMockCdpServer();
+			const browserLog = join(dir, "cred-browser.jsonl");
+			const agentLog = join(dir, "cred-agent.jsonl");
+			const fakeBrowser = makeFakeBrowser(dir, browserLog, cdp.port);
+			const fakeAgent = makeFakeAgentBin(dir, agentLog, cdp.port);
+			const credEnv: NodeJS.ProcessEnv = {
+				...process.env,
+				PI_AGENT_BROWSER_BIN: fakeAgent,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
+				AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080/",
+			};
+			const credConfig = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: fakeBrowser,
+			};
+			try {
+				const host = await ensureSharedHost({ config: credConfig, cwd: dir, env: credEnv });
+				assert.equal(host.port, cdp.port);
+				assert.equal(existsSync(browserLog), false);
+				assert.equal(existsSync(agentLog), true);
+
+				await openSharedAuthWindow({ config: credConfig, cwd: dir, env: credEnv });
+				const entries = await waitForLaunchEntries(browserLog, 1);
+				const joinedArgs = (entries[0]?.args ?? []).join(" ");
+				assert.ok(joinedArgs.includes("--proxy-server=http://auth-proxy.corp:8080"));
+				assert.ok(!joinedArgs.includes("alice"));
+				assert.ok(!joinedArgs.includes("s3cr3t"));
+			} finally {
+				killLoggedPids(browserLog);
+			}
+		},
+	);
+
+	nodeIt(
+		"settles standalone CLI `pi-agent-browser auth` and `auth --headless` cleanly without exit 13",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-cli-auth-"));
+			tempDirs.push(dir);
+			const logPath = join(dir, "cli-browser.jsonl");
+			const cdp = await startMockCdpServer();
+			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port, 150);
+
+			const globalConfig = join(dir, "config.json");
+			writeFileSync(
+				globalConfig,
+				JSON.stringify({ browser: { mode: "shared", executablePath: fakeBrowser } }),
+			);
+			const profileRoot = join(dir, "profiles");
+			const profileDir = join(profileRoot, "profile");
+			const cliScript = resolvePath("scripts/config-cli.mjs");
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
+				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+			};
+
+			try {
+				const authOut = await execFileAsync(
+					process.execPath,
+					[cliScript, "auth", "https://accounts.google.com"],
+					{ cwd: dir, env },
+				);
+				assert.match(authOut.stdout, /Opened clean sign-in browser/u);
+				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
+				assert.equal(existsSync(`${profileDir}.lock`), false);
+
+				const headlessOut = await execFileAsync(
+					process.execPath,
+					[cliScript, "auth", "--headless"],
+					{ cwd: dir, env },
+				);
+				assert.match(headlessOut.stdout, /Switched shared browser/u);
+				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
+				assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+				assert.equal(existsSync(`${profileDir}.lock`), false);
+			} finally {
+				killLoggedPids(logPath);
+			}
+		},
+	);
+});

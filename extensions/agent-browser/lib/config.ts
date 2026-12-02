@@ -74,8 +74,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasText(value: string | undefined): value is string {
+	return value !== undefined && value.length > 0;
+}
+
 export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-	if (env.PI_AGENT_BROWSER_GLOBAL_CONFIG && env.PI_AGENT_BROWSER_GLOBAL_CONFIG.length > 0) {
+	if (hasText(env.PI_AGENT_BROWSER_GLOBAL_CONFIG)) {
 		return resolve(env.PI_AGENT_BROWSER_GLOBAL_CONFIG);
 	}
 	return join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
@@ -86,7 +90,7 @@ export function getProjectConfigPath(cwd: string): string {
 }
 
 export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
-	if (env.PI_AGENT_BROWSER_PROFILE_ROOT && env.PI_AGENT_BROWSER_PROFILE_ROOT.length > 0) {
+	if (hasText(env.PI_AGENT_BROWSER_PROFILE_ROOT)) {
 		return resolve(env.PI_AGENT_BROWSER_PROFILE_ROOT);
 	}
 	return join(homedir(), ".pi", "agent-browser");
@@ -127,8 +131,10 @@ export function resolveSharedProfileDir(
 	env: NodeJS.ProcessEnv = process.env,
 ): { readonly profileDir: string; readonly hostSession: string; readonly profileLabel: string } {
 	const root = getSharedProfilesRoot(env);
-	const named = profileOverride?.trim() || config.sharedProfile?.trim();
-	if (named && named.length > 0) {
+	const overrideTrimmed = profileOverride?.trim();
+	const configuredTrimmed = config.sharedProfile?.trim();
+	const named = hasText(overrideTrimmed) ? overrideTrimmed : configuredTrimmed;
+	if (hasText(named)) {
 		const slug = sanitizeProfileName(named);
 		const dir = join(root, "profiles", slug);
 		return {
@@ -137,7 +143,7 @@ export function resolveSharedProfileDir(
 			profileLabel: slug,
 		};
 	}
-	const dir = config.sharedProfileDir
+	const dir = hasText(config.sharedProfileDir)
 		? resolve(expandHome(config.sharedProfileDir))
 		: join(root, "profile");
 	if (isLiveSystemBrowserDir(dir)) {
@@ -167,7 +173,7 @@ export function expandHome(input: string): string {
 export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-	if (env.AGENT_BROWSER_EXECUTABLE_PATH && env.AGENT_BROWSER_EXECUTABLE_PATH.length > 0) {
+	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
 		return undefined; // Let agent-browser honor the explicit environment variable natively.
 	}
 	const candidates =
@@ -245,6 +251,74 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function parseDefaultProfile(raw: Record<string, unknown>): BrowserProfileConfig {
+	const name = nonEmptyString(raw.name);
+	const path = nonEmptyString(raw.path);
+	const policy = raw.policy === "always" || raw.policy === "opt-in" ? raw.policy : undefined;
+	return {
+		...(name !== undefined ? { name } : {}),
+		...(path !== undefined ? { path } : {}),
+		...(policy !== undefined ? { policy } : {}),
+	};
+}
+
+function parseIdleTimeoutMs(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? Math.floor(value)
+		: fallback;
+}
+
+function mergeBrowserLayer(current: BrowserConfig, raw: Record<string, unknown>): BrowserConfig {
+	const mode = parseMode(raw.mode) ?? current.mode;
+	const sharedProfile = nonEmptyString(raw.sharedProfile) ?? current.sharedProfile;
+	const sharedProfileDir = nonEmptyString(raw.sharedProfileDir) ?? current.sharedProfileDir;
+	const executablePath = nonEmptyString(raw.executablePath) ?? current.executablePath;
+	const idleTimeoutMs = parseIdleTimeoutMs(raw.idleTimeoutMs, current.idleTimeoutMs);
+	const defaultProfile = isRecord(raw.defaultProfile)
+		? parseDefaultProfile(raw.defaultProfile)
+		: current.defaultProfile;
+	return {
+		mode,
+		idleTimeoutMs,
+		...(sharedProfile !== undefined ? { sharedProfile } : {}),
+		...(sharedProfileDir !== undefined ? { sharedProfileDir } : {}),
+		...(executablePath !== undefined ? { executablePath } : {}),
+		...(defaultProfile !== undefined ? { defaultProfile } : {}),
+	};
+}
+
+function mergeWebSearchLayer(
+	current: WebSearchConfig,
+	raw: Record<string, unknown>,
+): WebSearchConfig {
+	const enabled = typeof raw.enabled === "boolean" ? raw.enabled : current.enabled;
+	const preferredProvider = parseProvider(raw.preferredProvider) ?? current.preferredProvider;
+	const defaultSearchType = parseSearchType(raw.defaultSearchType) ?? current.defaultSearchType;
+	const exaApiKey = nonEmptyString(raw.exaApiKey) ?? current.exaApiKey;
+	const braveApiKey = nonEmptyString(raw.braveApiKey) ?? current.braveApiKey;
+	return {
+		enabled,
+		preferredProvider,
+		defaultSearchType,
+		...(exaApiKey !== undefined ? { exaApiKey } : {}),
+		...(braveApiKey !== undefined ? { braveApiKey } : {}),
+	};
+}
+
+function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv): string[] {
+	const candidatePaths: string[] = [getGlobalConfigPath(env)];
+	if (hasText(options.cwd) && options.isProjectTrusted === true) {
+		const projectPath = getProjectConfigPath(options.cwd);
+		if (projectPath !== candidatePaths[0]) {
+			candidatePaths.push(projectPath);
+		}
+	}
+	if (hasText(env.PI_AGENT_BROWSER_CONFIG)) {
+		candidatePaths.push(resolve(expandHome(env.PI_AGENT_BROWSER_CONFIG)));
+	}
+	return candidatePaths;
+}
+
 export interface LoadConfigOptions {
 	readonly cwd?: string;
 	readonly isProjectTrusted?: boolean;
@@ -254,124 +328,62 @@ export interface LoadConfigOptions {
 /** Load merged config layers (global < trusted project-local < PI_AGENT_BROWSER_CONFIG). */
 export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
 	const env = options.env ?? process.env;
-	const candidatePaths: string[] = [getGlobalConfigPath(env)];
-	if (options.cwd && options.isProjectTrusted === true) {
-		const projectPath = getProjectConfigPath(options.cwd);
-		if (projectPath !== candidatePaths[0]) {
-			candidatePaths.push(projectPath);
-		}
-	}
-	if (env.PI_AGENT_BROWSER_CONFIG && env.PI_AGENT_BROWSER_CONFIG.length > 0) {
-		candidatePaths.push(resolve(expandHome(env.PI_AGENT_BROWSER_CONFIG)));
-	}
-
-	let mode: BrowserMode = "shared";
-	let sharedProfile: string | undefined;
-	let sharedProfileDir: string | undefined;
-	let executablePath: string | undefined;
-	let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
-	let defaultProfile: BrowserProfileConfig | undefined;
-
-	let enabled = true;
-	let preferredProvider: WebSearchProvider = "exa";
-	let defaultSearchType: ExaSearchType = "deep";
-	let exaApiKey: string | undefined;
-	let braveApiKey: string | undefined;
-
+	let browser: BrowserConfig = {
+		mode: "shared",
+		idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+	};
+	let webSearch: WebSearchConfig = {
+		enabled: true,
+		preferredProvider: "exa",
+		defaultSearchType: "deep",
+	};
 	const sources: string[] = [];
 
-	for (const filePath of candidatePaths) {
+	for (const filePath of collectConfigPaths(options, env)) {
 		const layer = readLayer(filePath);
 		if (!layer) {
 			continue;
 		}
 		sources.push(filePath);
 		if (isRecord(layer.browser)) {
-			const b = layer.browser;
-			const nextMode = parseMode(b.mode);
-			if (nextMode !== undefined) {
-				mode = nextMode;
-			}
-			const nextSharedProfile = nonEmptyString(b.sharedProfile);
-			if (nextSharedProfile !== undefined) {
-				sharedProfile = nextSharedProfile;
-			}
-			const nextSharedDir = nonEmptyString(b.sharedProfileDir);
-			if (nextSharedDir !== undefined) {
-				sharedProfileDir = nextSharedDir;
-			}
-			const nextExe = nonEmptyString(b.executablePath);
-			if (nextExe !== undefined) {
-				executablePath = nextExe;
-			}
-			if (
-				typeof b.idleTimeoutMs === "number" &&
-				Number.isFinite(b.idleTimeoutMs) &&
-				b.idleTimeoutMs >= 0
-			) {
-				idleTimeoutMs = Math.floor(b.idleTimeoutMs);
-			}
-			if (isRecord(b.defaultProfile)) {
-				const name = nonEmptyString(b.defaultProfile.name);
-				const path = nonEmptyString(b.defaultProfile.path);
-				const policy =
-					b.defaultProfile.policy === "always" || b.defaultProfile.policy === "opt-in"
-						? b.defaultProfile.policy
-						: undefined;
-				defaultProfile = {
-					...(name !== undefined ? { name } : {}),
-					...(path !== undefined ? { path } : {}),
-					...(policy !== undefined ? { policy } : {}),
-				};
-			}
+			browser = mergeBrowserLayer(browser, layer.browser);
 		}
 		if (isRecord(layer.webSearch)) {
-			const w = layer.webSearch;
-			if (typeof w.enabled === "boolean") {
-				enabled = w.enabled;
-			}
-			const nextProvider = parseProvider(w.preferredProvider);
-			if (nextProvider !== undefined) {
-				preferredProvider = nextProvider;
-			}
-			const nextType = parseSearchType(w.defaultSearchType);
-			if (nextType !== undefined) {
-				defaultSearchType = nextType;
-			}
-			const nextExa = nonEmptyString(w.exaApiKey);
-			if (nextExa !== undefined) {
-				exaApiKey = nextExa;
-			}
-			const nextBrave = nonEmptyString(w.braveApiKey);
-			if (nextBrave !== undefined) {
-				braveApiKey = nextBrave;
-			}
+			webSearch = mergeWebSearchLayer(webSearch, layer.webSearch);
 		}
 	}
 
 	const envMode = parseMode(env.PI_AGENT_BROWSER_MODE);
 	if (envMode !== undefined) {
-		mode = envMode;
+		browser = { ...browser, mode: envMode };
 	}
 
-	const browser: BrowserConfig = {
-		mode,
-		idleTimeoutMs,
-		...(sharedProfile !== undefined ? { sharedProfile } : {}),
-		...(sharedProfileDir !== undefined ? { sharedProfileDir } : {}),
-		...(executablePath !== undefined ? { executablePath } : {}),
-		...(defaultProfile !== undefined ? { defaultProfile } : {}),
-	};
-
-	const webSearch: WebSearchConfig = {
-		enabled,
-		preferredProvider,
-		defaultSearchType,
-		...(exaApiKey !== undefined ? { exaApiKey } : {}),
-		...(braveApiKey !== undefined ? { braveApiKey } : {}),
-	};
-
 	return { browser, webSearch, sources };
+}
+
+type SecretDescriptor =
+	| { readonly kind: "value"; readonly value: string | undefined }
+	| { readonly kind: "command"; readonly command: string };
+
+function resolveSecretDescriptor(
+	configured: string | undefined,
+	fallbackEnvName: string,
+	env: NodeJS.ProcessEnv,
+): SecretDescriptor {
+	if (!hasText(configured)) {
+		const fallback = env[fallbackEnvName]?.trim();
+		return { kind: "value", value: hasText(fallback) ? fallback : undefined };
+	}
+	if (configured.startsWith("$")) {
+		const envName = configured.slice(1).trim();
+		const val = envName.length > 0 ? env[envName]?.trim() : undefined;
+		return { kind: "value", value: hasText(val) ? val : undefined };
+	}
+	if (configured.startsWith("!")) {
+		const command = configured.slice(1).trim();
+		return command.length > 0 ? { kind: "command", command } : { kind: "value", value: undefined };
+	}
+	return { kind: "value", value: configured };
 }
 
 /** Resolve Pi-style secret syntax: literal value, `$ENV_VAR`, or `!shell command`. */
@@ -380,38 +392,52 @@ export function resolveSecretValue(
 	fallbackEnvName: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-	if (configured !== undefined && configured.length > 0) {
-		if (configured.startsWith("$")) {
-			const envName = configured.slice(1).trim();
-			const val = envName.length > 0 ? env[envName]?.trim() : undefined;
-			return val && val.length > 0 ? val : undefined;
-		}
-		if (configured.startsWith("!")) {
-			const command = configured.slice(1).trim();
-			if (command.length === 0) {
-				return undefined;
-			}
-			if (commandSecretCache.has(command)) {
-				return commandSecretCache.get(command);
-			}
-			try {
-				const out = execSync(command, {
-					encoding: "utf8",
-					timeout: 10_000,
-					stdio: ["ignore", "pipe", "ignore"],
-				}).trim();
-				const resolved = out.length > 0 ? out : undefined;
-				commandSecretCache.set(command, resolved);
-				return resolved;
-			} catch {
-				commandSecretCache.set(command, undefined);
-				return undefined;
-			}
-		}
-		return configured;
+	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
+	if (descriptor.kind === "value") {
+		return descriptor.value;
 	}
-	const fallback = env[fallbackEnvName]?.trim();
-	return fallback && fallback.length > 0 ? fallback : undefined;
+	if (commandSecretCache.has(descriptor.command)) {
+		return commandSecretCache.get(descriptor.command);
+	}
+	try {
+		const out = execSync(descriptor.command, {
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		const resolved = out.length > 0 ? out : undefined;
+		commandSecretCache.set(descriptor.command, resolved);
+		return resolved;
+	} catch {
+		commandSecretCache.set(descriptor.command, undefined);
+		return undefined;
+	}
+}
+
+async function runSecretCommandAsync(
+	command: string,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	if (commandSecretCache.has(command)) {
+		return commandSecretCache.get(command);
+	}
+	try {
+		const { stdout } = await execAsync(command, {
+			encoding: "utf8",
+			timeout: 10_000,
+			...(signal ? { signal } : {}),
+		});
+		const trimmed = stdout.trim();
+		const resolved = trimmed.length > 0 ? trimmed : undefined;
+		commandSecretCache.set(command, resolved);
+		return resolved;
+	} catch (error) {
+		if (signal?.aborted === true) {
+			throw new Error("Secret resolution aborted.", { cause: error });
+		}
+		commandSecretCache.set(command, undefined);
+		return undefined;
+	}
 }
 
 /** Async, signal-aware secret resolver so `!command` credentials never block the event loop or ignore aborts. */
@@ -421,45 +447,14 @@ export async function resolveSecretValueAsync(
 	env: NodeJS.ProcessEnv = process.env,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	if (signal?.aborted) {
+	if (signal?.aborted === true) {
 		throw new Error("Secret resolution aborted.");
 	}
-	if (configured !== undefined && configured.length > 0) {
-		if (configured.startsWith("$")) {
-			const envName = configured.slice(1).trim();
-			const val = envName.length > 0 ? env[envName]?.trim() : undefined;
-			return val && val.length > 0 ? val : undefined;
-		}
-		if (configured.startsWith("!")) {
-			const command = configured.slice(1).trim();
-			if (command.length === 0) {
-				return undefined;
-			}
-			if (commandSecretCache.has(command)) {
-				return commandSecretCache.get(command);
-			}
-			try {
-				const { stdout } = await execAsync(command, {
-					encoding: "utf8",
-					timeout: 10_000,
-					...(signal ? { signal } : {}),
-				});
-				const trimmed = stdout.trim();
-				const resolved = trimmed.length > 0 ? trimmed : undefined;
-				commandSecretCache.set(command, resolved);
-				return resolved;
-			} catch (error) {
-				if (signal?.aborted) {
-					throw new Error("Secret resolution aborted.", { cause: error });
-				}
-				commandSecretCache.set(command, undefined);
-				return undefined;
-			}
-		}
-		return configured;
+	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
+	if (descriptor.kind === "value") {
+		return descriptor.value;
 	}
-	const fallback = env[fallbackEnvName]?.trim();
-	return fallback && fallback.length > 0 ? fallback : undefined;
+	return runSecretCommandAsync(descriptor.command, signal);
 }
 
 export function clearSecretCache(): void {
@@ -519,8 +514,10 @@ export function formatRedactedConfig(config: ResolvedConfig): Record<string, unk
 			enabled: config.webSearch.enabled,
 			preferredProvider: config.webSearch.preferredProvider,
 			defaultSearchType: config.webSearch.defaultSearchType,
-			exaApiKey: config.webSearch.exaApiKey ? redactKeySource(config.webSearch.exaApiKey) : null,
-			braveApiKey: config.webSearch.braveApiKey
+			exaApiKey: hasText(config.webSearch.exaApiKey)
+				? redactKeySource(config.webSearch.exaApiKey)
+				: null,
+			braveApiKey: hasText(config.webSearch.braveApiKey)
 				? redactKeySource(config.webSearch.braveApiKey)
 				: null,
 		},

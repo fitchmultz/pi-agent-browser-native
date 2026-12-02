@@ -14,7 +14,7 @@ export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER
 function parseSemver(raw) {
 	const match = /(\d+)\.(\d+)\.(\d+)/u.exec(raw);
 	if (!match) {
-		return undefined;
+		return;
 	}
 	return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
@@ -55,7 +55,52 @@ function readVersionOutput(cmd, args) {
 	try {
 		return execFileSync(cmd, [...args], { encoding: "utf8", timeout: 8_000 }).trim();
 	} catch {
-		return undefined;
+		return;
+	}
+}
+
+function checkAgentBrowser() {
+	const abRaw = readVersionOutput("agent-browser", ["--version"]);
+	const hasRaw = abRaw !== undefined && abRaw.length > 0;
+	const abVer = hasRaw ? parseSemver(abRaw) : undefined;
+	const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
+	if (abVer && cmpSemver(abVer, abMin) >= 0) {
+		console.log(`✓ agent-browser version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
+		return true;
+	}
+	console.log(
+		`✗ agent-browser ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+	);
+	return false;
+}
+
+function checkPi() {
+	const piRaw = readVersionOutput("pi", ["--version"]);
+	const hasRaw = piRaw !== undefined && piRaw.length > 0;
+	const piVer = hasRaw ? parseSemver(piRaw) : undefined;
+	const piMin = parseSemver(MINIMUM_PI_VERSION) ?? [1, 7, 0];
+	if (piVer && cmpSemver(piVer, piMin) >= 0) {
+		console.log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
+		return true;
+	}
+	console.log(
+		`✗ Pi ${hasRaw ? `version ${piRaw} is below` : "was not found on PATH; requires"} >= ${MINIMUM_PI_VERSION}`,
+	);
+	return false;
+}
+
+function checkBrowserBinary() {
+	const bravePath =
+		process.platform === "darwin"
+			? "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+			: "/usr/bin/brave-browser";
+	const configured = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
+	if (configured !== undefined && configured.length > 0) {
+		console.log(`✓ AGENT_BROWSER_EXECUTABLE_PATH set: ${configured}`);
+	} else if (existsSync(bravePath)) {
+		console.log(`✓ Brave Browser detected for shared auth host: ${bravePath}`);
+	} else {
+		console.log("• Brave Browser not found; shared host will use agent-browser's default Chrome.");
 	}
 }
 
@@ -82,43 +127,15 @@ Pi (>= ${MINIMUM_PI_VERSION}), browser binary, and web search credentials.`);
 		failures += 1;
 	}
 
-	const abRaw = readVersionOutput("agent-browser", ["--version"]);
-	const abVer = abRaw ? parseSemver(abRaw) : undefined;
-	const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
-	if (abVer && cmpSemver(abVer, abMin) >= 0) {
-		console.log(`✓ agent-browser version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
-	} else {
-		console.log(
-			`✗ agent-browser ${abRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
-		);
+	if (!checkAgentBrowser()) {
 		failures += 1;
 	}
 
-	const piRaw = readVersionOutput("pi", ["--version"]);
-	const piVer = piRaw ? parseSemver(piRaw) : undefined;
-	const piMin = parseSemver(MINIMUM_PI_VERSION) ?? [1, 7, 0];
-	if (piVer && cmpSemver(piVer, piMin) >= 0) {
-		console.log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
-	} else {
-		console.log(
-			`✗ Pi ${piRaw ? `version ${piRaw} is below` : "was not found on PATH; requires"} >= ${MINIMUM_PI_VERSION}`,
-		);
+	if (!checkPi()) {
 		failures += 1;
 	}
 
-	const bravePath =
-		process.platform === "darwin"
-			? "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-			: "/usr/bin/brave-browser";
-	if (process.env.AGENT_BROWSER_EXECUTABLE_PATH) {
-		console.log(
-			`✓ AGENT_BROWSER_EXECUTABLE_PATH set: ${process.env.AGENT_BROWSER_EXECUTABLE_PATH}`,
-		);
-	} else if (existsSync(bravePath)) {
-		console.log(`✓ Brave Browser detected for shared auth host: ${bravePath}`);
-	} else {
-		console.log("• Brave Browser not found; shared host will use agent-browser's default Chrome.");
-	}
+	checkBrowserBinary();
 
 	if (failures > 0) {
 		console.log("Doctor found setup failures.");
