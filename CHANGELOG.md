@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.9.54 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.9.53 from 7820690824879bf8e4f4b0d83f4bb5dae7c37b19. Includes all changes since v0.9.52; the original release records remain unchanged.
+
+- fix(auth): launch /browser-auth cleanly without CDP or mock keychain (#473) ([2ea7cb4](https://github.com/fitchmultz/pi-agent-browser-native/commit/2ea7cb4310989334919f7a6a398e08fb09a57f01))
+
+### What's Changed
+
+- chore: adopt strict Oxlint and Oxfmt standard v5.8 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/474
+- fix: build dist before typecheck in check:compat by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/475
+- fix(auth): launch /browser-auth cleanly without CDP or mock keychain by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/473
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.52...v0.9.54
+
 ## 0.9.53 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->
