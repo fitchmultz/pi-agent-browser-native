@@ -6,6 +6,7 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import {
 	clearSecretCache,
 	isLiveSystemBrowserDir,
+	isSnapWrappedExecutable,
 	loadConfig,
 	resolveSecretValue,
 	resolveSharedProfileDir,
@@ -161,5 +162,22 @@ nodeDescribe("config loading and precedence", () => {
 		setConfigKey(filePath, "browser.mode", undefined);
 		const reloaded = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: filePath } });
 		assert.equal(reloaded.browser.mode, "shared");
+	});
+
+	nodeIt("identifies snap-wrapped Linux browser shims while allowing unconfined binaries", () => {
+		const dir = makeTempDir();
+		const snapRunShim = join(dir, "chromium-browser");
+		writeFileSync(snapRunShim, '#!/bin/sh\nexec snap run chromium "$@"\n');
+		const snapBinShim = join(dir, "chromium-snap-path");
+		writeFileSync(snapBinShim, '#!/bin/sh\nexec /snap/bin/chromium "$@"\n');
+		const regularWrapper = join(dir, "chromium-unconfined");
+		writeFileSync(regularWrapper, '#!/bin/sh\nexec /usr/lib/chromium/chromium "$@"\n');
+		const fakeElf = join(dir, "brave-bin");
+		writeFileSync(fakeElf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]));
+
+		assert.equal(isSnapWrappedExecutable(snapRunShim), true);
+		assert.equal(isSnapWrappedExecutable(snapBinShim), true);
+		assert.equal(isSnapWrappedExecutable(regularWrapper), false);
+		assert.equal(isSnapWrappedExecutable(fakeElf), false);
 	});
 });

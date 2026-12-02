@@ -29,7 +29,7 @@ npx --package pi-agent-browser-native pi-agent-browser status
 
 ## Shared Persistent Auth
 
-By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by Brave, Google Chrome, or Chromium (auto-detected on macOS and Linux, falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`.
+By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by unconfined Brave, Google Chrome, or Chromium (auto-detected on macOS and Linux, skipping snap-confined Linux shims such as Ubuntu's `chromium-browser` snap that cannot read hidden `~/.pi` profiles, and falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`. To use a specific browser binary, set `browser.executablePath`.
 
 1. **Sign in once** (clean interactive browser — no `--remote-debugging-port`, no automation flags, real OS keychain so Google Sign-In, Passkeys/Touch ID, Cloudflare, and Okta work normally):
    - Inside Pi: `/browser-auth https://accounts.google.com`

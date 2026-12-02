@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -584,6 +584,55 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.equal(existsSync(`${profileDir}.lock`), false);
 			} finally {
 				killLoggedPids(logPath);
+			}
+		},
+	);
+
+	nodeIt(
+		"treats recycled unrelated PIDs in .pi-auth.json and .pi-host.json as stale without sending SIGTERM",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-recycled-pid-"));
+			tempDirs.push(dir);
+			const profileRoot = join(dir, "profiles");
+			const profileDir = join(profileRoot, "profile");
+			mkdirSync(profileDir, { recursive: true });
+			const env: NodeJS.ProcessEnv = { ...process.env, PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot };
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+
+			const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+				stdio: "ignore",
+			});
+			const unrelatedPid = unrelated.pid;
+			if (unrelatedPid === undefined) {
+				throw new Error("Expected unrelated test process PID");
+			}
+			try {
+				writeFileSync(
+					join(profileDir, ".pi-auth.json"),
+					JSON.stringify({ pid: unrelatedPid, executablePath: "/usr/bin/chromium" }),
+				);
+				writeFileSync(
+					join(profileDir, ".pi-host.json"),
+					JSON.stringify({ pid: unrelatedPid, port: 65432, executablePath: "/usr/bin/chromium" }),
+				);
+
+				const status = await inspectSharedHostStatus(config, undefined, env);
+				assert.equal(status.authWindowPid, undefined);
+				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
+
+				await stopSharedHost({ config, cwd: dir, env });
+				assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
+
+				// The unrelated live process must still be alive (never SIGTERMed).
+				assert.doesNotThrow(() => {
+					process.kill(unrelatedPid, 0);
+				});
+			} finally {
+				try {
+					unrelated.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
 			}
 		},
 	);

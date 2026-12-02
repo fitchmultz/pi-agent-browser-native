@@ -12,9 +12,9 @@
  * on signed macOS Chrome/Brave bundles. Positive `browser.idleTimeoutMs` or authenticated proxies
  * delegate headless host lifecycle to `agent-browser`.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type BrowserConfig, detectPreferredBrowserExecutable } from "./config.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
 import {
@@ -109,6 +109,45 @@ export function hostMarkerPath(profileDir: string): string {
 	return join(profileDir, ".pi-host.json");
 }
 
+/**
+ * Verify a live PID actually belongs to a browser launched against `profileDir` so OS PID
+ * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
+ * shared-mode calls or send `SIGTERM` to an unrelated process.
+ */
+function matchesProfileBrowserProcess(pid: number, profileDir: string): boolean {
+	const expectedArg = `--user-data-dir=${profileDir}`;
+	if (process.platform === "linux") {
+		try {
+			const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+			return cmdline.split("\0").includes(expectedArg);
+		} catch {
+			return false;
+		}
+	}
+	try {
+		const argsLine = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
+			encoding: "utf8",
+			timeout: 1_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return argsLine.includes(`${expectedArg} `) || argsLine.endsWith(expectedArg);
+	} catch {
+		return false;
+	}
+}
+
+function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {
+	if (!isRecord(raw) || typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) {
+		return undefined;
+	}
+	return {
+		pid: raw.pid,
+		...(typeof raw.port === "number" ? { port: raw.port } : {}),
+		...(typeof raw.browserId === "string" ? { browserId: raw.browserId } : {}),
+		...(typeof raw.executablePath === "string" ? { executablePath: raw.executablePath } : {}),
+	};
+}
+
 export function readLiveProcessMarker(
 	path: string,
 	isAlive: (pid: number) => boolean,
@@ -117,21 +156,16 @@ export function readLiveProcessMarker(
 		return undefined;
 	}
 	try {
-		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isRecord(raw) || typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) {
+		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
+		if (
+			record === undefined ||
+			!isAlive(record.pid) ||
+			!matchesProfileBrowserProcess(record.pid, dirname(path))
+		) {
 			rmSync(path, { force: true });
 			return undefined;
 		}
-		if (!isAlive(raw.pid)) {
-			rmSync(path, { force: true });
-			return undefined;
-		}
-		return {
-			pid: raw.pid,
-			...(typeof raw.port === "number" ? { port: raw.port } : {}),
-			...(typeof raw.browserId === "string" ? { browserId: raw.browserId } : {}),
-			...(typeof raw.executablePath === "string" ? { executablePath: raw.executablePath } : {}),
-		};
+		return record;
 	} catch {
 		rmSync(path, { force: true });
 		return undefined;
