@@ -97,7 +97,7 @@ function formatBrowserAuthMessage(
 	if (result.cleanAuth) {
 		return `Opened clean sign-in browser (profile ${result.profileDir}, no remote debugging)${urlSuffix}. Sign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run /browser-auth${profileFlag} --headless when done and all agents will reuse those logins.`;
 	}
-	return `Opened headed shared browser (${result.hostSession}, profile ${result.profileDir})${urlSuffix}. Sign in once and all agents will reuse it. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`;
+	return `Opened delegated sign-in browser via agent-browser (${result.hostSession}, profile ${result.profileDir}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)${urlSuffix}. Use an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean sign-in. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`;
 }
 
 export default function agentBrowserExtension(

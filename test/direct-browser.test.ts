@@ -29,6 +29,32 @@ const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const servers: Server[] = [];
 
+function makeIsolatedTestEnv(homeDir: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return {
+		...process.env,
+		HOME: homeDir,
+		USERPROFILE: homeDir,
+		PI_AGENT_BROWSER_CONFIG: "",
+		AGENT_BROWSER_CONFIG: "",
+		AGENT_BROWSER_PROXY: "",
+		AGENT_BROWSER_PROXY_USERNAME: "",
+		AGENT_BROWSER_PROXY_PASSWORD: "",
+		AGENT_BROWSER_PROXY_BYPASS: "",
+		AGENT_BROWSER_ARGS: "",
+		AGENT_BROWSER_USER_AGENT: "",
+		AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "",
+		HTTP_PROXY: "",
+		http_proxy: "",
+		HTTPS_PROXY: "",
+		https_proxy: "",
+		ALL_PROXY: "",
+		all_proxy: "",
+		NO_PROXY: "",
+		no_proxy: "",
+		...overrides,
+	};
+}
+
 interface LaunchEntry {
 	readonly pid: number;
 	readonly args: string[];
@@ -171,8 +197,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
 			const fakeAgentBin = makeFakeAgentBin(dir, agentLogPath, cdp.port);
 
-			const env: NodeJS.ProcessEnv = {
-				...process.env,
+			const env = makeIsolatedTestEnv(dir, {
 				// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
 				PI_AGENT_BROWSER_BIN: fakeAgentBin,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
@@ -181,7 +206,8 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				NO_PROXY: "localhost,127.0.0.1",
 				AGENT_BROWSER_USER_AGENT: "CustomAgent/1.0",
 				AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "1",
-			};
+			});
+			assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
 			const config = {
 				mode: "shared" as const,
 				idleTimeoutMs: 0,
@@ -525,12 +551,11 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const agentLog = join(dir, "cred-agent.jsonl");
 			const fakeBrowser = makeFakeBrowser(dir, browserLog, cdp.port);
 			const fakeAgent = makeFakeAgentBin(dir, agentLog, cdp.port);
-			const credEnv: NodeJS.ProcessEnv = {
-				...process.env,
+			const credEnv = makeIsolatedTestEnv(dir, {
 				PI_AGENT_BROWSER_BIN: fakeAgent,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
 				AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080/",
-			};
+			});
 			const credConfig = {
 				mode: "shared" as const,
 				idleTimeoutMs: 0,
@@ -555,10 +580,12 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.equal(existsSync(browserLog), false);
 
 				// Unauthenticated proxy still launches direct clean auth with normalized --proxy-server.
-				const unauthEnv: NodeJS.ProcessEnv = {
-					...credEnv,
+				const unauthEnv = makeIsolatedTestEnv(dir, {
+					PI_AGENT_BROWSER_BIN: fakeAgent,
+					PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
 					AGENT_BROWSER_PROXY: "http://plain-proxy.corp:8080/",
-				};
+				});
+				assert.equal(resolveUpstreamLaunchFlags(unauthEnv, dir).hasProxyAuth, false);
 				await openSharedAuthWindow({ config: credConfig, cwd: dir, env: unauthEnv });
 				const entries = await waitForLaunchEntries(browserLog, 1);
 				const joinedArgs = (entries[0]?.args ?? []).join(" ");
@@ -588,18 +615,12 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const profileRoot = join(dir, "profiles");
 			const profileDir = join(profileRoot, "profile");
 			const cliScript = resolvePath("scripts/config-cli.mjs");
-			const env: NodeJS.ProcessEnv = {
-				...process.env,
+			const env = makeIsolatedTestEnv(dir, {
 				PI_AGENT_BROWSER_BIN: fakeAgent,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
 				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
-				PI_AGENT_BROWSER_CONFIG: "",
-				AGENT_BROWSER_CONFIG: "",
-				AGENT_BROWSER_PROXY: "",
-				HTTP_PROXY: "",
-				HTTPS_PROXY: "",
-				ALL_PROXY: "",
-			};
+			});
+			assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
 
 			try {
 				const authOut = await execFileAsync(
@@ -621,6 +642,21 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
 				assert.equal(existsSync(`${profileDir}.lock`), false);
+
+				// Delegated CLI auth (positive idleTimeoutMs) states clearly that it is not no-CDP clean sign-in.
+				const delegatedConfig = join(dir, "delegated-config.json");
+				writeFileSync(
+					delegatedConfig,
+					JSON.stringify({
+						browser: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+					}),
+				);
+				const delegatedOut = await execFileAsync(process.execPath, [cliScript, "auth"], {
+					cwd: dir,
+					env: { ...env, PI_AGENT_BROWSER_GLOBAL_CONFIG: delegatedConfig },
+				});
+				assert.match(delegatedOut.stdout, /Opened delegated sign-in browser via agent-browser/u);
+				assert.match(delegatedOut.stdout, /Google Sign-In may reject it/u);
 			} finally {
 				killLoggedPids(logPath);
 			}

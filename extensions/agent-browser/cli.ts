@@ -61,7 +61,7 @@ function formatCliAuthOutput(
 	if (res.cleanAuth) {
 		return `Opened clean sign-in browser (no remote debugging / automation flags)\n  Profile: ${res.profileDir}${urlLine}\n\nSign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run \`pi-agent-browser auth${profileFlag} --headless\` when done so every Pi agent reuses these logins.`;
 	}
-	return `Opened headed shared browser (${res.hostSession})\n  Profile: ${res.profileDir}${urlLine}\n\nSign in once here—every Pi agent and subagent shares this persistent profile.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`;
+	return `Opened delegated sign-in browser via agent-browser (${res.hostSession}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)\n  Profile: ${res.profileDir}${urlLine}\n\nUse an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean real-keychain sign-in.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`;
 }
 
 async function runAuthCommand(rest: readonly string[]): Promise<number> {
