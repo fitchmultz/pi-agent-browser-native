@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import {
-	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -21,6 +20,7 @@ import type {
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import { afterEach, describe, it } from "node:test";
+import { restoreBrowserFixtures, writeBrowserFixture } from "./helpers/browser-fixture.mjs";
 import {
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
@@ -127,12 +127,11 @@ if (args.includes("close")) {
 }
 console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 `;
-	writeFileSync(bin, script);
-	chmodSync(bin, 0o755);
-	return bin;
+	return writeBrowserFixture(bin, script);
 }
 
 afterEach(async () => {
+	restoreBrowserFixtures();
 	const toClose = servers.splice(0, servers.length);
 	await Promise.all(toClose.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
 	while (tempDirs.length > 0) {

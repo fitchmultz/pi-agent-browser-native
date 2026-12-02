@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -19,6 +18,7 @@ import {
 	DefaultResourceLoader,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { restoreBrowserFixtures, writeBrowserFixture } from "../test/helpers/browser-fixture.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const smokePi = process.argv.includes("--smoke-pi");
@@ -41,7 +41,8 @@ const FORBIDDEN_PREFIXES = ["test/", ".github/", "extensions/", "docs/performanc
  * @param {readonly string[]} args
  */
 function runNpm(cwd, args) {
-	return execFileSync("npm", [...args], {
+	const npmCli = process.env.npm_execpath;
+	return execFileSync(npmCli ? process.execPath : "npm", npmCli ? [npmCli, ...args] : [...args], {
 		cwd,
 		encoding: "utf8",
 		maxBuffer: 20 * 1024 * 1024,
@@ -125,14 +126,18 @@ try {
 
 		const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
 		const fakeBin = join(fakeBinDir, "agent-browser");
-		writeFileSync(
+		writeBrowserFixture(
 			fakeBin,
 			`#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log(${JSON.stringify(fakeVersion)}); process.exit(0); }\nprocess.exit(1);\n`,
 		);
-		chmodSync(fakeBin, 0o755);
-
+		const previousBinary = process.env.PI_AGENT_BROWSER_BIN;
 		const prevPath = process.env.PATH ?? "";
-		process.env.PATH = `${fakeBinDir}${delimiter}${prevPath}`;
+		if (process.platform === "win32") {
+			process.env.PI_AGENT_BROWSER_BIN = fakeBin;
+		} else {
+			delete process.env.PI_AGENT_BROWSER_BIN;
+			process.env.PATH = `${fakeBinDir}${delimiter}${prevPath}`;
+		}
 		try {
 			const loader = new DefaultResourceLoader({
 				cwd: consumerDir,
@@ -167,6 +172,9 @@ try {
 				session.dispose();
 			}
 		} finally {
+			restoreBrowserFixtures();
+			if (previousBinary === undefined) delete process.env.PI_AGENT_BROWSER_BIN;
+			else process.env.PI_AGENT_BROWSER_BIN = previousBinary;
 			process.env.PATH = prevPath;
 		}
 	}
