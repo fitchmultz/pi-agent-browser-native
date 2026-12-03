@@ -7,7 +7,7 @@ import {
 	type ExtensionToolContext,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { Type, type Static } from "typebox";
+import { Type, type Static, type TUnsafe } from "typebox";
 import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import {
 	hasConfiguredSecretSource,
@@ -37,98 +37,87 @@ export { dedupeResults, formatWebSearchText, normalizeResultUrl, sanitizeDisplay
 
 const DEFAULT_COUNT = 5;
 
+function stringEnum<const T extends readonly string[]>(
+	values: T,
+	description: string,
+): TUnsafe<T[number]> {
+	return Type.Unsafe<T[number]>({
+		type: "string",
+		enum: [...values],
+		description,
+	});
+}
+
 export const WebSearchParamsSchema = Type.Object({
 	query: Type.String({
 		minLength: 1,
 		description: "Search query.",
 	}),
 	searchType: Type.Optional(
-		Type.Union(
-			[Type.Literal("deep"), Type.Literal("deep-lite"), Type.Literal("auto"), Type.Literal("lite")],
-			{
-				description:
-					'Exa search mode (default: configured defaultSearchType, else `"deep"`). ' +
-					"`deep` (~4–15s, $0.012): multi-step iterative research + cited synthesis; " +
-					"`deep-lite` (~2–4s, $0.012): fast single-pass synthesis for focused docs/API questions; " +
-					"`auto` (~1s, $0.007): balanced ranked pages without synthesis; " +
-					"`lite` (~0.25s, $0.004): cache-only ultra-fast lookup.",
-			},
+		stringEnum(
+			["deep", "deep-lite", "auto", "lite"],
+			"Exa mode (default: configured defaultSearchType, else deep): deep (multi-step research + cited synthesis), deep-lite (fast synthesis), auto (ranked URLs), lite (cached).",
 		),
 	),
 	objective: Type.Optional(
 		Type.String({
-			description: "Exa only: focus highlights on a specific question or extraction goal.",
+			description: "Exa highlight focus.",
 		}),
 	),
 	synthesize: Type.Optional(
 		Type.Boolean({
-			description:
-				"Exa `deep`/`deep-lite` only: include Exa's free grounded synthesis + citations (default: true).",
+			description: "Exa deep/deep-lite synthesis (default true).",
 		}),
 	),
 	additionalQueries: Type.Optional(
 		Type.Array(Type.String(), {
 			minItems: 1,
 			maxItems: 10,
-			description: "Exa `deep`/`deep-lite` only: extra query variations (up to 10).",
+			description: "Exa deep/deep-lite query variants.",
 		}),
 	),
 	count: Type.Optional(
 		Type.Integer({
 			minimum: 1,
 			maximum: EXA_MAX_RESULTS,
-			description: "Maximum results to return (default: 5; Exa max: 100, Brave clamped to max 20).",
+			description: "Max results (default 5; Brave <=20).",
 		}),
 	),
 	includeDomains: Type.Optional(
 		Type.Array(Type.String(), {
 			minItems: 1,
 			maxItems: EXA_MAX_DOMAINS,
-			description:
-				"Exa only: hostnames, path prefixes (`exa.ai/docs`), or wildcard subdomains to include (up to 1,200).",
+			description: "Exa domain/path/wildcard allowlist.",
 		}),
 	),
 	excludeDomains: Type.Optional(
 		Type.Array(Type.String(), {
 			minItems: 1,
 			maxItems: EXA_MAX_DOMAINS,
-			description:
-				"Exa only: hostnames, path prefixes, or wildcard subdomains to skip (up to 1,200).",
+			description: "Exa domain/path/wildcard blocklist.",
 		}),
 	),
 	freshness: Type.Optional(
-		Type.Union([Type.Literal("pd"), Type.Literal("pw"), Type.Literal("pm"), Type.Literal("py")], {
-			description: "Recency filter: `pd` (past day), `pw` (week), `pm` (month), or `py` (year).",
-		}),
+		stringEnum(["pd", "pw", "pm", "py"], "Recency: pd/pw/pm/py (day/week/month/year)."),
 	),
 	country: Type.Optional(
 		Type.String({
 			pattern: "^[A-Za-z]{2}$",
-			description: "2-letter ISO country code, e.g. `US`.",
+			description: "2-letter ISO country.",
 		}),
 	),
-	safesearch: Type.Optional(
-		Type.Union([Type.Literal("off"), Type.Literal("moderate"), Type.Literal("strict")], {
-			description: "Safe search filtering (`off`, `moderate`, `strict`).",
-		}),
-	),
-	provider: Type.Optional(
-		Type.Union([Type.Literal("auto"), Type.Literal("exa"), Type.Literal("brave")], {
-			description:
-				"Provider override (`auto` uses preferredProvider when both Exa and Brave keys are configured).",
-		}),
-	),
+	safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
+	provider: Type.Optional(stringEnum(["auto", "exa", "brave"], "Provider.")),
 	offset: Type.Optional(
 		Type.Integer({
 			minimum: 0,
 			maximum: 9,
-			description: "Brave only: pagination offset (0–9).",
+			description: "Brave page offset.",
 		}),
 	),
 	searchLang: Type.Optional(
 		Type.String({
-			description:
-				"Brave only: Brave `search_lang` code such as `en`, `en-gb`, `de`, `ja`, or `zh-hans`.",
+			description: "Brave search_lang (e.g. en, ja, zh-hans).",
 		}),
 	),
 });

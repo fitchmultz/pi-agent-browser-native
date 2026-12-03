@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
+import { buildRootSessionName, planSessionRoute } from "../extensions/agent-browser/lib/session.js";
 import {
 	redactArgv,
 	redactText,
@@ -286,4 +287,117 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 		assert.equal(parseArgv(["eval", "--timeout=15000", "1+1"]).evalTimeoutMs, 15_000);
 		assert.equal(parseArgv(["eval", "--timeout=nope", "1+1"]).evalTimeoutMs, undefined);
 	});
+
+	nodeIt(
+		"isolates security and daemon-startup bypass flags into pi-bypass-* sessions without tainting pi-root-*",
+		() => {
+			const rootSessionId = "root-session-isolation";
+			const rootSession = buildRootSessionName(rootSessionId);
+			const sharedConfig = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const plan = (args: readonly string[]) =>
+				planSessionRoute({
+					parsed: parseArgv(args),
+					config: sharedConfig,
+					rootSessionId,
+					sessionMode: "auto",
+				});
+
+			const bypassCases: readonly (readonly string[])[] = [
+				["--ignore-https-errors", "open", "https://self-signed.example"],
+				["--proxy", "http://127.0.0.1:8080", "open", "https://example.com"],
+				["--proxy-bypass", "localhost", "open", "https://example.com"],
+				["--allowed-domains", "example.com", "open", "https://example.com"],
+				["--allow-file-access", "open", "file:///tmp/index.html"],
+				["--ca-cert", "/tmp/ca.pem", "open", "https://example.com"],
+				["--cdp", "9222", "get", "url"],
+				["--cdp-headers", '{"Authorization":"Bearer x"}', "get", "url"],
+				["--auto-connect", "get", "url"],
+				["--no-auto-connect", "open", "https://example.com"],
+				["--profile", "/tmp/custom-prof", "open", "https://example.com"],
+				["--state", "/tmp/state.json", "open", "https://example.com"],
+				["--session-name", "persisted-auth", "open", "https://example.com"],
+				["--namespace", "custom-ns", "open", "https://example.com"],
+				["--config", "/tmp/ab.json", "open", "https://example.com"],
+				["--extension", "/tmp/ext", "open", "https://example.com"],
+				["--args", "--disable-web-security", "open", "https://example.com"],
+				["--user-agent", "CustomUA/1.0", "open", "https://example.com"],
+				["--executable-path", "/tmp/chrome", "open", "https://example.com"],
+				["--engine", "firefox", "open", "https://example.com"],
+				["--provider", "browserbase", "open", "https://example.com"],
+				["-p", "browserbase", "open", "https://example.com"],
+				["--device", "iPhone 15", "open", "https://example.com"],
+				["--headed", "open", "https://example.com"],
+				["--init-script", "/tmp/init.js", "open", "https://example.com"],
+				["--enable", "webmcp", "open", "https://example.com"],
+				["--capture", "/tmp/net.har", "open", "https://example.com"],
+				["--webgpu", "open", "https://example.com"],
+				["--no-webmcp", "open", "https://example.com"],
+				["--restore", "saved-key", "open", "https://example.com"],
+				["--relaunch", "open", "https://example.com"],
+				["connect", "9222"],
+			];
+
+			for (const args of bypassCases) {
+				const route = plan(args);
+				assert.equal(route.kind, "direct", `expected direct route for ${args.join(" ")}`);
+				assert.equal(route.effectiveMode, "bypass", `expected bypass mode for ${args.join(" ")}`);
+				assert.notEqual(
+					route.sessionName,
+					rootSession,
+					`bypass flags must never reuse ${rootSession}: ${args.join(" ")}`,
+				);
+				assert.match(
+					route.sessionName ?? "",
+					/^pi-bypass-[0-9a-f]{8}-[0-9a-f]{12}$/u,
+					`expected isolated pi-bypass session for ${args.join(" ")}`,
+				);
+			}
+
+			// Distinct security/routing flags get distinct bypass sessions so one bypass daemon cannot taint another.
+			const routeHttps = plan(["--ignore-https-errors", "open", "https://a.example"]);
+			const routeProxy = plan(["--proxy", "http://127.0.0.1:8080", "open", "https://a.example"]);
+			const routeHttpsFollowup = plan(["--ignore-https-errors", "--relaunch", "get", "url"]);
+			assert.notEqual(routeHttps.sessionName, routeProxy.sessionName);
+			assert.equal(
+				routeHttps.sessionName,
+				routeHttpsFollowup.sessionName,
+				"repeating the same bypass flag (even with --relaunch) reuses its dedicated bypass session",
+			);
+
+			// Default shared call still uses pi-root-* untouched, and explicit --session stays verbatim.
+			const normalShared = plan(["get", "url"]);
+			assert.equal(normalShared.kind, "shared");
+			assert.equal(normalShared.sessionName, rootSession);
+
+			// Per-command / in-place session settings apply to the attached shared session rather than detaching.
+			const inPlaceSharedCases: readonly (readonly string[])[] = [
+				["--action-policy", "/tmp/policy.json", "get", "url"],
+				["--confirm-actions", "click", "get", "url"],
+				["--confirm-interactive", "get", "url"],
+				["--no-pin-tab", "get", "url"],
+				["--no-ca-cert", "get", "url"],
+				["--idle-timeout", "5000", "get", "url"],
+				["--restore-save", "always", "get", "url"],
+				["--restore-check-url", "https://example.com/*", "get", "url"],
+				["--restore-check-text", "Signed in", "get", "url"],
+				["--restore-check-selector", "#app", "get", "url"],
+				["--restore-check-fn", "Boolean(window.app)", "get", "url"],
+			];
+			for (const args of inPlaceSharedCases) {
+				const route = plan(args);
+				assert.equal(route.kind, "shared", `expected shared route for ${args.join(" ")}`);
+				assert.equal(route.sessionName, rootSession, `expected root session for ${args.join(" ")}`);
+			}
+
+			const explicitSess = plan([
+				"--session",
+				"custom-sec",
+				"--ignore-https-errors",
+				"open",
+				"https://a.example",
+			]);
+			assert.equal(explicitSess.sessionName, "custom-sec");
+			assert.deepEqual(explicitSess.injectedFlags, []);
+		},
+	);
 });

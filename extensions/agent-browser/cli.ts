@@ -5,6 +5,8 @@ import {
 	getProjectConfigPath,
 	loadConfig,
 	resolveSecretValue,
+	resolveWorkingDirectory,
+	safeProcessCwd,
 	setConfigKey,
 	validateConfigValue,
 } from "./lib/config.js";
@@ -66,6 +68,16 @@ function formatCliAuthOutput(
 	return `Opened delegated sign-in browser via agent-browser (${res.hostSession}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)\n  Profile: ${res.profileDir}${urlLine}\n\nUse an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean real-keychain sign-in.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`;
 }
 
+function loadCliConfig(): {
+	readonly config: ReturnType<typeof loadConfig>;
+	readonly liveCwd: string | undefined;
+} {
+	const liveCwd = safeProcessCwd();
+	const config =
+		liveCwd !== undefined ? loadConfig({ cwd: liveCwd, isProjectTrusted: true }) : loadConfig();
+	return { config, liveCwd };
+}
+
 async function runAuthCommand(rest: readonly string[]): Promise<number> {
 	const { values, positionals } = parseArgs({
 		args: [...rest],
@@ -81,7 +93,7 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 		printHelp();
 		return 0;
 	}
-	const config = loadConfig({ cwd: process.cwd(), isProjectTrusted: true });
+	const { config, liveCwd } = loadCliConfig();
 	const url = positionals[0];
 	const profile = values.profile;
 	const res = await openSharedAuthWindow({
@@ -89,7 +101,7 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 		...(profile !== undefined && profile.length > 0 ? { profileOverride: profile } : {}),
 		...(url !== undefined && url.length > 0 ? { url } : {}),
 		headless: values.headless,
-		cwd: process.cwd(),
+		cwd: resolveWorkingDirectory(liveCwd),
 	});
 	console.log(formatCliAuthOutput(res, profile));
 	return 0;
@@ -104,7 +116,7 @@ async function runStatusCommand(rest: readonly string[]): Promise<number> {
 		},
 		strict: true,
 	});
-	const config = loadConfig({ cwd: process.cwd(), isProjectTrusted: true });
+	const { config } = loadCliConfig();
 	const host = await inspectSharedHostStatus(config.browser, values.profile);
 	const exaConfigured = Boolean(resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY"));
 	const braveConfigured = Boolean(
@@ -156,7 +168,15 @@ function runSetUnsetCommand(subcommand: "set" | "unset", rest: readonly string[]
 		);
 		return 2;
 	}
-	const targetPath = values.project ? getProjectConfigPath(process.cwd()) : getGlobalConfigPath();
+	let targetPath = getGlobalConfigPath();
+	if (values.project) {
+		const liveCwd = safeProcessCwd();
+		if (liveCwd === undefined) {
+			console.error("Current working directory does not exist; cannot modify --project config.");
+			return 1;
+		}
+		targetPath = getProjectConfigPath(liveCwd);
+	}
 	if (subcommand === "unset") {
 		setConfigKey(targetPath, key, undefined);
 		console.log(`Unset ${key} in ${targetPath}`);

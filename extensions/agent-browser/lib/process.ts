@@ -4,6 +4,7 @@ import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { isExistingDirectory, resolveWorkingDirectory } from "./config.js";
 import type { TabSyncUpdate } from "./tab-sync.js";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
@@ -25,6 +26,9 @@ export interface SpillResult {
 	readonly unexpectedLocalBrowser?: boolean;
 	readonly tabUpdates?: readonly TabSyncUpdate[];
 	readonly screenshots?: string[];
+	readonly hasStructuredData?: boolean;
+	readonly structuredData?: unknown;
+	readonly structuredText?: string;
 }
 
 class OutputCapture {
@@ -229,10 +233,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		options.signal && timeoutSignal
 			? AbortSignal.any([options.signal, timeoutSignal])
 			: (options.signal ?? timeoutSignal);
+	const spawnCwd = resolveWorkingDirectory(options.cwd);
 
 	return new Promise<RunProcessResult>((resolvePromise) => {
 		const child = spawn(binary, [...options.args], {
-			cwd: options.cwd,
+			cwd: spawnCwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 			...(combinedSignal ? { signal: combinedSignal, killSignal: "SIGTERM" } : {}),
@@ -303,6 +308,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 				return;
 			}
 			if (error.code === "ENOENT") {
+				const checkedCwd: string | undefined = spawnCwd;
+				if (!isExistingDirectory(checkedCwd)) {
+					finish(1, `Working directory does not exist: ${spawnCwd}`);
+					return;
+				}
 				finish(
 					127,
 					`Could not find "${binary}" on PATH. Install it with: npm install -g agent-browser`,

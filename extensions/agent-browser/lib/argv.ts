@@ -133,6 +133,10 @@ const SHARED_HOST_BYPASS_FLAGS = new Set([
 	"allow-file-access",
 	"ca-cert",
 	"init-script",
+	"enable",
+	"capture",
+	"webgpu",
+	"no-webmcp",
 	"user-agent",
 	"args",
 	"restore",
@@ -253,6 +257,7 @@ export interface ParsedArgv {
 	readonly explicitBackground: boolean | undefined;
 	readonly bypassesSharedHost: boolean;
 	readonly bypassesProfileDefault: boolean;
+	readonly bypassSignature?: string;
 	readonly screenshotPath: string | undefined;
 	readonly evalTimeoutMs: number | undefined;
 }
@@ -310,6 +315,7 @@ interface ScanState {
 	explicitAutoConnect: boolean;
 	explicitCloseAll: boolean;
 	bypassesFromOtherFlags: boolean;
+	bypassEntries: string[];
 	screenshotPath: string | undefined;
 	evalTimeoutMs: number | undefined;
 	sawOptionTerminator: boolean;
@@ -329,6 +335,7 @@ function createScanState(): ScanState {
 		explicitAutoConnect: false,
 		explicitCloseAll: false,
 		bypassesFromOtherFlags: false,
+		bypassEntries: [],
 		screenshotPath: undefined,
 		evalTimeoutMs: undefined,
 		sawOptionTerminator: false,
@@ -351,7 +358,15 @@ function patchPositional(
 	return { command, commandIndex, subcommand, screenshotPath };
 }
 
-function patchBoolOption(name: string, enabled: boolean): Partial<ScanState> | undefined {
+function appendBypassEntry(state: Readonly<ScanState>, entry: string): string[] {
+	return [...state.bypassEntries, entry];
+}
+
+function patchBoolOption(
+	state: Readonly<ScanState>,
+	name: string,
+	enabled: boolean,
+): Partial<ScanState> | undefined {
 	switch (name) {
 		case "json":
 			return { explicitJson: enabled };
@@ -360,35 +375,57 @@ function patchBoolOption(name: string, enabled: boolean): Partial<ScanState> | u
 		case "background":
 			return { explicitBackground: enabled };
 		case "auto-connect":
-			return { explicitAutoConnect: enabled };
+			return enabled
+				? { explicitAutoConnect: true }
+				: {
+						explicitAutoConnect: false,
+						bypassesFromOtherFlags: true,
+						bypassEntries: appendBypassEntry(state, "auto-connect=false"),
+					};
 		case "no-auto-connect":
-			return { explicitAutoConnect: !enabled, bypassesFromOtherFlags: true };
+			return {
+				explicitAutoConnect: !enabled,
+				bypassesFromOtherFlags: true,
+				bypassEntries: appendBypassEntry(state, `no-auto-connect=${enabled}`),
+			};
 		default:
 			return undefined;
 	}
+}
+
+function patchEngineOption(state: Readonly<ScanState>, value: string): Partial<ScanState> {
+	const lower = value.toLowerCase();
+	const nonChrome = lower !== "chrome" && lower !== "chromium";
+	return {
+		explicitEngine: value,
+		bypassesFromOtherFlags: state.bypassesFromOtherFlags || nonChrome,
+		...(nonChrome ? { bypassEntries: appendBypassEntry(state, `engine=${lower}`) } : {}),
+	};
 }
 
 function patchValueOrBypassOption(
 	state: Readonly<ScanState>,
 	name: string,
 	value: string | undefined,
+	enabled: boolean,
 ): Partial<ScanState> {
 	if (name === "session" && value !== undefined) {
 		return { explicitSession: value, bypassesFromOtherFlags: true };
 	}
 	if (name === "engine" && value !== undefined) {
-		const lower = value.toLowerCase();
-		const nonChrome = lower !== "chrome" && lower !== "chromium";
-		return {
-			explicitEngine: value,
-			bypassesFromOtherFlags: state.bypassesFromOtherFlags || nonChrome,
-		};
+		return patchEngineOption(state, value);
 	}
 	// `wait --state <visible|hidden|...>` is a wait predicate, not launch storage state.
 	if (name === "state" && state.command === "wait") {
 		return {};
 	}
-	return SHARED_HOST_BYPASS_FLAGS.has(name) ? { bypassesFromOtherFlags: true } : {};
+	if (!SHARED_HOST_BYPASS_FLAGS.has(name)) {
+		return {};
+	}
+	return {
+		bypassesFromOtherFlags: true,
+		bypassEntries: appendBypassEntry(state, `${name}=${value ?? String(enabled)}`),
+	};
 }
 
 function parseEvalTimeout(
@@ -416,7 +453,14 @@ function patchRestoreOption(
 		nextToken?.kind === "positional" &&
 		!nextToken.value.startsWith("-") &&
 		!TOP_LEVEL_COMMANDS.has(nextToken.value);
-	return { patch: { bypassesFromOtherFlags: true }, consumedNext: consumesKey };
+	const restoreKey = consumesKey ? nextToken.value : "";
+	return {
+		patch: {
+			bypassesFromOtherFlags: true,
+			bypassEntries: appendBypassEntry(state, `restore=${restoreKey}`),
+		},
+		consumedNext: consumesKey,
+	};
 }
 
 function patchInlineValueOption(
@@ -426,7 +470,13 @@ function patchInlineValueOption(
 ): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
 	const value = typeof token.value === "string" ? token.value : undefined;
 	if (token.name === "restore") {
-		return { patch: { bypassesFromOtherFlags: true }, consumedNext: false };
+		return {
+			patch: {
+				bypassesFromOtherFlags: true,
+				bypassEntries: appendBypassEntry(state, `restore=${value ?? ""}`),
+			},
+			consumedNext: false,
+		};
 	}
 	if (token.name === "background" && (value === "true" || value === "false")) {
 		return { patch: { explicitBackground: value === "true" }, consumedNext: false };
@@ -466,15 +516,24 @@ function patchOption(
 		};
 	}
 	const { enabled, consumedNext } = resolveOptionalBoolFlag(name, nextToken);
-	const patch = patchBoolOption(name, enabled) ?? patchValueOrBypassOption(state, name, value);
+	const patch =
+		patchBoolOption(state, name, enabled) ?? patchValueOrBypassOption(state, name, value, enabled);
 	return { patch, consumedNext };
 }
 
-/**
- * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
- * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
- */
-export function parseArgv(args: readonly string[]): ParsedArgv {
+function computeBypassSignature(state: Readonly<ScanState>): string {
+	const entries = [
+		...state.bypassEntries,
+		...(state.explicitHeaded ? ["headed=true"] : []),
+		...(state.explicitAutoConnect ? ["auto-connect=true"] : []),
+		...(state.command === "connect" ? [`connect=${state.subcommand ?? ""}`] : []),
+	];
+	const withoutRelaunch = entries.filter((item) => !item.startsWith("relaunch="));
+	const effective = withoutRelaunch.length > 0 ? withoutRelaunch : entries;
+	return effective.toSorted((a, b) => a.localeCompare(b)).join("\0");
+}
+
+function scanArgvTokens(args: readonly string[]): ScanState {
 	const { tokens } = parseArgs({
 		args: [...args],
 		options: PARSE_OPTIONS,
@@ -500,8 +559,29 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 			}
 		}
 	}
-	const bypassesSharedHost =
-		state.bypassesFromOtherFlags || state.explicitHeaded || state.explicitAutoConnect;
+	return state;
+}
+
+function doesStateBypassSharedHost(state: Readonly<ScanState>): boolean {
+	return (
+		state.bypassesFromOtherFlags ||
+		state.explicitHeaded ||
+		state.explicitAutoConnect ||
+		state.command === "connect"
+	);
+}
+
+/**
+ * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
+ * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
+ */
+export function parseArgv(args: readonly string[]): ParsedArgv {
+	const state = scanArgvTokens(args);
+	const bypassesSharedHost = doesStateBypassSharedHost(state);
+	const bypassSignature =
+		bypassesSharedHost && state.explicitSession === undefined
+			? computeBypassSignature(state)
+			: undefined;
 	const isClose = state.command !== undefined && CLOSE_COMMANDS.has(state.command);
 	return {
 		command: state.command,
@@ -518,6 +598,7 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		explicitBackground: state.explicitBackground,
 		bypassesSharedHost,
 		bypassesProfileDefault: bypassesSharedHost,
+		...(bypassSignature !== undefined ? { bypassSignature } : {}),
 		screenshotPath: state.screenshotPath,
 		evalTimeoutMs: state.evalTimeoutMs,
 	};

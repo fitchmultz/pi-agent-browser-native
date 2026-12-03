@@ -1,9 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "./argv.js";
-import type { BrowserConfig, BrowserMode } from "./config.js";
+import {
+	isExistingDirectory,
+	resolvePathSafe,
+	resolveWorkingDirectory,
+	type BrowserConfig,
+	type BrowserMode,
+} from "./config.js";
 
 export function resolveOwnerPid(
 	ctx: ExtensionContext & { managedHost?: { owner?: { pid?: number } } },
@@ -63,8 +68,26 @@ export function buildFreshSessionName(rootId: string): string {
 	return `pi-fresh-${prefix}-${nonce}`;
 }
 
+export function buildBypassSessionName(rootId: string, bypassSignature?: string): string {
+	const prefix = createHash("sha256").update(rootId).digest("hex").slice(0, 8);
+	const sig = nonEmpty(bypassSignature) ?? "bypass";
+	const sigHash = createHash("sha256").update(sig).digest("hex").slice(0, 12);
+	return `pi-bypass-${prefix}-${sigHash}`;
+}
+
+function extractEventExecutionCwd(reply: unknown): string | undefined {
+	if (typeof reply !== "object" || reply === null || Array.isArray(reply) || !("cwd" in reply)) {
+		return undefined;
+	}
+	const candidate = reply.cwd;
+	return typeof candidate === "string" && isAbsolute(candidate) && isDirectoryAvailable(candidate)
+		? candidate
+		: undefined;
+}
+
 /**
- * Resolve the active execution working directory, honoring `pi-change-working-dir` if installed.
+ * Resolve the active execution working directory, honoring `pi-change-working-dir` if installed
+ * and falling back safely when `ctx.cwd` or `process.cwd()` has been deleted.
  */
 export function resolveExecutionCwd(
 	pi: Pick<ExtensionAPI, "events">,
@@ -74,22 +97,18 @@ export function resolveExecutionCwd(
 		sessionManager: ctx.sessionManager,
 	};
 	pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);
-	const reply = request.result;
-	if (typeof reply === "object" && reply !== null && !Array.isArray(reply) && "cwd" in reply) {
-		const candidate = reply.cwd;
-		if (typeof candidate === "string" && isAbsolute(candidate) && !candidate.includes("\0")) {
-			return candidate;
-		}
+	const fromEvent = extractEventExecutionCwd(request.result);
+	if (fromEvent !== undefined) {
+		return fromEvent;
 	}
-	return ctx.cwd;
+	if (isDirectoryAvailable(ctx.cwd)) {
+		return isAbsolute(ctx.cwd) ? ctx.cwd : resolvePathSafe(ctx.cwd);
+	}
+	return resolveWorkingDirectory();
 }
 
 export function isDirectoryAvailable(dirPath: string): boolean {
-	try {
-		return statSync(dirPath).isDirectory();
-	} catch {
-		return false;
-	}
+	return isExistingDirectory(dirPath);
 }
 
 function buildProfileOrEphemeralRoute(
@@ -213,10 +232,12 @@ export function planSessionRoute(options: {
 	}
 
 	// Explicit --session or any custom launch/attach flag bypasses wrapper defaults completely.
+	// When --session is omitted, isolate into a dedicated pi-bypass-<root>-<flags> daemon so
+	// security/routing flags never silently reuse or taint the default shared pi-root-<hash> daemon.
 	if (explicitSession !== undefined || parsed.bypassesSharedHost) {
 		return buildDirectSessionRoute(
 			explicitSession,
-			buildRootSessionName(rootSessionId),
+			buildBypassSessionName(rootSessionId, parsed.bypassSignature),
 			false,
 			"bypass",
 		);

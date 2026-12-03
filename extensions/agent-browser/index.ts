@@ -6,7 +6,7 @@ import type {
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool, type BrowserToolRuntime } from "./lib/browser-tool.js";
-import { loadConfig } from "./lib/config.js";
+import { loadConfig, resolveWorkingDirectory, safeProcessCwd } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
 import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
@@ -107,6 +107,7 @@ export default function agentBrowserExtension(
 	const env = options.env ?? process.env;
 	const runtime: BrowserToolRuntime = {
 		freshSessions: new Set<string>(),
+		bypassSessions: new Set<string>(),
 	};
 
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
@@ -123,7 +124,7 @@ export default function agentBrowserExtension(
 		}
 	};
 
-	maybeRegisterWebSearch(process.cwd(), false);
+	maybeRegisterWebSearch(safeProcessCwd() ?? "", false);
 
 	pi.on("session_start", (_event, ctx) => {
 		maybeRegisterWebSearch(
@@ -137,8 +138,9 @@ export default function agentBrowserExtension(
 			"Open the shared persistent browser in headed mode to sign in once for all agents (`/browser-auth [url] [--profile <name>] [--headless]`).",
 		async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
 			const parsed = parseAuthCommandArgs(args);
+			const safeCwd = resolveWorkingDirectory(ctx.cwd);
 			const config = loadConfig({
-				cwd: ctx.cwd,
+				cwd: safeCwd,
 				isProjectTrusted:
 					typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
 				env,
@@ -149,7 +151,7 @@ export default function agentBrowserExtension(
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
 					...(parsed.url !== undefined ? { url: parsed.url } : {}),
 					headless: parsed.headless,
-					cwd: ctx.cwd,
+					cwd: safeCwd,
 					env,
 				});
 				ctx.ui.notify(formatBrowserAuthMessage(result, parsed.profile), "info");
@@ -161,19 +163,26 @@ export default function agentBrowserExtension(
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
-		const sessions = [...runtime.freshSessions];
+		const safeCwd = resolveWorkingDirectory(ctx.cwd);
+		const keepAttachments = keepsRootAttachment(event);
+		const bypassSessions =
+			!keepAttachments && runtime.bypassSessions ? [...runtime.bypassSessions] : [];
+		if (!keepAttachments) {
+			runtime.bypassSessions?.clear();
+		}
+		const sessions = [...runtime.freshSessions, ...bypassSessions];
 		runtime.freshSessions.clear();
 		await Promise.all(
 			sessions.map((sessionName) =>
 				runAgentBrowser({
 					args: ["--session", sessionName, "close"],
-					cwd: ctx.cwd,
+					cwd: safeCwd,
 					env,
 					timeoutMs: 5_000,
 				}).catch(() => undefined),
 			),
 		);
-		if (keepsRootAttachment(event)) {
+		if (keepAttachments) {
 			return;
 		}
 		const ownerPid = resolveOwnerPid(ctx);
@@ -181,7 +190,7 @@ export default function agentBrowserExtension(
 			sessionName: buildRootSessionName(
 				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),
 			),
-			cwd: ctx.cwd,
+			cwd: safeCwd,
 			ownerPid,
 			env,
 		});

@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "./argv.js";
+import { resolvePathSafe } from "./config.js";
 import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
@@ -245,6 +246,30 @@ function withBatchFailureHeader(
 	})();
 }
 
+type OverflowStructuredSpec =
+	| { readonly kind: "data"; readonly value: unknown }
+	| { readonly kind: "batchFromHead" }
+	| { readonly kind: "textFromHead" }
+	| { readonly kind: "oversized" };
+
+function readBoundedJsonData(doc: Document, span: Span, maxBytes: number): OverflowStructuredSpec {
+	let bytes = 0;
+	const parts: string[] = [];
+	for (const chunk of doc.json(span)) {
+		bytes += Buffer.byteLength(chunk, "utf8");
+		if (bytes > maxBytes) {
+			return { kind: "oversized" };
+		}
+		parts.push(chunk);
+	}
+	try {
+		const parsed: unknown = JSON.parse(parts.join(""));
+		return { kind: "data", value: parsed };
+	} catch {
+		return { kind: "oversized" };
+	}
+}
+
 interface RenderedOverflow {
 	readonly ok: boolean;
 	readonly content: Iterable<string>;
@@ -252,6 +277,7 @@ interface RenderedOverflow {
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
 	readonly tabUpdates?: TabSyncUpdate[];
+	readonly structured?: OverflowStructuredSpec;
 }
 
 interface BatchStepFinding {
@@ -351,6 +377,7 @@ function renderBatchOverflow(
 		...(errorCode !== undefined ? { errorCode } : {}),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
 		...(tabUpdates.length > 0 ? { tabUpdates } : {}),
+		...(ok ? { structured: { kind: "batchFromHead" } } : {}),
 	};
 }
 
@@ -387,6 +414,32 @@ function collectObjectScreenshot(
 	return hasText(resolved) ? [resolved] : [];
 }
 
+function resolveObjectStructuredSpec(
+	doc: Document,
+	data: Span | undefined,
+	ok: boolean,
+): OverflowStructuredSpec | undefined {
+	if (!ok) {
+		return undefined;
+	}
+	if (data === undefined) {
+		return { kind: "textFromHead" };
+	}
+	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES);
+}
+
+function buildNonEnvelopeOverflow(initial: {
+	readonly ok: boolean;
+	readonly content: Iterable<string>;
+}): RenderedOverflow {
+	return {
+		ok: initial.ok,
+		content: initial.content,
+		screenshots: [],
+		...(initial.ok ? { structured: { kind: "textFromHead" } } : {}),
+	};
+}
+
 function renderObjectOverflow(
 	doc: Document,
 	root: Span,
@@ -396,7 +449,7 @@ function renderObjectOverflow(
 ): RenderedOverflow {
 	const success = doc.field(root, "success");
 	if (!success || ![116, 102].includes(doc.byte(success.start))) {
-		return { ok: initial.ok, content: initial.content, screenshots: [] };
+		return buildNonEnvelopeOverflow(initial);
 	}
 	const ok = initial.ok && doc.byte(success.start) === 116;
 	const data = doc.field(root, "data");
@@ -412,6 +465,7 @@ function renderObjectOverflow(
 		hasStderr,
 		fallback: initial.content,
 	});
+	const structured = resolveObjectStructuredSpec(doc, data, ok);
 	return {
 		ok,
 		content,
@@ -419,6 +473,7 @@ function renderObjectOverflow(
 		...(errorCode !== undefined ? { errorCode } : {}),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
 		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
+		...(structured !== undefined ? { structured } : {}),
 	};
 }
 
@@ -469,10 +524,24 @@ function streamContentToFd(
 	return { bytes, lines: newlines + Number(bytes > 0 && !lastNewline) };
 }
 
+function shouldKeepSpillFile(
+	target: string | undefined,
+	forceKeep: boolean,
+	stats: { readonly bytes: number; readonly lines: number },
+): boolean {
+	return (
+		forceKeep ||
+		target !== undefined ||
+		stats.bytes > DEFAULT_MAX_BYTES ||
+		stats.lines > DEFAULT_MAX_LINES
+	);
+}
+
 function writeSpillStream(
 	content: Iterable<string>,
 	cwd: string,
 	outputPath: string | undefined,
+	forceKeep = false,
 ): {
 	readonly path?: string;
 	readonly bytes: number;
@@ -481,7 +550,7 @@ function writeSpillStream(
 } {
 	const dir = join(tmpdir(), "pi-agent-browser-output");
 	const trimmedPath = outputPath?.trim();
-	const target = hasText(trimmedPath) ? resolve(cwd, trimmedPath) : undefined;
+	const target = hasText(trimmedPath) ? resolvePathSafe(trimmedPath, cwd) : undefined;
 	const path = target ?? join(dir, `output-${randomUUID()}.txt`);
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const fd = openSync(path, "w", 0o600);
@@ -498,8 +567,7 @@ function writeSpillStream(
 	} finally {
 		closeSync(fd);
 	}
-	const keepFile =
-		target !== undefined || stats.bytes > DEFAULT_MAX_BYTES || stats.lines > DEFAULT_MAX_LINES;
+	const keepFile = shouldKeepSpillFile(target, forceKeep, stats);
 	if (!keepFile) {
 		rmSync(path, { force: true });
 	}
@@ -534,7 +602,7 @@ function tryRenderJsonOverflow(
 ): RenderedOverflow {
 	const start = doc.space(0);
 	if (!options.json || (doc.byte(start) !== 123 && doc.byte(start) !== 91)) {
-		return { ok: initial.ok, content: initial.content, screenshots: [] };
+		return buildNonEnvelopeOverflow(initial);
 	}
 	try {
 		const root = doc.span(start);
@@ -545,8 +613,60 @@ function tryRenderJsonOverflow(
 		if (!(error instanceof SyntaxError)) {
 			throw error;
 		}
-		return { ok: initial.ok, content: initial.content, screenshots: [] };
+		return buildNonEnvelopeOverflow(initial);
 	}
+}
+
+function resolveSpillStructuredFields(
+	spec: OverflowStructuredSpec | undefined,
+	written: { readonly bytes: number; readonly head: string },
+): Pick<SpillResult, "hasStructuredData" | "structuredData" | "structuredText"> {
+	if (!spec || spec.kind === "oversized") {
+		return {};
+	}
+	if (spec.kind === "data") {
+		return { hasStructuredData: true, structuredData: spec.value };
+	}
+	if (written.bytes > DEFAULT_MAX_BYTES) {
+		return {};
+	}
+	if (spec.kind === "batchFromHead") {
+		try {
+			const parsed: unknown = JSON.parse(written.head);
+			return { hasStructuredData: true, structuredData: parsed };
+		} catch {
+			return {};
+		}
+	}
+	return { structuredText: written.head.trim() };
+}
+
+function buildSpillResultRecord(
+	rendered: RenderedOverflow,
+	written: {
+		readonly path?: string;
+		readonly bytes: number;
+		readonly lines: number;
+		readonly head: string;
+	},
+): SpillResult {
+	const structuredFields = rendered.ok
+		? resolveSpillStructuredFields(rendered.structured, written)
+		: {};
+	return {
+		ok: rendered.ok,
+		...(written.path !== undefined ? { path: written.path } : {}),
+		...(rendered.errorCode !== undefined ? { errorCode: rendered.errorCode } : {}),
+		...(rendered.unexpectedLocalBrowser === true ? { unexpectedLocalBrowser: true } : {}),
+		...(rendered.tabUpdates !== undefined ? { tabUpdates: rendered.tabUpdates } : {}),
+		...(rendered.ok && rendered.screenshots.length > 0
+			? { screenshots: rendered.screenshots }
+			: {}),
+		...structuredFields,
+		bytes: written.bytes,
+		lines: written.lines,
+		head: written.head,
+	};
 }
 
 export function renderOverflow(
@@ -566,18 +686,7 @@ export function renderOverflow(
 		ok: initialOk,
 		content: initialContent,
 	});
-	const written = writeSpillStream(rendered.content, options.cwd, options.outputPath);
-	return {
-		ok: rendered.ok,
-		...(written.path !== undefined ? { path: written.path } : {}),
-		...(rendered.errorCode !== undefined ? { errorCode: rendered.errorCode } : {}),
-		...(rendered.unexpectedLocalBrowser === true ? { unexpectedLocalBrowser: true } : {}),
-		...(rendered.tabUpdates !== undefined ? { tabUpdates: rendered.tabUpdates } : {}),
-		...(rendered.ok && rendered.screenshots.length > 0
-			? { screenshots: rendered.screenshots }
-			: {}),
-		bytes: written.bytes,
-		lines: written.lines,
-		head: written.head,
-	};
+	const forceKeep = rendered.ok && rendered.structured?.kind === "oversized";
+	const written = writeSpillStream(rendered.content, options.cwd, options.outputPath, forceKeep);
+	return buildSpillResultRecord(rendered, written);
 }

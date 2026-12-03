@@ -9,8 +9,8 @@ import {
 	realpathSync,
 	statSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
@@ -58,12 +58,34 @@ function isSupportedNode(version) {
 	return false;
 }
 
+/** @returns {string} */
+function resolveDoctorCwd() {
+	try {
+		const current = process.cwd();
+		if (statSync(current).isDirectory()) {
+			return current;
+		}
+	} catch {
+		// Fall back when the shell's working directory was deleted.
+	}
+	return existsSync(tmpdir()) ? tmpdir() : "/";
+}
+
+/** @param {string} targetPath */
+function resolveDoctorPath(targetPath) {
+	return isAbsolute(targetPath) ? resolve(targetPath) : resolve(resolveDoctorCwd(), targetPath);
+}
+
 /** @param {string} cmd
  * @param {readonly string[]} args
  */
 function readVersionOutput(cmd, args) {
 	try {
-		return execFileSync(cmd, [...args], { encoding: "utf8", timeout: 8_000 }).trim();
+		return execFileSync(cmd, [...args], {
+			cwd: resolveDoctorCwd(),
+			encoding: "utf8",
+			timeout: 8_000,
+		}).trim();
 	} catch {
 		return;
 	}
@@ -184,13 +206,13 @@ function readConfiguredBrowserExecutablePath() {
 	const globalOverride = process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
 	const globalPath =
 		globalOverride !== undefined && globalOverride.length > 0
-			? resolve(globalOverride)
+			? resolveDoctorPath(expandHome(globalOverride))
 			: join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
 	let executablePath = readConfiguredExecutablePathFromFile(globalPath);
 	const explicitOverride = process.env.PI_AGENT_BROWSER_CONFIG?.trim();
 	if (explicitOverride !== undefined && explicitOverride.length > 0) {
 		const fromOverride = readConfiguredExecutablePathFromFile(
-			resolve(expandHome(explicitOverride)),
+			resolveDoctorPath(expandHome(explicitOverride)),
 		);
 		if (fromOverride !== undefined) {
 			executablePath = fromOverride;

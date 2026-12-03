@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
 import {
@@ -678,6 +687,8 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			assert.equal(smallRes.isError, false);
 			assert.equal(smallRes.details.outputPath, undefined);
 			assert.equal(getFirstText(smallRes.content), "tiny payload");
+			const smallSc = expectRecord(smallRes.structuredContent, "smallRes.structuredContent");
+			assert.deepEqual(smallSc.data, { text: "tiny payload" });
 
 			const smallErrRes = await tool.execute(
 				"j2b",
@@ -788,6 +799,158 @@ console.log(JSON.stringify({ success: true, data: { tabs: [{ targetId: "T1", tit
 			assert.ok(listProc.spill !== undefined);
 			assert.ok(listProc.spill.bytes > 256 * 1024);
 			assert.equal(listProc.spill.tabUpdates, undefined);
+		},
+	);
+
+	nodeIt(
+		"preserves <=50 KiB structured payloads on >256 KiB spills, enforces JSON-escaped 50 KiB caps, and survives deleted cwd",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-spill-json-cwd-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-pab-215.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+const hugeLifecycle = { debug: "L".repeat(270 * 1024) };
+if (args.includes("spilled-object-small-data")) {
+	console.log(JSON.stringify({
+		success: true,
+		data: {
+			title: "Spilled But Compact",
+			items: [1, 2, 3],
+			cookies: [{ name: "sid", value: "TOP_SECRET_COOKIE" }],
+			lifecycle: hugeLifecycle,
+		},
+		error: null,
+	}));
+	return;
+}
+if (args.includes("spilled-batch-small-data")) {
+	console.log(JSON.stringify([
+		{ command: ["open", "https://example.com"], result: { url: "https://example.com", lifecycle: hugeLifecycle } },
+		{ command: ["cookies", "set", "sid", "BATCH_SECRET"], result: { ok: true } },
+	]));
+	return;
+}
+if (args.includes("inline-quote-heavy")) {
+	// 48,000 raw UTF-8 bytes (< 50 KiB raw), ~80,000 JSON-escaped bytes (> 50 KiB serialized).
+	console.log(JSON.stringify({
+		success: true,
+		data: { text: "\\"\\\\n".repeat(24_000) },
+		error: null,
+	}));
+	return;
+}
+if (args.includes("plain-quote-heavy")) {
+	process.stdout.write("\\"".repeat(30_000));
+	return;
+}
+if (args.includes("spilled-quote-heavy")) {
+	console.log(JSON.stringify({
+		success: true,
+		data: { text: "\\"".repeat(30_000), lifecycle: hugeLifecycle },
+		error: null,
+	}));
+	return;
+}
+console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length > 0 }, error: null }));
+`,
+			);
+			chmodSync(bin, 0o755);
+			process.env.PI_AGENT_BROWSER_BIN = bin;
+			process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+			const ctx = await createTestToolContext(dir);
+			const createdSpills: string[] = [];
+
+			try {
+				// 1. >256 KiB raw stdout with <=50 KiB multi-field object preserves redacted data inline.
+				const objRes = await tool.execute(
+					"p1",
+					{ args: ["get", "spilled-object-small-data"] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(objRes.isError, false);
+				assert.equal(objRes.details.outputPath, undefined);
+				const objSc = expectRecord(objRes.structuredContent, "objRes.structuredContent");
+				assert.deepEqual(objSc.data, {
+					title: "Spilled But Compact",
+					items: [1, 2, 3],
+					cookies: [{ name: "sid", value: "[REDACTED]" }],
+				});
+
+				// 2. >256 KiB raw stdout batch rendering <=50 KiB preserves redacted batch array inline.
+				const batchRes = await tool.execute(
+					"p2",
+					{ args: ["batch", "spilled-batch-small-data"] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(batchRes.isError, false);
+				assert.equal(batchRes.details.outputPath, undefined);
+				const batchSc = expectRecord(batchRes.structuredContent, "batchRes.structuredContent");
+				assert.ok(Array.isArray(batchSc.data) && batchSc.data.length === 2);
+				assert.equal(JSON.stringify(batchSc.data).includes("BATCH_SECRET"), false);
+
+				// 3. Quote/newline-heavy inline JSON, plain text, and >256 KiB spilled strings never push structuredContent past 50 KiB.
+				for (const [id, callArgs] of [
+					["p3", ["get", "text", "inline-quote-heavy"]],
+					["p4", ["--json", "false", "plain-quote-heavy"]],
+					["p5", ["get", "text", "spilled-quote-heavy"]],
+				] as const) {
+					const heavyRes = await tool.execute(
+						id,
+						{ args: [...callArgs] },
+						undefined,
+						undefined,
+						ctx,
+					);
+					assert.equal(heavyRes.isError, false);
+					const serializedBytes = Buffer.byteLength(
+						JSON.stringify(heavyRes.structuredContent),
+						"utf8",
+					);
+					assert.ok(
+						serializedBytes <= DEFAULT_MAX_BYTES,
+						`Expected structuredContent <= ${DEFAULT_MAX_BYTES} bytes for ${id}, got ${serializedBytes}`,
+					);
+					const heavySc = expectRecord(heavyRes.structuredContent, `${id}.structuredContent`);
+					assert.equal(heavySc.data, undefined);
+					assert.equal(heavySc.text, undefined);
+					assert.ok(
+						typeof heavySc.outputPath === "string" && existsSync(heavySc.outputPath),
+						`Expected spill outputPath for ${id}`,
+					);
+					assert.equal(heavyRes.details.outputPath, heavySc.outputPath);
+					createdSpills.push(heavySc.outputPath);
+				}
+
+				// 4. Deleted ctx.cwd does not cause spawn ENOENT or relative outputPath resolution crash.
+				const vanishingDir = join(dir, "vanished-worktree");
+				mkdirSync(vanishingDir);
+				const deadCtx = await createTestToolContext(vanishingDir);
+				rmSync(vanishingDir, { recursive: true, force: true });
+
+				const deadCwdRes = await tool.execute(
+					"p6",
+					{ args: ["get", "url"] },
+					undefined,
+					undefined,
+					deadCtx,
+				);
+				assert.equal(deadCwdRes.isError, false);
+				const deadSc = expectRecord(deadCwdRes.structuredContent, "deadCwdRes.structuredContent");
+				assert.deepEqual(deadSc.data, { cwdOk: true });
+			} finally {
+				for (const spillFile of createdSpills) {
+					rmSync(spillFile, { force: true });
+				}
+			}
 		},
 	);
 });
