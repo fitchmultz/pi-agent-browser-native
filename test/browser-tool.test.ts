@@ -489,9 +489,11 @@ if (args.includes("sleep-long")) {
 const args = process.argv.slice(2);
 if (args.includes("large-fail")) {
 	const huge = "S".repeat(270 * 1024);
+	const longCookie = "LONG-COOKIE-SECRET-" + "x".repeat(1200);
 	console.log(JSON.stringify([
 		{ command: ["snapshot"], success: true, result: { snapshot: huge } },
-		{ command: ["cookies", "set", "sid", "spilled-cookie-secret"], success: false, code: "TIMEOUT", error: "Timeout waiting for #missing" },
+		{ command: ["cookies", "set", "sid", longCookie], success: false, code: "TIMEOUT", error: "Timeout waiting for #missing" },
+		{ command: ["cookies", "set", 123, "mixed-type-secret"], success: false, code: "ERR_MIXED", error: "Mixed token step failed" },
 	]));
 	return;
 }
@@ -539,11 +541,26 @@ console.log(JSON.stringify([
 			assert.equal(spilledErr.details.errorCode, "TIMEOUT");
 			const spilledText = getFirstText(spilledErr.content);
 			assert.match(spilledText, /Timeout waiting for #missing/u);
+			assert.match(spilledText, /Step 2 \(cookies set sid \[REDACTED\]\)/u);
+			assert.ok(
+				!spilledText.includes("LONG-COOKIE-SECRET"),
+				"oversized spilled batch command secret must not leak into spill head",
+			);
 			const spillFile = spilledErr.details.outputPath;
 			assert.ok(typeof spillFile === "string" && existsSync(spillFile));
+			const spillRaw = readFileSync(spillFile, "utf8");
 			assert.ok(
-				!readFileSync(spillFile, "utf8").includes("spilled-cookie-secret"),
-				"spilled batch failure command must be redacted",
+				!spillRaw.includes("LONG-COOKIE-SECRET"),
+				"oversized (>1 KiB) spilled batch failure command must be redacted",
+			);
+			assert.ok(
+				!spillRaw.includes("mixed-type-secret"),
+				"mixed-type spilled batch command must still redact secret positions",
+			);
+			assert.match(
+				spillRaw,
+				/\["cookies","set",123,"\[REDACTED\]"\]/u,
+				"mixed-type spilled batch command must preserve non-string tokens instead of dropping them",
 			);
 			rmSync(spillFile, { force: true });
 		},

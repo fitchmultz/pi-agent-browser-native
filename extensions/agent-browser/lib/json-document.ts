@@ -1,6 +1,6 @@
 import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
-import { SENSITIVE_KEY_PATTERN, redactArgv, redactChunks } from "./redact.js";
+import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
 
 export type Span = { start: number; end: number };
 export const SPILL_BLOCK_BYTES = 32 * 1024;
@@ -66,14 +66,59 @@ export function readSmallStringArray(
 	}
 	try {
 		const parsed: unknown = JSON.parse([...doc.chunks(span)].join(""));
-		if (!Array.isArray(parsed)) {
+		if (!Array.isArray(parsed) || parsed.length === 0) {
 			return undefined;
 		}
 		const tokens = parsed.filter((item): item is string => typeof item === "string");
-		return tokens.length > 0 ? tokens : undefined;
+		return tokens.length === parsed.length ? tokens : undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+function formatCommandSummaryToken(
+	doc: JsonDocument,
+	redactor: ArgvRedactor,
+	value: Span,
+	maxTokenChars: number,
+): string {
+	if (doc.byte(value.start) !== 34) {
+		const decision = redactor.stepNonString();
+		return decision.kind === "replace" ? decision.value : "…";
+	}
+	const decoded = doc.readStringPrefix(value, maxTokenChars);
+	const decision = redactor.stepString(decoded.prefix, decoded.isComplete);
+	if (decision.kind === "replace") {
+		return decision.value;
+	}
+	const rendered = redactText(decoded.prefix);
+	return decoded.isComplete ? rendered : `${rendered}…`;
+}
+
+/** Build a bounded, redacted command summary for a batch step even when arguments exceed 1 KiB. */
+export function readRedactedCommandSummary(
+	doc: JsonDocument,
+	span: Span | undefined,
+	maxTokens = 16,
+	maxTokenChars = 96,
+): string | undefined {
+	if (!span || doc.byte(span.start) !== 91) {
+		return undefined;
+	}
+	const redactor = new ArgvRedactor();
+	const parts: string[] = [];
+	let truncated = false;
+	for (const { value } of doc.members(span)) {
+		if (parts.length >= maxTokens) {
+			truncated = true;
+			break;
+		}
+		parts.push(formatCommandSummaryToken(doc, redactor, value, maxTokenChars));
+	}
+	if (parts.length === 0) {
+		return undefined;
+	}
+	return truncated ? `${parts.join(" ")} …` : parts.join(" ");
 }
 
 /** Indexed reads let us select envelope fields without loading their values, regardless of field order. */
@@ -232,20 +277,58 @@ export class JsonDocument {
 		}
 		return undefined;
 	}
+	readStringPrefix(
+		span: Span,
+		maxChars = 64,
+	): { readonly prefix: string; readonly isComplete: boolean } {
+		let buf = "";
+		for (const chunk of this.chunks(span, true)) {
+			buf += chunk;
+			if (buf.length > maxChars) {
+				return { prefix: buf.slice(0, maxChars), isComplete: false };
+			}
+		}
+		return { prefix: buf, isComplete: true };
+	}
+	private *jsonCommandArray(span: Span): Generator<string> {
+		const redactor = new ArgvRedactor();
+		yield "[";
+		let first = true;
+		for (const { value: item } of this.members(span)) {
+			if (!first) {
+				yield ",";
+			}
+			first = false;
+			if (this.byte(item.start) === 34) {
+				const decoded = this.readStringPrefix(item, 64);
+				const decision = redactor.stepString(decoded.prefix, decoded.isComplete);
+				if (decision.kind === "replace") {
+					yield JSON.stringify(decision.value);
+				} else {
+					yield* this.json(item);
+				}
+			} else {
+				const decision = redactor.stepNonString();
+				if (decision.kind === "replace") {
+					yield JSON.stringify(decision.value);
+				} else {
+					yield* this.json(item);
+				}
+			}
+		}
+		yield "]";
+	}
 	private *jsonMemberValue(
 		key: string | undefined,
 		value: Span,
 		cookieArray: boolean,
 		cookie: boolean,
 	): Generator<string> {
-		if (key === "command") {
-			const tokens = readSmallStringArray(this, value);
-			if (tokens !== undefined) {
-				yield JSON.stringify(redactArgv(tokens));
-				return;
-			}
-		}
 		const valueByte = this.byte(value.start);
+		if (key === "command" && valueByte === 91) {
+			yield* this.jsonCommandArray(value);
+			return;
+		}
 		if (shouldRedactJsonMember(key, valueByte, cookieArray, cookie)) {
 			yield '"[REDACTED]"';
 			return;

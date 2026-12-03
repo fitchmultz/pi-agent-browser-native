@@ -38,6 +38,7 @@ export interface AgentBrowserDetails {
 	readonly errorCode?: string;
 	readonly outputPath?: string;
 	readonly screenshotPaths?: readonly string[];
+	readonly tabSyncWarning?: string;
 	readonly args: readonly string[];
 }
 

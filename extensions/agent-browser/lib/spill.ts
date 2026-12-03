@@ -9,10 +9,11 @@ import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
 	type Span,
+	readRedactedCommandSummary,
 	readSmallStringArray,
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
-import { redactArgv, redactChunks, redactText } from "./redact.js";
+import { redactChunks, redactText } from "./redact.js";
 import { classifyTabAction, type TabSyncUpdate } from "./tab-sync.js";
 
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
@@ -201,8 +202,8 @@ function isUnexpectedLocalBrowserInData(doc: Document, data: Span | undefined): 
 }
 
 function formatBatchStepFailureSummary(doc: Document, step: Span, stepNumber: number): string {
-	const cmdTokens = readSmallCommandTokens(doc, step);
-	const cmdLabel = cmdTokens !== undefined ? ` (${redactArgv(cmdTokens).join(" ")})` : "";
+	const cmdSummary = readRedactedCommandSummary(doc, doc.field(step, "command"));
+	const cmdLabel = cmdSummary !== undefined ? ` (${cmdSummary})` : "";
 	const rawErr = readBoundedJsonString(
 		doc,
 		doc.field(step, "error"),

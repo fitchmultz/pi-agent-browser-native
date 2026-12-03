@@ -569,6 +569,10 @@ if (args.includes("session") && args.includes("info")) {
 	process.exit(0);
 }
 if (args.includes("tab") && args.includes("new")) {
+	if (args.includes("https://third.example") && process.env.FAULT_MARKER_PATH) {
+		fs.rmSync(process.env.FAULT_MARKER_PATH, { force: true });
+		fs.mkdirSync(process.env.FAULT_MARKER_PATH, { recursive: true });
+	}
 	const targetId = args.includes("https://second.example") ? "T3" : "T2";
 	console.log(JSON.stringify({ success: true, data: { tabId: targetId.toLowerCase(), targetId, url: "about:blank" }, error: null }));
 	process.exit(0);
@@ -664,6 +668,24 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			rec = parseJsonRecord(readFileSync(marker, "utf8"));
 			assert.equal(rec.targetId, "T4");
 			assert.deepEqual(rec.ownedTargetIds, ["T3", "T4"]);
+
+			// Post-run tab-marker sync failures must not turn a completed command into a tool error.
+			env.FAULT_MARKER_PATH = marker;
+			try {
+				const syncFailRes = await tool.execute(
+					"s4b",
+					{ args: ["tab", "new", "https://third.example"] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(syncFailRes.isError, false);
+				assert.equal(typeof syncFailRes.details.tabSyncWarning, "string");
+				assert.match(syncFailRes.details.tabSyncWarning ?? "", /Tab state sync skipped:/u);
+			} finally {
+				delete env.FAULT_MARKER_PATH;
+				rmSync(marker, { recursive: true, force: true });
+			}
 
 			// 2) Rogue local browser recovery on failed calls, batch calls, and >256 KiB spills.
 			const failRecover = await tool.execute(
