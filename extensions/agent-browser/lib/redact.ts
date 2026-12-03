@@ -352,3 +352,19 @@ export function redactArgv(args: readonly string[]): string[] {
 	}
 	return out;
 }
+
+/** Redact mixed-type JSON command arrays while preserving token positions and non-string elements. */
+export function redactArgvItems(items: readonly unknown[]): unknown[] {
+	const redactor = new ArgvRedactor();
+	const out: unknown[] = [];
+	for (const item of items) {
+		if (typeof item === "string") {
+			const decision = redactor.stepString(item, true);
+			out.push(decision.kind === "replace" ? decision.value : redactText(item));
+		} else {
+			const decision = redactor.stepNonString();
+			out.push(decision.kind === "replace" ? decision.value : item);
+		}
+	}
+	return out;
+}

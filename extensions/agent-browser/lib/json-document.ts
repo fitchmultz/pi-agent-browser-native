@@ -1,6 +1,6 @@
 import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
-import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
+import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks } from "./redact.js";
 
 export type Span = { start: number; end: number };
 export const SPILL_BLOCK_BYTES = 32 * 1024;
@@ -76,6 +76,17 @@ export function readSmallStringArray(
 	}
 }
 
+function readRedactedStringPrefix(doc: JsonDocument, span: Span, maxChars: number): string {
+	let out = "";
+	for (const chunk of redactChunks(doc.chunks(span, true))) {
+		out += chunk;
+		if (out.length > maxChars) {
+			return `${out.slice(0, maxChars)}…`;
+		}
+	}
+	return out;
+}
+
 function formatCommandSummaryToken(
 	doc: JsonDocument,
 	redactor: ArgvRedactor,
@@ -86,13 +97,12 @@ function formatCommandSummaryToken(
 		const decision = redactor.stepNonString();
 		return decision.kind === "replace" ? decision.value : "…";
 	}
-	const decoded = doc.readStringPrefix(value, maxTokenChars);
+	const decoded = doc.readStringPrefix(value, 64);
 	const decision = redactor.stepString(decoded.prefix, decoded.isComplete);
 	if (decision.kind === "replace") {
 		return decision.value;
 	}
-	const rendered = redactText(decoded.prefix);
-	return decoded.isComplete ? rendered : `${rendered}…`;
+	return readRedactedStringPrefix(doc, value, maxTokenChars);
 }
 
 /** Build a bounded, redacted command summary for a batch step even when arguments exceed 1 KiB. */

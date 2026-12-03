@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "./argv.js";
 import type { RunProcessResult } from "./process.js";
-import { redactArgv, redactText, redactValue } from "./redact.js";
+import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -117,8 +117,7 @@ function sanitizeBatchStep(step: unknown): unknown {
 	if (!isRecord(step) || !Array.isArray(step.command)) {
 		return step;
 	}
-	const tokens = step.command.filter((item): item is string => typeof item === "string");
-	return tokens.length === step.command.length ? { ...step, command: redactArgv(tokens) } : step;
+	return { ...step, command: redactArgvItems(step.command) };
 }
 
 function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
@@ -523,10 +522,10 @@ function formatExplicitJsonText(
 }
 
 function formatBatchFailureStepLine(step: Record<string, unknown>, stepNumber: number): string {
-	const rawCmd = Array.isArray(step.command)
-		? step.command.filter((item): item is string => typeof item === "string")
+	const redactedCmd = Array.isArray(step.command)
+		? redactArgvItems(step.command).map((item) => (typeof item === "string" ? item : "…"))
 		: [];
-	const cmdLabel = rawCmd.length > 0 ? ` (${redactArgv(rawCmd).join(" ")})` : "";
+	const cmdLabel = redactedCmd.length > 0 ? ` (${redactedCmd.join(" ")})` : "";
 	const errText = nonEmptyString(step.error) ?? "Step failed";
 	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
 }

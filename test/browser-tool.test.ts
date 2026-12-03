@@ -490,10 +490,12 @@ const args = process.argv.slice(2);
 if (args.includes("large-fail")) {
 	const huge = "S".repeat(270 * 1024);
 	const longCookie = "LONG-COOKIE-SECRET-" + "x".repeat(1200);
+	const longAuthUrl = "https://" + "u".repeat(80) + ":hunter2@example.com/" + "a".repeat(200);
 	console.log(JSON.stringify([
 		{ command: ["snapshot"], success: true, result: { snapshot: huge } },
 		{ command: ["cookies", "set", "sid", longCookie], success: false, code: "TIMEOUT", error: "Timeout waiting for #missing" },
 		{ command: ["cookies", "set", 123, "mixed-type-secret"], success: false, code: "ERR_MIXED", error: "Mixed token step failed" },
+		{ command: ["open", longAuthUrl], success: false, code: "ERR_URL", error: "URL open failed" },
 	]));
 	return;
 }
@@ -501,6 +503,7 @@ console.log(JSON.stringify([
 	{ command: ["open", "https://example.com"], success: true, result: { url: "https://example.com" } },
 	{ command: ["click", "#submit"], success: false, code: "ELEMENT_NOT_FOUND", error: "Element #submit not found" },
 	{ command: ["cookies", "set", "sid", "inline-cookie-secret"], success: false },
+	{ command: ["cookies", "set", 123, "inline-mixed-secret"], success: false, error: "Mixed inline fail" },
 ]));
 `,
 			);
@@ -528,6 +531,11 @@ console.log(JSON.stringify([
 				!inlineText.includes("inline-cookie-secret"),
 				"batch failure command must be redacted",
 			);
+			assert.ok(
+				!inlineText.includes("inline-mixed-secret"),
+				"inline mixed-type batch failure command must redact positional secrets",
+			);
+			assert.match(inlineText, /Step 4 \(cookies set … \[REDACTED\]\)/u);
 
 			const spilledErr = await tool.execute(
 				"b2",
@@ -546,9 +554,14 @@ console.log(JSON.stringify([
 				!spilledText.includes("LONG-COOKIE-SECRET"),
 				"oversized spilled batch command secret must not leak into spill head",
 			);
+			assert.ok(
+				!spilledText.includes("hunter2"),
+				"long URL userinfo must be redacted before summary truncation",
+			);
 			const spillFile = spilledErr.details.outputPath;
 			assert.ok(typeof spillFile === "string" && existsSync(spillFile));
 			const spillRaw = readFileSync(spillFile, "utf8");
+			assert.ok(!spillRaw.includes("hunter2"), "long URL userinfo must not leak into spill file");
 			assert.ok(
 				!spillRaw.includes("LONG-COOKIE-SECRET"),
 				"oversized (>1 KiB) spilled batch failure command must be redacted",
