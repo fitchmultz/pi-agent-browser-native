@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.59 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: restore wildcard (*) host-provided Pi peerDependencies (PEA-241) (#481) ([1823e95](https://github.com/fitchmultz/pi-agent-browser-native/commit/1823e958c8b57dfd46b097a4ec34cb94af5b107a))
+
+### What's Changed
+
+- fix: restore wildcard (*) host-provided Pi peerDependencies (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/481
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.58...v0.9.59
+
 ## 0.9.58 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
