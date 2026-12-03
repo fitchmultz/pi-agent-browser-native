@@ -10,10 +10,11 @@ import {
 	SPILL_BLOCK_BYTES as BLOCK,
 	type Span,
 	readRedactedCommandSummary,
+	readRedactedStringPrefix,
 	readSmallStringArray,
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
-import { redactChunks, redactText } from "./redact.js";
+import { redactChunks } from "./redact.js";
 import { classifyTabAction, type TabSyncUpdate } from "./tab-sync.js";
 
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
@@ -166,20 +167,6 @@ function readSmallJsonString(
 	return [...doc.chunks(span, true)].join("");
 }
 
-function readBoundedJsonString(doc: Document, span: Span | undefined, maxChars: number): string {
-	if (!isNonEmptyJsonString(doc, span)) {
-		return "";
-	}
-	let out = "";
-	for (const chunk of doc.chunks(span, true)) {
-		out += chunk;
-		if (out.length > maxChars) {
-			return `${out.slice(0, maxChars)}…`;
-		}
-	}
-	return out;
-}
-
 function readSmallCommandTokens(doc: Document, step: Span): string[] | undefined {
 	return readSmallStringArray(doc, doc.field(step, "command"));
 }
@@ -204,12 +191,11 @@ function isUnexpectedLocalBrowserInData(doc: Document, data: Span | undefined): 
 function formatBatchStepFailureSummary(doc: Document, step: Span, stepNumber: number): string {
 	const cmdSummary = readRedactedCommandSummary(doc, doc.field(step, "command"));
 	const cmdLabel = cmdSummary !== undefined ? ` (${cmdSummary})` : "";
-	const rawErr = readBoundedJsonString(
-		doc,
-		doc.field(step, "error"),
-		MAX_BATCH_ERROR_SUMMARY_CHARS,
-	);
-	const errText = rawErr.length > 0 ? redactText(rawErr) : "Step failed";
+	const errSpan = doc.field(step, "error");
+	const redactedErr = isNonEmptyJsonString(doc, errSpan)
+		? readRedactedStringPrefix(doc, errSpan, MAX_BATCH_ERROR_SUMMARY_CHARS)
+		: "";
+	const errText = redactedErr.length > 0 ? redactedErr : "Step failed";
 	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
 }
 

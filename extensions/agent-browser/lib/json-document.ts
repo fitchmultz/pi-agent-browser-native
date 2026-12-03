@@ -76,12 +76,20 @@ export function readSmallStringArray(
 	}
 }
 
-function readRedactedStringPrefix(doc: JsonDocument, span: Span, maxChars: number): string {
+export function readRedactedStringPrefix(doc: JsonDocument, span: Span, maxChars: number): string {
 	let out = "";
 	for (const chunk of redactChunks(doc.chunks(span, true))) {
 		out += chunk;
 		if (out.length > maxChars) {
-			return `${out.slice(0, maxChars)}…`;
+			let cut = maxChars;
+			if (
+				cut > 0 &&
+				/[\uD800-\uDBFF]/u.test(out.charAt(cut - 1)) &&
+				/[\uDC00-\uDFFF]/u.test(out.charAt(cut))
+			) {
+				cut -= 1;
+			}
+			return `${out.slice(0, cut)}…`;
 		}
 	}
 	return out;
