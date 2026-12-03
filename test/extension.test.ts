@@ -167,13 +167,19 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 					assert.ok(active !== undefined, "agent_browser tool should be registered");
 					const res = await active.execute("e1", { args: ["get", "title"], sessionMode: "fresh" });
 					assert.equal(getFirstText(res.content), "FromCustomEnv");
+					const bypassRes = await active.execute("e2", {
+						args: ["--ignore-https-errors", "get", "title"],
+					});
+					assert.equal(getFirstText(bypassRes.content), "FromCustomEnv");
 					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				} finally {
 					session.dispose();
 				}
 				const lines = readFileSync(logPath, "utf8").trim().split("\n");
-				assert.equal(lines.length, 2);
-				assert.match(lines[1] ?? "", /"close"/u);
+				assert.equal(lines.length, 4);
+				assert.match(lines[1] ?? "", /"pi-bypass-/u);
+				assert.match(lines[2] ?? "", /"close"/u);
+				assert.match(lines[3] ?? "", /"close"/u);
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}

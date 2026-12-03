@@ -110,6 +110,7 @@ export type AgentBrowserParams = Static<typeof AgentBrowserParamsSchema>;
 
 export interface BrowserToolRuntime {
 	readonly freshSessions: Set<string>;
+	readonly bypassSessions?: Set<string>;
 }
 
 export interface BrowserToolOptions {
@@ -408,14 +409,36 @@ function isSharedCloseRoute(callCtx: CallContext): boolean {
 	);
 }
 
-function trackFreshSession(runtime: BrowserToolRuntime, callCtx: CallContext, add: boolean): void {
-	if (!callCtx.route.isFresh || !hasText(callCtx.route.sessionName)) {
+function resolveTrackedSessionSet(
+	runtime: BrowserToolRuntime,
+	callCtx: CallContext,
+): Set<string> | undefined {
+	if (callCtx.route.isFresh) {
+		return runtime.freshSessions;
+	}
+	if (
+		callCtx.route.effectiveMode === "bypass" &&
+		callCtx.parsed.explicitSession === undefined &&
+		callCtx.route.kind === "direct"
+	) {
+		return runtime.bypassSessions;
+	}
+	return undefined;
+}
+
+function trackManagedSession(
+	runtime: BrowserToolRuntime,
+	callCtx: CallContext,
+	add: boolean,
+): void {
+	const targetSet = resolveTrackedSessionSet(runtime, callCtx);
+	if (!targetSet || !hasText(callCtx.route.sessionName)) {
 		return;
 	}
 	if (add) {
-		runtime.freshSessions.add(callCtx.route.sessionName);
+		targetSet.add(callCtx.route.sessionName);
 	} else if (callCtx.parsed.isClose) {
-		runtime.freshSessions.delete(callCtx.route.sessionName);
+		targetSet.delete(callCtx.route.sessionName);
 	}
 }
 
@@ -452,7 +475,7 @@ export function createBrowserTool(
 			}
 
 			const callCtx = buildCallContext(cwd, params, ctx, env, signal);
-			trackFreshSession(runtime, callCtx, true);
+			trackManagedSession(runtime, callCtx, true);
 			if (isSharedCloseRoute(callCtx)) {
 				return executeSharedClose(callCtx);
 			}
@@ -473,7 +496,7 @@ export function createBrowserTool(
 				};
 			}
 
-			trackFreshSession(runtime, callCtx, false);
+			trackManagedSession(runtime, callCtx, false);
 			return finalizeProcessResult(routed.proc, callCtx, useJsonEnvelope, routed.tabSyncWarning);
 		},
 	};

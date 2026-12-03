@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { resetBraveRateLimiter } from "../extensions/agent-browser/lib/brave.js";
 import { buildExaPayload } from "../extensions/agent-browser/lib/exa.js";
@@ -12,6 +14,7 @@ import {
 	createWebSearchTool,
 	dedupeResults,
 	normalizeResultUrl,
+	WebSearchParamsSchema,
 } from "../extensions/agent-browser/lib/web-search-tool.js";
 import {
 	closeServer,
@@ -100,6 +103,82 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 			["First", "Distinct"],
 		);
 	});
+
+	nodeIt(
+		"uses compact string enum JSON Schema on WebSearchParamsSchema while preserving TypeBox + AJV validation and deep guidance",
+		() => {
+			const serialized = JSON.stringify(WebSearchParamsSchema);
+			const bytes = Buffer.byteLength(serialized, "utf8");
+			assert.ok(
+				bytes < 1_650,
+				`Expected compact WebSearchParamsSchema < 1650 bytes, got ${bytes} bytes`,
+			);
+			assert.equal(
+				serialized.includes('"anyOf"'),
+				false,
+				"WebSearchParamsSchema must use compact string enum instead of verbose anyOf literal unions",
+			);
+			const parsedSchema = parseJsonRecord(serialized);
+			const props = expectRecord(parsedSchema.properties, "schema.properties");
+			assert.deepEqual(
+				Object.keys(props).toSorted((a, b) => a.localeCompare(b)),
+				[
+					"additionalQueries",
+					"count",
+					"country",
+					"excludeDomains",
+					"freshness",
+					"includeDomains",
+					"objective",
+					"offset",
+					"provider",
+					"query",
+					"safesearch",
+					"searchLang",
+					"searchType",
+					"synthesize",
+				],
+			);
+			const searchTypeProp = expectRecord(props.searchType, "properties.searchType");
+			assert.deepEqual(searchTypeProp.enum, ["deep", "deep-lite", "auto", "lite"]);
+			assert.match(String(searchTypeProp.description), /default deep.*cited synthesis/u);
+
+			// TypeBox Value.Check and Pi AJV validateToolArguments both validate enum values.
+			assert.equal(
+				Value.Check(WebSearchParamsSchema, {
+					query: "pi coding agent",
+					searchType: "deep",
+					freshness: "pw",
+					safesearch: "moderate",
+					provider: "exa",
+				}),
+				true,
+			);
+			for (const bad of [
+				{ query: "x", searchType: "bogus" },
+				{ query: "x", freshness: "px" },
+				{ query: "x", safesearch: "high" },
+				{ query: "x", provider: "google" },
+			]) {
+				assert.equal(Value.Check(WebSearchParamsSchema, bad), false);
+				assert.throws(() =>
+					validateToolArguments(
+						{
+							name: "agent_browser_web_search",
+							description: "test",
+							parameters: WebSearchParamsSchema,
+						},
+						{
+							type: "toolCall",
+							id: "tc-bad",
+							name: "agent_browser_web_search",
+							arguments: bad,
+						},
+					),
+				);
+			}
+		},
+	);
 });
 
 nodeDescribe("agent_browser_web_search tool", () => {
@@ -750,6 +829,88 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				if (spillPath !== undefined) {
 					rmSync(join(spillPath, ".."), { recursive: true, force: true });
 				}
+				await closeServer(server);
+			}
+		},
+	);
+
+	nodeIt(
+		"proportionally truncates quote/newline-heavy synthesis within JSON 50 KiB budget instead of dropping synthesis, and handles deleted cwd",
+		async () => {
+			// 46,250 raw UTF-8 bytes (< 50 KiB raw = 51,200 B), 57,500+ JSON-escaped bytes (> 50 KiB).
+			const quoteHeavySynthesis = 'Cited "alpha" "beta" "gamma" "delta"\n'.repeat(1_250);
+			const server = createServer((_req, res) => {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						output: {
+							content: quoteHeavySynthesis,
+							grounding: [
+								{
+									field: "synthesis",
+									citations: [{ url: "https://example.com/a", title: 'Doc "A"' }],
+								},
+							],
+						},
+						results: [
+							{
+								title: 'Result "One"',
+								url: "https://example.com/a",
+								highlights: ['Highlight "one" line 1\nline 2'],
+							},
+						],
+					}),
+				);
+			});
+			const port = await listenOnLoopback(server);
+			const parentDir = mkdtempSync(join(tmpdir(), "piab-ws-synth-cwd-"));
+			const vanishingDir = join(parentDir, "deleted-cwd");
+			mkdirSync(vanishingDir);
+			const deadCtx = await createTestToolContext(vanishingDir, "ws-dead-cwd");
+			rmSync(vanishingDir, { recursive: true, force: true });
+			let spillPath: string | undefined;
+
+			try {
+				const tool = createWebSearchTool({
+					exaEndpoint: `http://127.0.0.1:${port}/search`,
+					env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+				});
+				const res = await tool.execute(
+					"qhs1",
+					{ query: "quote heavy synthesis" },
+					undefined,
+					undefined,
+					deadCtx,
+				);
+				assert.equal(res.isError, false);
+				const serializedBytes = Buffer.byteLength(JSON.stringify(res.structuredContent), "utf8");
+				assert.ok(
+					serializedBytes <= DEFAULT_MAX_BYTES,
+					`Expected structuredContent <= ${DEFAULT_MAX_BYTES} bytes, got ${serializedBytes}`,
+				);
+				const sc = expectRecord(res.structuredContent, "structuredContent");
+				assert.equal(
+					typeof sc.synthesis,
+					"string",
+					"synthesis must be proportionally truncated, not wiped to undefined",
+				);
+				assert.ok(
+					typeof sc.synthesis === "string" && sc.synthesis.length > 25_000,
+					`Expected substantial retained synthesis (>25k chars), got ${typeof sc.synthesis === "string" ? sc.synthesis.length : 0}`,
+				);
+				spillPath = res.details.outputPath;
+				assert.ok(
+					typeof spillPath === "string" && existsSync(spillPath),
+					"Full search output must spill to outputPath when quote-heavy synthesis is truncated",
+				);
+				assert.equal(sc.outputPath, spillPath);
+				const fullSaved = readFileSync(spillPath, "utf8");
+				assert.ok(fullSaved.includes('Result "One"'));
+			} finally {
+				if (spillPath !== undefined) {
+					rmSync(join(spillPath, ".."), { recursive: true, force: true });
+				}
+				rmSync(parentDir, { recursive: true, force: true });
 				await closeServer(server);
 			}
 		},

@@ -302,7 +302,8 @@ async function fetchExaJson(
 	timeoutMs: number,
 	callerSignal?: AbortSignal,
 ): Promise<unknown> {
-	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const effectiveTimeoutMs = Math.max(1, timeoutMs);
+	const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
 	const combinedSignal = callerSignal
 		? AbortSignal.any([callerSignal, timeoutSignal])
 		: timeoutSignal;
@@ -325,7 +326,7 @@ async function fetchExaJson(
 			error,
 			callerSignal,
 			timeoutSignal,
-			timeoutMs,
+			effectiveTimeoutMs,
 			"Exa search network request failed.",
 		);
 	}
@@ -342,7 +343,7 @@ async function fetchExaJson(
 			error,
 			callerSignal,
 			timeoutSignal,
-			timeoutMs,
+			effectiveTimeoutMs,
 			"Exa search returned invalid JSON.",
 		);
 	}

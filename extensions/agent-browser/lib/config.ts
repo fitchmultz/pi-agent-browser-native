@@ -1,4 +1,5 @@
 import { exec, execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -10,8 +11,8 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execAsync = promisify(exec);
@@ -106,31 +107,90 @@ function hasText(value: string | undefined): value is string {
 	return value !== undefined && value.length > 0;
 }
 
+/** Check whether `dirPath` points to an existing directory on disk. */
+export function isExistingDirectory(dirPath: string | undefined): dirPath is string {
+	if (!hasText(dirPath) || dirPath.includes("\0")) {
+		return false;
+	}
+	try {
+		return statSync(dirPath).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/** Return `process.cwd()` when the current working directory still exists, or `undefined` on `ENOENT`. */
+export function safeProcessCwd(): string | undefined {
+	try {
+		const cwd = process.cwd();
+		return isExistingDirectory(cwd) ? cwd : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Resolve a live working directory for subprocess spawns and path resolution when `cwd` was deleted. */
+export function resolveWorkingDirectory(preferred?: string): string {
+	if (isExistingDirectory(preferred)) {
+		if (isAbsolute(preferred)) {
+			return resolve(preferred);
+		}
+		const current = safeProcessCwd();
+		if (current !== undefined) {
+			return resolve(current, preferred);
+		}
+	}
+	const fallbackCandidates = [safeProcessCwd(), tmpdir(), homedir()];
+	for (const candidate of fallbackCandidates) {
+		if (isExistingDirectory(candidate)) {
+			return resolve(candidate);
+		}
+	}
+	return "/";
+}
+
+/** Resolve `targetPath` without throwing `ENOENT` (`uv_cwd`) when `process.cwd()` has been deleted. */
+export function resolvePathSafe(targetPath: string, baseDir?: string): string {
+	if (isAbsolute(targetPath)) {
+		return resolve(targetPath);
+	}
+	return resolve(resolveWorkingDirectory(baseDir), targetPath);
+}
+
 export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
 	if (hasText(env.PI_AGENT_BROWSER_GLOBAL_CONFIG)) {
-		return resolve(env.PI_AGENT_BROWSER_GLOBAL_CONFIG);
+		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_GLOBAL_CONFIG));
 	}
 	return join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
 }
 
 export function getProjectConfigPath(cwd: string): string {
-	return join(resolve(cwd), ".pi", "config", "pi-agent-browser-native", "config.json");
+	return join(resolvePathSafe(cwd), ".pi", "config", "pi-agent-browser-native", "config.json");
 }
 
 export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
 	if (hasText(env.PI_AGENT_BROWSER_PROFILE_ROOT)) {
-		return resolve(env.PI_AGENT_BROWSER_PROFILE_ROOT);
+		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_PROFILE_ROOT));
 	}
 	return join(homedir(), ".pi", "agent-browser");
 }
 
 export function sanitizeProfileName(name: string): string {
-	const cleaned = name
-		.trim()
+	const trimmed = name.trim();
+	if (trimmed.length === 0) {
+		return "default";
+	}
+	const cleaned = trimmed
 		.toLowerCase()
 		.replace(/[^a-z0-9_-]+/gu, "-")
 		.replace(/^-+|-+$/gu, "");
-	return cleaned.length > 0 ? cleaned.slice(0, 48) : "default";
+	if (cleaned === trimmed && cleaned.length > 0 && cleaned.length <= 48) {
+		return cleaned;
+	}
+	const base = (cleaned.length > 0 ? cleaned : "profile").slice(0, 39).replace(/-+$/gu, "");
+	const prefix = base.length > 0 ? base : "profile";
+	const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+	return `${prefix}-${suffix}`;
 }
 
 /**
@@ -138,7 +198,7 @@ export function sanitizeProfileName(name: string): string {
  * Opening a live browser directory concurrently from another process corrupts SQLite/Keychain DBs.
  */
 export function isLiveSystemBrowserDir(dirPath: string): boolean {
-	const normalized = resolve(dirPath).toLowerCase();
+	const normalized = resolvePathSafe(dirPath).toLowerCase();
 	const forbiddenFragments = [
 		"/library/application support/bravesoftware/brave-browser",
 		"/library/application support/google/chrome",
@@ -152,6 +212,15 @@ export function isLiveSystemBrowserDir(dirPath: string): boolean {
 	);
 }
 
+function assertIsolatedProfileDir(dir: string, defaultDir: string): void {
+	if (isLiveSystemBrowserDir(dir)) {
+		throw new Error(
+			`Refusing to open live system browser profile directory in-place (${dir}). ` +
+				`Use an isolated directory (default: ${defaultDir}) so your desktop browser is never corrupted.`,
+		);
+	}
+}
+
 /** Resolve the isolated persistent profile directory for shared mode. */
 export function resolveSharedProfileDir(
 	config: BrowserConfig,
@@ -159,12 +228,14 @@ export function resolveSharedProfileDir(
 	env: NodeJS.ProcessEnv = process.env,
 ): { readonly profileDir: string; readonly hostSession: string; readonly profileLabel: string } {
 	const root = getSharedProfilesRoot(env);
+	const defaultDir = join(root, "profile");
 	const overrideTrimmed = profileOverride?.trim();
 	const configuredTrimmed = config.sharedProfile?.trim();
 	const named = hasText(overrideTrimmed) ? overrideTrimmed : configuredTrimmed;
 	if (hasText(named)) {
 		const slug = sanitizeProfileName(named);
 		const dir = join(root, "profiles", slug);
+		assertIsolatedProfileDir(dir, defaultDir);
 		return {
 			profileDir: dir,
 			hostSession: `pi-shared-browser-${slug}`,
@@ -172,17 +243,16 @@ export function resolveSharedProfileDir(
 		};
 	}
 	const dir = hasText(config.sharedProfileDir)
-		? resolve(expandHome(config.sharedProfileDir))
-		: join(root, "profile");
-	if (isLiveSystemBrowserDir(dir)) {
-		throw new Error(
-			`Refusing to open live system browser profile directory in-place (${dir}). ` +
-				`Use an isolated directory (default: ${join(root, "profile")}) so your desktop browser is never corrupted.`,
-		);
-	}
+		? resolvePathSafe(expandHome(config.sharedProfileDir))
+		: defaultDir;
+	assertIsolatedProfileDir(dir, defaultDir);
+	const isCustomDir = dir !== resolvePathSafe(defaultDir);
+	const hostSession = isCustomDir
+		? `pi-shared-browser-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`
+		: "pi-shared-browser";
 	return {
 		profileDir: dir,
-		hostSession: "pi-shared-browser",
+		hostSession,
 		profileLabel: "default",
 	};
 }
@@ -422,14 +492,18 @@ function mergeWebSearchLayer(
 
 function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv): string[] {
 	const candidatePaths: string[] = [getGlobalConfigPath(env)];
-	if (hasText(options.cwd) && options.isProjectTrusted === true) {
+	if (
+		hasText(options.cwd) &&
+		options.isProjectTrusted === true &&
+		isExistingDirectory(options.cwd)
+	) {
 		const projectPath = getProjectConfigPath(options.cwd);
 		if (projectPath !== candidatePaths[0]) {
 			candidatePaths.push(projectPath);
 		}
 	}
 	if (hasText(env.PI_AGENT_BROWSER_CONFIG)) {
-		candidatePaths.push(resolve(expandHome(env.PI_AGENT_BROWSER_CONFIG)));
+		candidatePaths.push(resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_CONFIG)));
 	}
 	return candidatePaths;
 }
@@ -545,6 +619,7 @@ export function resolveSecretValue(
 	}
 	try {
 		const out = execSync(descriptor.command, {
+			cwd: resolveWorkingDirectory(),
 			encoding: "utf8",
 			timeout: 10_000,
 			env,
@@ -572,6 +647,7 @@ async function runSecretCommandAsync(
 	}
 	try {
 		const { stdout } = await execAsync(command, {
+			cwd: resolveWorkingDirectory(),
 			encoding: "utf8",
 			timeout: 10_000,
 			env,

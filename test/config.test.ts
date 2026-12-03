@@ -233,14 +233,53 @@ nodeDescribe("config loading and precedence", () => {
 
 	nodeIt("resolves named shared profiles and round-trips setConfigKey", () => {
 		const dir = makeTempDir();
-		const named = resolveSharedProfileDir(
+		for (const canonical of ["work", "personal", "work-profile", "staging_01", "default"]) {
+			const resolved = resolveSharedProfileDir({ mode: "shared", idleTimeoutMs: 1000 }, canonical, {
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			assert.equal(resolved.profileLabel, canonical);
+			assert.equal(resolved.hostSession, `pi-shared-browser-${canonical}`);
+			assert.equal(resolved.profileDir, join(dir, "profiles", canonical));
+		}
+
+		// Non-canonical inputs that normalize to the same slug must never collide with each other or canonical slugs.
+		const collisionInputs = [
+			"work-profile",
+			"Work Profile!",
+			"work/profile",
+			"Work@Profile",
+			"default",
+			"!!!",
+			"???",
+			"a".repeat(64),
+			"a".repeat(65),
+			"a".repeat(66),
+		];
+		const seenDirs = new Set<string>();
+		const seenSessions = new Set<string>();
+		for (const rawName of collisionInputs) {
+			const resolved = resolveSharedProfileDir({ mode: "shared", idleTimeoutMs: 1000 }, rawName, {
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			assert.equal(
+				seenDirs.has(resolved.profileDir),
+				false,
+				`Profile dir collision for ${JSON.stringify(rawName)}: ${resolved.profileDir}`,
+			);
+			assert.equal(
+				seenSessions.has(resolved.hostSession),
+				false,
+				`Host session collision for ${JSON.stringify(rawName)}: ${resolved.hostSession}`,
+			);
+			seenDirs.add(resolved.profileDir);
+			seenSessions.add(resolved.hostSession);
+		}
+		const nonCanonical = resolveSharedProfileDir(
 			{ mode: "shared", idleTimeoutMs: 1000 },
 			"Work Profile!",
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
-		assert.equal(named.profileLabel, "work-profile");
-		assert.equal(named.hostSession, "pi-shared-browser-work-profile");
-		assert.equal(named.profileDir, join(dir, "profiles", "work-profile"));
+		assert.match(nonCanonical.profileLabel, /^work-profile-[0-9a-f]{8}$/u);
 
 		const filePath = join(dir, "cfg.json");
 		setConfigKey(filePath, "browser.mode", "auto-connect");
@@ -252,6 +291,30 @@ nodeDescribe("config loading and precedence", () => {
 		setConfigKey(filePath, "browser.mode", undefined);
 		const reloaded = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: filePath } });
 		assert.equal(reloaded.browser.mode, "shared");
+
+		// Guard against deleted working directories (process.cwd() ENOENT or missing options.cwd).
+		const missingCwd = join(dir, "deleted-subdir");
+		const loadedMissingCwd = loadConfig({
+			cwd: missingCwd,
+			isProjectTrusted: true,
+			env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: filePath },
+		});
+		assert.equal(loadedMissingCwd.browser.mode, "shared");
+
+		const origCwd = process.cwd.bind(process);
+		process.cwd = () => {
+			const err = Object.assign(new Error("ENOENT: uv_cwd"), { code: "ENOENT" });
+			throw err;
+		};
+		try {
+			const loadedDeadProcessCwd = loadConfig({
+				isProjectTrusted: true,
+				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: filePath },
+			});
+			assert.equal(loadedDeadProcessCwd.browser.mode, "shared");
+		} finally {
+			process.cwd = origCwd;
+		}
 	});
 
 	nodeIt("identifies snap-wrapped Linux browser shims while allowing unconfined binaries", () => {

@@ -8,7 +8,7 @@ import {
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { WebSearchResponse, WebSearchResultItem } from "./exa.js";
+import type { WebSearchGrounding, WebSearchResponse, WebSearchResultItem } from "./exa.js";
 
 const TRACKING_PARAMS = new Set([
 	"utm_source",
@@ -157,29 +157,86 @@ export function writeSearchSpillFile(fullText: string): string {
 	return filePath;
 }
 
-export function buildStructured(
+function serializedByteLength(value: JsonValue): number {
+	return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function fitPrefixWithinBudget<T>(
+	items: readonly T[],
+	measure: (subset: readonly T[]) => number,
+): T[] {
+	const kept: T[] = [];
+	for (const item of items) {
+		const next = [...kept, item];
+		if (measure(next) > DEFAULT_MAX_BYTES) {
+			break;
+		}
+		kept.push(item);
+	}
+	return kept;
+}
+
+function truncateSynthesisToBudget(
+	synthesis: string,
+	measureWithSynthesis: (candidate: string | undefined) => number,
+): string | undefined {
+	let candidate = truncateHead(synthesis, {
+		maxBytes: DEFAULT_MAX_BYTES,
+		maxLines: DEFAULT_MAX_LINES,
+	}).content;
+	let currentTotalBytes = measureWithSynthesis(candidate);
+	if (currentTotalBytes <= DEFAULT_MAX_BYTES) {
+		return hasText(candidate) ? candidate : undefined;
+	}
+	const baseBytes = measureWithSynthesis(undefined);
+	// `,"synthesis":""` adds 15 bytes around the JSON-escaped inner string content.
+	const availableJsonBytes = DEFAULT_MAX_BYTES - baseBytes - 15;
+	if (availableJsonBytes <= 0) {
+		return undefined;
+	}
+	while (candidate.length > 0 && currentTotalBytes > DEFAULT_MAX_BYTES) {
+		const rawBytes = Buffer.byteLength(candidate, "utf8");
+		const encodedBytes = Math.max(1, Buffer.byteLength(JSON.stringify(candidate), "utf8") - 2);
+		const scaledBudget = Math.floor((rawBytes * availableJsonBytes) / encodedBytes);
+		const nextMaxBytes = Math.min(rawBytes - 1, Math.max(0, scaledBudget));
+		if (nextMaxBytes <= 0) {
+			return undefined;
+		}
+		candidate = truncateHead(candidate, {
+			maxBytes: nextMaxBytes,
+			maxLines: DEFAULT_MAX_LINES,
+		}).content;
+		currentTotalBytes = measureWithSynthesis(candidate);
+	}
+	return hasText(candidate) ? candidate : undefined;
+}
+
+interface PayloadMetadata {
+	readonly grounding?: readonly WebSearchGrounding[];
+	readonly notices?: readonly string[];
+}
+
+function buildSearchStructuredPayload(
 	response: WebSearchResponse,
-	existingSpillPath: string | undefined,
-	ensureSpillPath: () => string,
-): { readonly structured: JsonValue; readonly spillPath?: string; readonly truncated: boolean } {
-	const toPayload = (
-		synthesis: string | undefined,
-		results: readonly WebSearchResultItem[],
-		outputPath: string | undefined,
-	): JsonValue => ({
+	synthesis: string | undefined,
+	results: readonly WebSearchResultItem[],
+	outputPath: string | undefined,
+	meta: PayloadMetadata,
+): JsonValue {
+	return {
 		ok: true,
 		provider: response.provider,
 		...(hasText(response.searchType) ? { searchType: response.searchType } : {}),
 		...(hasText(synthesis) ? { synthesis } : {}),
-		...(response.grounding
+		...(meta.grounding && meta.grounding.length > 0
 			? {
-					grounding: response.grounding.map((g) => ({
+					grounding: meta.grounding.map((g) => ({
 						url: g.url,
 						...(hasText(g.title) ? { title: g.title } : {}),
 					})),
 				}
 			: {}),
-		...(response.notices ? { notices: [...response.notices] } : {}),
+		...(meta.notices && meta.notices.length > 0 ? { notices: [...meta.notices] } : {}),
 		...(response.costUsd !== undefined ? { costUsd: response.costUsd } : {}),
 		...(hasText(outputPath) ? { outputPath } : {}),
 		results: results.map((r) => ({
@@ -189,10 +246,60 @@ export function buildStructured(
 			...(hasText(r.author) ? { author: r.author } : {}),
 			snippet: r.snippet,
 		})),
-	});
+	};
+}
 
-	const full = toPayload(response.synthesis, response.results, existingSpillPath);
-	if (Buffer.byteLength(JSON.stringify(full), "utf8") <= DEFAULT_MAX_BYTES) {
+function boundMetadataToBudget(response: WebSearchResponse, spillPath: string): PayloadMetadata {
+	const initial: PayloadMetadata = {
+		...(response.grounding ? { grounding: response.grounding } : {}),
+		...(response.notices ? { notices: response.notices } : {}),
+	};
+	const emptyBytes = serializedByteLength(
+		buildSearchStructuredPayload(response, undefined, [], spillPath, initial),
+	);
+	if (emptyBytes <= DEFAULT_MAX_BYTES) {
+		return initial;
+	}
+	const notices = response.notices
+		? fitPrefixWithinBudget(response.notices, (subset) =>
+				serializedByteLength(
+					buildSearchStructuredPayload(response, undefined, [], spillPath, { notices: subset }),
+				),
+			)
+		: undefined;
+	const grounding = response.grounding
+		? fitPrefixWithinBudget(response.grounding, (subset) =>
+				serializedByteLength(
+					buildSearchStructuredPayload(response, undefined, [], spillPath, {
+						...(notices ? { notices } : {}),
+						grounding: subset,
+					}),
+				),
+			)
+		: undefined;
+	return {
+		...(grounding ? { grounding } : {}),
+		...(notices ? { notices } : {}),
+	};
+}
+
+export function buildStructured(
+	response: WebSearchResponse,
+	existingSpillPath: string | undefined,
+	ensureSpillPath: () => string,
+): { readonly structured: JsonValue; readonly spillPath?: string; readonly truncated: boolean } {
+	const initialMeta: PayloadMetadata = {
+		...(response.grounding ? { grounding: response.grounding } : {}),
+		...(response.notices ? { notices: response.notices } : {}),
+	};
+	const full = buildSearchStructuredPayload(
+		response,
+		response.synthesis,
+		response.results,
+		existingSpillPath,
+		initialMeta,
+	);
+	if (serializedByteLength(full) <= DEFAULT_MAX_BYTES) {
 		return {
 			structured: full,
 			...(hasText(existingSpillPath) ? { spillPath: existingSpillPath } : {}),
@@ -202,29 +309,21 @@ export function buildStructured(
 
 	// Ensure full output is persisted before truncating structuredContent so callers always get outputPath.
 	const spillPath = existingSpillPath ?? ensureSpillPath();
-	let boundedSynthesis = response.synthesis;
-	if (hasText(boundedSynthesis)) {
-		const synthOnly = toPayload(boundedSynthesis, [], spillPath);
-		const synthBytes = Buffer.byteLength(JSON.stringify(synthOnly), "utf8");
-		if (synthBytes > DEFAULT_MAX_BYTES) {
-			const overhead = synthBytes - Buffer.byteLength(boundedSynthesis, "utf8");
-			const budget = Math.max(0, DEFAULT_MAX_BYTES - overhead);
-			boundedSynthesis = truncateHead(boundedSynthesis, {
-				maxBytes: budget,
-				maxLines: DEFAULT_MAX_LINES,
-			}).content;
-		}
-	}
-	const kept: WebSearchResultItem[] = [];
-	for (const item of response.results) {
-		const candidate = toPayload(boundedSynthesis, [...kept, item], spillPath);
-		if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > DEFAULT_MAX_BYTES) {
-			break;
-		}
-		kept.push(item);
-	}
+	const meta = boundMetadataToBudget(response, spillPath);
+	const boundedSynthesis = hasText(response.synthesis)
+		? truncateSynthesisToBudget(response.synthesis, (candidate) =>
+				serializedByteLength(
+					buildSearchStructuredPayload(response, candidate, [], spillPath, meta),
+				),
+			)
+		: undefined;
+	const kept = fitPrefixWithinBudget(response.results, (subset) =>
+		serializedByteLength(
+			buildSearchStructuredPayload(response, boundedSynthesis, subset, spillPath, meta),
+		),
+	);
 	return {
-		structured: toPayload(boundedSynthesis, kept, spillPath),
+		structured: buildSearchStructuredPayload(response, boundedSynthesis, kept, spillPath, meta),
 		spillPath,
 		truncated: true,
 	};

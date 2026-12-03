@@ -15,7 +15,11 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type BrowserConfig, detectPreferredBrowserExecutable } from "./config.js";
+import {
+	type BrowserConfig,
+	detectPreferredBrowserExecutable,
+	resolveWorkingDirectory,
+} from "./config.js";
 import { DEFAULT_TIMEOUT_MS, getAgentBrowserBinary, runAgentBrowser } from "./process.js";
 import {
 	buildLinuxContainerBrowserFlags,
@@ -366,6 +370,7 @@ export async function spawnDetachedBrowser(
 ): Promise<number> {
 	return new Promise<number>((resolvePromise, rejectPromise) => {
 		const child = spawn(executablePath, [...args], {
+			cwd: resolveWorkingDirectory(),
 			env,
 			stdio: "ignore",
 			detached: true,
