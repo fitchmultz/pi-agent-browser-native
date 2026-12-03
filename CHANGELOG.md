@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.58 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: compact websearch schema, preserve <=50 KiB spills, cap JSON bytes, and isolate bypass/profile/cwd (PAB-215) (#480) ([ed1748c](https://github.com/fitchmultz/pi-agent-browser-native/commit/ed1748cc104587fc1f382ae19c2db1c368ccb95f))
+
+### What's Changed
+
+- fix: compact websearch schema, preserve <=50 KiB spills, cap JSON bytes, and isolate bypass/profile/cwd (PAB-215) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/480
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.57...v0.9.58
+
 ## 0.9.57 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
