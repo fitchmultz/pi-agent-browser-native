@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.56 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(spill): extract tabUpdates from single-command JSON overflow (PAB-214) (#477) ([4730bab](https://github.com/fitchmultz/pi-agent-browser-native/commit/4730bab954f891071857436e81e14106280935be))
+
+### What's Changed
+
+- fix(spill): extract tabUpdates from single-command JSON overflow (PAB-214) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/477
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.55...v0.9.56
+
 ## 0.9.55 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
