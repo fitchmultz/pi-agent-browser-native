@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.55 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(browser,config): preserve batch errors, align CLI/spill/tab-sync contracts, and harden config & aborts (#476) ([2ffe5dc](https://github.com/fitchmultz/pi-agent-browser-native/commit/2ffe5dcda1dc500e57ae01897fa49cf110d36472))
+
+### What's Changed
+
+- fix(browser,config): preserve batch errors, align CLI/spill/tab-sync contracts, and harden config & aborts by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/476
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.54...v0.9.55
+
 ## 0.9.54 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->
