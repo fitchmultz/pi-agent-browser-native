@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.57 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi floor to 1.8.0 (PEA-241) (#479) ([55b4132](https://github.com/fitchmultz/pi-agent-browser-native/commit/55b413289c6c5cbf38a6040d4a549d231035b909))
+
+### What's Changed
+
+- chore: bump Pi floor to 1.8.0 (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/479
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.56...v0.9.57
+
 ## 0.9.56 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
