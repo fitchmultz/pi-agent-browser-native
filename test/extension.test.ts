@@ -171,15 +171,22 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 						args: ["--ignore-https-errors", "get", "title"],
 					});
 					assert.equal(getFirstText(bypassRes.content), "FromCustomEnv");
+					const explicitRes = await active.execute("e3", {
+						args: ["--session", "caller-owned", "get", "title"],
+						sessionMode: "fresh",
+					});
+					assert.equal(getFirstText(explicitRes.content), "FromCustomEnv");
 					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				} finally {
 					session.dispose();
 				}
 				const lines = readFileSync(logPath, "utf8").trim().split("\n");
-				assert.equal(lines.length, 4);
+				assert.equal(lines.length, 5);
 				assert.match(lines[1] ?? "", /"pi-bypass-/u);
-				assert.match(lines[2] ?? "", /"close"/u);
-				assert.match(lines[3] ?? "", /"close"/u);
+				assert.match(lines[2] ?? "", /"caller-owned"/u);
+				const closes = lines.slice(3);
+				assert.ok(closes.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
+				assert.ok(closes.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}
