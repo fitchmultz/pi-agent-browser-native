@@ -5,7 +5,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { createBrowserTool, type BrowserToolRuntime } from "./lib/browser-tool.js";
+import { createBrowserTool } from "./lib/browser-tool.js";
 import { loadConfig, resolveWorkingDirectory, safeProcessCwd } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
@@ -105,8 +105,9 @@ export default function agentBrowserExtension(
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
-	const runtime: BrowserToolRuntime = {
+	const runtime = {
 		freshSessions: new Set<string>(),
+		activeFreshSessions: new Map<string, string>(),
 		bypassSessions: new Set<string>(),
 	};
 
@@ -165,13 +166,13 @@ export default function agentBrowserExtension(
 	pi.on("session_shutdown", async (event, ctx) => {
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
 		const keepAttachments = keepsRootAttachment(event);
-		const bypassSessions =
-			!keepAttachments && runtime.bypassSessions ? [...runtime.bypassSessions] : [];
+		const bypassSessions = keepAttachments ? [] : [...runtime.bypassSessions];
 		if (!keepAttachments) {
-			runtime.bypassSessions?.clear();
+			runtime.bypassSessions.clear();
 		}
 		const sessions = [...runtime.freshSessions, ...bypassSessions];
 		runtime.freshSessions.clear();
+		runtime.activeFreshSessions.clear();
 		await Promise.all(
 			sessions.map((sessionName) =>
 				runAgentBrowser({

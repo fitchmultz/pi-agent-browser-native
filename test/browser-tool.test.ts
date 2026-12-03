@@ -177,6 +177,53 @@ nodeDescribe("agent_browser tool execution", () => {
 		},
 	);
 
+	nodeIt("reuses a fresh browser session until it is closed", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-tool-fresh-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, logPath);
+
+		const runtime = { freshSessions: new Set<string>() };
+		const tool = createBrowserTool(createTestEventsPi(), runtime);
+		const ctx = await createTestToolContext(dir);
+		const runFresh = async (args: string[]) => {
+			const result = await tool.execute(
+				"fresh",
+				{ args, sessionMode: "fresh" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(result.isError, false);
+			const line = readFileSync(logPath, "utf8").trim().split("\n").at(-1) ?? "";
+			const logged = parseJsonRecord(line);
+			assert.ok(Array.isArray(logged.args));
+			const index = logged.args.indexOf("--session");
+			if (index === -1) {
+				return null;
+			}
+			const name: unknown = logged.args[index + 1];
+			assert.ok(typeof name === "string");
+			assert.match(name, /^pi-fresh-[0-9a-f]{8}-[0-9a-f]{8}$/u);
+			return name;
+		};
+
+		const opened = await runFresh(["open", "https://example.com"]);
+		assert.ok(opened !== null);
+		assert.equal(await runFresh(["get", "title"]), opened);
+		assert.deepEqual([...runtime.freshSessions], [opened]);
+
+		assert.equal(await runFresh(["close"]), opened);
+		assert.equal(runtime.freshSessions.size, 0);
+		const reopened = await runFresh(["open", "https://example.com"]);
+		assert.ok(reopened !== null);
+		assert.notEqual(reopened, opened);
+		assert.deepEqual([...runtime.freshSessions], [reopened]);
+
+		assert.equal(await runFresh(["close", "--all"]), null);
+		assert.equal(runtime.freshSessions.size, 0);
+	});
+
 	nodeIt(
 		"passes literal shell chars (fill #field '|') and -- operands through untouched",
 		async () => {

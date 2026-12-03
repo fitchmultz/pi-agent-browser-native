@@ -164,7 +164,6 @@ nodeDescribe("config loading and precedence", () => {
 				parsed: parseArgv(["open", "https://example.com"]),
 				config: loaded.browser,
 				rootSessionId: "s1",
-				sessionMode: "auto",
 			});
 			assert.ok(
 				!route.injectedFlags.includes("--profile"),

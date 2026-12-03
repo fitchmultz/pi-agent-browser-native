@@ -299,7 +299,6 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 					parsed: parseArgv(args),
 					config: sharedConfig,
 					rootSessionId,
-					sessionMode: "auto",
 				});
 
 			const bypassCases: readonly (readonly string[])[] = [

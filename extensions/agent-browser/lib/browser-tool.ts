@@ -35,12 +35,12 @@ import {
 } from "./process.js";
 import { redactArgv, redactText } from "./redact.js";
 import {
+	buildFreshSessionName,
 	isDirectoryAvailable,
 	planSessionRoute,
 	resolveExecutionCwd,
 	resolveOwnerPid,
 	resolveRootSessionId,
-	type SessionMode,
 	type SessionRoute,
 } from "./session.js";
 import {
@@ -70,7 +70,7 @@ export const AgentBrowserParamsSchema = Type.Object({
 	sessionMode: Type.Optional(
 		Type.Union([Type.Literal("auto"), Type.Literal("fresh")], {
 			description:
-				'Session routing mode: `"auto"` (default, persistent shared browser in an isolated tab) or `"fresh"` (clean unauthenticated browser).',
+				'Session routing mode: `"auto"` (default, persistent shared browser in an isolated tab) or `"fresh"` (isolated unauthenticated browser reused until closed).',
 		}),
 	),
 	profile: Type.Optional(
@@ -110,6 +110,7 @@ export type AgentBrowserParams = Static<typeof AgentBrowserParamsSchema>;
 
 export interface BrowserToolRuntime {
 	readonly freshSessions: Set<string>;
+	activeFreshSessions?: Map<string, string>;
 	readonly bypassSessions?: Set<string>;
 }
 
@@ -122,6 +123,8 @@ interface CallContext extends BrowserOutputContext {
 	readonly config: BrowserConfig;
 	readonly env: NodeJS.ProcessEnv;
 	readonly ownerPid: number;
+	readonly rootSessionId: string;
+	readonly managedFreshSession: string | undefined;
 	readonly signal?: AbortSignal;
 }
 
@@ -299,27 +302,52 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 	return { proc: retried, ...(hasText(tabSyncWarning) ? { tabSyncWarning } : {}) };
 }
 
-function buildCallContext(
-	cwd: string,
-	params: AgentBrowserParams,
-	ctx: ExtensionToolContext,
-	env: NodeJS.ProcessEnv,
-	signal: AbortSignal | undefined,
-): CallContext {
+function resolveManagedFreshSession(
+	sessionMode: AgentBrowserParams["sessionMode"],
+	parsed: ParsedArgv,
+	rootSessionId: string,
+	activeFreshSessions: ReadonlyMap<string, string>,
+): string | undefined {
+	if (
+		sessionMode !== "fresh" ||
+		hasText(parsed.explicitSession) ||
+		parsed.isInspection ||
+		parsed.isStatelessLocal
+	) {
+		return undefined;
+	}
+	const active = activeFreshSessions.get(rootSessionId);
+	return parsed.isCloseAll ? active : (active ?? buildFreshSessionName(rootSessionId));
+}
+
+function buildCallContext(options: {
+	readonly cwd: string;
+	readonly params: AgentBrowserParams;
+	readonly ctx: ExtensionToolContext;
+	readonly activeFreshSessions: ReadonlyMap<string, string>;
+	readonly env: NodeJS.ProcessEnv;
+	readonly signal: AbortSignal | undefined;
+}): CallContext {
+	const { cwd, params, ctx, activeFreshSessions, env, signal } = options;
 	const config = loadConfig({
 		cwd,
 		isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
 		env,
 	});
 	const parsed: ParsedArgv = parseArgv(params.args);
-	const sessionMode: SessionMode = params.sessionMode ?? "auto";
 	const ownerPid = resolveOwnerPid(ctx);
-	const rootId = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
+	const rootSessionId = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
+	const managedFreshSession = resolveManagedFreshSession(
+		params.sessionMode,
+		parsed,
+		rootSessionId,
+		activeFreshSessions,
+	);
 	const route: SessionRoute = planSessionRoute({
 		parsed,
 		config: config.browser,
-		rootSessionId: rootId,
-		sessionMode,
+		rootSessionId,
+		...(managedFreshSession !== undefined ? { freshSessionName: managedFreshSession } : {}),
 		...(hasText(params.profile) ? { profileOverride: params.profile } : {}),
 	});
 	return {
@@ -330,6 +358,8 @@ function buildCallContext(
 		env,
 		cwd,
 		ownerPid,
+		rootSessionId,
+		managedFreshSession,
 		redactedArgs: redactArgv(params.args),
 		timeoutMs: resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
 		...(hasText(params.outputPath) ? { outputPath: params.outputPath } : {}),
@@ -409,21 +439,24 @@ function isSharedCloseRoute(callCtx: CallContext): boolean {
 	);
 }
 
-function resolveTrackedSessionSet(
+function trackFreshSession(
 	runtime: BrowserToolRuntime,
 	callCtx: CallContext,
-): Set<string> | undefined {
-	if (callCtx.route.isFresh) {
-		return runtime.freshSessions;
+	sessionName: string,
+	add: boolean,
+): void {
+	const { route, rootSessionId } = callCtx;
+	if (add) {
+		if (route.isFresh) {
+			runtime.freshSessions.add(sessionName);
+			runtime.activeFreshSessions?.set(rootSessionId, sessionName);
+		}
+		return;
 	}
-	if (
-		callCtx.route.effectiveMode === "bypass" &&
-		callCtx.parsed.explicitSession === undefined &&
-		callCtx.route.kind === "direct"
-	) {
-		return runtime.bypassSessions;
+	runtime.freshSessions.delete(sessionName);
+	if (runtime.activeFreshSessions?.get(rootSessionId) === sessionName) {
+		runtime.activeFreshSessions.delete(rootSessionId);
 	}
-	return undefined;
 }
 
 function trackManagedSession(
@@ -431,14 +464,22 @@ function trackManagedSession(
 	callCtx: CallContext,
 	add: boolean,
 ): void {
-	const targetSet = resolveTrackedSessionSet(runtime, callCtx);
-	if (!targetSet || !hasText(callCtx.route.sessionName)) {
+	const { parsed, route, managedFreshSession } = callCtx;
+	if (!add && !parsed.isClose) {
 		return;
 	}
-	if (add) {
-		targetSet.add(callCtx.route.sessionName);
-	} else if (callCtx.parsed.isClose) {
-		targetSet.delete(callCtx.route.sessionName);
+	if (managedFreshSession !== undefined) {
+		trackFreshSession(runtime, callCtx, managedFreshSession, add);
+		return;
+	}
+
+	if (
+		route.effectiveMode === "bypass" &&
+		parsed.explicitSession === undefined &&
+		route.kind === "direct" &&
+		hasText(route.sessionName)
+	) {
+		runtime.bypassSessions?.[add ? "add" : "delete"](route.sessionName);
 	}
 }
 
@@ -449,6 +490,9 @@ export function createBrowserTool(
 	options?: BrowserToolOptions,
 ): ToolDefinition<typeof AgentBrowserParamsSchema, AgentBrowserDetails> {
 	const env = options?.env ?? process.env;
+	const { activeFreshSessions } = Object.assign(runtime, {
+		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
+	});
 	return {
 		name: "agent_browser",
 		label: "Browser",
@@ -474,7 +518,7 @@ export function createBrowserTool(
 				};
 			}
 
-			const callCtx = buildCallContext(cwd, params, ctx, env, signal);
+			const callCtx = buildCallContext({ cwd, params, ctx, activeFreshSessions, env, signal });
 			trackManagedSession(runtime, callCtx, true);
 			if (isSharedCloseRoute(callCtx)) {
 				return executeSharedClose(callCtx);

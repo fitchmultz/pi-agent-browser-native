@@ -16,8 +16,6 @@ export function resolveOwnerPid(
 	return ctx.managedHost?.owner?.pid ?? process.pid;
 }
 
-export type SessionMode = "auto" | "fresh";
-
 export interface SessionRoute {
 	readonly kind: "inspection" | "stateless" | "shared" | "direct";
 	readonly sessionName: string | undefined;
@@ -186,7 +184,7 @@ function buildDirectSessionRoute(
 /**
  * Decide how a single `agent_browser` call routes to upstream `agent-browser`:
  * - Inspection (`--help`, `--version`) & stateless local commands: pass through untouched.
- * - `sessionMode: "fresh"`: isolated ephemeral session (bypasses shared host & profile defaults).
+ * - Wrapper-managed fresh session: isolated ephemeral session (bypasses shared host & profile defaults).
  * - Explicit `--session` or conflicting launch flags (`--state`, `--allowed-domains`, `--cdp`,
  *   `--profile`, `--engine firefox`, `--headed`, etc.): pass straight through with zero interference.
  * - Default root session: routes per `config.mode` (`shared` | `auto-connect` | `profile` | `ephemeral`).
@@ -195,10 +193,10 @@ export function planSessionRoute(options: {
 	readonly parsed: ParsedArgv;
 	readonly config: BrowserConfig;
 	readonly rootSessionId: string;
-	readonly sessionMode: SessionMode;
+	readonly freshSessionName?: string;
 	readonly profileOverride?: string;
 }): SessionRoute {
-	const { parsed, config, rootSessionId, sessionMode } = options;
+	const { parsed, config, rootSessionId, freshSessionName } = options;
 
 	if (parsed.isInspection) {
 		return {
@@ -220,15 +218,9 @@ export function planSessionRoute(options: {
 		};
 	}
 
-	// Explicit sessionMode: "fresh" always launches an isolated ephemeral browser.
 	const explicitSession = nonEmpty(parsed.explicitSession);
-	if (sessionMode === "fresh") {
-		return buildDirectSessionRoute(
-			explicitSession,
-			buildFreshSessionName(rootSessionId),
-			true,
-			"ephemeral",
-		);
+	if (freshSessionName !== undefined && explicitSession === undefined) {
+		return buildDirectSessionRoute(undefined, freshSessionName, true, "ephemeral");
 	}
 
 	// Explicit --session or any custom launch/attach flag bypasses wrapper defaults completely.

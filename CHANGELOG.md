@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reuse the same isolated browser across fresh tool calls until it closes. Keep explicit `--session` browsers open on Pi shutdown.
+- Explain how to keep shared logins without passing `--session` or `--profile` in the tool's `args`.
+
 ## 0.9.59 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
