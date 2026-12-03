@@ -476,4 +476,235 @@ if (args.includes("sleep-long")) {
 			assert.equal(resolveWatchdogTimeoutMs(25_000, 600_000), 25_000);
 		},
 	);
+
+	nodeIt(
+		"preserves failing batch step errors/results inline and in >256 KiB spills, plus success:false steps",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-tool-batch-err-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-batch-err.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("large-fail")) {
+	const huge = "S".repeat(270 * 1024);
+	const longCookie = "LONG-COOKIE-SECRET-" + "x".repeat(1200);
+	const longAuthUrl = "https://" + "u".repeat(80) + ":hunter2@example.com/" + "a".repeat(200);
+	const longErrWithAuthUrl =
+		"e".repeat(468) + " https://admin:errsecret42@" + "h".repeat(30) + ".example.com/path";
+	console.log(JSON.stringify([
+		{ command: ["snapshot"], success: true, result: { snapshot: huge } },
+		{ command: ["cookies", "set", "sid", longCookie], success: false, code: "TIMEOUT", error: "Timeout waiting for #missing" },
+		{ command: ["cookies", "set", 123, "mixed-type-secret"], success: false, code: "ERR_MIXED", error: "Mixed token step failed" },
+		{ command: ["open", longAuthUrl], success: false, code: "ERR_URL", error: longErrWithAuthUrl },
+	]));
+	return;
+}
+console.log(JSON.stringify([
+	{ command: ["open", "https://example.com"], success: true, result: { url: "https://example.com" } },
+	{ command: ["click", "#submit"], success: false, code: "ELEMENT_NOT_FOUND", error: "Element #submit not found" },
+	{ command: ["cookies", "set", "sid", "inline-cookie-secret"], success: false },
+	{ command: ["cookies", "set", 123, "inline-mixed-secret"], success: false, error: "Mixed inline fail" },
+]));
+`,
+			);
+			chmodSync(bin, 0o755);
+			process.env.PI_AGENT_BROWSER_BIN = bin;
+			process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+			const ctx = await createTestToolContext(dir);
+
+			const inlineErr = await tool.execute(
+				"b1",
+				{ args: ["batch", "--bail"], stdin: '[["open","https://example.com"]]' },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(inlineErr.isError, true);
+			assert.equal(inlineErr.structuredContent, undefined);
+			assert.equal(inlineErr.details.errorCode, "ELEMENT_NOT_FOUND");
+			const inlineText = getFirstText(inlineErr.content);
+			assert.match(inlineText, /Element #submit not found/u);
+			assert.match(inlineText, /https:\/\/example\.com/u);
+			assert.match(inlineText, /Step 3/u);
+			assert.ok(
+				!inlineText.includes("inline-cookie-secret"),
+				"batch failure command must be redacted",
+			);
+			assert.ok(
+				!inlineText.includes("inline-mixed-secret"),
+				"inline mixed-type batch failure command must redact positional secrets",
+			);
+			assert.match(inlineText, /Step 4 \(cookies set … \[REDACTED\]\)/u);
+
+			const spilledErr = await tool.execute(
+				"b2",
+				{ args: ["batch", "large-fail"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(spilledErr.isError, true);
+			assert.equal(spilledErr.structuredContent, undefined);
+			assert.equal(spilledErr.details.errorCode, "TIMEOUT");
+			const spilledText = getFirstText(spilledErr.content);
+			assert.match(spilledText, /Timeout waiting for #missing/u);
+			assert.match(spilledText, /Step 2 \(cookies set sid \[REDACTED\]\)/u);
+			assert.ok(
+				!spilledText.includes("LONG-COOKIE-SECRET"),
+				"oversized spilled batch command secret must not leak into spill head",
+			);
+			assert.ok(
+				!spilledText.includes("hunter2"),
+				"long URL userinfo must be redacted before summary truncation",
+			);
+			assert.ok(
+				!spilledText.includes("https://admin:") &&
+					!spilledText.includes("errse") &&
+					!spilledText.includes("errsecret42"),
+				"URL userinfo straddling error summary truncation boundary must be redacted",
+			);
+			assert.ok(
+				spilledText.includes("https://%5BREDACTED"),
+				"redacted error summary must retain redacted URL prefix",
+			);
+			const spillFile = spilledErr.details.outputPath;
+			assert.ok(typeof spillFile === "string" && existsSync(spillFile));
+			const spillRaw = readFileSync(spillFile, "utf8");
+			assert.ok(!spillRaw.includes("hunter2"), "long URL userinfo must not leak into spill file");
+			assert.ok(
+				!spillRaw.includes("https://admin:") &&
+					!spillRaw.includes("errse") &&
+					!spillRaw.includes("errsecret42"),
+				"URL userinfo in error summary must not leak into spill file",
+			);
+			assert.ok(
+				!spillRaw.includes("LONG-COOKIE-SECRET"),
+				"oversized (>1 KiB) spilled batch failure command must be redacted",
+			);
+			assert.ok(
+				!spillRaw.includes("mixed-type-secret"),
+				"mixed-type spilled batch command must still redact secret positions",
+			);
+			assert.match(
+				spillRaw,
+				/\["cookies","set",123,"\[REDACTED\]"\]/u,
+				"mixed-type spilled batch command must preserve non-string tokens instead of dropping them",
+			);
+			rmSync(spillFile, { force: true });
+		},
+	);
+
+	nodeIt(
+		"honors --json false, avoids orphan spill files on small unwrapped envelopes, and preserves UTF-8 boundaries",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-tool-json-utf8-"));
+			tempDirs.push(dir);
+			const logPath = join(dir, "calls.jsonl");
+			const bin = join(dir, "fake-edge.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, bg: process.env.AGENT_BROWSER_BACKGROUND }) + "\\n");
+if (args.includes("plain-out")) {
+	process.stdout.write("Plain human text\\n");
+	return;
+}
+if (args.includes("small-in-large-envelope")) {
+	console.log(JSON.stringify({
+		success: true,
+		data: { text: "tiny payload", lifecycle: { debug: "X".repeat(270 * 1024) } },
+		error: null,
+	}));
+	return;
+}
+if (args.includes("small-error-in-large-envelope")) {
+	console.log(JSON.stringify({
+		success: false,
+		code: "ERR_NAV",
+		error: "tiny navigation error",
+		data: { snapshot: "X".repeat(270 * 1024) },
+	}));
+	process.exitCode = 1;
+	return;
+}
+if (args.includes("utf8-boundary")) {
+	// Place 4-byte emoji repeatedly across the 50 KiB DEFAULT_MAX_BYTES spill boundary.
+	const emojis = "A" + "😀".repeat(70_000);
+	console.log(JSON.stringify({ success: true, data: { text: emojis }, error: null }));
+	return;
+}
+console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+`,
+			);
+			chmodSync(bin, 0o755);
+			process.env.PI_AGENT_BROWSER_BIN = bin;
+			process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+			delete process.env.AGENT_BROWSER_BACKGROUND;
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+			const ctx = await createTestToolContext(dir);
+
+			const plainRes = await tool.execute(
+				"j1",
+				{ args: ["--json", "false", "plain-out"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(plainRes.isError, false);
+			assert.equal(getFirstText(plainRes.content), "Plain human text");
+			const firstCall = parseJsonRecord(
+				readFileSync(logPath, "utf8").trim().split("\n")[0] ?? "{}",
+			);
+			assert.equal(firstCall.bg, "1", "--json false must preserve AGENT_BROWSER_BACKGROUND=1");
+			assert.ok(
+				Array.isArray(firstCall.args) && firstCall.args.filter((a) => a === "--json").length === 1,
+				"--json false must not inject an extra --json flag",
+			);
+
+			const smallRes = await tool.execute(
+				"j2",
+				{ args: ["get", "text", "small-in-large-envelope"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(smallRes.isError, false);
+			assert.equal(smallRes.details.outputPath, undefined);
+			assert.equal(getFirstText(smallRes.content), "tiny payload");
+
+			const smallErrRes = await tool.execute(
+				"j2b",
+				{ args: ["open", "small-error-in-large-envelope"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(smallErrRes.isError, true);
+			assert.equal(smallErrRes.details.outputPath, undefined);
+			assert.equal(smallErrRes.details.errorCode, "ERR_NAV");
+			assert.equal(getFirstText(smallErrRes.content), "tiny navigation error");
+
+			const utf8Res = await tool.execute(
+				"j3",
+				{ args: ["get", "text", "utf8-boundary"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(utf8Res.isError, false);
+			const utf8Text = getFirstText(utf8Res.content);
+			assert.ok(
+				!utf8Text.includes("\uFFFD"),
+				"spill head must never split a multi-byte UTF-8 rune",
+			);
+			if (typeof utf8Res.details.outputPath === "string") {
+				rmSync(utf8Res.details.outputPath, { force: true });
+			}
+		},
+	);
 });

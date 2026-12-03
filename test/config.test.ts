@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
 	clearSecretCache,
+	detectPreferredBrowserExecutable,
 	isLiveSystemBrowserDir,
 	isSnapWrappedExecutable,
 	loadConfig,
@@ -12,6 +15,7 @@ import {
 	resolveSharedProfileDir,
 	setConfigKey,
 } from "../extensions/agent-browser/lib/config.js";
+import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
 
 const tempDirs: string[] = [];
 
@@ -108,6 +112,11 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(resolveSecretValue("raw-key", "EXA_API_KEY", {}), "raw-key");
 		assert.equal(resolveSecretValue("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }), "from-env");
 		assert.equal(
+			resolveSecretValue("${MY_KEY}", "EXA_API_KEY", { MY_KEY: "from-braced-env" }),
+			"from-braced-env",
+		);
+		assert.equal(resolveSecretValue("${bad-name}", "EXA_API_KEY", {}), undefined);
+		assert.equal(
 			resolveSecretValue("!printf secret-from-cmd", "EXA_API_KEY", {}),
 			"secret-from-cmd",
 		);
@@ -115,7 +124,88 @@ nodeDescribe("config loading and precedence", () => {
 			resolveSecretValue(undefined, "EXA_API_KEY", { EXA_API_KEY: "fallback-key" }),
 			"fallback-key",
 		);
+
+		// Forward options.env into !command execution and retry failed !command lookups instead of caching undefined.
+		const dir = makeTempDir();
+		const gate = join(dir, "ready");
+		const countLog = join(dir, "count.log");
+		const script = join(dir, "secret.sh");
+		writeFileSync(
+			script,
+			`#!/bin/sh\necho x >> ${JSON.stringify(countLog)}\nif [ ! -f ${JSON.stringify(gate)} ]; then exit 1; fi\nprintf '%s' "$CUSTOM_SECRET_INPUT"\n`,
+		);
+		chmodSync(script, 0o755);
+		const customEnv: NodeJS.ProcessEnv = { ...process.env, CUSTOM_SECRET_INPUT: "recovered-key" };
+		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), undefined);
+		writeFileSync(gate, "ok");
+		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), "recovered-key");
+		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), "recovered-key");
+		const attempts = spawnSync("wc", ["-l", countLog], { encoding: "utf8" }).stdout.trim();
+		assert.match(attempts, /^2\b/u);
 	});
+
+	nodeIt(
+		"maps legacy explicit-only policy to opt-in, rejects invalid enum values, and detects Termux browsers",
+		() => {
+			const dir = makeTempDir();
+			const cfgPath = join(dir, "legacy.json");
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({
+					browser: {
+						mode: "profile",
+						defaultProfile: { name: "work", policy: "explicit-only" },
+					},
+				}),
+			);
+			const loaded = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath } });
+			assert.equal(loaded.browser.defaultProfile?.policy, "opt-in");
+			const route = planSessionRoute({
+				parsed: parseArgv(["open", "https://example.com"]),
+				config: loaded.browser,
+				rootSessionId: "s1",
+				sessionMode: "auto",
+			});
+			assert.ok(
+				!route.injectedFlags.includes("--profile"),
+				`explicit-only must map to opt-in and never auto-inject --profile: ${JSON.stringify(route.injectedFlags)}`,
+			);
+
+			assert.throws(() => setConfigKey(cfgPath, "browser.mode", "bogus"), /Invalid browser\.mode/u);
+			assert.throws(
+				() => setConfigKey(cfgPath, "browser.defaultProfile.policy", "explicit-only"),
+				/Invalid browser\.defaultProfile\.policy/u,
+			);
+			assert.throws(
+				() => setConfigKey(cfgPath, "webSearch.preferredProvider", "google"),
+				/Invalid webSearch\.preferredProvider/u,
+			);
+			assert.throws(
+				() => setConfigKey(cfgPath, "webSearch.defaultSearchType", "turbo"),
+				/Invalid webSearch\.defaultSearchType/u,
+			);
+			const cliRes = spawnSync(
+				process.execPath,
+				[resolve("scripts/config-cli.mjs"), "set", "browser.mode", "bogus"],
+				{
+					encoding: "utf8",
+					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+				},
+			);
+			assert.notEqual(cliRes.status, 0);
+			assert.match(cliRes.stderr, /Invalid browser\.mode/u);
+
+			// Termux / Android browser detection under $PREFIX/bin.
+			const prefix = join(dir, "termux-prefix");
+			mkdirSync(join(prefix, "bin"), { recursive: true });
+			const termuxChromium = join(prefix, "bin", "chromium-browser");
+			writeFileSync(termuxChromium, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]));
+			assert.equal(
+				detectPreferredBrowserExecutable({ PREFIX: prefix, PATH: "" }, "android"),
+				termuxChromium,
+			);
+		},
+	);
 
 	nodeIt("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
 		assert.equal(

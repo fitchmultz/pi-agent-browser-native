@@ -109,7 +109,7 @@ export default function agentBrowserExtension(
 		freshSessions: new Set<string>(),
 	};
 
-	pi.registerTool(createBrowserTool(pi, runtime));
+	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
 	let webSearchRegistered = false;
 	const maybeRegisterWebSearch = (cwd: string, isProjectTrusted: boolean): void => {
@@ -141,6 +141,7 @@ export default function agentBrowserExtension(
 				cwd: ctx.cwd,
 				isProjectTrusted:
 					typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+				env,
 			});
 			try {
 				const result = await openSharedAuthWindow({
@@ -149,6 +150,7 @@ export default function agentBrowserExtension(
 					...(parsed.url !== undefined ? { url: parsed.url } : {}),
 					headless: parsed.headless,
 					cwd: ctx.cwd,
+					env,
 				});
 				ctx.ui.notify(formatBrowserAuthMessage(result, parsed.profile), "info");
 			} catch (error) {
@@ -166,6 +168,7 @@ export default function agentBrowserExtension(
 				runAgentBrowser({
 					args: ["--session", sessionName, "close"],
 					cwd: ctx.cwd,
+					env,
 					timeoutMs: 5_000,
 				}).catch(() => undefined),
 			),

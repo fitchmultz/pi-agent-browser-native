@@ -10,6 +10,7 @@ import {
 import { Type, type Static } from "typebox";
 import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import {
+	hasConfiguredSecretSource,
 	loadConfig,
 	resolveSecretValueAsync,
 	type ExaSearchType,
@@ -181,28 +182,6 @@ function hasItems(value: readonly unknown[] | undefined): boolean {
 	return value !== undefined && value.length > 0;
 }
 
-function hasCredentialSource(
-	configured: string | undefined,
-	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv,
-): boolean {
-	if (hasNonEmptyTrimmed(configured)) {
-		const trimmed = configured.trim();
-		// Never execute `!command` during extension registration; treat it as a configured lazy source.
-		if (trimmed.startsWith("!")) {
-			return trimmed.slice(1).trim().length > 0;
-		}
-		if (trimmed.startsWith("$")) {
-			const varName = trimmed.slice(1).trim();
-			const val = varName.length > 0 ? env[varName]?.trim() : undefined;
-			return hasText(val);
-		}
-		return true;
-	}
-	const fallback = env[fallbackEnvName]?.trim();
-	return hasText(fallback);
-}
-
 export function hasConfiguredSearchProvider(
 	config: WebSearchConfig,
 	env: NodeJS.ProcessEnv = process.env,
@@ -211,8 +190,8 @@ export function hasConfiguredSearchProvider(
 		return false;
 	}
 	return (
-		hasCredentialSource(config.exaApiKey, "EXA_API_KEY", env) ||
-		hasCredentialSource(config.braveApiKey, "BRAVE_API_KEY", env)
+		hasConfiguredSecretSource(config.exaApiKey, "EXA_API_KEY", env) ||
+		hasConfiguredSecretSource(config.braveApiKey, "BRAVE_API_KEY", env)
 	);
 }
 

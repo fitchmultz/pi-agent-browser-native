@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync, realpathSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import process from "node:process";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
@@ -59,17 +69,23 @@ function readVersionOutput(cmd, args) {
 	}
 }
 
+function getAgentBrowserBinary() {
+	const override = process.env.PI_AGENT_BROWSER_BIN?.trim();
+	return override !== undefined && override.length > 0 ? override : "agent-browser";
+}
+
 function checkAgentBrowser() {
-	const abRaw = readVersionOutput("agent-browser", ["--version"]);
+	const binary = getAgentBrowserBinary();
+	const abRaw = readVersionOutput(binary, ["--version"]);
 	const hasRaw = abRaw !== undefined && abRaw.length > 0;
 	const abVer = hasRaw ? parseSemver(abRaw) : undefined;
 	const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
 	if (abVer && cmpSemver(abVer, abMin) >= 0) {
-		console.log(`✓ agent-browser version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
+		console.log(`✓ ${binary} version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
 		return true;
 	}
 	console.log(
-		`✗ agent-browser ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+		`✗ ${binary} ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
 	);
 	return false;
 }
@@ -128,40 +144,135 @@ function isSnapWrappedBrowser(filePath) {
 	}
 }
 
+/** @param {string} input */
+function expandHome(input) {
+	if (input === "~") {
+		return homedir();
+	}
+	if (input.startsWith("~/")) {
+		return join(homedir(), input.slice(2));
+	}
+	return input;
+}
+
+/** @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** @param {string} filePath */
+function readConfiguredExecutablePathFromFile(filePath) {
+	if (!existsSync(filePath)) {
+		return;
+	}
+	try {
+		/** @type {unknown} */
+		const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+		if (!isRecord(parsed) || !isRecord(parsed.browser)) {
+			return;
+		}
+		const rawPath = parsed.browser.executablePath;
+		return typeof rawPath === "string" && rawPath.trim().length > 0 ? rawPath.trim() : undefined;
+	} catch {
+		return;
+	}
+}
+
+function readConfiguredBrowserExecutablePath() {
+	const globalOverride = process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
+	const globalPath =
+		globalOverride !== undefined && globalOverride.length > 0
+			? resolve(globalOverride)
+			: join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
+	let executablePath = readConfiguredExecutablePathFromFile(globalPath);
+	const explicitOverride = process.env.PI_AGENT_BROWSER_CONFIG?.trim();
+	if (explicitOverride !== undefined && explicitOverride.length > 0) {
+		const fromOverride = readConfiguredExecutablePathFromFile(
+			resolve(expandHome(explicitOverride)),
+		);
+		if (fromOverride !== undefined) {
+			executablePath = fromOverride;
+		}
+	}
+	return executablePath;
+}
+
+/** @param {string} candidate */
+function isUsableUnixBrowser(candidate) {
+	try {
+		return statSync(candidate).isFile() && !isSnapWrappedBrowser(candidate);
+	} catch {
+		return false;
+	}
+}
+
+function collectUnixBrowserDirs() {
+	/** @type {Set<string>} */
+	const dirs = new Set();
+	if (process.env.PREFIX !== undefined && process.env.PREFIX.length > 0) {
+		dirs.add(join(process.env.PREFIX, "bin"));
+	}
+	if (process.env.PATH !== undefined && process.env.PATH.length > 0) {
+		for (const entry of process.env.PATH.split(delimiter)) {
+			if (entry.length > 0) {
+				dirs.add(entry);
+			}
+		}
+	}
+	if (process.platform === "linux") {
+		dirs.add("/usr/bin");
+	}
+	return [...dirs];
+}
+
 function detectSharedBrowserBinary() {
-	const isDarwin = process.platform === "darwin";
-	const candidates = isDarwin
-		? [
-				"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-				"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-				"/Applications/Chromium.app/Contents/MacOS/Chromium",
-			]
-		: [
-				"/usr/bin/brave-browser",
-				"/usr/bin/brave-browser-stable",
-				"/usr/bin/google-chrome",
-				"/usr/bin/google-chrome-stable",
-				"/usr/bin/chromium",
-			];
-	return candidates.find(
-		(candidate) => existsSync(candidate) && (isDarwin || !isSnapWrappedBrowser(candidate)),
-	);
+	if (process.platform === "darwin") {
+		return [
+			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		].find((candidate) => existsSync(candidate));
+	}
+	const dirs = collectUnixBrowserDirs();
+	const names = [
+		"brave-browser",
+		"brave-browser-stable",
+		"google-chrome",
+		"google-chrome-stable",
+		"chromium",
+		"chromium-browser",
+	];
+	return names
+		.flatMap((name) => dirs.map((dir) => join(dir, name)))
+		.find((candidate) => isUsableUnixBrowser(candidate));
 }
 
 function checkBrowserBinary() {
+	const configPath = readConfiguredBrowserExecutablePath();
+	if (configPath !== undefined) {
+		if (existsSync(configPath)) {
+			console.log(`✓ browser.executablePath set: ${configPath}`);
+			return true;
+		}
+		console.log(`✗ browser.executablePath not found: ${configPath}`);
+		return false;
+	}
 	const configured = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
 	if (configured !== undefined && configured.length > 0) {
 		console.log(`✓ AGENT_BROWSER_EXECUTABLE_PATH set: ${configured}`);
-		return;
+		return true;
 	}
 	const detected = detectSharedBrowserBinary();
 	if (detected !== undefined) {
 		console.log(`✓ Detected browser for shared auth host: ${detected}`);
-		return;
+		return true;
 	}
 	console.log(
 		"• No unconfined Brave/Chrome/Chromium detected; shared host will use agent-browser's installed Chromium.",
 	);
+	return true;
 }
 
 function main() {
@@ -170,8 +281,9 @@ function main() {
 
 Usage: pi-agent-browser-doctor
 
-Checks Node.js (^24.22.3 || >=26.13.1), agent-browser (>= ${MINIMUM_AGENT_BROWSER_VERSION}),
-Pi (>= ${MINIMUM_PI_VERSION}), browser binary, and web search credentials.`);
+Checks Node.js (^24.22.3 || >=26.13.1), agent-browser (or PI_AGENT_BROWSER_BIN, >= ${MINIMUM_AGENT_BROWSER_VERSION}),
+Pi (>= ${MINIMUM_PI_VERSION}), and browser binary configuration (browser.executablePath,
+AGENT_BROWSER_EXECUTABLE_PATH, or auto-detected Brave/Chrome/Chromium).`);
 		return 0;
 	}
 
@@ -195,7 +307,9 @@ Pi (>= ${MINIMUM_PI_VERSION}), browser binary, and web search credentials.`);
 		failures += 1;
 	}
 
-	checkBrowserBinary();
+	if (!checkBrowserBinary()) {
+		failures += 1;
+	}
 
 	if (failures > 0) {
 		console.log("Doctor found setup failures.");

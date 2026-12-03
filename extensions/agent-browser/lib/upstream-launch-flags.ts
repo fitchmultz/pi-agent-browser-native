@@ -95,29 +95,42 @@ function needsDevShmDisableFlag(
 	return available !== undefined ? available < MIN_DEV_SHM_AVAILABLE_BYTES : shouldDisableSandbox;
 }
 
+interface LinuxContainerProbe {
+	readonly platform?: NodeJS.Platform;
+	readonly euid?: number;
+	readonly hasContainerMarker?: boolean;
+	readonly proc1Cgroup?: string | null;
+	readonly devShmAvailableBytes?: number | null;
+}
+
+function shouldDisableLinuxSandbox(
+	platform: NodeJS.Platform,
+	env: NodeJS.ProcessEnv,
+	probe: LinuxContainerProbe,
+): boolean {
+	return (
+		platform === "android" ||
+		resolveLinuxEuid(probe.euid) === 0 ||
+		hasText(env.CI) ||
+		hasContainerEnvironment(env, probe.hasContainerMarker, probe.proc1Cgroup)
+	);
+}
+
 /**
  * Mirror `agent-browser` 0.45.0 (`cli/src/native/cdp/chrome.rs`) Linux sandbox and `/dev/shm`
- * guards so direct browser launches work in root, CI, Docker/Podman/Kubernetes/LXC, and small or
- * uninspectable `/dev/shm` environments.
+ * guards (plus Android/Termux, which uses a Linux kernel without Chrome's userns sandbox or
+ * `/dev/shm`) so direct browser launches work in root, CI, containers, and Termux environments.
  */
 export function buildLinuxContainerBrowserFlags(
 	env: NodeJS.ProcessEnv = process.env,
-	probe: {
-		readonly platform?: NodeJS.Platform;
-		readonly euid?: number;
-		readonly hasContainerMarker?: boolean;
-		readonly proc1Cgroup?: string | null;
-		readonly devShmAvailableBytes?: number | null;
-	} = {},
+	probe: LinuxContainerProbe = {},
 ): string[] {
-	if ((probe.platform ?? process.platform) !== "linux") {
+	const platform = probe.platform ?? process.platform;
+	if (platform !== "linux" && platform !== "android") {
 		return [];
 	}
 	const flags: string[] = [];
-	const shouldDisableSandbox =
-		resolveLinuxEuid(probe.euid) === 0 ||
-		hasText(env.CI) ||
-		hasContainerEnvironment(env, probe.hasContainerMarker, probe.proc1Cgroup);
+	const shouldDisableSandbox = shouldDisableLinuxSandbox(platform, env, probe);
 	if (shouldDisableSandbox) {
 		flags.push("--no-sandbox");
 	}

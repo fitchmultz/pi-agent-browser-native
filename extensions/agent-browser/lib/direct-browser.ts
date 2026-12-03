@@ -14,9 +14,9 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { type BrowserConfig, detectPreferredBrowserExecutable } from "./config.js";
-import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
+import { DEFAULT_TIMEOUT_MS, getAgentBrowserBinary, runAgentBrowser } from "./process.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
@@ -76,10 +76,21 @@ function sendSigtermSafely(pid: number): void {
 	}
 }
 
-function sleepRef(ms: number): Promise<void> {
+function sleepRef(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted === true) {
+		return Promise.resolve();
+	}
 	return new Promise((resolvePromise) => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			resolvePromise();
+		};
 		// Keep timer ref'd so standalone CLI top-level `await` cannot exit 13 mid-poll.
-		setTimeout(resolvePromise, ms);
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolvePromise();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -109,6 +120,110 @@ export function hostMarkerPath(profileDir: string): string {
 	return join(profileDir, ".pi-host.json");
 }
 
+interface ProcessCmdline {
+	readonly argv?: readonly string[];
+	readonly raw?: string;
+}
+
+const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
+
+function readProcessCmdline(
+	pid: number,
+	platform: NodeJS.Platform = process.platform,
+): ProcessCmdline | undefined {
+	if (platform === "linux" || platform === "android") {
+		try {
+			const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+			const argv = cmdline.split("\0").filter((part) => part.length > 0);
+			return argv.length > 0 ? { argv } : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	try {
+		const raw = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
+			encoding: "utf8",
+			timeout: 1_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return raw.length > 0 ? { raw } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function isDaemonBinaryToken(
+	token: string,
+	configuredBin: string,
+	configuredBase: string,
+): boolean {
+	const base = basename(token).toLowerCase();
+	if (
+		base === "agent-browser" ||
+		base.startsWith("agent-browser-") ||
+		base.startsWith("agent-browser.")
+	) {
+		return true;
+	}
+	return configuredBin !== "agent-browser" && (token === configuredBin || base === configuredBase);
+}
+
+function matchesDaemonArgv(
+	argv: readonly string[],
+	configuredBin: string,
+	configuredBase: string,
+): boolean {
+	const first = argv[0];
+	if (first === undefined) {
+		return false;
+	}
+	if (isDaemonBinaryToken(first, configuredBin, configuredBase)) {
+		return true;
+	}
+	if (!SCRIPT_INTERPRETERS.has(basename(first).toLowerCase())) {
+		return false;
+	}
+	for (let i = 1; i < Math.min(argv.length, 4); i++) {
+		const token = argv[i];
+		if (token === undefined || token.startsWith("-")) {
+			return false;
+		}
+		if (SCRIPT_INTERPRETERS.has(basename(token).toLowerCase())) {
+			continue;
+		}
+		return isDaemonBinaryToken(token, configuredBin, configuredBase);
+	}
+	return false;
+}
+
+/**
+ * Verify a live PID belongs to an `agent-browser` daemon (and not an unrelated process that
+ * recycled the PID after the daemon exited).
+ */
+export function matchesAgentBrowserDaemonProcess(
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const info = readProcessCmdline(pid, platform);
+	if (info === undefined) {
+		return false;
+	}
+	const configuredBin = getAgentBrowserBinary(env);
+	const configuredBase = basename(configuredBin).toLowerCase();
+	if (info.argv !== undefined) {
+		return matchesDaemonArgv(info.argv, configuredBin, configuredBase);
+	}
+	const raw = info.raw ?? "";
+	if (isDaemonBinaryToken(raw, configuredBin, configuredBase)) {
+		return true;
+	}
+	if (configuredBin !== "agent-browser" && raw.includes(configuredBin)) {
+		return true;
+	}
+	return matchesDaemonArgv(raw.split(/\s+/u), configuredBin, configuredBase);
+}
+
 /**
  * Verify a live PID actually belongs to a browser launched against `profileDir` so OS PID
  * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
@@ -116,24 +231,15 @@ export function hostMarkerPath(profileDir: string): string {
  */
 function matchesProfileBrowserProcess(pid: number, profileDir: string): boolean {
 	const expectedArg = `--user-data-dir=${profileDir}`;
-	if (process.platform === "linux") {
-		try {
-			const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-			return cmdline.split("\0").includes(expectedArg);
-		} catch {
-			return false;
-		}
-	}
-	try {
-		const argsLine = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
-			encoding: "utf8",
-			timeout: 1_000,
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		return argsLine.includes(`${expectedArg} `) || argsLine.endsWith(expectedArg);
-	} catch {
+	const info = readProcessCmdline(pid);
+	if (info === undefined) {
 		return false;
 	}
+	if (info.argv !== undefined) {
+		return info.argv.includes(expectedArg);
+	}
+	const argsLine = info.raw ?? "";
+	return argsLine.includes(`${expectedArg} `) || argsLine.endsWith(expectedArg);
 }
 
 function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {
@@ -334,6 +440,7 @@ async function waitForDirectHostEndpoint(options: {
 	options.signal?.throwIfAborted();
 	const endpoint = options.readEndpoint(options.profileDir);
 	if (endpoint !== undefined && (await options.probePort(endpoint.port))) {
+		options.signal?.throwIfAborted();
 		writeProcessMarker(hostMarkerPath(options.profileDir), {
 			pid: options.pid,
 			port: endpoint.port,
@@ -348,12 +455,11 @@ async function waitForDirectHostEndpoint(options: {
 		);
 	}
 	if (Date.now() >= options.deadline) {
-		sendSigtermSafely(options.pid);
 		throw new Error(
 			`Timed out waiting for shared persistent browser (${options.executablePath}) DevToolsActivePort in ${options.profileDir}.`,
 		);
 	}
-	await sleepRef(POLL_MS);
+	await sleepRef(POLL_MS, options.signal);
 	return waitForDirectHostEndpoint(options);
 }
 
@@ -367,6 +473,7 @@ export async function startDirectHeadlessHost(options: {
 	readonly isAlive: (pid: number) => boolean;
 	readonly signal?: AbortSignal;
 }): Promise<DirectHostEndpoint> {
+	options.signal?.throwIfAborted();
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 	const args = [
 		`--user-data-dir=${options.profileDir}`,
@@ -382,16 +489,21 @@ export async function startDirectHeadlessHost(options: {
 		"about:blank",
 	];
 	const pid = await spawnDetachedBrowser(options.executablePath, args, options.env);
-	return waitForDirectHostEndpoint({
-		pid,
-		executablePath: options.executablePath,
-		profileDir: options.profileDir,
-		deadline: Date.now() + DIRECT_HOST_READY_TIMEOUT_MS,
-		readEndpoint: options.readEndpoint,
-		probePort: options.probePort,
-		isAlive: options.isAlive,
-		...(options.signal !== undefined ? { signal: options.signal } : {}),
-	});
+	try {
+		return await waitForDirectHostEndpoint({
+			pid,
+			executablePath: options.executablePath,
+			profileDir: options.profileDir,
+			deadline: Date.now() + DIRECT_HOST_READY_TIMEOUT_MS,
+			readEndpoint: options.readEndpoint,
+			probePort: options.probePort,
+			isAlive: options.isAlive,
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
+		});
+	} catch (error) {
+		sendSigtermSafely(pid);
+		throw error;
+	}
 }
 
 export async function stopSharedHostLocked(options: {

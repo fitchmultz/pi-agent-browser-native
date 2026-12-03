@@ -6,6 +6,7 @@ import {
 	loadConfig,
 	resolveSecretValue,
 	setConfigKey,
+	validateConfigValue,
 } from "./lib/config.js";
 import { inspectSharedHostStatus, openSharedAuthWindow } from "./lib/shared-browser.js";
 
@@ -41,11 +42,12 @@ function parseTypedValue(key: string, raw: string): unknown {
 	}
 	if (key === "browser.idleTimeoutMs") {
 		const n = Number(raw);
-		if (!Number.isFinite(n) || n < 0) {
+		if (raw.trim().length === 0 || !Number.isFinite(n) || n < 0) {
 			throw new Error(`${key} must be a non-negative number of milliseconds.`);
 		}
 		return Math.floor(n);
 	}
+	validateConfigValue(key, raw);
 	return raw;
 }
 

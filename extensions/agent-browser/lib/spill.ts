@@ -1,14 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
-import { SENSITIVE_KEY_PATTERN, redactChunks } from "./redact.js";
+import { StringDecoder } from "node:string_decoder";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
+import { parseArgv } from "./argv.js";
+import {
+	JsonDocument as Document,
+	SPILL_BLOCK_BYTES as BLOCK,
+	type Span,
+	readRedactedCommandSummary,
+	readRedactedStringPrefix,
+	readSmallStringArray,
+} from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
+import { redactChunks } from "./redact.js";
+import { classifyTabAction, type TabSyncUpdate } from "./tab-sync.js";
 
-type Span = { start: number; end: number };
-const BLOCK = 32 * 1024;
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
+const MAX_BATCH_FAILURE_SUMMARIES = 20;
+const MAX_BATCH_ERROR_SUMMARY_CHARS = 500;
 
 function hasText(value: string | undefined): value is string {
 	return value !== undefined && value.length > 0;
@@ -16,255 +27,6 @@ function hasText(value: string | undefined): value is string {
 
 function hasOutput(value: string | FileOutput): boolean {
 	return typeof value === "string" ? value.length > 0 : value.bytes > 0;
-}
-
-function decodeStringSlice(
-	raw: string,
-	hasMore: boolean,
-	prevSurrogate: string,
-): { readonly output: string; readonly carry: string; readonly surrogate: string } {
-	let text = raw;
-	let carry = "";
-	if (hasMore) {
-		const complete = /^(?:[^\\]|\\(?:u[\da-fA-F]{4}|["\\/bfnrt]))*/u.exec(text)?.[0] ?? "";
-		carry = text.slice(complete.length);
-		if (carry.length > 5) {
-			throw new SyntaxError("Invalid JSON escape");
-		}
-		text = complete;
-	}
-	const decoded: unknown = JSON.parse(`"${text}"`);
-	if (typeof decoded !== "string") {
-		throw new SyntaxError("Invalid JSON string");
-	}
-	const chars = prevSurrogate + decoded;
-	const surrogate = hasMore && /[\uD800-\uDBFF]$/u.test(chars) ? chars.slice(-1) : "";
-	return {
-		output: surrogate.length > 0 ? chars.slice(0, -1) : chars,
-		carry,
-		surrogate,
-	};
-}
-
-function shouldRedactJsonMember(
-	key: string | undefined,
-	valueStartByte: number,
-	cookieArray: boolean,
-	cookie: boolean,
-): boolean {
-	const isCookiesArray = key?.toLowerCase() === "cookies" && valueStartByte === 91;
-	if (isCookiesArray) {
-		return false;
-	}
-	if (hasText(key) && SENSITIVE_KEY_PATTERN.test(key)) {
-		return true;
-	}
-	if (cookie && key?.toLowerCase() === "value") {
-		return true;
-	}
-	return cookieArray && valueStartByte !== 123;
-}
-
-/** Indexed reads let us select envelope fields without loading their values, regardless of field order. */
-class Document {
-	private readonly block = Buffer.allocUnsafe(BLOCK);
-	private offset = -BLOCK;
-	constructor(readonly file: FileOutput) {}
-	byte(i: number): number {
-		if (i >= this.file.bytes) {
-			return -1;
-		}
-		if (i < this.offset || i >= this.offset + BLOCK) {
-			this.offset = i;
-			readSync(this.file.fd, this.block, 0, BLOCK, i);
-		}
-		return this.block[i - this.offset] ?? -1;
-	}
-	space(start: number): number {
-		let i = start;
-		while (this.byte(i) >= 0 && this.byte(i) <= 32) {
-			i++;
-		}
-		return i;
-	}
-	private skipQuoted(start: number): { readonly end: number; readonly closed: boolean } {
-		let i = start;
-		while (i < this.file.bytes) {
-			const b = this.byte(i++);
-			if (b === 92) {
-				i++;
-			} else if (b === 34) {
-				return { end: i, closed: true };
-			}
-		}
-		return { end: i, closed: false };
-	}
-	private skipQuotedOrThrow(start: number): number {
-		const quoted = this.skipQuoted(start);
-		if (!quoted.closed) {
-			throw new SyntaxError("Incomplete JSON output");
-		}
-		return quoted.end;
-	}
-	private skipPrimitive(start: number): number {
-		let i = start;
-		while (this.byte(i) > 32 && ![44, 93, 125].includes(this.byte(i))) {
-			i++;
-		}
-		return i;
-	}
-	span(start: number): Span {
-		let i = start;
-		let nesting = 0;
-		do {
-			const b = this.byte(i++);
-			switch (b) {
-				case -1:
-					throw new SyntaxError("Incomplete JSON output");
-				case 34:
-					i = this.skipQuotedOrThrow(i);
-					break;
-				case 123:
-				case 91:
-					nesting++;
-					break;
-				case 125:
-				case 93:
-					nesting--;
-					break;
-				default:
-					if (nesting === 0) {
-						return { start, end: this.skipPrimitive(i) };
-					}
-					break;
-			}
-		} while (nesting > 0);
-		if (nesting !== 0 || i > this.file.bytes) {
-			throw new SyntaxError("Incomplete JSON output");
-		}
-		return { start, end: i };
-	}
-	*chunks(span: Span, stringValue = false): Generator<string> {
-		const start = stringValue ? span.start + 1 : span.start;
-		const end = stringValue ? span.end - 1 : span.end;
-		const decoder = new TextDecoder();
-		let carry = "";
-		let surrogate = "";
-		for (let i = start; i < end;) {
-			const n = Math.min(BLOCK, end - i);
-			const buffer = Buffer.allocUnsafe(n);
-			const count = readSync(this.file.fd, buffer, 0, n, i);
-			if (count === 0) {
-				throw new Error("Unexpected end of output file");
-			}
-			i += count;
-			const raw = carry + decoder.decode(buffer.subarray(0, count), { stream: i < end });
-			carry = "";
-			if (stringValue) {
-				const decoded = decodeStringSlice(raw, i < end, surrogate);
-				carry = decoded.carry;
-				surrogate = decoded.surrogate;
-				yield decoded.output;
-			} else {
-				yield raw;
-			}
-		}
-	}
-	private readMemberHeader(
-		object: boolean,
-		start: number,
-	): { readonly key?: string; readonly keySpan?: Span; readonly valueStart: number } {
-		if (!object) {
-			return { valueStart: start };
-		}
-		const keySpan = this.span(start);
-		const colonIndex = this.space(keySpan.end);
-		if (this.byte(colonIndex) !== 58) {
-			throw new SyntaxError("Expected JSON field value");
-		}
-		const key =
-			keySpan.end - keySpan.start < 256 ? [...this.chunks(keySpan, true)].join("") : undefined;
-		return {
-			keySpan,
-			...(key !== undefined ? { key } : {}),
-			valueStart: this.space(colonIndex + 1),
-		};
-	}
-	*members(value: Span): Generator<{ key?: string; keySpan?: Span; value: Span }> {
-		const object = this.byte(value.start) === 123;
-		let i = this.space(value.start + 1);
-		while (i < value.end - 1) {
-			const header = this.readMemberHeader(object, i);
-			const field = this.span(header.valueStart);
-			yield {
-				...(header.keySpan ? { keySpan: header.keySpan } : {}),
-				...(header.key !== undefined ? { key: header.key } : {}),
-				value: field,
-			};
-			i = this.space(field.end);
-			if (i === value.end - 1) {
-				return;
-			}
-			if (this.byte(i) !== 44) {
-				throw new SyntaxError("Expected JSON separator");
-			}
-			i = this.space(i + 1);
-		}
-	}
-	field(span: Span, name: string): Span | undefined {
-		if (this.byte(span.start) === 123) {
-			for (const member of this.members(span)) {
-				if (member.key === name) {
-					return member.value;
-				}
-			}
-		}
-		return undefined;
-	}
-	private *jsonContainer(
-		span: Span,
-		type: number,
-		cookieArray: boolean,
-		cookie: boolean,
-	): Generator<string> {
-		yield type === 123 ? "{" : "[";
-		let first = true;
-		for (const { key, keySpan, value } of this.members(span)) {
-			if (key === "lifecycle") {
-				continue;
-			}
-			if (!first) {
-				yield ",";
-			}
-			first = false;
-			if (keySpan) {
-				yield* this.chunks(keySpan);
-				yield ":";
-			}
-			const valueByte = this.byte(value.start);
-			const cookies = key?.toLowerCase() === "cookies" && valueByte === 91;
-			if (shouldRedactJsonMember(key, valueByte, cookieArray, cookie)) {
-				yield '"[REDACTED]"';
-			} else {
-				yield* this.json(value, cookies, cookieArray);
-			}
-		}
-		yield type === 123 ? "}" : "]";
-	}
-	*json(span: Span, cookieArray = false, cookie = false): Generator<string> {
-		const type = this.byte(span.start);
-		if (type === 34) {
-			yield '"';
-			for (const text of redactChunks(this.chunks(span, true))) {
-				yield JSON.stringify(text).slice(1, -1);
-			}
-			yield '"';
-		} else if (type === 123 || type === 91) {
-			yield* this.jsonContainer(span, type, cookieArray, cookie);
-		} else {
-			yield* this.chunks(span);
-		}
-	}
 }
 
 interface OverflowOptions {
@@ -390,30 +152,192 @@ function isNonEmptyJsonString(doc: Document, span: Span | undefined): span is Sp
 	return span !== undefined && doc.byte(span.start) === 34 && span.end - span.start > 2;
 }
 
+function isJsonBool(doc: Document, span: Span | undefined, expected: boolean): boolean {
+	return span !== undefined && doc.byte(span.start) === (expected ? 116 : 102);
+}
+
+function readSmallJsonString(
+	doc: Document,
+	span: Span | undefined,
+	maxBytes = 256,
+): string | undefined {
+	if (!isNonEmptyJsonString(doc, span) || span.end - span.start > maxBytes) {
+		return undefined;
+	}
+	return [...doc.chunks(span, true)].join("");
+}
+
+function readSmallCommandTokens(doc: Document, step: Span): string[] | undefined {
+	return readSmallStringArray(doc, doc.field(step, "command"));
+}
+
+function isUnexpectedLocalBrowserInData(doc: Document, data: Span | undefined): boolean {
+	if (!data || doc.byte(data.start) !== 123) {
+		return false;
+	}
+	const lifecycle = doc.field(data, "lifecycle");
+	if (!lifecycle || doc.byte(lifecycle.start) !== 123) {
+		return false;
+	}
+	if (isJsonBool(doc, doc.field(lifecycle, "relaunchedBrowser"), true)) {
+		return false;
+	}
+	return (
+		isJsonBool(doc, doc.field(lifecycle, "launched"), true) ||
+		isJsonBool(doc, doc.field(lifecycle, "reused"), false)
+	);
+}
+
+function formatBatchStepFailureSummary(doc: Document, step: Span, stepNumber: number): string {
+	const cmdSummary = readRedactedCommandSummary(doc, doc.field(step, "command"));
+	const cmdLabel = cmdSummary !== undefined ? ` (${cmdSummary})` : "";
+	const errSpan = doc.field(step, "error");
+	const redactedErr = isNonEmptyJsonString(doc, errSpan)
+		? readRedactedStringPrefix(doc, errSpan, MAX_BATCH_ERROR_SUMMARY_CHARS)
+		: "";
+	const errText = redactedErr.length > 0 ? redactedErr : "Step failed";
+	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
+}
+
+function extractBatchStepTabUpdateFromDoc(
+	doc: Document,
+	step: Span,
+	resultSpan: Span | undefined,
+): TabSyncUpdate | undefined {
+	if (!resultSpan || doc.byte(resultSpan.start) !== 123) {
+		return undefined;
+	}
+	const cmdTokens = readSmallCommandTokens(doc, step);
+	if (cmdTokens === undefined) {
+		return undefined;
+	}
+	const parsedStep = parseArgv(cmdTokens);
+	const action = classifyTabAction(parsedStep.command, parsedStep.subcommand);
+	const targetId = readSmallJsonString(doc, doc.field(resultSpan, "targetId"));
+	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
+}
+
+function withBatchFailureHeader(
+	failureLines: readonly string[],
+	body: Iterable<string>,
+): Iterable<string> {
+	const header =
+		failureLines.length > 0
+			? `One or more batch steps failed:\n${failureLines.join("\n")}\n\n`
+			: "One or more batch steps failed.\n\n";
+	return (function* (): Generator<string> {
+		yield header;
+		yield* body;
+	})();
+}
+
+interface RenderedOverflow {
+	readonly ok: boolean;
+	readonly content: Iterable<string>;
+	readonly screenshots: string[];
+	readonly errorCode?: string;
+	readonly unexpectedLocalBrowser?: boolean;
+	readonly tabUpdates?: TabSyncUpdate[];
+}
+
+interface BatchStepFinding {
+	readonly failed: boolean;
+	readonly errorCode?: string;
+	readonly failureLine?: string;
+	readonly unexpectedLocalBrowser: boolean;
+	readonly tabUpdate?: TabSyncUpdate;
+	readonly screenshot?: string;
+}
+
+function inspectBatchStep(
+	doc: Document,
+	step: Span,
+	stepNumber: number,
+	options: OverflowOptions,
+	captureFailureSummary: boolean,
+): BatchStepFinding {
+	const result = doc.field(step, "result");
+	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, result);
+	const failed =
+		isNonEmptyJsonString(doc, doc.field(step, "error")) ||
+		isJsonBool(doc, doc.field(step, "success"), false);
+	if (failed) {
+		const errorCode = readSmallJsonString(doc, doc.field(step, "code"));
+		return {
+			failed: true,
+			unexpectedLocalBrowser,
+			...(errorCode !== undefined ? { errorCode } : {}),
+			...(captureFailureSummary
+				? { failureLine: formatBatchStepFailureSummary(doc, step, stepNumber) }
+				: {}),
+		};
+	}
+	const tabUpdate = extractBatchStepTabUpdateFromDoc(doc, step, result);
+	const screenshot = result ? resolveScreenshotFromSpan(doc, result, true, options) : undefined;
+	return {
+		failed: false,
+		unexpectedLocalBrowser,
+		...(tabUpdate !== undefined ? { tabUpdate } : {}),
+		...(hasText(screenshot) ? { screenshot } : {}),
+	};
+}
+
+function collectBatchFindings(
+	doc: Document,
+	root: Span,
+	options: OverflowOptions,
+): BatchStepFinding[] {
+	const findings: BatchStepFinding[] = [];
+	let failureSummaries = 0;
+	let stepNumber = 0;
+	for (const { value } of doc.members(root)) {
+		stepNumber += 1;
+		const finding = inspectBatchStep(
+			doc,
+			value,
+			stepNumber,
+			options,
+			failureSummaries < MAX_BATCH_FAILURE_SUMMARIES,
+		);
+		if (finding.failureLine !== undefined) {
+			failureSummaries += 1;
+		}
+		findings.push(finding);
+	}
+	return findings;
+}
+
 function renderBatchOverflow(
 	doc: Document,
 	root: Span,
 	options: OverflowOptions,
 	initialOk: boolean,
-): { readonly ok: boolean; readonly content: Iterable<string>; readonly screenshots: string[] } {
-	let ok = initialOk;
-	const screenshots: string[] = [];
-	for (const { value } of doc.members(root)) {
-		if (isNonEmptyJsonString(doc, doc.field(value, "error"))) {
-			ok = false;
-			continue;
-		}
-		if (ok && screenshots.length < options.maxScreenshots) {
-			const result = doc.field(value, "result");
-			const resolved = result ? resolveScreenshotFromSpan(doc, result, true, options) : undefined;
-			if (hasText(resolved) && !screenshots.includes(resolved)) {
-				screenshots.push(resolved);
-			}
-		}
-	}
+): RenderedOverflow {
+	const findings = collectBatchFindings(doc, root, options);
+	const ok = initialOk && findings.every((f) => !f.failed);
+	const errorCode = findings.find((f) => f.failed && f.errorCode !== undefined)?.errorCode;
+	const unexpectedLocalBrowser = findings.some((f) => f.unexpectedLocalBrowser);
+	const failureLines = findings.flatMap((f) =>
+		f.failureLine !== undefined ? [f.failureLine] : [],
+	);
+	const tabUpdates = findings.flatMap((f) => (f.tabUpdate !== undefined ? [f.tabUpdate] : []));
+	const screenshots = ok
+		? [
+				...new Set(findings.flatMap((f) => (f.screenshot !== undefined ? [f.screenshot] : []))),
+			].slice(0, options.maxScreenshots)
+		: [];
 	const content =
-		!ok && !options.explicitJson ? ["One or more batch steps failed."] : doc.json(root);
-	return { ok, content, screenshots };
+		!ok && !options.explicitJson
+			? withBatchFailureHeader(failureLines, doc.json(root))
+			: doc.json(root);
+	return {
+		ok,
+		content,
+		screenshots,
+		...(errorCode !== undefined ? { errorCode } : {}),
+		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
+		...(tabUpdates.length > 0 ? { tabUpdates } : {}),
+	};
 }
 
 function selectObjectOverflowContent(
@@ -442,13 +366,15 @@ function renderObjectOverflow(
 	options: OverflowOptions,
 	hasStderr: boolean,
 	initial: { readonly ok: boolean; readonly content: Iterable<string> },
-): { readonly ok: boolean; readonly content: Iterable<string>; readonly screenshots: string[] } {
+): RenderedOverflow {
 	const success = doc.field(root, "success");
 	if (!success || ![116, 102].includes(doc.byte(success.start))) {
 		return { ok: initial.ok, content: initial.content, screenshots: [] };
 	}
 	const ok = initial.ok && doc.byte(success.start) === 116;
 	const data = doc.field(root, "data");
+	const errorCode = readSmallJsonString(doc, doc.field(root, "code"));
+	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, data);
 	const screenshots: string[] = [];
 	if (ok && data && options.maxScreenshots > 0) {
 		const resolved = resolveScreenshotFromSpan(doc, data, false, options);
@@ -461,30 +387,38 @@ function renderObjectOverflow(
 		hasStderr,
 		fallback: initial.content,
 	});
-	return { ok, content, screenshots };
+	return {
+		ok,
+		content,
+		screenshots,
+		...(errorCode !== undefined ? { errorCode } : {}),
+		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
+	};
 }
 
-function writeSpillStream(
+function countNewlines(chunk: Buffer): number {
+	let count = 0;
+	for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) {
+		count += 1;
+	}
+	return count;
+}
+
+function writeAllSync(fd: number, chunk: Buffer): void {
+	for (let n = 0; n < chunk.length;) {
+		n += writeSync(fd, chunk, n, chunk.length - n);
+	}
+}
+
+function streamContentToFd(
+	fd: number,
 	content: Iterable<string>,
-	cwd: string,
-	outputPath: string | undefined,
-): {
-	readonly path: string;
-	readonly bytes: number;
-	readonly lines: number;
-	readonly head: string;
-} {
-	const dir = join(tmpdir(), "pi-agent-browser-output");
-	const trimmedPath = outputPath?.trim();
-	const target = hasText(trimmedPath) ? resolve(cwd, trimmedPath) : undefined;
-	const path = target ?? join(dir, `output-${randomUUID()}.txt`);
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	const fd = openSync(path, "w", 0o600);
+	head: Buffer,
+): { readonly bytes: number; readonly lines: number } {
 	let bytes = 0;
 	let newlines = 0;
 	let lastNewline = false;
 	let pending = "";
-	const head = Buffer.alloc(DEFAULT_MAX_BYTES + 1);
 	const flush = (): void => {
 		if (pending.length === 0) {
 			return;
@@ -495,22 +429,41 @@ function writeSpillStream(
 			chunk.copy(head, bytes);
 		}
 		bytes += chunk.length;
-		for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) {
-			newlines++;
-		}
+		newlines += countNewlines(chunk);
 		lastNewline = chunk.at(-1) === 10;
-		for (let n = 0; n < chunk.length;) {
-			n += writeSync(fd, chunk, n, chunk.length - n);
-		}
+		writeAllSync(fd, chunk);
 	};
-	try {
-		for (const text of content) {
-			pending += text;
-			if (pending.length >= BLOCK) {
-				flush();
-			}
+	for (const text of content) {
+		pending += text;
+		if (pending.length >= BLOCK) {
+			flush();
 		}
-		flush();
+	}
+	flush();
+	return { bytes, lines: newlines + Number(bytes > 0 && !lastNewline) };
+}
+
+function writeSpillStream(
+	content: Iterable<string>,
+	cwd: string,
+	outputPath: string | undefined,
+): {
+	readonly path?: string;
+	readonly bytes: number;
+	readonly lines: number;
+	readonly head: string;
+} {
+	const dir = join(tmpdir(), "pi-agent-browser-output");
+	const trimmedPath = outputPath?.trim();
+	const target = hasText(trimmedPath) ? resolve(cwd, trimmedPath) : undefined;
+	const path = target ?? join(dir, `output-${randomUUID()}.txt`);
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const fd = openSync(path, "w", 0o600);
+	// Keep 4 extra bytes so trimming an incomplete trailing multi-byte UTF-8 sequence still leaves >DEFAULT_MAX_BYTES.
+	const head = Buffer.alloc(DEFAULT_MAX_BYTES + 4);
+	let stats: { readonly bytes: number; readonly lines: number };
+	try {
+		stats = streamContentToFd(fd, content, head);
 	} catch (error) {
 		if (target === undefined) {
 			rmSync(path, { force: true });
@@ -519,11 +472,16 @@ function writeSpillStream(
 	} finally {
 		closeSync(fd);
 	}
+	const keepFile =
+		target !== undefined || stats.bytes > DEFAULT_MAX_BYTES || stats.lines > DEFAULT_MAX_LINES;
+	if (!keepFile) {
+		rmSync(path, { force: true });
+	}
 	return {
-		path,
-		bytes,
-		lines: newlines + Number(bytes > 0 && !lastNewline),
-		head: head.subarray(0, Math.min(bytes, head.length)).toString("utf8"),
+		...(keepFile ? { path } : {}),
+		bytes: stats.bytes,
+		lines: stats.lines,
+		head: new StringDecoder("utf8").write(head.subarray(0, Math.min(stats.bytes, head.length))),
 	};
 }
 
@@ -542,6 +500,29 @@ function resolveInitialOverflowContent(
 	return redactChunks(doc.chunks({ start: 0, end: source.bytes }));
 }
 
+function tryRenderJsonOverflow(
+	doc: Document,
+	stderr: string | FileOutput,
+	options: OverflowOptions,
+	initial: { readonly ok: boolean; readonly content: Iterable<string> },
+): RenderedOverflow {
+	const start = doc.space(0);
+	if (!options.json || (doc.byte(start) !== 123 && doc.byte(start) !== 91)) {
+		return { ok: initial.ok, content: initial.content, screenshots: [] };
+	}
+	try {
+		const root = doc.span(start);
+		return doc.byte(start) === 91
+			? renderBatchOverflow(doc, root, options, initial.ok)
+			: renderObjectOverflow(doc, root, options, hasOutput(stderr), initial);
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+		return { ok: initial.ok, content: initial.content, screenshots: [] };
+	}
+}
+
 export function renderOverflow(
 	stdout: string | FileOutput,
 	stderr: string | FileOutput,
@@ -553,33 +534,22 @@ export function renderOverflow(
 		return undefined;
 	}
 	const doc = new Document(source);
-	let ok = exitCode === 0;
-	let content = resolveInitialOverflowContent(doc, source, stderr, ok, options);
-	let screenshots: string[] = [];
-
-	const start = doc.space(0);
-	if (options.json && (doc.byte(start) === 123 || doc.byte(start) === 91)) {
-		try {
-			const root = doc.span(start);
-			const rendered =
-				doc.byte(start) === 91
-					? renderBatchOverflow(doc, root, options, ok)
-					: renderObjectOverflow(doc, root, options, hasOutput(stderr), { ok, content });
-			ok = rendered.ok;
-			content = rendered.content;
-			screenshots = rendered.screenshots;
-		} catch (error) {
-			if (!(error instanceof SyntaxError)) {
-				throw error;
-			}
-		}
-	}
-
-	const written = writeSpillStream(content, options.cwd, options.outputPath);
+	const initialOk = exitCode === 0;
+	const initialContent = resolveInitialOverflowContent(doc, source, stderr, initialOk, options);
+	const rendered = tryRenderJsonOverflow(doc, stderr, options, {
+		ok: initialOk,
+		content: initialContent,
+	});
+	const written = writeSpillStream(rendered.content, options.cwd, options.outputPath);
 	return {
-		ok,
-		path: written.path,
-		...(ok && screenshots.length > 0 ? { screenshots } : {}),
+		ok: rendered.ok,
+		...(written.path !== undefined ? { path: written.path } : {}),
+		...(rendered.errorCode !== undefined ? { errorCode: rendered.errorCode } : {}),
+		...(rendered.unexpectedLocalBrowser === true ? { unexpectedLocalBrowser: true } : {}),
+		...(rendered.tabUpdates !== undefined ? { tabUpdates: rendered.tabUpdates } : {}),
+		...(rendered.ok && rendered.screenshots.length > 0
+			? { screenshots: rendered.screenshots }
+			: {}),
 		bytes: written.bytes,
 		lines: written.lines,
 		head: written.head,

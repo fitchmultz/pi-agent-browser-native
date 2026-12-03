@@ -215,7 +215,7 @@ function redactObjectEntry(key: string, entry: unknown, depth: number): unknown 
 		return redactValue(entry, depth + 1);
 	}
 	if (key.toLowerCase() === "cookies" && Array.isArray(entry)) {
-		return entry.map((cookie) => redactCookieEntry(cookie));
+		return entry.map((cookie) => redactCookieEntry(cookie, depth + 1));
 	}
 	return REDACTED;
 }
@@ -241,13 +241,13 @@ export function redactValue(value: unknown, depth = 0): unknown {
 	return out;
 }
 
-function redactCookieEntry(entry: unknown): unknown {
+function redactCookieEntry(entry: unknown, depth: number): unknown {
 	if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
 		return REDACTED;
 	}
 	const out: Record<string, unknown> = {};
 	for (const [key, val] of Object.entries(entry)) {
-		out[key] = key.toLowerCase() === "value" ? REDACTED : val;
+		out[key] = key.toLowerCase() === "value" ? REDACTED : redactObjectEntry(key, val, depth);
 	}
 	return out;
 }
@@ -261,53 +261,110 @@ function redactInlineSecretFlag(token: string): string | undefined {
 	return SENSITIVE_VALUE_FLAGS.has(flag) ? `${flag}=${REDACTED}` : undefined;
 }
 
-function isPositionalSecretArg(out: readonly string[], i: number, token: string): boolean {
-	if (token.startsWith("-")) {
+function isPositionalSecretArg(recent: readonly string[], prefix: string): boolean {
+	if (prefix.startsWith("-")) {
 		return false;
 	}
-	if (i >= 3 && out[i - 3] === "cookies" && out[i - 2] === "set") {
+	const len = recent.length;
+	if (len >= 3 && recent[len - 3] === "cookies" && recent[len - 2] === "set") {
 		return true;
 	}
 	return (
-		i >= 4 &&
-		out[i - 4] === "storage" &&
-		(out[i - 3] === "local" || out[i - 3] === "session") &&
-		out[i - 2] === "set"
+		len >= 4 &&
+		recent[len - 4] === "storage" &&
+		(recent[len - 3] === "local" || recent[len - 3] === "session") &&
+		recent[len - 2] === "set"
 	);
+}
+
+export type ArgvTokenDecision =
+	| { readonly kind: "replace"; readonly value: string }
+	| { readonly kind: "stream" };
+
+/** Streaming state machine shared by inline `redactArgv` and unbounded JSON spill redaction. */
+export class ArgvRedactor {
+	private afterEndOfOptions = false;
+	private redactNext = false;
+	private readonly recent: string[] = [];
+
+	private record(token: string): void {
+		this.recent.push(token);
+		if (this.recent.length > 4) {
+			this.recent.shift();
+		}
+	}
+
+	private replace(value: string): ArgvTokenDecision {
+		this.record(value);
+		return { kind: "replace", value };
+	}
+
+	private stepOptionToken(prefix: string, isComplete: boolean): ArgvTokenDecision | undefined {
+		if (isComplete && prefix === "--") {
+			this.afterEndOfOptions = true;
+			return this.replace("--");
+		}
+		if (isComplete && SENSITIVE_VALUE_FLAGS.has(prefix)) {
+			this.redactNext = true;
+			return this.replace(prefix);
+		}
+		const redactedInline = redactInlineSecretFlag(prefix);
+		return redactedInline !== undefined ? this.replace(redactedInline) : undefined;
+	}
+
+	/** Classify one string token using only its decoded prefix (handles arbitrarily long tokens). */
+	stepString(prefix: string, isComplete: boolean): ArgvTokenDecision {
+		if (this.redactNext) {
+			this.redactNext = false;
+			return this.replace(REDACTED);
+		}
+		if (!this.afterEndOfOptions) {
+			const optionDecision = this.stepOptionToken(prefix, isComplete);
+			if (optionDecision !== undefined) {
+				return optionDecision;
+			}
+		}
+		if (isPositionalSecretArg(this.recent, prefix)) {
+			return this.replace(REDACTED);
+		}
+		this.record(isComplete ? prefix : "");
+		return { kind: "stream" };
+	}
+
+	/** Advance state for a non-string JSON array element without silently dropping it. */
+	stepNonString(): ArgvTokenDecision {
+		if (this.redactNext || isPositionalSecretArg(this.recent, "")) {
+			this.redactNext = false;
+			return this.replace(REDACTED);
+		}
+		this.record("");
+		return { kind: "stream" };
+	}
 }
 
 /** Redact credential-bearing arguments before echoing argv into logs or details. */
 export function redactArgv(args: readonly string[]): string[] {
+	const redactor = new ArgvRedactor();
 	const out: string[] = [];
-	let afterEndOfOptions = false;
-	for (let i = 0; i < args.length; i++) {
-		const token = args[i] ?? "";
-		if (token === "--") {
-			afterEndOfOptions = true;
-			out.push(token);
-			continue;
+	for (const token of args) {
+		const decision = redactor.stepString(token, true);
+		out.push(decision.kind === "replace" ? decision.value : redactText(token));
+	}
+	return out;
+}
+
+/** Redact mixed-type JSON command arrays while preserving token positions and non-string elements. */
+export function redactArgvItems(items: readonly unknown[]): unknown[] {
+	const redactor = new ArgvRedactor();
+	const out: unknown[] = [];
+	for (const item of items) {
+		if (typeof item === "string") {
+			const decision = redactor.stepString(item, true);
+			out.push(decision.kind === "replace" ? decision.value : redactText(item));
+		} else {
+			const decision = redactor.stepNonString();
+			out.push(decision.kind === "replace" ? decision.value : item);
 		}
-		if (!afterEndOfOptions && SENSITIVE_VALUE_FLAGS.has(token)) {
-			out.push(token);
-			if (i + 1 < args.length) {
-				out.push(REDACTED);
-				i += 1;
-			}
-			continue;
-		}
-		if (!afterEndOfOptions) {
-			const redactedInline = redactInlineSecretFlag(token);
-			if (redactedInline !== undefined) {
-				out.push(redactedInline);
-				continue;
-			}
-		}
-		// Redact `cookies set <name> <value>` and `storage local|session set <key> <value>` values.
-		if (isPositionalSecretArg(out, i, token)) {
-			out.push(REDACTED);
-			continue;
-		}
-		out.push(redactText(token));
 	}
 	return out;
 }

@@ -27,7 +27,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	"idle-timeout": { type: "string" },
 	config: { type: "string" },
 	"session-name": { type: "string" },
-	restore: { type: "string" },
+	restore: { type: "boolean" },
 	"restore-save": { type: "string" },
 	"restore-check-url": { type: "string" },
 	"restore-check-text": { type: "string" },
@@ -148,6 +148,96 @@ const STATELESS_SUBCOMMANDS = new Map<string, ReadonlySet<string>>([
 	["state", new Set(["list", "show", "clean", "clear", "rename"])],
 ]);
 
+/** Top-level commands from `agent-browser/cli/src/commands.rs:is_top_level_command`. */
+const TOP_LEVEL_COMMANDS = new Set([
+	"open",
+	"goto",
+	"navigate",
+	"back",
+	"forward",
+	"bringtofront",
+	"reload",
+	"read",
+	"click",
+	"dblclick",
+	"fill",
+	"type",
+	"hover",
+	"focus",
+	"check",
+	"uncheck",
+	"select",
+	"drag",
+	"upload",
+	"download",
+	"press",
+	"key",
+	"keydown",
+	"keyup",
+	"keyboard",
+	"scroll",
+	"scrollintoview",
+	"scrollinto",
+	"wait",
+	"screenshot",
+	"pdf",
+	"snapshot",
+	"eval",
+	"close",
+	"quit",
+	"exit",
+	"inspect",
+	"auth",
+	"confirm",
+	"deny",
+	"connect",
+	"stream",
+	"get",
+	"is",
+	"find",
+	"mouse",
+	"set",
+	"network",
+	"storage",
+	"cookies",
+	"tab",
+	"window",
+	"frame",
+	"dialog",
+	"trace",
+	"profiler",
+	"record",
+	"console",
+	"errors",
+	"highlight",
+	"clipboard",
+	"state",
+	"tap",
+	"swipe",
+	"device",
+	"diff",
+	"batch",
+	"react",
+	"vitals",
+	"web-vitals",
+	"a11y",
+	"pushstate",
+	"removeinitscript",
+	"session",
+	"mcp",
+	"doctor",
+	"install",
+	"upgrade",
+	"profiles",
+	"skills",
+	"dashboard",
+	"plugin",
+	"plugins",
+	"chat",
+	"webmcp",
+	"flow",
+]);
+
 export interface ParsedArgv {
 	readonly command: string | undefined;
 	readonly subcommand: string | undefined;
@@ -157,7 +247,7 @@ export interface ParsedArgv {
 	readonly isClose: boolean;
 	readonly isCloseAll: boolean;
 	readonly explicitSession: string | undefined;
-	readonly explicitJson: boolean;
+	readonly explicitJson: boolean | undefined;
 	readonly explicitEngine: string | undefined;
 	readonly explicitHeaded: boolean;
 	readonly explicitBackground: boolean | undefined;
@@ -193,17 +283,10 @@ type OptionToken = Extract<ParsedToken, { readonly kind: "option" }>;
 
 function resolveOptionalBoolFlag(
 	name: string,
-	tokenIndex: number,
-	args: readonly string[],
 	nextToken: ParsedToken | undefined,
 ): { readonly enabled: boolean; readonly consumedNext: boolean } {
 	if (!OPTIONAL_BOOL_FLAGS.has(name)) {
 		return { enabled: true, consumedNext: false };
-	}
-	const rawToken = args[tokenIndex] ?? "";
-	const eqIdx = rawToken.indexOf("=");
-	if (eqIdx > 0) {
-		return { enabled: rawToken.slice(eqIdx + 1) !== "false", consumedNext: false };
 	}
 	if (
 		nextToken?.kind === "positional" &&
@@ -220,7 +303,7 @@ interface ScanState {
 	commandIndex: number;
 	isInspection: boolean;
 	explicitSession: string | undefined;
-	explicitJson: boolean;
+	explicitJson: boolean | undefined;
 	explicitEngine: string | undefined;
 	explicitHeaded: boolean;
 	explicitBackground: boolean | undefined;
@@ -239,7 +322,7 @@ function createScanState(): ScanState {
 		commandIndex: -1,
 		isInspection: false,
 		explicitSession: undefined,
-		explicitJson: false,
+		explicitJson: undefined,
 		explicitEngine: undefined,
 		explicitHeaded: false,
 		explicitBackground: undefined,
@@ -324,14 +407,52 @@ function parseEvalTimeout(
 	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 }
 
+function patchRestoreOption(
+	state: Readonly<ScanState>,
+	nextToken: ParsedToken | undefined,
+): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
+	const consumesKey =
+		state.command === undefined &&
+		nextToken?.kind === "positional" &&
+		!nextToken.value.startsWith("-") &&
+		!TOP_LEVEL_COMMANDS.has(nextToken.value);
+	return { patch: { bypassesFromOtherFlags: true }, consumedNext: consumesKey };
+}
+
+function patchInlineValueOption(
+	state: Readonly<ScanState>,
+	token: OptionToken,
+	args: readonly string[],
+): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
+	const value = typeof token.value === "string" ? token.value : undefined;
+	if (token.name === "restore") {
+		return { patch: { bypassesFromOtherFlags: true }, consumedNext: false };
+	}
+	if (token.name === "background" && (value === "true" || value === "false")) {
+		return { patch: { explicitBackground: value === "true" }, consumedNext: false };
+	}
+	if (token.name === "timeout") {
+		return { patch: { evalTimeoutMs: parseEvalTimeout(state, value) }, consumedNext: false };
+	}
+	// Real `agent-browser` rejects `=` syntax on other global flags as unknown commands.
+	const rawToken = args[token.index] ?? token.rawName;
+	return { patch: patchPositional(state, rawToken, token.index), consumedNext: false };
+}
+
 function patchOption(
 	state: Readonly<ScanState>,
 	token: OptionToken,
 	args: readonly string[],
 	nextToken: ParsedToken | undefined,
 ): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
+	if (token.inlineValue === true) {
+		return patchInlineValueOption(state, token, args);
+	}
 	const name = token.name;
 	const value = typeof token.value === "string" ? token.value : undefined;
+	if (name === "restore") {
+		return patchRestoreOption(state, nextToken);
+	}
 	if (name === "help" || name === "version") {
 		return { patch: { isInspection: true }, consumedNext: false };
 	}
@@ -344,7 +465,7 @@ function patchOption(
 			consumedNext: false,
 		};
 	}
-	const { enabled, consumedNext } = resolveOptionalBoolFlag(name, token.index, args, nextToken);
+	const { enabled, consumedNext } = resolveOptionalBoolFlag(name, nextToken);
 	const patch = patchBoolOption(name, enabled) ?? patchValueOrBypassOption(state, name, value);
 	return { patch, consumedNext };
 }

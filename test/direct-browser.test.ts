@@ -13,6 +13,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
 	buildLinuxContainerBrowserFlags,
@@ -23,6 +24,10 @@ import {
 	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import {
+	matchesAgentBrowserDaemonProcess,
+	startDirectHeadlessHost,
+} from "../extensions/agent-browser/lib/direct-browser.js";
 import { closeServer, expectRecord, listenOnLoopback } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
@@ -427,6 +432,20 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				),
 				["--no-sandbox", "--disable-dev-shm-usage"],
 			);
+			assert.deepEqual(
+				buildLinuxContainerBrowserFlags(
+					{},
+					{
+						platform: "android",
+						euid: 10_234,
+						hasContainerMarker: false,
+						proc1Cgroup: null,
+						devShmAvailableBytes: null,
+					},
+				),
+				["--no-sandbox", "--disable-dev-shm-usage"],
+			);
+			assert.equal(matchesAgentBrowserDaemonProcess(99_999_999, process.env, "android"), false);
 		},
 	);
 
@@ -716,6 +735,65 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 					// Already exited.
 				}
 			}
+		},
+	);
+	nodeIt(
+		"terminates spawned headless browser when AbortSignal fires before readiness",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-abort-host-"));
+			tempDirs.push(dir);
+			const profileDir = join(dir, "profile");
+			mkdirSync(profileDir, { recursive: true });
+			const pidFile = join(dir, "spawned.pid");
+			const fakeChrome = join(dir, "hang-chrome");
+			writeFileSync(
+				fakeChrome,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+			);
+			chmodSync(fakeChrome, 0o755);
+			const ac = new AbortController();
+			const startPromise = startDirectHeadlessHost({
+				executablePath: fakeChrome,
+				profileDir,
+				cwd: dir,
+				env: process.env,
+				readEndpoint: () => undefined,
+				probePort: () => Promise.resolve(false),
+				isAlive: (pid) => {
+					try {
+						process.kill(pid, 0);
+						return true;
+					} catch {
+						return false;
+					}
+				},
+				signal: ac.signal,
+			});
+			for (let i = 0; i < 40 && !existsSync(pidFile); i++) {
+				await sleep(25);
+			}
+			const spawnedPid = Number(readFileSync(pidFile, "utf8").trim());
+			ac.abort();
+			await assert.rejects(startPromise);
+			let alive = true;
+			for (let i = 0; i < 40 && alive; i++) {
+				try {
+					process.kill(spawnedPid, 0);
+					await sleep(25);
+				} catch {
+					alive = false;
+				}
+			}
+			assert.equal(
+				alive,
+				false,
+				`aborted startDirectHeadlessHost leaked browser PID ${spawnedPid}`,
+			);
 		},
 	);
 });

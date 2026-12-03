@@ -1,0 +1,237 @@
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgv, type ParsedArgv } from "./argv.js";
+
+export type TabSyncAction = "new" | "switch" | "close";
+
+export interface TabSyncUpdate {
+	readonly action: TabSyncAction;
+	readonly targetId: string;
+}
+
+export interface AttachedSessionRecord {
+	readonly port: number;
+	readonly browserId?: string;
+	readonly pid?: number;
+	readonly targetId?: string;
+	readonly ownedTargetIds?: string[];
+	readonly owners: number[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function getErrorCode(error: unknown): string | undefined {
+	return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+}
+
+function isValidPort(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65_535;
+}
+
+function parseStringArray(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) {
+		return undefined;
+	}
+	return value.filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+function parseNumberArray(value: unknown): number[] {
+	return Array.isArray(value) ? value.filter((pid): pid is number => typeof pid === "number") : [];
+}
+
+export function markerPath(directory: string, sessionName: string): string {
+	return join(directory, ".pi-tabs", `${sessionName}.json`);
+}
+
+export function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
+	try {
+		const record: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!isRecord(record) || !isValidPort(record.port)) {
+			return undefined;
+		}
+		const ownedTargetIds = parseStringArray(record.ownedTargetIds);
+		return {
+			port: record.port,
+			...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
+			...(typeof record.pid === "number" ? { pid: record.pid } : {}),
+			...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
+			...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
+			owners: parseNumberArray(record.owners),
+		};
+	} catch (error) {
+		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
+export function writeAttachedMarker(path: string, record: AttachedSessionRecord): void {
+	const temp = `${path}.${process.pid}.tmp`;
+	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
+	renameSync(temp, path);
+}
+
+export function getOwnedTargets(record: AttachedSessionRecord): string[] {
+	if (record.ownedTargetIds !== undefined) {
+		return record.ownedTargetIds;
+	}
+	const targetId = nonEmptyString(record.targetId);
+	return targetId !== undefined ? [targetId] : [];
+}
+
+export function extractTargetId(stdout: string): string | undefined {
+	const parsed = parseJsonSafe(stdout);
+	if (!isRecord(parsed) || !isRecord(parsed.data)) {
+		return undefined;
+	}
+	return nonEmptyString(parsed.data.targetId);
+}
+
+function parseJsonSafe(stdout: string): unknown {
+	const trimmed = stdout.trim();
+	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+		return undefined;
+	}
+	try {
+		return JSON.parse(trimmed);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Classify a parsed `tab` command into a marker sync action, or undefined for read-only/non-tab calls. */
+export function classifyTabAction(
+	command: string | undefined,
+	subcommand: string | undefined,
+): TabSyncAction | undefined {
+	if (command !== "tab" || subcommand === undefined || subcommand.length === 0) {
+		return undefined;
+	}
+	if (subcommand === "new") {
+		return "new";
+	}
+	if (subcommand === "close") {
+		return "close";
+	}
+	if (subcommand === "list" || subcommand === "keep") {
+		return undefined;
+	}
+	return "switch";
+}
+
+function extractBatchStepTabUpdate(step: unknown): TabSyncUpdate | undefined {
+	if (!isRecord(step) || step.success !== true || nonEmptyString(step.error) !== undefined) {
+		return undefined;
+	}
+	if (!Array.isArray(step.command) || !isRecord(step.result)) {
+		return undefined;
+	}
+	const tokens = step.command.filter((item): item is string => typeof item === "string");
+	if (tokens.length === 0) {
+		return undefined;
+	}
+	const parsedStep = parseArgv(tokens);
+	const action = classifyTabAction(parsedStep.command, parsedStep.subcommand);
+	const targetId = nonEmptyString(step.result.targetId);
+	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
+}
+
+function extractSingleTabUpdate(parsed: ParsedArgv, envelope: unknown): TabSyncUpdate[] {
+	const action = classifyTabAction(parsed.command, parsed.subcommand);
+	if (action === undefined || !isRecord(envelope) || envelope.success !== true) {
+		return [];
+	}
+	const targetId = isRecord(envelope.data) ? nonEmptyString(envelope.data.targetId) : undefined;
+	return targetId !== undefined ? [{ action, targetId }] : [];
+}
+
+/** Extract tab lifecycle updates from a `tab` or `batch` JSON envelope (or pre-extracted spill updates). */
+export function extractTabSyncUpdates(
+	parsed: ParsedArgv,
+	stdout: string,
+	spillUpdates?: readonly TabSyncUpdate[],
+): TabSyncUpdate[] {
+	if (spillUpdates !== undefined) {
+		return [...spillUpdates];
+	}
+	if (parsed.command !== "tab" && parsed.command !== "batch") {
+		return [];
+	}
+	const json = parseJsonSafe(stdout);
+	if (parsed.command === "tab") {
+		return extractSingleTabUpdate(parsed, json);
+	}
+	if (!Array.isArray(json)) {
+		return [];
+	}
+	return json
+		.map((step) => extractBatchStepTabUpdate(step))
+		.filter((update): update is TabSyncUpdate => update !== undefined);
+}
+
+function isUnexpectedLocalBrowserData(data: unknown): boolean {
+	if (!isRecord(data) || !isRecord(data.lifecycle)) {
+		return false;
+	}
+	const lifecycle = data.lifecycle;
+	if (lifecycle.relaunchedBrowser === true) {
+		return false;
+	}
+	return lifecycle.launched === true || lifecycle.reused === false;
+}
+
+/** Detect stale CDP disconnection errors after a shared browser host restarts. */
+export function isStaleCdpError(output: string): boolean {
+	return /ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
+		output,
+	);
+}
+
+/**
+ * Defense-in-depth check: on a shared-CDP route, if upstream's `data.lifecycle` reports
+ * `launched === true` or `reused === false`, the pinned daemon exited and upstream
+ * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
+ */
+export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
+	const parsed = parseJsonSafe(stdout);
+	if (Array.isArray(parsed)) {
+		return parsed.some((step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result));
+	}
+	return isRecord(parsed) && isUnexpectedLocalBrowserData(parsed.data);
+}
+
+/** Apply ordered tab updates to the active `targetId` and session-owned `ownedTargetIds`. */
+export function applyTabSyncUpdates(
+	current: { readonly targetId?: string; readonly ownedTargetIds?: readonly string[] },
+	updates: readonly TabSyncUpdate[],
+): { readonly targetId?: string; readonly ownedTargetIds: string[] } {
+	let targetId = current.targetId;
+	const initialOwned =
+		current.ownedTargetIds ??
+		(current.targetId !== undefined && current.targetId.length > 0 ? [current.targetId] : []);
+	const owned = new Set<string>(initialOwned);
+	for (const update of updates) {
+		if (update.action === "new") {
+			targetId = update.targetId;
+			owned.add(update.targetId);
+		} else if (update.action === "switch") {
+			targetId = update.targetId;
+		} else {
+			owned.delete(update.targetId);
+			if (targetId === update.targetId) {
+				targetId = undefined;
+			}
+		}
+	}
+	return {
+		...(targetId !== undefined && targetId.length > 0 ? { targetId } : {}),
+		ownedTargetIds: [...owned],
+	};
+}

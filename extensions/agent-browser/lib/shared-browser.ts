@@ -3,7 +3,6 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
-	renameSync,
 	statSync,
 	rmSync,
 	unlinkSync,
@@ -11,6 +10,7 @@ import {
 	closeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import type { ParsedArgv } from "./argv.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
@@ -19,6 +19,7 @@ import {
 } from "./config.js";
 import {
 	authMarkerPath,
+	matchesAgentBrowserDaemonProcess,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
 	resolveDirectBrowserExecutable,
@@ -29,6 +30,19 @@ import {
 	stopSharedHostLocked,
 } from "./direct-browser.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser, withBackgroundEnv } from "./process.js";
+import {
+	applyTabSyncUpdates,
+	type AttachedSessionRecord,
+	didUnexpectedlyLaunchLocalBrowser,
+	extractTabSyncUpdates,
+	extractTargetId,
+	getOwnedTargets,
+	isStaleCdpError,
+	markerPath,
+	readAttachedMarker,
+	type TabSyncUpdate,
+	writeAttachedMarker,
+} from "./tab-sync.js";
 
 export {
 	buildLinuxContainerBrowserFlags,
@@ -36,6 +50,7 @@ export {
 	type OpenSharedAuthResult,
 	resolveUpstreamLaunchFlags,
 } from "./direct-browser.js";
+export { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError };
 
 interface HostEndpoint {
 	readonly port: number;
@@ -46,12 +61,6 @@ export interface SharedHostInfo extends HostEndpoint {
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
-}
-
-interface AttachedSessionRecord extends HostEndpoint {
-	readonly pid?: number;
-	readonly targetId?: string;
-	readonly owners: number[];
 }
 
 const LOCK_POLL_MS = 100;
@@ -311,57 +320,6 @@ export async function ensureSharedHost(options: {
 	});
 }
 
-function markerPath(directory: string, sessionName: string): string {
-	return join(directory, ".pi-tabs", `${sessionName}.json`);
-}
-
-function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
-	try {
-		const record: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isRecord(record) || !isValidPort(record.port)) {
-			return undefined;
-		}
-		return {
-			port: record.port,
-			...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
-			...(typeof record.pid === "number" ? { pid: record.pid } : {}),
-			...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
-			owners: Array.isArray(record.owners)
-				? record.owners.filter((pid): pid is number => typeof pid === "number")
-				: [],
-		};
-	} catch (error) {
-		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") {
-			return undefined;
-		}
-		throw error;
-	}
-}
-
-function writeAttachedMarker(path: string, record: AttachedSessionRecord): void {
-	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
-	renameSync(temp, path);
-}
-
-function extractTargetId(stdout: string): string | undefined {
-	const trimmed = stdout.trim();
-	if (!trimmed.startsWith("{")) {
-		return undefined;
-	}
-	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		if (!isRecord(parsed) || !isRecord(parsed.data)) {
-			return undefined;
-		}
-		return typeof parsed.data.targetId === "string" && parsed.data.targetId.length > 0
-			? parsed.data.targetId
-			: undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 interface DaemonInfo {
 	readonly active: boolean;
 	readonly pid?: number;
@@ -477,14 +435,21 @@ async function disconnectDaemon(
 }
 
 async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
-	if (
-		hasText(record.targetId) &&
-		(await closeTargetViaCdp(record.port, record.targetId)) === "failed"
-	) {
+	const failed: string[] = [];
+	for (const targetId of getOwnedTargets(record)) {
+		const status = await closeTargetViaCdp(record.port, targetId);
+		if (status === "host-down") {
+			return CLOSED;
+		}
+		if (status === "failed") {
+			failed.push(targetId);
+		}
+	}
+	if (failed.length > 0) {
 		return {
 			closed: false,
 			stdout: "",
-			stderr: `Failed to close tab ${record.targetId} on shared CDP port ${record.port}.`,
+			stderr: `Failed to close tab ${failed.join(", ")} on shared CDP port ${record.port}.`,
 		};
 	}
 	return CLOSED;
@@ -520,7 +485,12 @@ async function resolveAttachmentLiveness(
 	env: NodeJS.ProcessEnv,
 ): Promise<{ readonly alive: boolean; readonly cdpConnected: boolean | undefined }> {
 	if (prev?.pid !== undefined) {
-		return { alive: isProcessAlive(prev.pid), cdpConnected: undefined };
+		if (!isProcessAlive(prev.pid)) {
+			return { alive: false, cdpConnected: undefined };
+		}
+		if (matchesAgentBrowserDaemonProcess(prev.pid, env)) {
+			return { alive: true, cdpConnected: undefined };
+		}
 	}
 	const info = await queryAttachedDaemonInfo(sessionName, cwd, env);
 	return { alive: info.active, cdpConnected: info.cdpConnected };
@@ -631,6 +601,7 @@ async function persistAttachedMarker(options: {
 	readonly host: SharedHostInfo;
 	readonly owners: number[];
 	readonly targetId: string | undefined;
+	readonly ownedTargetIds: string[];
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
@@ -640,6 +611,7 @@ async function persistAttachedMarker(options: {
 		...(hasText(options.host.browserId) ? { browserId: options.host.browserId } : {}),
 		owners: options.owners,
 		...(hasText(options.targetId) ? { targetId: options.targetId } : {}),
+		ownedTargetIds: options.ownedTargetIds,
 	};
 	writeAttachedMarker(options.path, record);
 	const { pid } = await queryAttachedDaemonInfo(options.sessionName, options.cwd, options.env);
@@ -649,6 +621,19 @@ async function persistAttachedMarker(options: {
 	if (options.legacy !== options.path) {
 		rmSync(options.legacy, { force: true });
 	}
+}
+
+function resolveNextOwnedTargets(
+	prev: AttachedSessionRecord | undefined,
+	sameHost: boolean,
+	existingTarget: string | undefined,
+	targetId: string | undefined,
+): string[] {
+	const owned = new Set<string>(sameHost && prev !== undefined ? getOwnedTargets(prev) : []);
+	if (existingTarget === undefined && hasText(targetId)) {
+		owned.add(targetId);
+	}
+	return [...owned];
 }
 
 /** One daemon name per Pi root, including when its selected profile changes. */
@@ -699,7 +684,50 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			existingTarget,
 			...(options.signal ? { signal: options.signal } : {}),
 		});
-		await persistAttachedMarker({ path, legacy, host, owners, targetId, sessionName, cwd, env });
+		const ownedTargetIds = resolveNextOwnedTargets(prev, sameHost, existingTarget, targetId);
+		await persistAttachedMarker({
+			path,
+			legacy,
+			host,
+			owners,
+			targetId,
+			ownedTargetIds,
+			sessionName,
+			cwd,
+			env,
+		});
+	});
+}
+
+/** Synchronize `.pi-tabs/<session>.json` after `tab new`, `tab <ref>`, `tab close`, or `batch`. */
+export async function syncAttachedSessionTabs(options: {
+	readonly sessionName: string;
+	readonly parsed: ParsedArgv;
+	readonly stdout: string;
+	readonly spillUpdates?: readonly TabSyncUpdate[];
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const updates = extractTabSyncUpdates(options.parsed, options.stdout, options.spillUpdates);
+	if (updates.length === 0) {
+		return;
+	}
+	const env = options.env ?? process.env;
+	const path = markerPath(getSharedProfilesRoot(env), options.sessionName);
+	if (!existsSync(path)) {
+		return;
+	}
+	await withProfileLock(`${path}.lock`, async () => {
+		const record = readAttachedMarker(path);
+		if (!record) {
+			return;
+		}
+		const next = applyTabSyncUpdates(record, updates);
+		const { targetId: _prevTarget, ...rest } = record;
+		writeAttachedMarker(path, {
+			...rest,
+			...(next.targetId !== undefined ? { targetId: next.targetId } : {}),
+			ownedTargetIds: next.ownedTargetIds,
+		});
 	});
 }
 
@@ -710,7 +738,12 @@ async function isRecordedDaemonAlive(
 	env: NodeJS.ProcessEnv,
 ): Promise<boolean> {
 	if (record.pid !== undefined) {
-		return isProcessAlive(record.pid);
+		if (!isProcessAlive(record.pid)) {
+			return false;
+		}
+		if (matchesAgentBrowserDaemonProcess(record.pid, env)) {
+			return true;
+		}
 	}
 	return (await queryAttachedDaemonInfo(sessionName, cwd, env)).active;
 }
@@ -831,38 +864,4 @@ export async function inspectSharedHostStatus(
 		profileLabel,
 		...(hasText(executablePath) ? { executablePath } : {}),
 	};
-}
-
-/** Detect stale CDP disconnection errors after a shared browser host restarts. */
-export function isStaleCdpError(output: string): boolean {
-	return /ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
-		output,
-	);
-}
-
-/**
- * Defense-in-depth check: on a shared-CDP route, if upstream's `data.lifecycle` reports
- * `launched === true` or `reused === false`, the pinned daemon exited and upstream
- * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
- * Note: `effectiveLaunch.browserLaunched` is `true` even for healthy reused attached sessions,
- * so we key strictly on the per-call `launched` / `reused` fields.
- */
-export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
-	const trimmed = stdout.trim();
-	if (!trimmed.startsWith("{")) {
-		return false;
-	}
-	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		if (!isRecord(parsed) || !isRecord(parsed.data) || !isRecord(parsed.data.lifecycle)) {
-			return false;
-		}
-		const lifecycle = parsed.data.lifecycle;
-		if (lifecycle.relaunchedBrowser === true) {
-			return false;
-		}
-		return lifecycle.launched === true || lifecycle.reused === false;
-	} catch {
-		return false;
-	}
 }
