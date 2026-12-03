@@ -3,12 +3,14 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
 import {
 	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 } from "../extensions/agent-browser/lib/process.js";
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
+import { renderOverflow } from "../extensions/agent-browser/lib/spill.js";
 import {
 	createTestEventsPi,
 	createTestToolContext,
@@ -705,6 +707,81 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			if (typeof utf8Res.details.outputPath === "string") {
 				rmSync(utf8Res.details.outputPath, { force: true });
 			}
+		},
+	);
+
+	nodeIt(
+		"extracts spill.tabUpdates for >256 KiB single-command tab new/switch/close and omits failed or read-only tab spills",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-spill-tab-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-spill-tab.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+const pad = "S".repeat(270 * 1024);
+if (args.includes("fail-tab")) {
+	console.log(JSON.stringify({ success: false, error: "Tab failed", data: { snapshot: pad, targetId: "T_SHOULD_IGNORE" } }));
+	process.exit(1);
+}
+if (args.includes("tab") && args.includes("new")) {
+	console.log(JSON.stringify({ success: true, data: { snapshot: pad, targetId: "T_SPILL_NEW" }, error: null }));
+	return;
+}
+if (args.includes("tab") && args.includes("switch")) {
+	console.log(JSON.stringify({ success: true, data: { snapshot: pad, targetId: "T_SPILL_SWITCH" }, error: null }));
+	return;
+}
+if (args.includes("tab") && args.includes("close")) {
+	console.log(JSON.stringify({ success: true, data: { snapshot: pad, closed: true, targetId: "T_SPILL_CLOSE" }, error: null }));
+	return;
+}
+console.log(JSON.stringify({ success: true, data: { tabs: [{ targetId: "T1", title: pad }], targetId: "T_LIST" }, error: null }));
+`,
+			);
+			chmodSync(bin, 0o755);
+			const env = { ...process.env, PI_AGENT_BROWSER_BIN: bin };
+			const runSpill = async (args: readonly string[]) => {
+				const parsed = parseArgv(args);
+				const proc = await runAgentBrowser({
+					args,
+					cwd: dir,
+					env,
+					renderOverflow: (out, err, code) =>
+						renderOverflow(out, err, code, {
+							json: true,
+							explicitJson: parsed.explicitJson === true,
+							cwd: dir,
+							...(parsed.command !== undefined ? { command: parsed.command } : {}),
+							...(parsed.subcommand !== undefined ? { subcommand: parsed.subcommand } : {}),
+							maxScreenshots: 4,
+						}),
+				});
+				if (proc.spill?.path !== undefined) {
+					rmSync(proc.spill.path, { force: true });
+				}
+				return proc;
+			};
+
+			const newProc = await runSpill(["tab", "new", "https://example.com"]);
+			assert.deepEqual(newProc.spill?.tabUpdates, [{ action: "new", targetId: "T_SPILL_NEW" }]);
+
+			const switchProc = await runSpill(["tab", "switch", "t2"]);
+			assert.deepEqual(switchProc.spill?.tabUpdates, [
+				{ action: "switch", targetId: "T_SPILL_SWITCH" },
+			]);
+
+			const closeProc = await runSpill(["tab", "close", "t2"]);
+			assert.deepEqual(closeProc.spill?.tabUpdates, [
+				{ action: "close", targetId: "T_SPILL_CLOSE" },
+			]);
+
+			const failedProc = await runSpill(["tab", "new", "fail-tab"]);
+			assert.equal(failedProc.spill?.tabUpdates, undefined);
+
+			const listProc = await runSpill(["tab", "list"]);
+			assert.equal(listProc.spill?.tabUpdates, undefined);
 		},
 	);
 });

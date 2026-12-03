@@ -33,6 +33,8 @@ interface OverflowOptions {
 	readonly json: boolean;
 	readonly explicitJson: boolean;
 	readonly cwd: string;
+	readonly command?: string;
+	readonly subcommand?: string;
 	readonly outputPath?: string;
 	readonly screenshot?: (path: string | undefined, batch: boolean) => string | undefined;
 	readonly maxScreenshots: number;
@@ -199,6 +201,20 @@ function formatBatchStepFailureSummary(doc: Document, step: Span, stepNumber: nu
 	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
 }
 
+function extractTabUpdateFromDataSpan(
+	doc: Document,
+	dataSpan: Span | undefined,
+	command: string | undefined,
+	subcommand: string | undefined,
+): TabSyncUpdate | undefined {
+	const action = classifyTabAction(command, subcommand);
+	if (action === undefined || !dataSpan || doc.byte(dataSpan.start) !== 123) {
+		return undefined;
+	}
+	const targetId = readSmallJsonString(doc, doc.field(dataSpan, "targetId"));
+	return targetId !== undefined ? { action, targetId } : undefined;
+}
+
 function extractBatchStepTabUpdateFromDoc(
 	doc: Document,
 	step: Span,
@@ -212,9 +228,7 @@ function extractBatchStepTabUpdateFromDoc(
 		return undefined;
 	}
 	const parsedStep = parseArgv(cmdTokens);
-	const action = classifyTabAction(parsedStep.command, parsedStep.subcommand);
-	const targetId = readSmallJsonString(doc, doc.field(resultSpan, "targetId"));
-	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
+	return extractTabUpdateFromDataSpan(doc, resultSpan, parsedStep.command, parsedStep.subcommand);
 }
 
 function withBatchFailureHeader(
@@ -360,6 +374,19 @@ function selectObjectOverflowContent(
 	return state.fallback;
 }
 
+function collectObjectScreenshot(
+	doc: Document,
+	data: Span | undefined,
+	ok: boolean,
+	options: OverflowOptions,
+): string[] {
+	if (!ok || !data || options.maxScreenshots <= 0) {
+		return [];
+	}
+	const resolved = resolveScreenshotFromSpan(doc, data, false, options);
+	return hasText(resolved) ? [resolved] : [];
+}
+
 function renderObjectOverflow(
 	doc: Document,
 	root: Span,
@@ -375,13 +402,11 @@ function renderObjectOverflow(
 	const data = doc.field(root, "data");
 	const errorCode = readSmallJsonString(doc, doc.field(root, "code"));
 	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, data);
-	const screenshots: string[] = [];
-	if (ok && data && options.maxScreenshots > 0) {
-		const resolved = resolveScreenshotFromSpan(doc, data, false, options);
-		if (hasText(resolved)) {
-			screenshots.push(resolved);
-		}
-	}
+	const tabUpdate =
+		ok && data !== undefined
+			? extractTabUpdateFromDataSpan(doc, data, options.command, options.subcommand)
+			: undefined;
+	const screenshots = collectObjectScreenshot(doc, data, ok, options);
 	const content = selectObjectOverflowContent(doc, root, options, {
 		ok,
 		hasStderr,
@@ -393,6 +418,7 @@ function renderObjectOverflow(
 		screenshots,
 		...(errorCode !== undefined ? { errorCode } : {}),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
+		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
 	};
 }
 

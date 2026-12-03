@@ -573,13 +573,25 @@ if (args.includes("tab") && args.includes("new")) {
 		fs.rmSync(process.env.FAULT_MARKER_PATH, { force: true });
 		fs.mkdirSync(process.env.FAULT_MARKER_PATH, { recursive: true });
 	}
+	if (args.includes("https://spill-new.example")) {
+		console.log(JSON.stringify({ success: true, data: { snapshot: "S".repeat(270 * 1024), tabId: "t5", targetId: "T5", url: "https://spill-new.example" }, error: null }));
+		return;
+	}
 	const targetId = args.includes("https://second.example") ? "T3" : "T2";
 	console.log(JSON.stringify({ success: true, data: { tabId: targetId.toLowerCase(), targetId, url: "about:blank" }, error: null }));
 	process.exit(0);
 }
 if (args.includes("tab") && args.includes("close")) {
+	if (args.includes("t5")) {
+		console.log(JSON.stringify({ success: true, data: { snapshot: "S".repeat(270 * 1024), closed: true, targetId: "T5" }, error: null }));
+		return;
+	}
 	console.log(JSON.stringify({ success: true, data: { closed: true, targetId: "T2" }, error: null }));
 	process.exit(0);
+}
+if (args.includes("tab") && args.includes("switch") && args.includes("t-other-spill")) {
+	console.log(JSON.stringify({ success: true, data: { snapshot: "S".repeat(270 * 1024), tabId: "t1", targetId: "T_OTHER" }, error: null }));
+	return;
 }
 if (args.includes("tab") && args.includes("t-other")) {
 	console.log(JSON.stringify({ success: true, data: { tabId: "t1", targetId: "T_OTHER" }, error: null }));
@@ -667,6 +679,49 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			await tool.execute("s4", { args: ["batch", "tab-batch"] }, undefined, undefined, ctx);
 			rec = parseJsonRecord(readFileSync(marker, "utf8"));
 			assert.equal(rec.targetId, "T4");
+			assert.deepEqual(rec.ownedTargetIds, ["T3", "T4"]);
+
+			// Oversized (>256 KiB) single-command tab new / tab switch / tab close spills must still sync .pi-tabs/<session>.json.
+			const spillNewRes = await tool.execute(
+				"s4-spill-new",
+				{ args: ["tab", "new", "https://spill-new.example"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			if (typeof spillNewRes.details.outputPath === "string") {
+				rmSync(spillNewRes.details.outputPath, { force: true });
+			}
+			rec = parseJsonRecord(readFileSync(marker, "utf8"));
+			assert.equal(rec.targetId, "T5");
+			assert.deepEqual(rec.ownedTargetIds, ["T3", "T4", "T5"]);
+
+			const spillSwitchRes = await tool.execute(
+				"s4-spill-switch",
+				{ args: ["tab", "switch", "t-other-spill"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			if (typeof spillSwitchRes.details.outputPath === "string") {
+				rmSync(spillSwitchRes.details.outputPath, { force: true });
+			}
+			rec = parseJsonRecord(readFileSync(marker, "utf8"));
+			assert.equal(rec.targetId, "T_OTHER");
+			assert.deepEqual(rec.ownedTargetIds, ["T3", "T4", "T5"]);
+
+			const spillCloseRes = await tool.execute(
+				"s4-spill-close",
+				{ args: ["tab", "close", "t5"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			if (typeof spillCloseRes.details.outputPath === "string") {
+				rmSync(spillCloseRes.details.outputPath, { force: true });
+			}
+			rec = parseJsonRecord(readFileSync(marker, "utf8"));
+			assert.equal(rec.targetId, "T_OTHER");
 			assert.deepEqual(rec.ownedTargetIds, ["T3", "T4"]);
 
 			// Post-run tab-marker sync failures must not turn a completed command into a tool error.
