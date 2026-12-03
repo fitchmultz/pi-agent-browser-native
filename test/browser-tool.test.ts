@@ -723,7 +723,8 @@ const args = process.argv.slice(2);
 const pad = "S".repeat(270 * 1024);
 if (args.includes("fail-tab")) {
 	console.log(JSON.stringify({ success: false, error: "Tab failed", data: { snapshot: pad, targetId: "T_SHOULD_IGNORE" } }));
-	process.exit(1);
+	process.exitCode = 1;
+	return;
 }
 if (args.includes("tab") && args.includes("new")) {
 	console.log(JSON.stringify({ success: true, data: { snapshot: pad, targetId: "T_SPILL_NEW" }, error: null }));
@@ -778,10 +779,15 @@ console.log(JSON.stringify({ success: true, data: { tabs: [{ targetId: "T1", tit
 			]);
 
 			const failedProc = await runSpill(["tab", "new", "fail-tab"]);
-			assert.equal(failedProc.spill?.tabUpdates, undefined);
+			assert.equal(failedProc.exitCode, 1);
+			assert.ok(failedProc.spill !== undefined);
+			assert.equal(failedProc.spill.ok, false);
+			assert.equal(failedProc.spill.tabUpdates, undefined);
 
 			const listProc = await runSpill(["tab", "list"]);
-			assert.equal(listProc.spill?.tabUpdates, undefined);
+			assert.ok(listProc.spill !== undefined);
+			assert.ok(listProc.spill.bytes > 256 * 1024);
+			assert.equal(listProc.spill.tabUpdates, undefined);
 		},
 	);
 });
