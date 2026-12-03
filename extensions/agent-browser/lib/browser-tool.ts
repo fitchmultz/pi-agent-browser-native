@@ -179,6 +179,8 @@ function createOverflowRenderer(
 			json: useJsonEnvelope,
 			explicitJson: ctx.parsed.explicitJson === true,
 			cwd: ctx.cwd,
+			...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
+			...(hasText(ctx.parsed.subcommand) ? { subcommand: ctx.parsed.subcommand } : {}),
 			maxScreenshots: MAX_BATCH_IMAGES,
 			...(isImageCommand
 				? {
