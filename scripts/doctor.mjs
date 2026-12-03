@@ -94,7 +94,7 @@ function checkPi() {
 	const piRaw = readVersionOutput("pi", ["--version"]);
 	const hasRaw = piRaw !== undefined && piRaw.length > 0;
 	const piVer = hasRaw ? parseSemver(piRaw) : undefined;
-	const piMin = parseSemver(MINIMUM_PI_VERSION) ?? [1, 7, 0];
+	const piMin = parseSemver(MINIMUM_PI_VERSION) ?? [1, 8, 0];
 	if (piVer && cmpSemver(piVer, piMin) >= 0) {
 		console.log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
 		return true;

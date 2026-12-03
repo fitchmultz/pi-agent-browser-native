@@ -11,7 +11,7 @@ Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser
 
 - **Platforms:** Apple Silicon macOS (`darwin`) and Linux (`linux`)
 - **Node.js:** `^24.22.3 || >=26.13.1`
-- **Pi:** `>=1.7.0`
+- **Pi:** `>=1.8.0`
 - **`agent-browser`:** `>=0.45.0` installed separately on `PATH` (`npm install -g agent-browser && agent-browser install`)
 
 ## Install

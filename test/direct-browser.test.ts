@@ -315,7 +315,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 
 				// Immediate non-zero exit rejects BOTH headed openSharedAuthWindow and headless ensureSharedHost.
 				const failingBrowser = join(dir, "failing-chrome");
-				writeFileSync(failingBrowser, "#!/usr/bin/env node\nprocess.exit(1);\n");
+				writeFileSync(failingBrowser, "#!/bin/sh\nexit 1\n");
 				chmodSync(failingBrowser, 0o755);
 				await assert.rejects(
 					() =>
