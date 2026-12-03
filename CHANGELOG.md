@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+## 0.9.60 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+
 - Reuse the same isolated browser across fresh tool calls until it closes. Keep explicit `--session` browsers open on Pi shutdown.
 - Explain how to keep shared logins without passing `--session` or `--profile` in the tool's `args`.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: reuse fresh browser sessions and clarify shared auth (PAB-216) (#482) ([b9711e7](https://github.com/fitchmultz/pi-agent-browser-native/commit/b9711e727d78f762acfe921221962b8bbe6326cc))
+
+### What's Changed
+
+- fix: reuse fresh browser sessions and clarify shared auth (PAB-216) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/482
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.59...v0.9.60
 
 ## 0.9.59 - 2026-12-03
 
