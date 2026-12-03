@@ -491,7 +491,8 @@ if (args.includes("large-fail")) {
 	const huge = "S".repeat(270 * 1024);
 	const longCookie = "LONG-COOKIE-SECRET-" + "x".repeat(1200);
 	const longAuthUrl = "https://" + "u".repeat(80) + ":hunter2@example.com/" + "a".repeat(200);
-	const longErrWithAuthUrl = "e".repeat(480) + " https://admin:errsecret42@example.com/path";
+	const longErrWithAuthUrl =
+		"e".repeat(468) + " https://admin:errsecret42@" + "h".repeat(30) + ".example.com/path";
 	console.log(JSON.stringify([
 		{ command: ["snapshot"], success: true, result: { snapshot: huge } },
 		{ command: ["cookies", "set", "sid", longCookie], success: false, code: "TIMEOUT", error: "Timeout waiting for #missing" },
@@ -560,15 +561,23 @@ console.log(JSON.stringify([
 				"long URL userinfo must be redacted before summary truncation",
 			);
 			assert.ok(
-				!spilledText.includes("errsecret42"),
+				!spilledText.includes("https://admin:") &&
+					!spilledText.includes("errse") &&
+					!spilledText.includes("errsecret42"),
 				"URL userinfo straddling error summary truncation boundary must be redacted",
+			);
+			assert.ok(
+				spilledText.includes("https://%5BREDACTED"),
+				"redacted error summary must retain redacted URL prefix",
 			);
 			const spillFile = spilledErr.details.outputPath;
 			assert.ok(typeof spillFile === "string" && existsSync(spillFile));
 			const spillRaw = readFileSync(spillFile, "utf8");
 			assert.ok(!spillRaw.includes("hunter2"), "long URL userinfo must not leak into spill file");
 			assert.ok(
-				!spillRaw.includes("errsecret42"),
+				!spillRaw.includes("https://admin:") &&
+					!spillRaw.includes("errse") &&
+					!spillRaw.includes("errsecret42"),
 				"URL userinfo in error summary must not leak into spill file",
 			);
 			assert.ok(
