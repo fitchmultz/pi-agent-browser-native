@@ -307,17 +307,12 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 				["--proxy", "http://127.0.0.1:8080", "open", "https://example.com"],
 				["--proxy-bypass", "localhost", "open", "https://example.com"],
 				["--allowed-domains", "example.com", "open", "https://example.com"],
-				["--action-policy", "deny", "open", "https://example.com"],
-				["--confirm-actions", "click", "open", "https://example.com"],
-				["--confirm-interactive", "open", "https://example.com"],
 				["--allow-file-access", "open", "file:///tmp/index.html"],
 				["--ca-cert", "/tmp/ca.pem", "open", "https://example.com"],
-				["--no-ca-cert", "open", "https://example.com"],
 				["--cdp", "9222", "get", "url"],
 				["--cdp-headers", '{"Authorization":"Bearer x"}', "get", "url"],
 				["--auto-connect", "get", "url"],
 				["--no-auto-connect", "open", "https://example.com"],
-				["--no-pin-tab", "open", "https://example.com"],
 				["--profile", "/tmp/custom-prof", "open", "https://example.com"],
 				["--state", "/tmp/state.json", "open", "https://example.com"],
 				["--session-name", "persisted-auth", "open", "https://example.com"],
@@ -337,7 +332,6 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 				["--capture", "/tmp/net.har", "open", "https://example.com"],
 				["--webgpu", "open", "https://example.com"],
 				["--no-webmcp", "open", "https://example.com"],
-				["--idle-timeout", "5000", "open", "https://example.com"],
 				["--restore", "saved-key", "open", "https://example.com"],
 				["--relaunch", "open", "https://example.com"],
 				["connect", "9222"],
@@ -374,6 +368,26 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 			const normalShared = plan(["get", "url"]);
 			assert.equal(normalShared.kind, "shared");
 			assert.equal(normalShared.sessionName, rootSession);
+
+			// Per-command / in-place session settings apply to the attached shared session rather than detaching.
+			const inPlaceSharedCases: readonly (readonly string[])[] = [
+				["--action-policy", "/tmp/policy.json", "get", "url"],
+				["--confirm-actions", "click", "get", "url"],
+				["--confirm-interactive", "get", "url"],
+				["--no-pin-tab", "get", "url"],
+				["--no-ca-cert", "get", "url"],
+				["--idle-timeout", "5000", "get", "url"],
+				["--restore-save", "always", "get", "url"],
+				["--restore-check-url", "https://example.com/*", "get", "url"],
+				["--restore-check-text", "Signed in", "get", "url"],
+				["--restore-check-selector", "#app", "get", "url"],
+				["--restore-check-fn", "Boolean(window.app)", "get", "url"],
+			];
+			for (const args of inPlaceSharedCases) {
+				const route = plan(args);
+				assert.equal(route.kind, "shared", `expected shared route for ${args.join(" ")}`);
+				assert.equal(route.sessionName, rootSession, `expected root session for ${args.join(" ")}`);
+			}
 
 			const explicitSess = plan([
 				"--session",

@@ -141,7 +141,10 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 			);
 			const searchTypeProp = expectRecord(props.searchType, "properties.searchType");
 			assert.deepEqual(searchTypeProp.enum, ["deep", "deep-lite", "auto", "lite"]);
-			assert.match(String(searchTypeProp.description), /default deep.*cited synthesis/u);
+			assert.match(
+				String(searchTypeProp.description),
+				/configured defaultSearchType, else deep.*cited synthesis/u,
+			);
 
 			// TypeBox Value.Check and Pi AJV validateToolArguments both validate enum values.
 			assert.equal(

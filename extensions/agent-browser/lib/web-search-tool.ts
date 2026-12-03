@@ -56,7 +56,7 @@ export const WebSearchParamsSchema = Type.Object({
 	searchType: Type.Optional(
 		stringEnum(
 			["deep", "deep-lite", "auto", "lite"],
-			"Exa mode (default deep: multi-step research + cited synthesis; deep-lite: fast synthesis; auto: ranked URLs; lite: cached).",
+			"Exa mode (default: configured defaultSearchType, else deep): deep (multi-step research + cited synthesis), deep-lite (fast synthesis), auto (ranked URLs), lite (cached).",
 		),
 	),
 	objective: Type.Optional(
