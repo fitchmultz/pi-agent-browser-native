@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.61 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: standardize fleet automation refs and Node tooling (#483) ([865fa11](https://github.com/fitchmultz/pi-agent-browser-native/commit/865fa118a23bede9de1774538ab7430adfa10a36))
+
+### What's Changed
+
+- ci: standardize fleet automation refs and Node tooling by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/483
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.60...v0.9.61
+
 ## 0.9.60 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
