@@ -8,7 +8,7 @@ Thin native Pi integration for `agent-browser` plus optional Exa/Brave companion
 - **Keep the wrapper thin and passthrough-first.** Pass `args` directly to `agent-browser --json` via `child_process.spawn` with zero hidden probes, zero wrapper-owned command/safety gates, and zero runtime npm dependencies.
 - **Persistent shared Brave auth is the default (`browser.mode: "shared"`).** One persistent host browser (`pi-shared-browser[-<profile>]`) uses an isolated profile under `~/.pi/agent-browser/`; every Pi root session attaches in its own private pinned tab (`--cdp --pin-tab --idle-timeout 1800000`) with PID-verified attach liveness and `browserLaunched` recovery. Never open live desktop Brave/Chrome user-data folders in-place.
 - **Zero runtime dependencies.** Keep `"dependencies"` empty in `package.json`; bundle the extension (`dist/extensions/agent-browser/index.js`) and CLI (`dist/cli/config.js`) cleanly via `scripts/build.mjs` (`esbuild`).
-- **Supported platforms:** Apple Silicon macOS (`darwin`) and Linux (`linux`) are the supported and tested targets (`package.json` declares `"os": ["darwin", "linux", "android"]` so Termux/Android installs cleanly while rejecting unsupported Windows). Require Node `^24.22.3 || >=26.13.1` and Pi `>=1.8.0`.
+- **Supported platforms:** Apple Silicon macOS (`darwin`) and Linux (`linux`) are the supported and tested targets (`package.json` declares `"os": ["darwin", "linux", "android"]` so Termux/Android installs cleanly while rejecting unsupported Windows). Require Node `>=24.22.3 <25 || >=26.13.1` and Pi `>=1.8.0`.
 
 ## Module Map
 

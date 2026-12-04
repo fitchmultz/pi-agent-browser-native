@@ -303,7 +303,7 @@ function main() {
 
 Usage: pi-agent-browser-doctor
 
-Checks Node.js (^24.22.3 || >=26.13.1), agent-browser (or PI_AGENT_BROWSER_BIN, >= ${MINIMUM_AGENT_BROWSER_VERSION}),
+Checks Node.js (>=24.22.3 <25 || >=26.13.1), agent-browser (or PI_AGENT_BROWSER_BIN, >= ${MINIMUM_AGENT_BROWSER_VERSION}),
 Pi (>= ${MINIMUM_PI_VERSION}), and browser binary configuration (browser.executablePath,
 AGENT_BROWSER_EXECUTABLE_PATH, or auto-detected Brave/Chrome/Chromium).`);
 		return 0;
@@ -315,7 +315,7 @@ AGENT_BROWSER_EXECUTABLE_PATH, or auto-detected Brave/Chrome/Chromium).`);
 		console.log(`✓ Node.js version is supported: ${nodeVer}`);
 	} else {
 		console.log(
-			`✗ Node running this doctor is unsupported: ${nodeVer} (requires ^24.22.3 || >=26.13.1)`,
+			`✗ Node running this doctor is unsupported: ${nodeVer} (requires >=24.22.3 <25 || >=26.13.1)`,
 		);
 		console.log("  Note: Pi may use a different runtime or Node executable.");
 		failures += 1;
