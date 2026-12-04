@@ -4,7 +4,7 @@
 
 - **Repository:** `fitchmultz/pi-agent-browser-native`
 - **Adopted standard:** Strict Oxlint and Oxfmt Engineering Standard `v5.8` ([pinned release](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md); canonical latest specification at [fitchhub.com/standards/oxlint-oxfmt.md](https://fitchhub.com/standards/oxlint-oxfmt.md))
-- **Supported runtimes and package manager:** Node.js `^24.22.3 || >=26.13.1` on macOS (`darwin`), Linux (`linux`), and Android/Termux (`android`); `npm@12.2.0`
+- **Supported runtimes and package manager:** Node.js `>=24.22.3 <25 || >=26.13.1` on macOS (`darwin`), Linux (`linux`), and Android/Termux (`android`); `npm@12.2.0`
 - **Installed toolchain versions:**
   - `oxlint`: `1.96.0`
   - `tsrs`: `7.1.0-beta.tsrs8` (type-aware backend replacing legacy `oxlint-tsgolint`)
