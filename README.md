@@ -103,6 +103,7 @@ After `pi install npm:pi-agent-browser-native`, invoke the CLI with `npx --packa
 
 ```bash
 npx --package pi-agent-browser-native pi-agent-browser status
+npx --package pi-agent-browser-native pi-agent-browser keys
 npx --package pi-agent-browser-native pi-agent-browser auth [url] [--profile <name>] [--headless]
 npx --package pi-agent-browser-native pi-agent-browser set browser.mode shared
 npx --package pi-agent-browser-native pi-agent-browser set browser.sharedProfile work
@@ -111,4 +112,4 @@ npx --package pi-agent-browser-native pi-agent-browser set webSearch.defaultSear
 npx --package pi-agent-browser-native pi-agent-browser unset browser.executablePath
 ```
 
-Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` instead of the global `~/.pi/config/pi-agent-browser-native/config.json`.
+Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` (in Pi sessions, loaded only when Pi trusts the project; standalone `pi-agent-browser` CLI reads `cwd` config directly) instead of the global `~/.pi/config/pi-agent-browser-native/config.json`. Run `pi-agent-browser keys` (or `--help`) to inspect every supported dotted key, default, allowed value, layer precedence, environment override vs fallback, and `$ENV` / `!command` secret syntax.

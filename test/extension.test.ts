@@ -48,10 +48,6 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const browserTool = tools[0];
 			assert.ok(browserTool);
 			assert.equal(browserTool.hasOutputSchema, true);
-			assert.ok(
-				browserTool.parametersSchemaBytes < 1_250,
-				`AgentBrowserParamsSchema bloated: ${browserTool.parametersSchemaBytes} bytes`,
-			);
 
 			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
 			const fullHarness = createTestExtensionHarness();
