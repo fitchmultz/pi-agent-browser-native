@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.64 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(docs): replace prose rules with checks and ablate agent docs (PAB-219) (#487) ([f2d1cdf](https://github.com/fitchmultz/pi-agent-browser-native/commit/f2d1cdf34d4bcc46f7fc03dad299299ba0f800ea))
+
+### What's Changed
+
+- chore(docs): replace prose rules with checks and ablate agent docs (PAB-219) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/487
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.63...v0.9.64
+
 ## 0.9.63 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
