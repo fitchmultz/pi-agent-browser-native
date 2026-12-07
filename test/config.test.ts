@@ -240,7 +240,10 @@ nodeDescribe("config loading and precedence", () => {
 				"PI_AGENT_BROWSER_MODE",
 				"PI_AGENT_BROWSER_PROFILE_ROOT",
 				"AGENT_BROWSER_EXECUTABLE_PATH",
-				"trusted workspaces only",
+				"when Pi trusts the project; standalone pi-agent-browser CLI loads cwd config directly",
+				"env override: PI_AGENT_BROWSER_MODE",
+				"env fallback when unset: AGENT_BROWSER_EXECUTABLE_PATH",
+				"env fallback when unset: EXA_API_KEY",
 				"!command",
 			]) {
 				assert.ok(

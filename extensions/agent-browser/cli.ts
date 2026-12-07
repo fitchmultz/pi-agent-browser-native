@@ -1,6 +1,8 @@
 import { parseArgs } from "node:util";
 import {
 	CONFIG_KEY_SPECS,
+	CONFIG_PRECEDENCE_LAYERS,
+	CONFIG_SECRET_SYNTAX,
 	formatConfigKeysReference,
 	formatRedactedConfig,
 	getGlobalConfigPath,
@@ -26,8 +28,8 @@ Usage:
       Show resolved config (redacted), shared browser status, and search key status.
 
   pi-agent-browser keys [--json]
-      List every supported config key (type, default, allowed values, env override),
-      layer precedence (trusted project rule), and $ENV / !command secret syntax.
+      List every supported config key (type, default, allowed values, env override/fallback),
+      layer precedence (Pi project trust vs standalone CLI), and $ENV / !command secret syntax.
 
   pi-agent-browser set <key> <value> [--project]
       Validate and write a supported config key to global (or --project) config.
@@ -51,14 +53,8 @@ function runKeysCommand(rest: readonly string[]): number {
 		console.log(
 			JSON.stringify(
 				{
-					precedence: [
-						"defaults",
-						"~/.pi/config/pi-agent-browser-native/config.json (PI_AGENT_BROWSER_GLOBAL_CONFIG)",
-						"<cwd>/.pi/config/pi-agent-browser-native/config.json (trusted projects only; skipped when untrusted)",
-						"PI_AGENT_BROWSER_CONFIG",
-						"environment overrides (PI_AGENT_BROWSER_MODE, PI_AGENT_BROWSER_PROFILE_ROOT, AGENT_BROWSER_EXECUTABLE_PATH, EXA_API_KEY, BRAVE_API_KEY)",
-					],
-					secretSyntax: ["literal string", "$ENV_VAR or ${ENV_VAR}", "!command (10s timeout)"],
+					precedence: CONFIG_PRECEDENCE_LAYERS,
+					secretSyntax: CONFIG_SECRET_SYNTAX,
 					keys: CONFIG_KEY_SPECS,
 				},
 				null,

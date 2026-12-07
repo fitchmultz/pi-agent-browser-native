@@ -112,4 +112,4 @@ npx --package pi-agent-browser-native pi-agent-browser set webSearch.defaultSear
 npx --package pi-agent-browser-native pi-agent-browser unset browser.executablePath
 ```
 
-Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` (loaded for trusted projects only) instead of the global `~/.pi/config/pi-agent-browser-native/config.json`. Run `pi-agent-browser keys` (or `--help`) to inspect every supported dotted key, default, allowed value, layer precedence, environment variable override, and `$ENV` / `!command` secret syntax.
+Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` (in Pi sessions, loaded only when Pi trusts the project; standalone `pi-agent-browser` CLI reads `cwd` config directly) instead of the global `~/.pi/config/pi-agent-browser-native/config.json`. Run `pi-agent-browser keys` (or `--help`) to inspect every supported dotted key, default, allowed value, layer precedence, environment override vs fallback, and `$ENV` / `!command` secret syntax.

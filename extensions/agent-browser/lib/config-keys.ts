@@ -18,14 +18,31 @@ export const VALID_SEARCH_TYPES: readonly ExaSearchType[] = ["deep", "deep-lite"
 
 export type ConfigValueKind = "enum" | "boolean" | "nonNegativeInt" | "string" | "path" | "secret";
 
+export type ConfigEnvRelation = "override" | "fallback" | "root-dir";
+
 export interface ConfigKeySpec {
 	readonly key: string;
 	readonly kind: ConfigValueKind;
 	readonly defaultDisplay: string;
 	readonly allowedValues?: readonly string[];
 	readonly envVar?: string;
+	readonly envRelation?: ConfigEnvRelation;
 	readonly description: string;
 }
+
+export const CONFIG_PRECEDENCE_LAYERS: readonly string[] = [
+	"1. Built-in defaults (including environment fallbacks AGENT_BROWSER_EXECUTABLE_PATH, EXA_API_KEY, and BRAVE_API_KEY when the corresponding JSON key is unset)",
+	"2. Global config: ~/.pi/config/pi-agent-browser-native/config.json (path override: PI_AGENT_BROWSER_GLOBAL_CONFIG)",
+	"3. Project config: <cwd>/.pi/config/pi-agent-browser-native/config.json (in Pi sessions, loaded only when Pi trusts the project; standalone pi-agent-browser CLI loads cwd config directly)",
+	"4. Explicit file layer: PI_AGENT_BROWSER_CONFIG=/path/to/config.json",
+	"5. Environment overrides: PI_AGENT_BROWSER_MODE overrides browser.mode; PI_AGENT_BROWSER_PROFILE_ROOT overrides the ~/.pi/agent-browser base directory for default/named shared profiles (explicit browser.sharedProfileDir still wins)",
+];
+
+export const CONFIG_SECRET_SYNTAX: readonly string[] = [
+	'Literal string (redacted in "pi-agent-browser status")',
+	"$ENV_VAR or ${ENV_VAR} environment variable reference",
+	"!command args... shell secret lookup (10s timeout, trimmed stdout)",
+];
 
 export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 	{
@@ -34,6 +51,7 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 		defaultDisplay: '"shared"',
 		allowedValues: VALID_BROWSER_MODES,
 		envVar: "PI_AGENT_BROWSER_MODE",
+		envRelation: "override",
 		description:
 			"Routing mode; shared runs one persistent host browser with isolated per-session pinned tabs.",
 	},
@@ -41,6 +59,8 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 		key: "browser.sharedProfile",
 		kind: "string",
 		defaultDisplay: "(unset)",
+		envVar: "PI_AGENT_BROWSER_PROFILE_ROOT",
+		envRelation: "root-dir",
 		description: "Named shared profile under ~/.pi/agent-browser/profiles/<name>.",
 	},
 	{
@@ -48,16 +68,18 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 		kind: "path",
 		defaultDisplay: "~/.pi/agent-browser/profile",
 		envVar: "PI_AGENT_BROWSER_PROFILE_ROOT",
+		envRelation: "root-dir",
 		description:
-			"Explicit isolated directory for the default shared browser (live desktop Brave/Chrome paths are refused).",
+			"Explicit isolated directory for the default shared browser (overrides PI_AGENT_BROWSER_PROFILE_ROOT/profile; live desktop Brave/Chrome paths are refused).",
 	},
 	{
 		key: "browser.executablePath",
 		kind: "path",
-		defaultDisplay: "(auto-detected Brave/Chrome/Chromium, else agent-browser Chromium)",
+		defaultDisplay: "(AGENT_BROWSER_EXECUTABLE_PATH, else auto-detected Brave/Chrome/Chromium)",
 		envVar: "AGENT_BROWSER_EXECUTABLE_PATH",
+		envRelation: "fallback",
 		description:
-			"Explicit browser binary for shared, profile, and ephemeral modes (Linux snap shims skipped on auto-detect).",
+			"Explicit browser binary for shared, profile, and ephemeral modes (takes precedence over AGENT_BROWSER_EXECUTABLE_PATH; Linux snap shims skipped on auto-detect).",
 	},
 	{
 		key: "browser.idleTimeoutMs",
@@ -104,16 +126,20 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 	{
 		key: "webSearch.exaApiKey",
 		kind: "secret",
-		defaultDisplay: "$EXA_API_KEY",
+		defaultDisplay: "(unset; falls back to EXA_API_KEY)",
 		envVar: "EXA_API_KEY",
-		description: "Exa API key (literal string, $ENV_VAR / ${ENV_VAR}, or !command).",
+		envRelation: "fallback",
+		description:
+			"Exa API key (literal string, $ENV_VAR / ${ENV_VAR}, or !command; falls back to EXA_API_KEY only when unset).",
 	},
 	{
 		key: "webSearch.braveApiKey",
 		kind: "secret",
-		defaultDisplay: "$BRAVE_API_KEY",
+		defaultDisplay: "(unset; falls back to BRAVE_API_KEY)",
 		envVar: "BRAVE_API_KEY",
-		description: "Brave Search API key (literal string, $ENV_VAR / ${ENV_VAR}, or !command).",
+		envRelation: "fallback",
+		description:
+			"Brave Search API key (literal string, $ENV_VAR / ${ENV_VAR}, or !command; falls back to BRAVE_API_KEY only when unset).",
 	},
 ];
 
@@ -196,31 +222,39 @@ export function parseConfigCliValue(dottedKey: string, raw: string): unknown {
 	return raw;
 }
 
+function formatEnvNote(spec: ConfigKeySpec): string {
+	if (spec.envVar === undefined) {
+		return "";
+	}
+	if (spec.envRelation === "override") {
+		return `, env override: ${spec.envVar}`;
+	}
+	if (spec.envRelation === "root-dir") {
+		return `, base dir env: ${spec.envVar}`;
+	}
+	return `, env fallback when unset: ${spec.envVar}`;
+}
+
 function formatKeyLine(spec: ConfigKeySpec): string {
 	const allowed =
 		spec.allowedValues !== undefined
 			? `values: ${spec.allowedValues.join(" | ")}`
 			: `type: ${spec.kind}`;
-	const envNote = spec.envVar !== undefined ? `, env: ${spec.envVar}` : "";
-	return `  ${spec.key}\n      default: ${spec.defaultDisplay} (${allowed}${envNote})\n      ${spec.description}`;
+	return `  ${spec.key}\n      default: ${spec.defaultDisplay} (${allowed}${formatEnvNote(spec)})\n      ${spec.description}`;
 }
 
 /** Format the complete user-facing config reference directly from `CONFIG_KEY_SPECS`. */
 export function formatConfigKeysReference(): string {
 	const keyLines = CONFIG_KEY_SPECS.map((spec) => formatKeyLine(spec)).join("\n\n");
+	const precedenceLines = CONFIG_PRECEDENCE_LAYERS.map((line) => `  ${line}`).join("\n");
+	const secretLines = CONFIG_SECRET_SYNTAX.map((line) => `  - ${line}`).join("\n");
 	return `Configuration Reference (pi-agent-browser-native)
 
-Precedence (later layers override earlier ones):
-  1. Built-in defaults
-  2. Global config: ~/.pi/config/pi-agent-browser-native/config.json (override path: PI_AGENT_BROWSER_GLOBAL_CONFIG)
-  3. Project config (trusted workspaces only): <cwd>/.pi/config/pi-agent-browser-native/config.json (skipped when Pi marks the project untrusted)
-  4. Explicit file override: PI_AGENT_BROWSER_CONFIG=/path/to/config.json
-  5. Environment overrides: PI_AGENT_BROWSER_MODE, PI_AGENT_BROWSER_PROFILE_ROOT, AGENT_BROWSER_EXECUTABLE_PATH, EXA_API_KEY, BRAVE_API_KEY
+Precedence:
+${precedenceLines}
 
 Secret Syntax (webSearch.exaApiKey, webSearch.braveApiKey):
-  - Literal string (redacted in "pi-agent-browser status")
-  - $ENV_VAR or \${ENV_VAR} environment variable reference
-  - !command args... shell secret lookup (10s timeout, trimmed stdout)
+${secretLines}
 
 Supported Keys ("pi-agent-browser set <key> <value> [--project]" / "unset <key> [--project]"):
 ${keyLines}`;

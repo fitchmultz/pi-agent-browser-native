@@ -16,6 +16,8 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
 	CONFIG_KEY_SPECS,
+	CONFIG_PRECEDENCE_LAYERS,
+	CONFIG_SECRET_SYNTAX,
 	DEFAULT_IDLE_TIMEOUT_MS,
 	formatConfigKeysReference,
 	getConfigKeySpec,
@@ -26,6 +28,7 @@ import {
 	VALID_SEARCH_TYPES,
 	validateConfigValue,
 	type BrowserMode,
+	type ConfigEnvRelation,
 	type ConfigKeySpec,
 	type ConfigValueKind,
 	type ExaSearchType,
@@ -35,6 +38,8 @@ import {
 
 export {
 	CONFIG_KEY_SPECS,
+	CONFIG_PRECEDENCE_LAYERS,
+	CONFIG_SECRET_SYNTAX,
 	DEFAULT_IDLE_TIMEOUT_MS,
 	formatConfigKeysReference,
 	getConfigKeySpec,
@@ -45,6 +50,7 @@ export {
 	VALID_SEARCH_TYPES,
 	validateConfigValue,
 	type BrowserMode,
+	type ConfigEnvRelation,
 	type ConfigKeySpec,
 	type ConfigValueKind,
 	type ExaSearchType,
