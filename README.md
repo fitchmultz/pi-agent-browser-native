@@ -112,9 +112,3 @@ npx --package pi-agent-browser-native pi-agent-browser unset browser.executableP
 ```
 
 Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` instead of the global `~/.pi/config/pi-agent-browser-native/config.json`.
-
-## Reference Docs
-
-- [`docs/TOOL_CONTRACT.md`](docs/TOOL_CONTRACT.md) — Tool parameters, outputs, session routing, redaction, and spill behavior.
-- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) — Config layers, secret resolution, browser modes, and CLI options.
-- [`AGENTS.md`](AGENTS.md) — Maintainer architecture, verification commands, and dogfood workflow.

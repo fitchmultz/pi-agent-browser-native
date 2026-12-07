@@ -279,6 +279,59 @@ nodeDescribe("config loading and precedence", () => {
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
 		assert.match(nonCanonical.profileLabel, /^work-profile-[0-9a-f]{8}$/u);
+		assert.equal(nonCanonical.profileSource, "named");
+
+		// Unnamed default, named "default", custom sharedProfileDir, and named profiles matching the dir hash stay disjoint.
+		const customDir = join(dir, "custom-shared-dir");
+		const unnamedDefault = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			undefined,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const namedDefault = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			"default",
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const resolvedCustomDir = resolveSharedProfileDir(
+			{ mode: "shared", sharedProfileDir: customDir, idleTimeoutMs: 1000 },
+			undefined,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const dirHashSlug = resolvedCustomDir.profileLabel.replace("dir.", "");
+		const namedCollisionCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			dirHashSlug,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const namedDottedCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			resolvedCustomDir.profileLabel,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		assert.equal(unnamedDefault.profileSource, "default");
+		assert.equal(namedDefault.profileSource, "named");
+		assert.equal(resolvedCustomDir.profileSource, "custom-dir");
+		assert.equal(
+			new Set([
+				unnamedDefault.hostSession,
+				namedDefault.hostSession,
+				resolvedCustomDir.hostSession,
+				namedCollisionCandidate.hostSession,
+				namedDottedCandidate.hostSession,
+			]).size,
+			5,
+		);
+		assert.equal(
+			new Set([
+				`${unnamedDefault.profileSource}:${unnamedDefault.profileLabel}`,
+				`${namedDefault.profileSource}:${namedDefault.profileLabel}`,
+				`${resolvedCustomDir.profileSource}:${resolvedCustomDir.profileLabel}`,
+				`${namedCollisionCandidate.profileSource}:${namedCollisionCandidate.profileLabel}`,
+				`${namedDottedCandidate.profileSource}:${namedDottedCandidate.profileLabel}`,
+			]).size,
+			5,
+		);
 
 		const filePath = join(dir, "cfg.json");
 		setConfigKey(filePath, "browser.mode", "auto-connect");
