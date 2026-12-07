@@ -234,17 +234,31 @@ nodeDescribe("agent_browser tool execution", () => {
 			process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
 
 			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+			const sentinel = join(dir, "shell-expanded-sentinel");
+			const payloads = [
+				"|",
+				`$(touch ${sentinel})`,
+				`\`touch ${sentinel}\``,
+				`; touch ${sentinel}`,
+			];
 			const res = await tool.execute(
 				"c2",
-				{ args: ["fill", "#field", "|"] },
+				{ args: ["fill", "#field", ...payloads, "--", "--flag-operand"] },
 				undefined,
 				undefined,
 				await createTestToolContext(dir),
 			);
 			assert.equal(res.isError, false);
+			assert.equal(existsSync(sentinel), false, "spawn must never invoke a shell on args");
 			const logged = parseJsonRecord(readFileSync(logPath, "utf8").trim());
 			assert.ok(Array.isArray(logged.args));
-			assert.deepEqual(logged.args.slice(-3), ["fill", "#field", "|"]);
+			assert.deepEqual(logged.args.slice(-8), [
+				"fill",
+				"#field",
+				...payloads,
+				"--",
+				"--flag-operand",
+			]);
 		},
 	);
 

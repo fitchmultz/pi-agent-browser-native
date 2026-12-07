@@ -279,6 +279,75 @@ nodeDescribe("config loading and precedence", () => {
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
 		assert.match(nonCanonical.profileLabel, /^work-profile-[0-9a-f]{8}$/u);
+		assert.equal(nonCanonical.profileSource, "named");
+
+		// Unnamed default, named "default", custom sharedProfileDir, and named profiles matching the dir hash stay disjoint.
+		const customDir = join(dir, "custom-shared-dir");
+		const unnamedDefault = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			undefined,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const namedDefault = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			"default",
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const resolvedCustomDir = resolveSharedProfileDir(
+			{ mode: "shared", sharedProfileDir: customDir, idleTimeoutMs: 1000 },
+			undefined,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const dirHashSlug = resolvedCustomDir.profileLabel.replace("CUSTOM_", "");
+		const namedCollisionCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			dirHashSlug,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const namedCustomPrefixCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			resolvedCustomDir.profileLabel,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const namedUnderscoreCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			`_dir-${dirHashSlug}`,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const allVariants = [
+			unnamedDefault,
+			namedDefault,
+			resolvedCustomDir,
+			namedCollisionCandidate,
+			namedCustomPrefixCandidate,
+			namedUnderscoreCandidate,
+		];
+		for (const variant of allVariants) {
+			assert.match(
+				variant.hostSession,
+				/^[A-Za-z0-9_-]+$/u,
+				`hostSession must satisfy agent-browser --session [A-Za-z0-9_-]+ rule: ${variant.hostSession}`,
+			);
+			assert.match(
+				variant.profileLabel,
+				/^[A-Za-z0-9_-]+$/u,
+				`profileLabel must stay [A-Za-z0-9_-]+ safe: ${variant.profileLabel}`,
+			);
+		}
+		assert.equal(unnamedDefault.profileSource, "default");
+		assert.equal(namedDefault.profileSource, "named");
+		assert.equal(resolvedCustomDir.profileSource, "custom-dir");
+		assert.equal(new Set(allVariants.map((v) => v.hostSession)).size, allVariants.length);
+		assert.equal(
+			new Set(allVariants.map((v) => `${v.profileSource}:${v.profileLabel}`)).size,
+			allVariants.length,
+		);
+		assert.equal(
+			allVariants
+				.filter((v) => v !== resolvedCustomDir)
+				.some((v) => v.profileLabel === resolvedCustomDir.profileLabel),
+			false,
+		);
 
 		const filePath = join(dir, "cfg.json");
 		setConfigKey(filePath, "browser.mode", "auto-connect");

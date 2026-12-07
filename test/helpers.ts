@@ -69,6 +69,8 @@ export interface RecordedToolInfo {
 	readonly description: string;
 	readonly promptSnippet?: string;
 	readonly promptGuidelines?: readonly string[];
+	readonly executionMode?: "sequential" | "parallel";
+	readonly parametersSchemaBytes: number;
 	readonly hasOutputSchema: boolean;
 }
 
@@ -123,6 +125,8 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 			description: tool.description,
 			...(tool.promptSnippet !== undefined ? { promptSnippet: tool.promptSnippet } : {}),
 			...(tool.promptGuidelines !== undefined ? { promptGuidelines: tool.promptGuidelines } : {}),
+			...(tool.executionMode !== undefined ? { executionMode: tool.executionMode } : {}),
+			parametersSchemaBytes: Buffer.byteLength(JSON.stringify(tool.parameters), "utf8"),
 			hasOutputSchema: tool.outputSchema !== undefined,
 		});
 	};

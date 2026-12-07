@@ -19,6 +19,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { detectPreferredBrowserExecutable } from "../extensions/agent-browser/lib/config.js";
+import {
+	MINIMUM_AGENT_BROWSER_VERSION,
+	MINIMUM_PI_VERSION,
+	TARGET_AGENT_BROWSER_VERSION,
+} from "../scripts/agent-browser-target.mjs";
 import { createTestExtensionHarness, getFirstText } from "./helpers.js";
 
 nodeDescribe("agentBrowserExtension registration", () => {
@@ -43,27 +48,74 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const browserTool = tools[0];
 			assert.ok(browserTool);
 			assert.equal(browserTool.hasOutputSchema, true);
-			const totalGuidanceChars =
-				browserTool.description.length +
-				(browserTool.promptSnippet?.length ?? 0) +
-				(browserTool.promptGuidelines ?? []).join("\n").length;
-			// Keep system-prompt & tool-schema footprint ultra lean (< 1.5 KiB total).
 			assert.ok(
-				totalGuidanceChars < 1_500,
-				`Guidance footprint too bloated: ${totalGuidanceChars} chars`,
+				browserTool.parametersSchemaBytes < 1_250,
+				`AgentBrowserParamsSchema bloated: ${browserTool.parametersSchemaBytes} bytes`,
+			);
+
+			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
+			const fullHarness = createTestExtensionHarness();
+			agentBrowserExtension(fullHarness.pi, {
+				env: {
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
+					EXA_API_KEY: "test-exa-key",
+				},
+			});
+			assert.deepEqual(
+				fullHarness.tools.map((t) => t.name),
+				["agent_browser", "agent_browser_web_search"],
+			);
+			const combinedGuidanceBytes = fullHarness.tools.reduce(
+				(sum, tool) =>
+					sum +
+					Buffer.byteLength(tool.description, "utf8") +
+					Buffer.byteLength(tool.promptSnippet ?? "", "utf8") +
+					Buffer.byteLength((tool.promptGuidelines ?? []).join("\n"), "utf8"),
+				0,
+			);
+			assert.ok(
+				combinedGuidanceBytes <= 1_536,
+				`Combined prompt guidance exceeds 1.5 KiB (1,536 B): ${combinedGuidanceBytes} bytes`,
 			);
 		},
 	);
 
 	nodeIt(
-		"keeps zero runtime dependencies and covers all tracked JS/TS files in Oxlint and TypeScript",
+		"enforces zero runtime dependencies, external agent-browser boundary, platform/engine floors, and Oxlint/TypeScript file coverage",
 		() => {
 			const repoRoot = resolve(import.meta.dirname, "..");
-			const manifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+			const rawManifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 			assert.ok(
-				typeof manifest === "object" && manifest !== null && !("dependencies" in manifest),
-				"package.json must keep zero runtime dependencies",
+				typeof rawManifest === "object" && rawManifest !== null && !Array.isArray(rawManifest),
 			);
+			const manifest: Record<string, unknown> = { ...rawManifest };
+			for (const forbiddenField of [
+				"dependencies",
+				"optionalDependencies",
+				"bundleDependencies",
+				"bundledDependencies",
+			]) {
+				assert.equal(
+					forbiddenField in manifest,
+					false,
+					`package.json must not declare ${forbiddenField}`,
+				);
+			}
+			assert.deepEqual(manifest.os, ["darwin", "linux", "android"]);
+			assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
+			assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
+			assert.equal(TARGET_AGENT_BROWSER_VERSION, MINIMUM_AGENT_BROWSER_VERSION);
+			const devDeps =
+				typeof manifest.devDependencies === "object" && manifest.devDependencies !== null
+					? manifest.devDependencies
+					: {};
+			const peerDeps =
+				typeof manifest.peerDependencies === "object" && manifest.peerDependencies !== null
+					? manifest.peerDependencies
+					: {};
+			assert.equal("agent-browser" in devDeps, false, "Do not bundle agent-browser in devDeps");
+			assert.equal("agent-browser" in peerDeps, false, "Do not declare agent-browser in peerDeps");
+			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-coding-agent"), MINIMUM_PI_VERSION);
 
 			const cli = { cwd: repoRoot, encoding: "utf8" as const };
 			const tracked = execFileSync(

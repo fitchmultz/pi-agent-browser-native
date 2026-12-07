@@ -35,7 +35,7 @@ const REQUIRED_PACKED_FILES = [
 	"LICENSE",
 ];
 
-const FORBIDDEN_PREFIXES = ["test/", ".github/", "extensions/", "docs/performance/"];
+const FORBIDDEN_PREFIXES = ["test/", ".github/", "extensions/", "docs/", "AGENTS.md"];
 
 /** @param {string} cwd
  * @param {readonly string[]} args

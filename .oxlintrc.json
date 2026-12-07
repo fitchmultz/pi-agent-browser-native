@@ -282,6 +282,30 @@
 			}
 		],
 		"unicorn/no-abusive-eslint-disable": "error",
+		"unicorn/prefer-node-protocol": "error",
+		"typescript/no-require-imports": "error",
+		"no-restricted-imports": [
+			"error",
+			{
+				"paths": [
+					{
+						"name": "agent-browser",
+						"message": "Do not bundle or import agent-browser; invoke the external CLI via child_process.spawn."
+					},
+					{
+						"name": "node:child_process",
+						"importNames": ["exec", "execSync"],
+						"message": "Spawn subprocesses without a shell (spawn/execFile); only lib/config.ts may resolve !command secrets."
+					},
+					{
+						"name": "child_process",
+						"importNames": ["exec", "execSync"],
+						"message": "Use node:child_process spawn/execFile without a shell."
+					}
+				],
+				"patterns": ["agent-browser/*"]
+			}
+		],
 		"typescript/prefer-readonly-parameter-types": "off",
 		"no-await-in-loop": "off",
 		"require-await": "off",
@@ -293,6 +317,23 @@
 		"unicorn/no-array-reverse": "off"
 	},
 	"overrides": [
+		{
+			"files": ["extensions/agent-browser/lib/config.ts"],
+			"rules": {
+				"no-restricted-imports": [
+					"error",
+					{
+						"paths": [
+							{
+								"name": "agent-browser",
+								"message": "Do not bundle or import agent-browser; invoke the external CLI via child_process.spawn."
+							}
+						],
+						"patterns": ["agent-browser/*"]
+					}
+				]
+			}
+		},
 		{
 			"files": [
 				"**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",

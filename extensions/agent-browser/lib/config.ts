@@ -221,12 +221,39 @@ function assertIsolatedProfileDir(dir: string, defaultDir: string): void {
 	}
 }
 
+export type SharedProfileSource = "default" | "named" | "custom-dir";
+
+export interface ResolvedSharedProfile {
+	readonly profileDir: string;
+	readonly hostSession: string;
+	readonly profileLabel: string;
+	readonly profileSource: SharedProfileSource;
+}
+
+function buildDefaultOrCustomSharedProfile(dir: string, defaultDir: string): ResolvedSharedProfile {
+	if (dir === resolvePathSafe(defaultDir)) {
+		return {
+			profileDir: dir,
+			hostSession: "pi-shared-browser",
+			profileLabel: "default",
+			profileSource: "default",
+		};
+	}
+	const dirHash = createHash("sha256").update(dir).digest("hex").slice(0, 8);
+	return {
+		profileDir: dir,
+		hostSession: `pi-shared-browser_dir-${dirHash}`,
+		profileLabel: `CUSTOM_${dirHash}`,
+		profileSource: "custom-dir",
+	};
+}
+
 /** Resolve the isolated persistent profile directory for shared mode. */
 export function resolveSharedProfileDir(
 	config: BrowserConfig,
 	profileOverride?: string,
 	env: NodeJS.ProcessEnv = process.env,
-): { readonly profileDir: string; readonly hostSession: string; readonly profileLabel: string } {
+): ResolvedSharedProfile {
 	const root = getSharedProfilesRoot(env);
 	const defaultDir = join(root, "profile");
 	const overrideTrimmed = profileOverride?.trim();
@@ -240,21 +267,14 @@ export function resolveSharedProfileDir(
 			profileDir: dir,
 			hostSession: `pi-shared-browser-${slug}`,
 			profileLabel: slug,
+			profileSource: "named",
 		};
 	}
 	const dir = hasText(config.sharedProfileDir)
 		? resolvePathSafe(expandHome(config.sharedProfileDir))
 		: defaultDir;
 	assertIsolatedProfileDir(dir, defaultDir);
-	const isCustomDir = dir !== resolvePathSafe(defaultDir);
-	const hostSession = isCustomDir
-		? `pi-shared-browser-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}`
-		: "pi-shared-browser";
-	return {
-		profileDir: dir,
-		hostSession,
-		profileLabel: "default",
-	};
+	return buildDefaultOrCustomSharedProfile(dir, defaultDir);
 }
 
 export function expandHome(input: string): string {
