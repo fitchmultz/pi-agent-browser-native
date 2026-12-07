@@ -298,39 +298,55 @@ nodeDescribe("config loading and precedence", () => {
 			undefined,
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
-		const dirHashSlug = resolvedCustomDir.profileLabel.replace("dir.", "");
+		const dirHashSlug = resolvedCustomDir.profileLabel.replace("CUSTOM_", "");
 		const namedCollisionCandidate = resolveSharedProfileDir(
 			{ mode: "shared", idleTimeoutMs: 1000 },
 			dirHashSlug,
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
-		const namedDottedCandidate = resolveSharedProfileDir(
+		const namedCustomPrefixCandidate = resolveSharedProfileDir(
 			{ mode: "shared", idleTimeoutMs: 1000 },
 			resolvedCustomDir.profileLabel,
 			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
 		);
+		const namedUnderscoreCandidate = resolveSharedProfileDir(
+			{ mode: "shared", idleTimeoutMs: 1000 },
+			`_dir-${dirHashSlug}`,
+			{ PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+		);
+		const allVariants = [
+			unnamedDefault,
+			namedDefault,
+			resolvedCustomDir,
+			namedCollisionCandidate,
+			namedCustomPrefixCandidate,
+			namedUnderscoreCandidate,
+		];
+		for (const variant of allVariants) {
+			assert.match(
+				variant.hostSession,
+				/^[A-Za-z0-9_-]+$/u,
+				`hostSession must satisfy agent-browser --session [A-Za-z0-9_-]+ rule: ${variant.hostSession}`,
+			);
+			assert.match(
+				variant.profileLabel,
+				/^[A-Za-z0-9_-]+$/u,
+				`profileLabel must stay [A-Za-z0-9_-]+ safe: ${variant.profileLabel}`,
+			);
+		}
 		assert.equal(unnamedDefault.profileSource, "default");
 		assert.equal(namedDefault.profileSource, "named");
 		assert.equal(resolvedCustomDir.profileSource, "custom-dir");
+		assert.equal(new Set(allVariants.map((v) => v.hostSession)).size, allVariants.length);
 		assert.equal(
-			new Set([
-				unnamedDefault.hostSession,
-				namedDefault.hostSession,
-				resolvedCustomDir.hostSession,
-				namedCollisionCandidate.hostSession,
-				namedDottedCandidate.hostSession,
-			]).size,
-			5,
+			new Set(allVariants.map((v) => `${v.profileSource}:${v.profileLabel}`)).size,
+			allVariants.length,
 		);
 		assert.equal(
-			new Set([
-				`${unnamedDefault.profileSource}:${unnamedDefault.profileLabel}`,
-				`${namedDefault.profileSource}:${namedDefault.profileLabel}`,
-				`${resolvedCustomDir.profileSource}:${resolvedCustomDir.profileLabel}`,
-				`${namedCollisionCandidate.profileSource}:${namedCollisionCandidate.profileLabel}`,
-				`${namedDottedCandidate.profileSource}:${namedDottedCandidate.profileLabel}`,
-			]).size,
-			5,
+			allVariants
+				.filter((v) => v !== resolvedCustomDir)
+				.some((v) => v.profileLabel === resolvedCustomDir.profileLabel),
+			false,
 		);
 
 		const filePath = join(dir, "cfg.json");

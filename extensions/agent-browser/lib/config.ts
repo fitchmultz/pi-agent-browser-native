@@ -242,8 +242,8 @@ function buildDefaultOrCustomSharedProfile(dir: string, defaultDir: string): Res
 	const dirHash = createHash("sha256").update(dir).digest("hex").slice(0, 8);
 	return {
 		profileDir: dir,
-		hostSession: `pi-shared-browser.dir-${dirHash}`,
-		profileLabel: `dir.${dirHash}`,
+		hostSession: `pi-shared-browser_dir-${dirHash}`,
+		profileLabel: `CUSTOM_${dirHash}`,
 		profileSource: "custom-dir",
 	};
 }
