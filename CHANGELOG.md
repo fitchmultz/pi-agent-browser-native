@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.65 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(config): drive validation, CLI parsing, and keys reference from CONFIG_KEY_SPECS (PAB-220) (#488) ([7c09dd9](https://github.com/fitchmultz/pi-agent-browser-native/commit/7c09dd95175c9193c67b1d672a6404d0b3af755d))
+
+### What's Changed
+
+- feat(config): drive validation, CLI parsing, and keys reference from CONFIG_KEY_SPECS (PAB-220) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/488
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.64...v0.9.65
+
 ## 0.9.64 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
