@@ -35,7 +35,7 @@ export const CONFIG_PRECEDENCE_LAYERS: readonly string[] = [
 	"2. Global config: ~/.pi/config/pi-agent-browser-native/config.json (path override: PI_AGENT_BROWSER_GLOBAL_CONFIG)",
 	"3. Project config: <cwd>/.pi/config/pi-agent-browser-native/config.json (in Pi sessions, loaded only when Pi trusts the project; standalone pi-agent-browser CLI loads cwd config directly)",
 	"4. Explicit file layer: PI_AGENT_BROWSER_CONFIG=/path/to/config.json",
-	"5. Environment overrides: PI_AGENT_BROWSER_MODE overrides browser.mode; PI_AGENT_BROWSER_PROFILE_ROOT overrides the ~/.pi/agent-browser base directory for default/named shared profiles (explicit browser.sharedProfileDir still wins)",
+	"5. Environment overrides: PI_AGENT_BROWSER_MODE overrides browser.mode; PI_AGENT_BROWSER_PROFILE_ROOT overrides the ~/.pi/agent-browser base directory for default and named shared profiles (when no named profile is selected, explicit browser.sharedProfileDir still overrides <root>/profile)",
 ];
 
 export const CONFIG_SECRET_SYNTAX: readonly string[] = [
