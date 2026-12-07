@@ -1,6 +1,6 @@
 # pi-agent-browser-native
 
-Native [Pi](https://github.com/badlogic/pi-mono) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
+Native [Pi](https://github.com/earendil-works/pi) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
 
 - **Thin native passthrough:** Passes your `args` directly to `agent-browser --json` with zero hidden probes, zero wrapper-owned command blocks, and zero runtime npm dependencies.
 - **Persistent shared browser auth:** All Pi sessions and subagents share one persistent headless Brave, Google Chrome, or unconfined Chromium browser (auto-detected on macOS and Linux, skipping snap-confined shims and falling back to `agent-browser`'s installed Chromium) in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.

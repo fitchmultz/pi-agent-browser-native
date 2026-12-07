@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import {
 	createAgentSession,
@@ -44,6 +52,64 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				totalGuidanceChars < 1_500,
 				`Guidance footprint too bloated: ${totalGuidanceChars} chars`,
 			);
+		},
+	);
+
+	nodeIt(
+		"keeps zero runtime dependencies and covers all tracked JS/TS files in Oxlint and TypeScript",
+		() => {
+			const repoRoot = resolve(import.meta.dirname, "..");
+			const manifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+			assert.ok(
+				typeof manifest === "object" && manifest !== null && !("dependencies" in manifest),
+				"package.json must keep zero runtime dependencies",
+			);
+
+			const cli = { cwd: repoRoot, encoding: "utf8" as const };
+			const tracked = execFileSync(
+				"git",
+				["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+				cli,
+			)
+				.split("\0")
+				.filter(
+					(path) =>
+						path !== "" &&
+						!path.startsWith("dist/") &&
+						existsSync(join(repoRoot, path)) &&
+						/\.[cm]?[jt]sx?$/u.test(path),
+				)
+				.toSorted();
+			assert.ok(tracked.length > 0);
+
+			const linted = execFileSync(
+				join(repoRoot, "node_modules/.bin/oxlint"),
+				["--debug=files", "."],
+				cli,
+			)
+				.trim()
+				.split(/\r?\n/u)
+				.map((path) => relative(repoRoot, resolve(repoRoot, path)))
+				.toSorted();
+			assert.deepEqual(linted, tracked);
+
+			const compiled = execFileSync(
+				join(repoRoot, "node_modules/.bin/tsc"),
+				["--listFilesOnly", "--noEmit"],
+				cli,
+			)
+				.trim()
+				.split(/\r?\n/u)
+				.map((path) => relative(repoRoot, resolve(repoRoot, path)))
+				.filter(
+					(path) =>
+						!isAbsolute(path) &&
+						!path.startsWith(`..${sep}`) &&
+						!path.startsWith(`node_modules${sep}`) &&
+						!path.startsWith(`dist${sep}`),
+				)
+				.toSorted();
+			assert.deepEqual(compiled, tracked);
 		},
 	);
 
