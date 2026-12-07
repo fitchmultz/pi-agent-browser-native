@@ -7,6 +7,7 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
 	clearSecretCache,
+	CONFIG_KEY_SPECS,
 	detectPreferredBrowserExecutable,
 	isLiveSystemBrowserDir,
 	isSnapWrappedExecutable,
@@ -183,6 +184,23 @@ nodeDescribe("config loading and precedence", () => {
 				() => setConfigKey(cfgPath, "webSearch.defaultSearchType", "turbo"),
 				/Invalid webSearch\.defaultSearchType/u,
 			);
+			assert.throws(
+				() => setConfigKey(cfgPath, "browser.mod", "shared"),
+				/Unknown config key "browser\.mod"/u,
+			);
+			assert.throws(
+				() => setConfigKey(cfgPath, "browser.mod", undefined),
+				/Unknown config key "browser\.mod"/u,
+			);
+			assert.throws(
+				() =>
+					setConfigKey(
+						cfgPath,
+						"browser.sharedProfileDir",
+						"/Users/alice/Library/Application Support/Google/Chrome",
+					),
+				/Refusing to open live system browser profile directory/u,
+			);
 			const cliRes = spawnSync(
 				process.execPath,
 				[resolve("scripts/config-cli.mjs"), "set", "browser.mode", "bogus"],
@@ -193,6 +211,61 @@ nodeDescribe("config loading and precedence", () => {
 			);
 			assert.notEqual(cliRes.status, 0);
 			assert.match(cliRes.stderr, /Invalid browser\.mode/u);
+
+			const unknownCliRes = spawnSync(
+				process.execPath,
+				[resolve("scripts/config-cli.mjs"), "set", "browser.mod", "shared"],
+				{
+					encoding: "utf8",
+					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+				},
+			);
+			assert.notEqual(unknownCliRes.status, 0);
+			assert.match(unknownCliRes.stderr, /Unknown config key "browser\.mod"/u);
+
+			const keysRes = spawnSync(process.execPath, [resolve("scripts/config-cli.mjs"), "keys"], {
+				encoding: "utf8",
+				env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+			});
+			assert.equal(keysRes.status, 0);
+			for (const spec of CONFIG_KEY_SPECS) {
+				assert.ok(
+					keysRes.stdout.includes(spec.key),
+					`pi-agent-browser keys output missing ${spec.key}`,
+				);
+			}
+			for (const requiredTerm of [
+				"PI_AGENT_BROWSER_GLOBAL_CONFIG",
+				"PI_AGENT_BROWSER_CONFIG",
+				"PI_AGENT_BROWSER_MODE",
+				"PI_AGENT_BROWSER_PROFILE_ROOT",
+				"AGENT_BROWSER_EXECUTABLE_PATH",
+				"trusted workspaces only",
+				"!command",
+			]) {
+				assert.ok(
+					keysRes.stdout.includes(requiredTerm),
+					`pi-agent-browser keys output missing ${requiredTerm}`,
+				);
+			}
+
+			const keysJsonRes = spawnSync(
+				process.execPath,
+				[resolve("scripts/config-cli.mjs"), "keys", "--json"],
+				{
+					encoding: "utf8",
+					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+				},
+			);
+			assert.equal(keysJsonRes.status, 0);
+			const parsedKeys: unknown = JSON.parse(keysJsonRes.stdout);
+			assert.ok(
+				typeof parsedKeys === "object" &&
+					parsedKeys !== null &&
+					"keys" in parsedKeys &&
+					Array.isArray(parsedKeys.keys) &&
+					parsedKeys.keys.length === CONFIG_KEY_SPECS.length,
+			);
 
 			// Termux / Android browser detection under $PREFIX/bin.
 			const prefix = join(dir, "termux-prefix");

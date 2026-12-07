@@ -1,14 +1,16 @@
 import { parseArgs } from "node:util";
 import {
+	CONFIG_KEY_SPECS,
+	formatConfigKeysReference,
 	formatRedactedConfig,
 	getGlobalConfigPath,
 	getProjectConfigPath,
 	loadConfig,
+	parseConfigCliValue,
 	resolveSecretValue,
 	resolveWorkingDirectory,
 	safeProcessCwd,
 	setConfigKey,
-	validateConfigValue,
 } from "./lib/config.js";
 import { inspectSharedHostStatus, openSharedAuthWindow } from "./lib/shared-browser.js";
 
@@ -23,34 +25,50 @@ Usage:
   pi-agent-browser status [--profile <name>] [--json]
       Show resolved config (redacted), shared browser status, and search key status.
 
+  pi-agent-browser keys [--json]
+      List every supported config key (type, default, allowed values, env override),
+      layer precedence (trusted project rule), and $ENV / !command secret syntax.
+
   pi-agent-browser set <key> <value> [--project]
-      Set a config key (e.g. browser.mode, browser.sharedProfile, browser.executablePath,
-      webSearch.defaultSearchType, webSearch.exaApiKey, webSearch.enabled).
+      Validate and write a supported config key to global (or --project) config.
 
   pi-agent-browser unset <key> [--project]
-      Remove a config key from global (or --project) config.
+      Remove a supported config key from global (or --project) config.
+
+${formatConfigKeysReference()}
 `);
 }
 
-function parseTypedValue(key: string, raw: string): unknown {
-	if (key === "webSearch.enabled") {
-		if (raw === "true") {
-			return true;
-		}
-		if (raw === "false") {
-			return false;
-		}
-		throw new Error(`${key} must be "true" or "false".`);
+function runKeysCommand(rest: readonly string[]): number {
+	const { values } = parseArgs({
+		args: [...rest],
+		options: {
+			json: { type: "boolean", default: false },
+		},
+		strict: true,
+	});
+	if (values.json) {
+		console.log(
+			JSON.stringify(
+				{
+					precedence: [
+						"defaults",
+						"~/.pi/config/pi-agent-browser-native/config.json (PI_AGENT_BROWSER_GLOBAL_CONFIG)",
+						"<cwd>/.pi/config/pi-agent-browser-native/config.json (trusted projects only; skipped when untrusted)",
+						"PI_AGENT_BROWSER_CONFIG",
+						"environment overrides (PI_AGENT_BROWSER_MODE, PI_AGENT_BROWSER_PROFILE_ROOT, AGENT_BROWSER_EXECUTABLE_PATH, EXA_API_KEY, BRAVE_API_KEY)",
+					],
+					secretSyntax: ["literal string", "$ENV_VAR or ${ENV_VAR}", "!command (10s timeout)"],
+					keys: CONFIG_KEY_SPECS,
+				},
+				null,
+				2,
+			),
+		);
+		return 0;
 	}
-	if (key === "browser.idleTimeoutMs") {
-		const n = Number(raw);
-		if (raw.trim().length === 0 || !Number.isFinite(n) || n < 0) {
-			throw new Error(`${key} must be a non-negative number of milliseconds.`);
-		}
-		return Math.floor(n);
-	}
-	validateConfigValue(key, raw);
-	return raw;
+	console.log(formatConfigKeysReference());
+	return 0;
 }
 
 function formatCliAuthOutput(
@@ -187,7 +205,7 @@ function runSetUnsetCommand(subcommand: "set" | "unset", rest: readonly string[]
 		console.error(`Usage: pi-agent-browser set <key> <value> [--project]`);
 		return 2;
 	}
-	setConfigKey(targetPath, key, parseTypedValue(key, rawValue));
+	setConfigKey(targetPath, key, parseConfigCliValue(key, rawValue));
 	console.log(`Set ${key} in ${targetPath}`);
 	return 0;
 }
@@ -206,6 +224,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 	}
 	if (subcommand === "status") {
 		return runStatusCommand(rest);
+	}
+	if (subcommand === "keys") {
+		return runKeysCommand(rest);
 	}
 	if (subcommand === "set" || subcommand === "unset") {
 		return runSetUnsetCommand(subcommand, rest);

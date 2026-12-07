@@ -14,17 +14,50 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+	CONFIG_KEY_SPECS,
+	DEFAULT_IDLE_TIMEOUT_MS,
+	formatConfigKeysReference,
+	getConfigKeySpec,
+	parseConfigCliValue,
+	VALID_BROWSER_MODES,
+	VALID_PROFILE_POLICIES,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
+	validateConfigValue,
+	type BrowserMode,
+	type ConfigKeySpec,
+	type ConfigValueKind,
+	type ExaSearchType,
+	type ProfilePolicy,
+	type WebSearchProvider,
+} from "./config-keys.js";
+
+export {
+	CONFIG_KEY_SPECS,
+	DEFAULT_IDLE_TIMEOUT_MS,
+	formatConfigKeysReference,
+	getConfigKeySpec,
+	parseConfigCliValue,
+	VALID_BROWSER_MODES,
+	VALID_PROFILE_POLICIES,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
+	validateConfigValue,
+	type BrowserMode,
+	type ConfigKeySpec,
+	type ConfigValueKind,
+	type ExaSearchType,
+	type ProfilePolicy,
+	type WebSearchProvider,
+};
 
 const execAsync = promisify(exec);
-
-export type BrowserMode = "shared" | "auto-connect" | "profile" | "ephemeral";
-export type ExaSearchType = "deep" | "deep-lite" | "auto" | "lite";
-export type WebSearchProvider = "exa" | "brave";
 
 export interface BrowserProfileConfig {
 	readonly name?: string;
 	readonly path?: string;
-	readonly policy?: "always" | "opt-in";
+	readonly policy?: ProfilePolicy;
 }
 
 export interface BrowserConfig {
@@ -73,17 +106,6 @@ interface RawConfigLayer {
 	};
 }
 
-/** Per `agent-browser --help`: `0` disables idle auto-shutdown so the shared auth browser stays alive until closed. */
-export const DEFAULT_IDLE_TIMEOUT_MS = 0;
-export const VALID_BROWSER_MODES: readonly BrowserMode[] = [
-	"shared",
-	"auto-connect",
-	"profile",
-	"ephemeral",
-];
-export const VALID_PROFILE_POLICIES: readonly ("always" | "opt-in")[] = ["always", "opt-in"];
-export const VALID_SEARCH_PROVIDERS: readonly WebSearchProvider[] = ["exa", "brave"];
-export const VALID_SEARCH_TYPES: readonly ExaSearchType[] = ["deep", "deep-lite", "auto", "lite"];
 const VALID_MODES = new Set<BrowserMode>(VALID_BROWSER_MODES);
 const VALID_PROVIDERS = new Set<WebSearchProvider>(VALID_SEARCH_PROVIDERS);
 const VALID_SEARCH_TYPE_SET = new Set<ExaSearchType>(VALID_SEARCH_TYPES);
@@ -708,29 +730,7 @@ export function clearSecretCache(): void {
 	commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
 }
 
-const CONFIG_ENUM_VALUES: Readonly<Record<string, readonly string[]>> = {
-	"browser.mode": VALID_BROWSER_MODES,
-	"browser.defaultProfile.policy": VALID_PROFILE_POLICIES,
-	"webSearch.preferredProvider": VALID_SEARCH_PROVIDERS,
-	"webSearch.defaultSearchType": VALID_SEARCH_TYPES,
-};
-
-/** Validate enum-constrained dotted config keys before mutating config JSON. */
-export function validateConfigValue(dottedKey: string, value: unknown): void {
-	if (value === undefined) {
-		return;
-	}
-	const allowed = CONFIG_ENUM_VALUES[dottedKey];
-	if (allowed !== undefined && (typeof value !== "string" || !allowed.includes(value))) {
-		throw new Error(`Invalid ${dottedKey}: expected one of ${allowed.join(", ")}.`);
-	}
-}
-
-/** Mutate a single dotted config key (e.g. `browser.mode` or `webSearch.defaultSearchType`). */
-export function setConfigKey(filePath: string, dottedKey: string, value: unknown): void {
-	validateConfigValue(dottedKey, value);
-	const dir = dirname(filePath);
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
+function readOrInitConfigRoot(filePath: string): Record<string, unknown> {
 	let root: Record<string, unknown> = { version: 1 };
 	if (existsSync(filePath)) {
 		try {
@@ -745,10 +745,18 @@ export function setConfigKey(filePath: string, dottedKey: string, value: unknown
 	if (root.version === undefined) {
 		root.version = 1;
 	}
-	const segments = dottedKey.split(".").filter((s) => s.length > 0);
-	if (segments.length === 0) {
-		throw new Error("Config key must not be empty.");
+	return root;
+}
+
+/** Mutate a single dotted config key (e.g. `browser.mode` or `webSearch.defaultSearchType`). */
+export function setConfigKey(filePath: string, dottedKey: string, value: unknown): void {
+	validateConfigValue(dottedKey, value);
+	if (dottedKey === "browser.sharedProfileDir" && typeof value === "string") {
+		assertIsolatedProfileDir(expandHome(value), join(getSharedProfilesRoot(), "profile"));
 	}
+	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+	const root = readOrInitConfigRoot(filePath);
+	const segments = dottedKey.split(".").filter((s) => s.length > 0);
 	let cursor: Record<string, unknown> = root;
 	for (const seg of segments.slice(0, -1)) {
 		const existing = cursor[seg];
