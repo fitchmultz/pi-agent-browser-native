@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.62 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs (#485) ([3af3ca6](https://github.com/fitchmultz/pi-agent-browser-native/commit/3af3ca6e6f6507e2caf817515912c8cebe178bcc))
+
+### What's Changed
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/485
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.61...v0.9.62
+
 ## 0.9.61 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
