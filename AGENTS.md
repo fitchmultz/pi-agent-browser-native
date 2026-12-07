@@ -11,6 +11,6 @@ Thin native Pi integration for `agent-browser` plus optional Exa/Brave companion
 
 ## Verification & Dogfooding
 
-Run `npm run verify` (build, `oxfmt --check`, `oxlint --deny-warnings .`, `tsc --noEmit`, and unit/fake-upstream tests) and `npm run check:compat` (packaged tarball + real Pi SDK load/execute smoke). Use `npm run test:real` for live `agent-browser` integration tests.
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B record in [`docs/code-quality.md`](docs/code-quality.md)). Run `npm run verify` (build, `oxfmt --check`, `oxlint --deny-warnings .`, `tsc --noEmit`, and unit/fake-upstream tests; use `npm run lint:agent` for compact lint output) and `npm run check:compat` (packaged tarball + real Pi SDK load/execute smoke). Use `npm run test:real` for live `agent-browser` integration tests.
 
 For interactive checkout dogfooding inside `tmux`, run `pi --approve --no-extensions -e builtin:tool-search -e .` against real sites (`open`, `snapshot -i`, `batch --bail`, `screenshot`, shared auth reuse, and `agent_browser_web_search`) and clean up temporary sessions/files afterward.
