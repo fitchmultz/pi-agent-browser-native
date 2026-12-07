@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.63 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(deps): override transitive minimatch to 11.0.10 (#486) ([71df7d2](https://github.com/fitchmultz/pi-agent-browser-native/commit/71df7d21c6455cd55fd9118552788c23723b3a79))
+
+### What's Changed
+
+- chore(deps): override transitive minimatch to 11.0.10 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/486
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.62...v0.9.63
+
 ## 0.9.62 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
