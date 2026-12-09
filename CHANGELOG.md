@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+## 0.9.66 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
+
 - The browser doctor requires Pi 1.9.0 or later (PEA-243).
 - Existing profiles using `explicit-only` keep their opt-in behavior. Use `opt-in` when writing new settings (PEA-243).
+
+<!-- npm-release:unreleased:end -->
+
+- Require Pi 1.9.0 in the browser doctor (PEA-243) (#489) ([30b9b27](https://github.com/fitchmultz/pi-agent-browser-native/commit/30b9b27974615cb6e8810238128662401840d7e2))
+
+### What's Changed
+
+- Require Pi 1.9.0 in the browser doctor (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/489
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.65...v0.9.66
 
 ## 0.9.65 - 2026-12-07
 
