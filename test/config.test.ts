@@ -145,6 +145,28 @@ nodeDescribe("config loading and precedence", () => {
 		assert.match(attempts, /^2\b/u);
 	});
 
+	nodeIt("ignores unrecognized profile policies when reading existing JSON config", () => {
+		const cfgPath = join(makeTempDir(), "config.json");
+		for (const policy of [null, "optin"]) {
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({
+					browser: { mode: "profile", defaultProfile: { name: "work", policy } },
+					webSearch: { preferredProvider: "brave" },
+				}),
+			);
+			const { browser, webSearch } = loadConfig({
+				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+			});
+			assert.deepEqual(browser.defaultProfile, { name: "work" });
+			assert.equal(webSearch.preferredProvider, "brave");
+			assert.throws(
+				() => setConfigKey(cfgPath, "browser.defaultProfile.policy", policy),
+				/Invalid browser\.defaultProfile\.policy/u,
+			);
+		}
+	});
+
 	nodeIt(
 		"migrates old profile policies on read, rejects invalid enum writes, and detects Termux browsers",
 		() => {
