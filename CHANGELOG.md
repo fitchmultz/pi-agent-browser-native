@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The browser doctor requires Pi 1.9.0 or later (PEA-243).
+- Existing profiles using `explicit-only` keep their opt-in behavior. Use `opt-in` when writing new settings (PEA-243).
+
 ## 0.9.65 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->

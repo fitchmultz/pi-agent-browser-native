@@ -477,7 +477,6 @@ function parseDefaultProfilePolicy(value: unknown): "always" | "opt-in" | undefi
 	if (value === "always" || value === "opt-in") {
 		return value;
 	}
-	// Legacy configs used `"explicit-only"` to avoid auto-injecting the default profile.
 	if (value === "explicit-only") {
 		return "opt-in";
 	}

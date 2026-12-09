@@ -31,10 +31,8 @@
 		"dist/extensions/agent-browser/index.js",
 		"dist/cli/config.js",
 		"scripts/agent-browser-target.mjs",
-		"scripts/build.mjs",
 		"scripts/config-cli.mjs",
 		"scripts/doctor.mjs",
-		"scripts/prepare.mjs",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"
@@ -63,9 +61,9 @@
 		"prepublishOnly": "npm run verify && npm run verify:package && npm pack --dry-run"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-ai": "1.8.0",
-		"@earendil-works/pi-coding-agent": "1.8.0",
-		"@earendil-works/pi-tui": "1.8.0",
+		"@earendil-works/pi-ai": "1.9.0",
+		"@earendil-works/pi-coding-agent": "1.9.0",
+		"@earendil-works/pi-tui": "1.9.0",
 		"@types/node": "26.6.11",
 		"esbuild": "0.28.2",
 		"oxfmt": "0.81.0",

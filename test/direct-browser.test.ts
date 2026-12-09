@@ -750,7 +750,9 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				fakeChrome,
 				`#!/usr/bin/env node
 const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const tmp = ${JSON.stringify(`${pidFile}.tmp`)};
+fs.writeFileSync(tmp, String(process.pid));
+fs.renameSync(tmp, ${JSON.stringify(pidFile)});
 process.on("SIGTERM", () => process.exit(0));
 setInterval(() => {}, 60_000);
 `,
@@ -778,6 +780,7 @@ setInterval(() => {}, 60_000);
 				await sleep(25);
 			}
 			const spawnedPid = Number(readFileSync(pidFile, "utf8").trim());
+			assert.ok(spawnedPid > 0, `expected fake browser PID > 0, got ${spawnedPid}`);
 			ac.abort();
 			await assert.rejects(startPromise);
 			let alive = true;

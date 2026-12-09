@@ -331,7 +331,7 @@ function buildCallContext(options: {
 	const { cwd, params, ctx, activeFreshSessions, env, signal } = options;
 	const config = loadConfig({
 		cwd,
-		isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+		isProjectTrusted: ctx.isProjectTrusted(),
 		env,
 	});
 	const parsed: ParsedArgv = parseArgv(params.args);
