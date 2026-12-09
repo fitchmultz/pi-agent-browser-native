@@ -202,18 +202,6 @@ function buildFinalResult(
  * Resolves promptly even if a detached browser/daemon inherits stdio FDs.
  */
 export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessResult> {
-	if (process.platform === "win32") {
-		return Promise.resolve({
-			stdout: "",
-			stderr: "",
-			exitCode: 1,
-			timedOut: false,
-			aborted: false,
-			spawnError:
-				"pi-agent-browser-native supports macOS and Linux only; native Windows is not supported.",
-		});
-	}
-
 	const env = options.env ?? process.env;
 	const binary = getAgentBrowserBinary(env);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;

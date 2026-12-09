@@ -146,10 +146,10 @@ nodeDescribe("config loading and precedence", () => {
 	});
 
 	nodeIt(
-		"maps legacy explicit-only policy to opt-in, rejects invalid enum values, and detects Termux browsers",
+		"migrates old profile policies on read, rejects invalid enum writes, and detects Termux browsers",
 		() => {
 			const dir = makeTempDir();
-			const cfgPath = join(dir, "legacy.json");
+			const cfgPath = join(dir, "config.json");
 			writeFileSync(
 				cfgPath,
 				JSON.stringify({
@@ -159,7 +159,8 @@ nodeDescribe("config loading and precedence", () => {
 					},
 				}),
 			);
-			const loaded = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath } });
+			const configEnv = { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath };
+			const loaded = loadConfig({ env: configEnv });
 			assert.equal(loaded.browser.defaultProfile?.policy, "opt-in");
 			const route = planSessionRoute({
 				parsed: parseArgv(["open", "https://example.com"]),
@@ -168,7 +169,7 @@ nodeDescribe("config loading and precedence", () => {
 			});
 			assert.ok(
 				!route.injectedFlags.includes("--profile"),
-				`explicit-only must map to opt-in and never auto-inject --profile: ${JSON.stringify(route.injectedFlags)}`,
+				`Opt-in must never auto-inject --profile: ${JSON.stringify(route.injectedFlags)}`,
 			);
 
 			assert.throws(() => setConfigKey(cfgPath, "browser.mode", "bogus"), /Invalid browser\.mode/u);

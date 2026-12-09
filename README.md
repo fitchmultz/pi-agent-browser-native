@@ -11,7 +11,7 @@ Native [Pi](https://github.com/earendil-works/pi) integration for [`agent-browse
 
 - **Platforms:** Apple Silicon macOS (`darwin`) and Linux (`linux`)
 - **Node.js:** `>=24.22.3 <25 || >=26.13.1`
-- **Pi:** `>=1.8.0`
+- **Pi:** 1.9.0 or later
 - **`agent-browser`:** `>=0.45.0` installed separately on `PATH` (`npm install -g agent-browser && agent-browser install`)
 
 ## Install

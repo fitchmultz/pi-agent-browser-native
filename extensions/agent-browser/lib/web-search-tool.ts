@@ -527,7 +527,7 @@ async function resolveSearchDispatchContext(
 	const env = options.env ?? process.env;
 	const config = loadConfig({
 		cwd: ctx.cwd,
-		isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+		isProjectTrusted: ctx.isProjectTrusted(),
 		env,
 	});
 	if (!config.webSearch.enabled) {

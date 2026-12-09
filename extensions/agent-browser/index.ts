@@ -128,10 +128,7 @@ export default function agentBrowserExtension(
 	maybeRegisterWebSearch(safeProcessCwd() ?? "", false);
 
 	pi.on("session_start", (_event, ctx) => {
-		maybeRegisterWebSearch(
-			ctx.cwd,
-			typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
-		);
+		maybeRegisterWebSearch(ctx.cwd, ctx.isProjectTrusted());
 	});
 
 	pi.registerCommand("browser-auth", {
@@ -142,8 +139,7 @@ export default function agentBrowserExtension(
 			const safeCwd = resolveWorkingDirectory(ctx.cwd);
 			const config = loadConfig({
 				cwd: safeCwd,
-				isProjectTrusted:
-					typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false,
+				isProjectTrusted: ctx.isProjectTrusted(),
 				env,
 			});
 			try {

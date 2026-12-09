@@ -114,6 +114,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-coding-agent"), MINIMUM_PI_VERSION);
 
 			const cli = { cwd: repoRoot, encoding: "utf8" as const };
+			const isSourceFile = (path: string) => /\.[cm]?[jt]sx?$/u.test(path);
 			const tracked = execFileSync(
 				"git",
 				["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -125,7 +126,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 						path !== "" &&
 						!path.startsWith("dist/") &&
 						existsSync(join(repoRoot, path)) &&
-						/\.[cm]?[jt]sx?$/u.test(path),
+						isSourceFile(path),
 				)
 				.toSorted();
 			assert.ok(tracked.length > 0);
@@ -154,7 +155,8 @@ nodeDescribe("agentBrowserExtension registration", () => {
 						!isAbsolute(path) &&
 						!path.startsWith(`..${sep}`) &&
 						!path.startsWith(`node_modules${sep}`) &&
-						!path.startsWith(`dist${sep}`),
+						!path.startsWith(`dist${sep}`) &&
+						isSourceFile(path),
 				)
 				.toSorted();
 			assert.deepEqual(compiled, tracked);
@@ -218,6 +220,27 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.ok(customRes.stdout.includes(`${fakeBin} version 0.45.0`));
 			assert.ok(customRes.stdout.includes(`browser.executablePath set: ${fakeBrowser}`));
 
+			const fakePi = join(dir, "pi");
+			writeFileSync(fakePi, '#!/bin/sh\necho "$PI_TEST_VERSION"\n', { mode: 0o755 });
+			const doctorEnv = {
+				...cleanEnv,
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_BIN: fakeBin,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
+			};
+			const oldPi = spawnSync(shim, [], {
+				encoding: "utf8",
+				env: { ...doctorEnv, PI_TEST_VERSION: "1.8.0" },
+			});
+			assert.equal(oldPi.status, 1);
+			assert.match(oldPi.stdout, /Pi version 1\.8\.0 is below >= 1\.9\.0/u);
+			const minimumPi = spawnSync(shim, [], {
+				encoding: "utf8",
+				env: { ...doctorEnv, PI_TEST_VERSION: "1.9.0" },
+			});
+			assert.equal(minimumPi.status, 0);
+			assert.match(minimumPi.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
+
 			writeFileSync(
 				cfgPath,
 				JSON.stringify({ browser: { executablePath: join(dir, "missing-browser") } }),
@@ -278,6 +301,8 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				});
 				try {
 					const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
+					const registered = session.getAllTools().find((tool) => tool.name === "agent_browser");
+					assert.ok(registered?.outputSchema, "Pi should expose the browser output schema");
 					assert.ok(active !== undefined, "agent_browser tool should be registered");
 					const res = await active.execute("e1", { args: ["get", "title"], sessionMode: "fresh" });
 					assert.equal(getFirstText(res.content), "FromCustomEnv");
