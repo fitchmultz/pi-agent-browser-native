@@ -1,8 +1,11 @@
-import { statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, delimiter, dirname, isAbsolute, join, parse } from "node:path";
+
+const require = createRequire(import.meta.url);
 
 /** @param {string} path */
-function isFile(path) {
+export function isFile(path) {
 	try {
 		return statSync(path).isFile();
 	} catch {
@@ -20,30 +23,75 @@ function isNativeExecutable(path) {
 	}
 }
 
+/** @param {string} path */
+export function isFullyQualifiedPath(path) {
+	return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+export function* absolutePathDirectories(env) {
+	const path = Object.entries(env).find(([name]) => name.toUpperCase() === "PATH")?.[1];
+	for (const entry of path?.split(delimiter) ?? []) {
+		const dir = entry.replace(/^"|"$/gu, "");
+		if (isFullyQualifiedPath(dir)) {
+			yield dir;
+		}
+	}
+}
+
+/** @param {string} shimDir */
+export function npmShimModules(shimDir) {
+	// Global npm shims live in the prefix; local shims live in node_modules/.bin.
+	return basename(shimDir).toLowerCase() === ".bin"
+		? dirname(shimDir)
+		: join(shimDir, "node_modules");
+}
+
 /** @param {string} shimDir
  * @param {NodeJS.Architecture} arch
  */
 function resolveNpmNativeExecutable(shimDir, arch) {
-	const names =
-		arch === "arm64"
-			? ["agent-browser-win32-arm64.exe", "agent-browser-win32-x64.exe"]
-			: ["agent-browser-win32-x64.exe"];
-	// A global shim lives in the npm prefix; a project shim lives in node_modules/.bin.
-	for (const modules of [join(shimDir, "node_modules"), join(shimDir, "..")]) {
-		const packageRoot = join(modules, "agent-browser");
-		// Match upstream: prefer the package-local binary over the optional platform package.
-		const candidates = names.map((name) => join(packageRoot, "bin", name));
-		for (const deps of [join(packageRoot, "node_modules"), modules]) {
-			candidates.push(
-				join(deps, "@agent-browser", "cli-win32-x64-msvc", "bin", "agent-browser.exe"),
-			);
+	if (!isFile(join(shimDir, "agent-browser.cmd"))) {
+		return;
+	}
+	try {
+		const packageRoot = realpathSync(join(npmShimModules(shimDir), "agent-browser"));
+		/** @type {unknown} */
+		const native = require(join(packageRoot, "scripts", "native.js"));
+		if (!isNativeResolver(native)) {
+			return;
 		}
-		const cli = candidates.find(isNativeExecutable);
-		if (cli !== undefined) {
-			return cli;
+		const target = native.nativeTarget("win32", arch);
+		if (target !== null) {
+			const binary = native.findNativeBinary(packageRoot, target);
+			if (
+				typeof binary === "string" &&
+				isFullyQualifiedPath(binary) &&
+				isNativeExecutable(binary)
+			) {
+				return binary;
+			}
 		}
+	} catch {
+		// A stale shim or incomplete install must not mask a usable later PATH entry.
+		return;
 	}
 	return;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is {nativeTarget: (os: "win32", arch: NodeJS.Architecture) => unknown, findNativeBinary: (root: string, target: unknown) => unknown}}
+ */
+function isNativeResolver(value) {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"nativeTarget" in value &&
+		typeof value.nativeTarget === "function" &&
+		"findNativeBinary" in value &&
+		typeof value.findNativeBinary === "function"
+	);
 }
 
 /**
@@ -53,18 +101,14 @@ function resolveNpmNativeExecutable(shimDir, arch) {
  * @param {NodeJS.Architecture} [arch]
  */
 export function resolveWindowsAgentBrowser(env, arch = process.arch) {
-	const path = Object.entries(env).find(([name]) => name.toUpperCase() === "PATH")?.[1];
-	for (const entry of path?.split(delimiter) ?? []) {
-		const dir = entry.replace(/^"|"$/gu, "");
-		if (dir.length === 0) {
-			continue;
-		}
+	const override = env.PI_AGENT_BROWSER_BIN?.trim();
+	if (override !== undefined && override.length > 0) {
+		return isFullyQualifiedPath(override) && isNativeExecutable(override) ? override : undefined;
+	}
+	for (const dir of absolutePathDirectories(env)) {
 		const executable = join(dir, "agent-browser.exe");
-		if (isFile(executable)) {
+		if (isNativeExecutable(executable)) {
 			return executable;
-		}
-		if (!isFile(join(dir, "agent-browser.cmd"))) {
-			continue;
 		}
 		const cli = resolveNpmNativeExecutable(dir, arch);
 		if (cli !== undefined) {

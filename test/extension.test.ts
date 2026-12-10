@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -10,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import {
 	createAgentSession,
@@ -162,6 +163,33 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.deepEqual(compiled, tracked);
 		},
 	);
+
+	nodeIt("doctor checks the absolute Pi installation on PATH instead of a local launcher", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-doctor-path-"));
+		try {
+			const prefix = join(cwd, "installed");
+			mkdirSync(prefix);
+			if (process.platform === "win32") {
+				writeFileSync(join(cwd, "pi.cmd"), "@echo 0.0.0\r\n");
+				writeFileSync(join(prefix, "pi.cmd"), "@echo 0.0.0\r\n");
+				const pkg = join(prefix, "node_modules", "@earendil-works", "pi-coding-agent");
+				mkdirSync(pkg, { recursive: true });
+				writeFileSync(join(pkg, "package.json"), '{"bin":{"pi":"cli.cjs"}}');
+				writeFileSync(join(pkg, "cli.cjs"), 'console.log("1.9.0");');
+			} else {
+				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
+			}
+			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
+				cwd,
+				encoding: "utf8",
+				env: { PATH: [".", prefix].join(delimiter) },
+			});
+			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 
 	nodeIt("runs pi-agent-browser-doctor when invoked through a POSIX npm bin symlink", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-doctor-shim-"));

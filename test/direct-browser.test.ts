@@ -24,15 +24,58 @@ import {
 	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import { startDirectHeadlessHost } from "../extensions/agent-browser/lib/direct-browser.js";
 import {
 	matchesAgentBrowserDaemonProcess,
-	startDirectHeadlessHost,
-} from "../extensions/agent-browser/lib/direct-browser.js";
+	matchesProfileBrowserArgv,
+	matchesWindowsDaemonExecutable,
+} from "../extensions/agent-browser/lib/process-identity.js";
 import { closeServer, expectRecord, listenOnLoopback } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const servers: Server[] = [];
+
+nodeIt("matches the full profile switch in Chromium's flattened Linux process title", () => {
+	const profile = "/home/user/browser profiles/main";
+	const title = "/opt/chromium/chromium";
+	for (const separator of ["=", " "]) {
+		const arg = `--user-data-dir${separator}${profile}`;
+		assert.equal(
+			matchesProfileBrowserArgv([`${title} ${arg} --headless=new about:blank`], profile),
+			true,
+		);
+		assert.equal(matchesProfileBrowserArgv([`${title} ${arg}`], profile), true);
+		assert.equal(matchesProfileBrowserArgv([`${title} ${arg}-other --headless`], profile), false);
+		assert.equal(matchesProfileBrowserArgv([`${title} ${arg} other --headless`], profile), false);
+		assert.equal(matchesProfileBrowserArgv([`${title} --not-${arg} --headless`], profile), false);
+		assert.equal(
+			matchesProfileBrowserArgv([title, `description: ${arg}`, "--headless"], profile),
+			false,
+		);
+	}
+	assert.equal(matchesProfileBrowserArgv([title, `--user-data-dir=${profile}`], profile), true);
+	assert.equal(matchesProfileBrowserArgv([title, "--user-data-dir", profile], profile), true);
+	assert.equal(matchesProfileBrowserArgv([title, "--user-data-dir", "", profile], profile), false);
+});
+
+nodeIt(
+	"identifies a Windows daemon by its executable, never by a path mentioned in arguments",
+	() => {
+		const daemon = "C:\\Program Files\\agent-browser.exe";
+		const unrelated = "C:\\Tools\\other.exe";
+		assert.equal(
+			matchesWindowsDaemonExecutable("c:/program files/AGENT-BROWSER.EXE", daemon),
+			true,
+		);
+		assert.equal(matchesWindowsDaemonExecutable(unrelated, daemon), false);
+		assert.equal(
+			matchesWindowsDaemonExecutable(`"${unrelated}" --input "${daemon}"`, daemon),
+			false,
+		);
+		assert.equal(matchesWindowsDaemonExecutable("C:\\Tools\\agent-browser.exe", daemon), false);
+	},
+);
 
 function makeIsolatedTestEnv(homeDir: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return {

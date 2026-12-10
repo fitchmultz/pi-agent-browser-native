@@ -19,7 +19,6 @@ import {
 } from "./config.js";
 import {
 	authMarkerPath,
-	matchesAgentBrowserDaemonProcess,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
 	resolveDirectBrowserExecutable,
@@ -30,6 +29,7 @@ import {
 	stopSharedHostLocked,
 } from "./direct-browser.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser, withBackgroundEnv } from "./process.js";
+import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
 import {
 	applyTabSyncUpdates,
 	type AttachedSessionRecord,
