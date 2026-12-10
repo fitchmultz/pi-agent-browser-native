@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.74 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Drop dead win32 EACCES branch and deduplicate shared-browser marker reads (#497) ([4f5ed74](https://github.com/fitchmultz/pi-agent-browser-native/commit/4f5ed740f04afe30dd00165fa50b0e0cd2ef7a33))
+
+### What's Changed
+
+- Drop dead win32 EACCES branch and deduplicate shared-browser marker reads by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/497
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.73...v0.9.74
+
 ## 0.9.73 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
