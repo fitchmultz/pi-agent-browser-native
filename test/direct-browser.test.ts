@@ -119,17 +119,46 @@ nodeIt(
 			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 		]) {
-			assert.equal(matchesProfileBrowserArgv([macBrowser, `--user-data-dir=${profile}`], profile, pid), true);
-			assert.equal(matchesProfileBrowserArgv([`${macBrowser} --user-data-dir=${profile} --headless`], profile, pid), true);
+			assert.equal(
+				matchesProfileBrowserArgv([macBrowser, `--user-data-dir=${profile}`], profile, pid),
+				true,
+			);
+			assert.equal(
+				matchesProfileBrowserArgv(
+					[`${macBrowser} --user-data-dir=${profile} --headless`],
+					profile,
+					pid,
+				),
+				true,
+			);
 			assert.equal(matchesProfileBrowserArgv([macBrowser], profile, pid), true);
 		}
 		assert.equal(
 			matchesProfileBrowserArgv(
-				[`/usr/bin/python3 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${profile}`],
+				[
+					`/usr/bin/python3 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${profile}`,
+				],
 				profile,
 				pid,
 			),
 			false,
+		);
+
+		assert.equal(
+			matchesProfileBrowserArgv(
+				["/opt/chromium/chrome-headless-shell", `--user-data-dir=${profile}`],
+				profile,
+				pid,
+			),
+			true,
+		);
+		assert.equal(
+			matchesProfileBrowserArgv(
+				[`/opt/chromium/chrome-headless-shell --user-data-dir=${profile}`],
+				profile,
+				pid,
+			),
+			true,
 		);
 
 		const realBin = join(dir, "custom-browser-real");
@@ -144,6 +173,15 @@ nodeIt(
 			matchesProfileBrowserArgv([`${realBin} --user-data-dir=${profile}`], profile, pid, linkBin),
 			true,
 		);
+		assert.equal(
+			matchesProfileBrowserArgv(
+				["/bin/sh", "/tmp/unrelated/chrome", `--user-data-dir=${profile}`],
+				profile,
+				pid,
+				linkBin,
+			),
+			false,
+		);
 
 		// inspectSharedHostStatus reads stale auth markers without waiting on the profile lock or deleting them.
 		const profileRoot = join(dir, "profiles");
@@ -153,11 +191,10 @@ nodeIt(
 		const lockPath = `${profileDir}.lock`;
 		writeFileSync(authPath, JSON.stringify({ pid: 999_999, launchedAt: Date.now() }));
 		writeFileSync(lockPath, JSON.stringify({ pid: process.pid }));
-		const status = await inspectSharedHostStatus(
-			{ mode: "shared", idleTimeoutMs: 0 },
-			undefined,
-			{ ...process.env, PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot },
-		);
+		const status = await inspectSharedHostStatus({ mode: "shared", idleTimeoutMs: 0 }, undefined, {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		});
 		assert.equal(status.authWindowPid, undefined);
 		assert.equal(existsSync(authPath), true, "read-only status must not delete stale auth markers");
 	},

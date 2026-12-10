@@ -376,10 +376,12 @@ export const UNIX_BROWSER_NAMES = [
 	"chromium-browser",
 ] as const;
 
-// Linux Chrome/Brave packages often resolve wrapper symlinks to bare `chrome` or `brave` binaries.
+// Linux Chrome/Brave packages often resolve wrapper symlinks to bare `chrome` or `brave` binaries,
+// and custom headless installs can run `chrome-headless-shell` directly without preferred discovery.
 export const KNOWN_UNIX_BROWSER_BASENAMES: ReadonlySet<string> = new Set([
 	...UNIX_BROWSER_NAMES.map((name) => name.toLowerCase()),
 	"chrome",
+	"chrome-headless-shell",
 	"brave",
 ]);
 

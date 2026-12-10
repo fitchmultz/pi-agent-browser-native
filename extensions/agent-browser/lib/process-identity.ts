@@ -188,20 +188,28 @@ function resolveExecutableVariants(executablePath: string | undefined): readonly
 	return [...variants];
 }
 
-function isBrowserCommand(command: string, executableVariants: readonly string[]): boolean {
-	if (executableVariants.length > 0) {
-		if (executableVariants.includes(command)) {
-			return true;
-		}
-		try {
-			if (executableVariants.includes(realpathSync(command))) {
-				return true;
-			}
-		} catch {
-			// Ignore non-existent paths and fall through to known browser basenames.
-		}
+function matchesRecordedExecutable(
+	command: string,
+	executableVariants: readonly string[],
+): boolean {
+	if (executableVariants.length === 0) {
+		return false;
 	}
-	return KNOWN_BROWSER_EXECUTABLE_BASENAMES.has(basename(command).toLowerCase());
+	if (executableVariants.includes(command)) {
+		return true;
+	}
+	try {
+		return executableVariants.includes(realpathSync(command));
+	} catch {
+		return false;
+	}
+}
+
+function isBrowserCommand(command: string, executableVariants: readonly string[]): boolean {
+	return (
+		matchesRecordedExecutable(command, executableVariants) ||
+		KNOWN_BROWSER_EXECUTABLE_BASENAMES.has(basename(command).toLowerCase())
+	);
 }
 
 // A stale lock can outlive its browser. It can rule out a PID, but cannot identify it alone.
@@ -229,9 +237,7 @@ function matchesRecordedFlattenedCommand(
 		? title.slice(first.length).trimStart()
 		: title;
 	if (
-		executableVariants.some(
-			(variant) => command === variant || command.startsWith(`${variant} `),
-		)
+		executableVariants.some((variant) => command === variant || command.startsWith(`${variant} `))
 	) {
 		return true;
 	}
@@ -246,10 +252,7 @@ function matchesRecordedFlattenedCommand(
 	return false;
 }
 
-function hasFlattenedBrowserCommand(
-	title: string,
-	executableVariants: readonly string[],
-): boolean {
+function hasFlattenedBrowserCommand(title: string, executableVariants: readonly string[]): boolean {
 	if (matchesRecordedFlattenedCommand(title, executableVariants)) {
 		return true;
 	}
@@ -343,7 +346,7 @@ export function matchesProfileBrowserArgv(
 			executableVariants.length > 0 &&
 			SCRIPT_INTERPRETERS.has(basename(first)) &&
 			argv[1] !== undefined &&
-			isBrowserCommand(argv[1], executableVariants)
+			matchesRecordedExecutable(argv[1], executableVariants)
 		)
 	) {
 		return false;
