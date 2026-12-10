@@ -132,7 +132,7 @@ export function isProcessAlive(pid: number): boolean {
 		if (code === "ESRCH") {
 			return false;
 		}
-		if (code === "EPERM" || (process.platform === "win32" && code === "EACCES")) {
+		if (code === "EPERM") {
 			return true;
 		}
 		throw error;

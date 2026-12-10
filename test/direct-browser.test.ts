@@ -268,7 +268,7 @@ nodeIt(
 				signals.push(signal);
 			}
 			if (denyLiveness) {
-				throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+				throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
 			}
 			return true;
 		});
