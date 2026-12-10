@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.72 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Unify browser executable matching and make status marker reads lock-free (#495) ([b842faf](https://github.com/fitchmultz/pi-agent-browser-native/commit/b842fafd9ba1f823d68874d1dd2289f542a00f7d))
+
+### What's Changed
+
+- Unify browser executable matching and make status marker reads lock-free by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/495
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.71...v0.9.72
+
 ## 0.9.71 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
