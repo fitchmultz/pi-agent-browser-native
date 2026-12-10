@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.73 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Preserve shared browser markers when process identity is unknown (#496) ([c6240fd](https://github.com/fitchmultz/pi-agent-browser-native/commit/c6240fde6caade3f2afa36a310b1f54693fb9d48))
+
+### What's Changed
+
+- Preserve shared browser markers when process identity is unknown by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/496
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.72...v0.9.73
+
 ## 0.9.72 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
