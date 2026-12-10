@@ -162,6 +162,7 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 				{ query: "x", freshness: "px" },
 				{ query: "x", safesearch: "high" },
 				{ query: "x", provider: "google" },
+				{ query: "x", unknownExtra: true },
 			]) {
 				assert.equal(Value.Check(WebSearchParamsSchema, bad), false);
 				assert.throws(() =>

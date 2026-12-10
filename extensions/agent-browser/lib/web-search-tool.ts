@@ -98,13 +98,11 @@ export const WebSearchParamsSchema = Type.Object(
 				description: "Exa domain/path/wildcard blocklist.",
 			}),
 		),
-		freshness: Type.Optional(
-			stringEnum(["pd", "pw", "pm", "py"], "Recency: pd/pw/pm/py (day/week/month/year)."),
-		),
+		freshness: Type.Optional(stringEnum(["pd", "pw", "pm", "py"], "Recency: day/week/month/year.")),
 		country: Type.Optional(
 			Type.String({
 				pattern: "^[A-Za-z]{2}$",
-				description: "2-letter ISO country.",
+				description: "ISO-2 country.",
 			}),
 		),
 		safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
@@ -118,7 +116,7 @@ export const WebSearchParamsSchema = Type.Object(
 		),
 		searchLang: Type.Optional(
 			Type.String({
-				description: "Brave search_lang (e.g. en, ja, zh-hans).",
+				description: "Brave search_lang (en, ja, zh-hans).",
 			}),
 		),
 	},
