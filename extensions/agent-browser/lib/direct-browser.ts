@@ -425,9 +425,13 @@ export async function stopSharedHostLocked(options: {
 	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
 	readonly probePort: (port: number) => Promise<boolean>;
 	readonly isAlive: (pid: number) => boolean;
+	readonly existingHost?: ProcessMarkerRecord | null;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
-	const hostRecord = await readVerifiedProcessMarker(markerPath, options.isAlive);
+	const hostRecord =
+		options.existingHost !== undefined
+			? (options.existingHost ?? undefined)
+			: await readVerifiedProcessMarker(markerPath, options.isAlive);
 	const endpoint = options.readEndpoint(options.profileDir);
 
 	if (hostRecord !== undefined) {
@@ -649,6 +653,8 @@ export async function runSharedAuthWindowLocked(options: {
 	if (options.headed) {
 		await stopSharedHostLocked(options);
 		if (useDirect) {
+			const existingAuth =
+				liveAuth !== undefined && options.isAlive(liveAuth.pid) ? liveAuth : undefined;
 			return openDirectCleanAuthWindow({
 				directBin,
 				hostSession: options.hostSession,
@@ -656,25 +662,24 @@ export async function runSharedAuthWindowLocked(options: {
 				requestedUrl: options.requestedUrl,
 				cwd: options.cwd,
 				env: options.env,
-				existingAuth: await readVerifiedProcessMarker(authPath, options.isAlive),
+				existingAuth,
 			});
 		}
 		return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
 	}
 
+	let existingHost: ProcessMarkerRecord | null | undefined;
 	if (liveAuth !== undefined) {
 		// Block before closing the auth window if a host also has unverified ownership.
-		const host = await readVerifiedProcessMarker(
-			hostMarkerPath(options.profileDir),
-			options.isAlive,
-		);
-		const auth =
-			host === undefined ? liveAuth : await readVerifiedProcessMarker(authPath, options.isAlive);
-		if (auth !== undefined) {
-			await closeLiveAuthWindow(options.profileDir, auth.pid, options.isAlive);
-		}
+		existingHost =
+			(await readVerifiedProcessMarker(hostMarkerPath(options.profileDir), options.isAlive)) ??
+			null;
+		await closeLiveAuthWindow(options.profileDir, liveAuth.pid, options.isAlive);
 	}
-	await stopSharedHostLocked(options);
+	await stopSharedHostLocked({
+		...options,
+		...(existingHost !== undefined ? { existingHost } : {}),
+	});
 	if (useDirect) {
 		const endpoint = await startDirectHeadlessHost({
 			executablePath: directBin,
