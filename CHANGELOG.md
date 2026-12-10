@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.70 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Fix Windows launchers and Linux Chromium host detection (#493) ([80fabcd](https://github.com/fitchmultz/pi-agent-browser-native/commit/80fabcdac0f14f04cd991f2d3fca4a0ccfbeee76))
+
+### What's Changed
+
+- Fix Windows launchers and Linux Chromium host detection by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/493
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.69...v0.9.70
+
 ## 0.9.69 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
