@@ -7,10 +7,11 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -36,28 +37,51 @@ const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const servers: Server[] = [];
 
-nodeIt("matches the full profile switch in Chromium's flattened Linux process title", () => {
-	const profile = "/home/user/browser profiles/main";
-	const title = "/opt/chromium/chromium";
-	for (const separator of ["=", " "]) {
-		const arg = `--user-data-dir${separator}${profile}`;
-		assert.equal(
-			matchesProfileBrowserArgv([`${title} ${arg} --headless=new about:blank`], profile),
-			true,
-		);
-		assert.equal(matchesProfileBrowserArgv([`${title} ${arg}`], profile), true);
-		assert.equal(matchesProfileBrowserArgv([`${title} ${arg}-other --headless`], profile), false);
-		assert.equal(matchesProfileBrowserArgv([`${title} ${arg} other --headless`], profile), false);
-		assert.equal(matchesProfileBrowserArgv([`${title} --not-${arg} --headless`], profile), false);
-		assert.equal(
-			matchesProfileBrowserArgv([title, `description: ${arg}`, "--headless"], profile),
-			false,
-		);
-	}
-	assert.equal(matchesProfileBrowserArgv([title, `--user-data-dir=${profile}`], profile), true);
-	assert.equal(matchesProfileBrowserArgv([title, "--user-data-dir", profile], profile), true);
-	assert.equal(matchesProfileBrowserArgv([title, "--user-data-dir", "", profile], profile), false);
-});
+nodeIt(
+	"matches the full Linux Chromium profile even when part of its name looks like a switch",
+	{ skip: process.platform === "win32" },
+	(t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab profiles-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const prefix = join(dir, "main");
+		const profile = `${prefix} --work`;
+		const pid = process.pid;
+		const title = "/opt/chromium/chromium";
+		const matches = (argv: readonly string[], candidate = profile) =>
+			matchesProfileBrowserArgv(argv, candidate, pid);
+
+		mkdirSync(profile);
+		mkdirSync(prefix);
+		for (const separator of ["=", " "]) {
+			const flattened = [`${title} --user-data-dir${separator}${profile} --headless`];
+			assert.equal(matches(flattened, prefix), false, "the shorter profile has no lock");
+			assert.equal(matches(flattened), false, "a switch boundary without a lock is ambiguous");
+			assert.equal(matches([`${title} --user-data-dir${separator}${profile}`]), true);
+		}
+
+		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
+		symlinkSync(`${hostname()}-${pid + 1}`, join(prefix, "SingletonLock"));
+		for (const separator of ["=", " "]) {
+			const arg = `--user-data-dir${separator}${profile}`;
+			const flattened = [`${title} ${arg} --headless`];
+			assert.equal(matches(flattened), true);
+			assert.equal(
+				matches(flattened, prefix),
+				false,
+				"the shorter profile is owned by another PID",
+			);
+			assert.equal(matches([`${title} ${arg}`]), true);
+			assert.equal(matches([`${title} ${arg}-other --headless`]), false);
+			assert.equal(matches([`${title} ${arg} other --headless`]), false);
+			assert.equal(matches([`${title} --not-${arg} --headless`]), false);
+			assert.equal(matches([title, `description: ${arg}`, "--headless"]), false);
+		}
+		assert.equal(matches([`${title} --user-data-dir=${prefix}`], prefix), false);
+		assert.equal(matches([title, `--user-data-dir=${profile}`]), true);
+		assert.equal(matches([title, "--user-data-dir", profile]), true);
+		assert.equal(matches([title, "--user-data-dir", "", profile]), false);
+	},
+);
 
 nodeIt(
 	"identifies a Windows daemon by its executable, never by a path mentioned in arguments",

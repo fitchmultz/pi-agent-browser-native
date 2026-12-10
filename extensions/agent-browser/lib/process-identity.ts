@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { basename, win32 } from "node:path";
+import { readFileSync, readlinkSync } from "node:fs";
+import { hostname } from "node:os";
+import { basename, join, win32 } from "node:path";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import { getAgentBrowserBinary } from "./process.js";
 
@@ -163,21 +164,43 @@ export function matchesAgentBrowserDaemonProcess(
 	return matchesDaemonRaw(info.raw ?? "", configuredBin, configuredBase);
 }
 
-export function matchesProfileBrowserArgv(argv: readonly string[], profileDir: string): boolean {
+function matchesFlattenedProfile(title: string, profileDir: string, pid: number): boolean {
+	for (const separator of ["=", " "]) {
+		const expected = ` --user-data-dir${separator}${profileDir}`;
+		const index = title.indexOf(expected);
+		if (index === -1) {
+			continue;
+		}
+		const rest = title.slice(index + expected.length);
+		if (rest.length > 0 && !/^ --\S/u.test(rest)) {
+			continue;
+		}
+		try {
+			return readlinkSync(join(profileDir, "SingletonLock")) === `${hostname()}-${pid}`;
+		} catch (error) {
+			// Without the lock, a following switch could be part of a longer profile path.
+			return (
+				rest.length === 0 && error instanceof Error && "code" in error && error.code === "ENOENT"
+			);
+		}
+	}
+	return false;
+}
+
+export function matchesProfileBrowserArgv(
+	argv: readonly string[],
+	profileDir: string,
+	pid: number,
+): boolean {
+	if (argv.length === 1) {
+		// Chromium's Linux process title joins argv with spaces without escaping.
+		return matchesFlattenedProfile(argv[0] ?? "", profileDir, pid);
+	}
 	const flag = "--user-data-dir";
 	const expectedArg = `${flag}=${profileDir}`;
-	if (argv.length !== 1) {
-		return argv
-			.slice(1)
-			.some(
-				(arg, index) => arg === expectedArg || (arg === flag && argv[index + 2] === profileDir),
-			);
-	}
-	// Chromium's Linux process title joins argv with spaces without escaping. Its
-	// profile switch is followed by another switch. Match the entire value up to
-	// that boundary (or the end), including spaces in the profile directory.
-	const match = / --user-data-dir(?:=| )(.+?)(?= --\S|$)/u.exec(argv[0] ?? "");
-	return match?.[1] === profileDir;
+	return argv
+		.slice(1)
+		.some((arg, index) => arg === expectedArg || (arg === flag && argv[index + 2] === profileDir));
 }
 
 /**
@@ -192,7 +215,7 @@ export function matchesProfileBrowserProcess(pid: number, profileDir: string): b
 		return false;
 	}
 	if (info.argv !== undefined) {
-		return matchesProfileBrowserArgv(info.argv, profileDir);
+		return matchesProfileBrowserArgv(info.argv, profileDir, pid);
 	}
 	const argsLine = info.raw ?? "";
 	return [expectedArg, `"${expectedArg}"`].some(
