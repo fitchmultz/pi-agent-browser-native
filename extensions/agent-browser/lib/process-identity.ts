@@ -1,9 +1,14 @@
 import { execFile, execFileSync } from "node:child_process";
-import { readFileSync, readlinkSync } from "node:fs";
+import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
+import {
+	DARWIN_BROWSER_CANDIDATES,
+	KNOWN_BROWSER_EXECUTABLE_BASENAMES,
+	KNOWN_UNIX_BROWSER_BASENAMES,
+} from "./config.js";
 import { getAgentBrowserBinary } from "./process.js";
 
 interface ProcessCmdline {
@@ -169,11 +174,34 @@ export async function matchesAgentBrowserDaemonProcess(
 
 const PROFILE_FLAG = "--user-data-dir";
 const FLATTENED_PROFILE_FLAG = / --user-data-dir[= ]/u;
-const CHROMIUM_EXECUTABLE =
-	/^(?:chromium(?:-browser)?|chrome|chrome-headless-shell|google-chrome(?:-stable)?|brave(?:-browser(?:-stable)?)?)$/iu;
 
-function isBrowserCommand(command: string, executablePath: string | undefined): boolean {
-	return command === executablePath || CHROMIUM_EXECUTABLE.test(basename(command));
+function resolveExecutableVariants(executablePath: string | undefined): readonly string[] {
+	if (executablePath === undefined || executablePath.length === 0) {
+		return [];
+	}
+	const variants = new Set<string>([executablePath]);
+	try {
+		variants.add(realpathSync(executablePath));
+	} catch {
+		// Executable may be absent or a synthetic test path; retain the recorded path.
+	}
+	return [...variants];
+}
+
+function isBrowserCommand(command: string, executableVariants: readonly string[]): boolean {
+	if (executableVariants.length > 0) {
+		if (executableVariants.includes(command)) {
+			return true;
+		}
+		try {
+			if (executableVariants.includes(realpathSync(command))) {
+				return true;
+			}
+		} catch {
+			// Ignore non-existent paths and fall through to known browser basenames.
+		}
+	}
+	return KNOWN_BROWSER_EXECUTABLE_BASENAMES.has(basename(command).toLowerCase());
 }
 
 // A stale lock can outlive its browser. It can rule out a PID, but cannot identify it alone.
@@ -189,24 +217,60 @@ function readSingletonOwner(profileDir: string, pid: number): "same" | "missing"
 	}
 }
 
-function hasFlattenedBrowserCommand(title: string, executablePath: string | undefined): boolean {
+function matchesRecordedFlattenedCommand(
+	title: string,
+	executableVariants: readonly string[],
+): boolean {
+	if (executableVariants.length === 0) {
+		return false;
+	}
 	const first = title.split(/\s/u, 1)[0] ?? "";
 	const command = SCRIPT_INTERPRETERS.has(basename(first))
 		? title.slice(first.length).trimStart()
 		: title;
-	const matchesRecordedCommand =
-		executablePath !== undefined &&
-		(command === executablePath || command.startsWith(`${executablePath} `));
-	return isBrowserCommand(first, undefined) || matchesRecordedCommand;
+	if (
+		executableVariants.some(
+			(variant) => command === variant || command.startsWith(`${variant} `),
+		)
+	) {
+		return true;
+	}
+	const prefix = command.split(/\s--/u, 1)[0]?.trim();
+	if (prefix !== undefined && prefix.length > 0) {
+		try {
+			return executableVariants.includes(realpathSync(prefix));
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+function hasFlattenedBrowserCommand(
+	title: string,
+	executableVariants: readonly string[],
+): boolean {
+	if (matchesRecordedFlattenedCommand(title, executableVariants)) {
+		return true;
+	}
+	if (
+		DARWIN_BROWSER_CANDIDATES.some(
+			(candidate) => title === candidate || title.startsWith(`${candidate} `),
+		)
+	) {
+		return true;
+	}
+	const first = title.split(/\s/u, 1)[0] ?? "";
+	return KNOWN_UNIX_BROWSER_BASENAMES.has(basename(first).toLowerCase());
 }
 
 function matchesFlattenedProfile(
 	title: string,
 	profileDir: string,
-	executablePath: string | undefined,
+	executableVariants: readonly string[],
 	source: "lock" | "ps" | "proc",
 ): boolean {
-	if (!hasFlattenedBrowserCommand(title, executablePath)) {
+	if (!hasFlattenedBrowserCommand(title, executableVariants)) {
 		return false;
 	}
 	if (source === "lock" && !title.includes(PROFILE_FLAG)) {
@@ -263,21 +327,23 @@ export function matchesProfileBrowserArgv(
 	if (first === undefined) {
 		return false;
 	}
+	const executableVariants = resolveExecutableVariants(executablePath);
 	if (argv.length === 1) {
 		// Chromium's Linux process title joins argv with spaces without escaping.
 		return matchesFlattenedProfile(
 			first,
 			profileDir,
-			executablePath,
+			executableVariants,
 			owner === "same" ? "lock" : "proc",
 		);
 	}
 	if (
-		!isBrowserCommand(first, executablePath) &&
+		!isBrowserCommand(first, executableVariants) &&
 		!(
-			executablePath !== undefined &&
+			executableVariants.length > 0 &&
 			SCRIPT_INTERPRETERS.has(basename(first)) &&
-			argv[1] === executablePath
+			argv[1] !== undefined &&
+			isBrowserCommand(argv[1], executableVariants)
 		)
 	) {
 		return false;
@@ -310,7 +376,7 @@ export async function matchesProfileBrowserProcess(
 			matchesFlattenedProfile(
 				argsLine,
 				profileDir,
-				executablePath,
+				resolveExecutableVariants(executablePath),
 				owner === "same" ? "lock" : "ps",
 			)
 		);

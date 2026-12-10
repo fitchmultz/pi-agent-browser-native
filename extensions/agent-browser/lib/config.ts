@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
 import {
@@ -361,13 +361,13 @@ export function isSnapWrappedExecutable(filePath: string): boolean {
 	}
 }
 
-const DARWIN_BROWSER_CANDIDATES = [
+export const DARWIN_BROWSER_CANDIDATES = [
 	"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 	"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 	"/Applications/Chromium.app/Contents/MacOS/Chromium",
 ] as const;
 
-const UNIX_BROWSER_NAMES = [
+export const UNIX_BROWSER_NAMES = [
 	"brave-browser",
 	"brave-browser-stable",
 	"google-chrome",
@@ -375,6 +375,18 @@ const UNIX_BROWSER_NAMES = [
 	"chromium",
 	"chromium-browser",
 ] as const;
+
+// Linux Chrome/Brave packages often resolve wrapper symlinks to bare `chrome` or `brave` binaries.
+export const KNOWN_UNIX_BROWSER_BASENAMES: ReadonlySet<string> = new Set([
+	...UNIX_BROWSER_NAMES.map((name) => name.toLowerCase()),
+	"chrome",
+	"brave",
+]);
+
+export const KNOWN_BROWSER_EXECUTABLE_BASENAMES: ReadonlySet<string> = new Set([
+	...DARWIN_BROWSER_CANDIDATES.map((candidate) => basename(candidate).toLowerCase()),
+	...KNOWN_UNIX_BROWSER_BASENAMES,
+]);
 
 function collectUnixBrowserSearchDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
 	const dirs = new Set<string>();
