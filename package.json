@@ -33,6 +33,7 @@
 		"scripts/agent-browser-target.mjs",
 		"scripts/config-cli.mjs",
 		"scripts/doctor.mjs",
+		"scripts/windows-paths.mjs",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"
@@ -40,7 +41,8 @@
 	"os": [
 		"darwin",
 		"linux",
-		"android"
+		"android",
+		"win32"
 	],
 	"type": "module",
 	"scripts": {

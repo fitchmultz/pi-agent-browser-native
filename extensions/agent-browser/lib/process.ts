@@ -4,6 +4,7 @@ import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import { isExistingDirectory, resolveWorkingDirectory } from "./config.js";
 import type { TabSyncUpdate } from "./tab-sync.js";
 
@@ -146,7 +147,12 @@ const EXIT_STDIO_GRACE_MS = 250;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string {
 	const override = env.PI_AGENT_BROWSER_BIN?.trim();
-	return override !== undefined && override.length > 0 ? override : "agent-browser";
+	if (override !== undefined && override.length > 0) {
+		return override;
+	}
+	return process.platform === "win32"
+		? (resolveWindowsAgentBrowser(env) ?? "agent-browser.exe")
+		: "agent-browser";
 }
 
 /**
@@ -228,6 +234,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			cwd: spawnCwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
+			windowsHide: true,
 			...(combinedSignal ? { signal: combinedSignal, killSignal: "SIGTERM" } : {}),
 		});
 

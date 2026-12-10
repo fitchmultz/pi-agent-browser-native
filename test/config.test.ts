@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
@@ -17,6 +17,7 @@ import {
 	setConfigKey,
 } from "../extensions/agent-browser/lib/config.js";
 import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
+import { resolveWindowsAgentBrowser } from "../scripts/windows-paths.mjs";
 
 const tempDirs: string[] = [];
 
@@ -305,7 +306,34 @@ nodeDescribe("config loading and precedence", () => {
 		},
 	);
 
+	nodeIt(
+		"detects a Windows browser and resolves npm's native agent-browser CLI without a shell",
+		() => {
+			const root = makeTempDir();
+			const browser = join(root, "Google", "Chrome", "Application", "chrome.exe");
+			const cli = join(
+				root,
+				"node_modules",
+				"@agent-browser",
+				"cli-win32-x64-msvc",
+				"bin",
+				"agent-browser.exe",
+			);
+			for (const executable of [browser, cli]) {
+				mkdirSync(dirname(executable), { recursive: true });
+				writeFileSync(executable, "");
+			}
+			writeFileSync(join(root, "agent-browser.cmd"), "");
+			assert.equal(detectPreferredBrowserExecutable({ LOCALAPPDATA: root }, "win32"), browser);
+			assert.equal(resolveWindowsAgentBrowser({ Path: root }), cli);
+		},
+	);
+
 	nodeIt("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
+		assert.equal(
+			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default"),
+			true,
+		);
 		assert.equal(
 			isLiveSystemBrowserDir(
 				"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default",
