@@ -131,6 +131,27 @@ interface ProcessCmdline {
 
 const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
 
+function readWindowsProcessCmdline(pid: number): ProcessCmdline | undefined {
+	if (!Number.isSafeInteger(pid) || pid <= 0) {
+		return undefined;
+	}
+	try {
+		const raw = execFileSync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine`,
+			],
+			{ encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
+		).trim();
+		return raw.length > 0 ? { raw } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function readProcessCmdline(
 	pid: number,
 	platform: NodeJS.Platform = process.platform,
@@ -143,6 +164,9 @@ function readProcessCmdline(
 		} catch {
 			return undefined;
 		}
+	}
+	if (platform === "win32") {
+		return readWindowsProcessCmdline(pid);
 	}
 	try {
 		const raw = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
@@ -243,7 +267,9 @@ function matchesProfileBrowserProcess(pid: number, profileDir: string): boolean 
 		return info.argv.includes(expectedArg);
 	}
 	const argsLine = info.raw ?? "";
-	return argsLine.includes(`${expectedArg} `) || argsLine.endsWith(expectedArg);
+	return [expectedArg, `"${expectedArg}"`].some(
+		(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
+	);
 }
 
 function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {

@@ -97,7 +97,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					`package.json must not declare ${forbiddenField}`,
 				);
 			}
-			assert.deepEqual(manifest.os, ["darwin", "linux", "android"]);
+			assert.deepEqual(manifest.os, ["darwin", "linux", "android", "win32"]);
 			assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
 			assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
 			assert.equal(TARGET_AGENT_BROWSER_VERSION, MINIMUM_AGENT_BROWSER_VERSION);

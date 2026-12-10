@@ -31,6 +31,7 @@ const REQUIRED_PACKED_FILES = [
 	"scripts/config-cli.mjs",
 	"scripts/doctor.mjs",
 	"scripts/agent-browser-target.mjs",
+	"scripts/windows-paths.mjs",
 	"README.md",
 	"LICENSE",
 ];
@@ -114,6 +115,9 @@ async function runPackagedPiSmoke(workDir, tarball) {
 		typeof manifest === "object" && manifest !== null && !("dependencies" in manifest),
 		"Published package must have zero runtime dependencies",
 	);
+
+	assert.ok("os" in manifest);
+	assert.deepEqual(manifest.os, ["darwin", "linux", "android", "win32"]);
 
 	const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
 	const fakeBin = join(fakeBinDir, "agent-browser");

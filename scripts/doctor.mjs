@@ -18,6 +18,8 @@ import {
 	TARGET_AGENT_BROWSER_VERSION,
 } from "./agent-browser-target.mjs";
 
+import { detectWindowsBrowser, resolveWindowsAgentBrowser } from "./windows-paths.mjs";
+
 export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER_VERSION };
 
 /** @param {string} raw */
@@ -93,7 +95,12 @@ function readVersionOutput(cmd, args) {
 
 function getAgentBrowserBinary() {
 	const override = process.env.PI_AGENT_BROWSER_BIN?.trim();
-	return override !== undefined && override.length > 0 ? override : "agent-browser";
+	if (override !== undefined && override.length > 0) {
+		return override;
+	}
+	return process.platform === "win32"
+		? (resolveWindowsAgentBrowser(process.env) ?? "agent-browser.exe")
+		: "agent-browser";
 }
 
 function checkAgentBrowser() {
@@ -112,8 +119,25 @@ function checkAgentBrowser() {
 	return false;
 }
 
+function readPiVersion() {
+	if (process.platform !== "win32") {
+		return readVersionOutput("pi", ["--version"]);
+	}
+	try {
+		// npm's pi.cmd needs a shell. Only this fixed diagnostic command uses one.
+		return execFileSync("cmd.exe", ["/d", "/c", "pi --version"], {
+			cwd: resolveDoctorCwd(),
+			encoding: "utf8",
+			timeout: 8_000,
+			windowsHide: true,
+		}).trim();
+	} catch {
+		return;
+	}
+}
+
 function checkPi() {
-	const piRaw = readVersionOutput("pi", ["--version"]);
+	const piRaw = readPiVersion();
 	const hasRaw = piRaw !== undefined && piRaw.length > 0;
 	const piVer = hasRaw ? parseSemver(piRaw) : undefined;
 	const piMin = parseSemver(MINIMUM_PI_VERSION);
@@ -250,6 +274,9 @@ function collectUnixBrowserDirs() {
 }
 
 function detectSharedBrowserBinary() {
+	if (process.platform === "win32") {
+		return detectWindowsBrowser(process.env);
+	}
 	if (process.platform === "darwin") {
 		return [
 			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",

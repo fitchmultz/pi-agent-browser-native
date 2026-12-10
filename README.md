@@ -3,13 +3,13 @@
 Native [Pi](https://github.com/earendil-works/pi) integration for [`agent-browser`](https://github.com/vercel-labs/agent-browser), plus an optional Exa/Brave companion web-search tool.
 
 - **Thin native passthrough:** Passes your `args` directly to `agent-browser --json` with zero hidden probes, zero wrapper-owned command blocks, and zero runtime npm dependencies.
-- **Persistent shared browser auth:** All Pi sessions and subagents share one persistent headless Brave, Google Chrome, or unconfined Chromium browser (auto-detected on macOS and Linux, skipping snap-confined shims and falling back to `agent-browser`'s installed Chromium) in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
+- **Persistent shared browser auth:** All Pi sessions and subagents share one persistent headless Brave, Google Chrome, or unconfined Chromium browser (auto-detected on macOS, Linux, and Windows, skipping snap-confined shims and falling back to `agent-browser`'s installed Chromium) in an isolated profile (`~/.pi/agent-browser/profile`). Each Pi root session gets its own private pinned tab over CDP (`--cdp --pin-tab --idle-timeout 1800000`) and its spawned subagents share that pinned tab, so logins persist across sessions and restarts without corrupting your personal desktop browser profile.
 - **Native screenshots & structured outputs:** Screenshots attach directly as images, `outputPath` writes full results to disk, large outputs truncate via Pi's built-in `truncateHead` (`DEFAULT_MAX_BYTES` / `DEFAULT_MAX_LINES`) and spill cleanly to disk, sensitive tokens/cookies are redacted from model-visible output, and `structuredContent` works cleanly in Pi codemode.
 - **Optional Exa `deep` web search:** When an Exa or Brave API key is configured, `agent_browser_web_search` provides Exa `deep` (with free cited synthesis), `deep-lite`, `auto`, and `lite` search, with Brave fallback.
 
 ## Requirements
 
-- **Platforms:** Apple Silicon macOS (`darwin`) and Linux (`linux`)
+- **Platforms:** Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue. If the native CLI is not found on Windows, set `PI_AGENT_BROWSER_BIN` to the path to `agent-browser.exe`.
 - **Node.js:** `>=24.22.3 <25 || >=26.13.1`
 - **Pi:** 1.9.0 or later
 - **`agent-browser`:** `>=0.45.0` installed separately on `PATH` (`npm install -g agent-browser && agent-browser install`)
@@ -29,7 +29,7 @@ npx --package pi-agent-browser-native pi-agent-browser status
 
 ## Shared Persistent Auth
 
-By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by unconfined Brave, Google Chrome, or Chromium (auto-detected on macOS and Linux, skipping snap-confined Linux shims such as Ubuntu's `chromium-browser` snap that cannot read hidden `~/.pi` profiles, and falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`. To use a specific browser binary, set `browser.executablePath`.
+By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived persistent browser (`pi-shared-browser`) backed by unconfined Brave, Google Chrome, or Chromium (auto-detected on macOS, Linux, and Windows, skipping snap-confined Linux shims such as Ubuntu's `chromium-browser` snap that cannot read hidden `~/.pi` profiles, and falling back to `agent-browser`'s installed Chromium) with an isolated profile at `~/.pi/agent-browser/profile`. To use a specific browser binary, set `browser.executablePath`.
 
 1. **Sign in once** (when an unconfined local Brave, Google Chrome, or Chromium is available with default `browser.idleTimeoutMs: 0` and no authenticated proxy, `/browser-auth` opens a clean interactive browser with no `--remote-debugging-port`, no automation flags, and the real OS keychain so Google Sign-In, Passkeys/Touch ID, Cloudflare, and Okta work normally):
    - Inside Pi: `/browser-auth https://accounts.google.com`

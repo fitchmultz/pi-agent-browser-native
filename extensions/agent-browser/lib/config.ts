@@ -12,8 +12,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
 import {
 	CONFIG_KEY_SPECS,
 	CONFIG_PRECEDENCE_LAYERS,
@@ -226,7 +227,7 @@ export function sanitizeProfileName(name: string): string {
  * Opening a live browser directory concurrently from another process corrupts SQLite/Keychain DBs.
  */
 export function isLiveSystemBrowserDir(dirPath: string): boolean {
-	const normalized = resolvePathSafe(dirPath).toLowerCase();
+	const normalized = resolvePathSafe(dirPath).split(sep).join("/").toLowerCase();
 	const forbiddenFragments = [
 		"/library/application support/bravesoftware/brave-browser",
 		"/library/application support/google/chrome",
@@ -234,6 +235,9 @@ export function isLiveSystemBrowserDir(dirPath: string): boolean {
 		"/.config/bravesoftware/brave-browser",
 		"/.config/google-chrome",
 		"/.config/chromium",
+		"/bravesoftware/brave-browser/user data",
+		"/google/chrome/user data",
+		"/chromium/user data",
 	];
 	return forbiddenFragments.some(
 		(fragment) => normalized.endsWith(fragment) || normalized.includes(`${fragment}/`),
@@ -398,7 +402,7 @@ function isUsableUnixBrowserBinary(candidate: string): boolean {
 	}
 }
 
-/** Detect unconfined Brave, Chrome, or Chromium on macOS/Linux/Android when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
+/** Detect Brave, Chrome, or Chromium when no executablePath or AGENT_BROWSER_EXECUTABLE_PATH is set. */
 export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
@@ -408,6 +412,9 @@ export function detectPreferredBrowserExecutable(
 	}
 	if (platform === "darwin") {
 		return DARWIN_BROWSER_CANDIDATES.find((candidate) => existsSync(candidate));
+	}
+	if (platform === "win32") {
+		return detectWindowsBrowser(env);
 	}
 	const searchDirs = collectUnixBrowserSearchDirs(env, platform);
 	for (const name of UNIX_BROWSER_NAMES) {
