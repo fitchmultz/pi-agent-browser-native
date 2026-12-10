@@ -280,7 +280,11 @@ nodeIt(
 			const config = { mode: "shared", idleTimeoutMs: 0, executablePath: browser } as const;
 			const status = await inspectSharedHostStatus(config, undefined, env);
 			assert.equal(status.running, false);
-			assert.equal(status.authWindowPid, markerName === ".pi-auth.json" ? pid : undefined);
+			assert.equal(status.authWindowPid, undefined);
+			assert.equal(
+				status.unverifiedAuthWindowPid,
+				markerName === ".pi-auth.json" ? pid : undefined,
+			);
 			const options = { config, cwd: dir, env };
 			const expected = /points to PID 987654, but its process identity could not be verified/;
 			await assert.rejects(ensureSharedHost(options), expected);

@@ -846,6 +846,7 @@ export async function inspectSharedHostStatus(
 	readonly running: boolean;
 	readonly port?: number;
 	readonly authWindowPid?: number;
+	readonly unverifiedAuthWindowPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
@@ -865,7 +866,8 @@ export async function inspectSharedHostStatus(
 	return {
 		running,
 		...(running ? { port } : {}),
-		...(liveAuth !== undefined ? { authWindowPid: liveAuth.pid } : {}),
+		...(liveAuth?.identity === "match" ? { authWindowPid: liveAuth.pid } : {}),
+		...(liveAuth?.identity === "unknown" ? { unverifiedAuthWindowPid: liveAuth.pid } : {}),
 		profileDir,
 		hostSession,
 		profileLabel,
