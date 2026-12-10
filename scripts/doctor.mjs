@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import {
-	accessSync,
 	closeSync,
-	constants,
 	existsSync,
 	openSync,
 	readFileSync,
@@ -11,7 +9,6 @@ import {
 	realpathSync,
 	statSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
@@ -24,8 +21,6 @@ import {
 import {
 	absolutePathDirectories,
 	detectWindowsBrowser,
-	isFile,
-	npmShimModules,
 	resolveWindowsAgentBrowser,
 } from "./windows-paths.mjs";
 
@@ -89,13 +84,16 @@ function resolveDoctorPath(targetPath) {
 
 /** @param {string} cmd
  * @param {readonly string[]} args
+ * @param {NodeJS.ProcessEnv} [env]
  */
-function readVersionOutput(cmd, args) {
+function readVersionOutput(cmd, args, env) {
 	try {
 		return execFileSync(cmd, [...args], {
 			cwd: resolveDoctorCwd(),
 			encoding: "utf8",
 			timeout: 8_000,
+			windowsHide: true,
+			...(env ? { env } : {}),
 		}).trim();
 	} catch {
 		return;
@@ -126,49 +124,42 @@ function checkAgentBrowser() {
 	return false;
 }
 
-/** @param {string} dir */
-function resolveWindowsPiScript(dir) {
-	if (!isFile(join(dir, "pi.cmd"))) {
-		return;
-	}
-	const root = join(npmShimModules(dir), "@earendil-works", "pi-coding-agent");
-	try {
-		/** @type {unknown} */
-		const manifest = createRequire(import.meta.url)(join(root, "package.json"));
-		if (isRecord(manifest) && isRecord(manifest.bin) && typeof manifest.bin.pi === "string") {
-			const entry = join(root, manifest.bin.pi);
-			return isFile(entry) ? entry : undefined;
+function buildAbsolutePathEnv() {
+	if (process.platform === "win32") {
+		const dirs = [...absolutePathDirectories(process.env)];
+		if (dirs.length === 0) {
+			return;
 		}
-	} catch {
+		/** @type {NodeJS.ProcessEnv} */
+		const env = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			const upper = key.toUpperCase();
+			if (upper === "PATH" || upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
+				continue;
+			}
+			env[key] = value;
+		}
+		env.PATH = dirs.join(delimiter);
+		env.NoDefaultCurrentDirectoryInExePath = "1";
+		return env;
+	}
+	const dirs = (process.env.PATH ?? "")
+		.split(delimiter)
+		.filter((entry) => entry.length > 0 && isAbsolute(entry));
+	if (dirs.length === 0) {
 		return;
 	}
-	return;
+	return { ...process.env, PATH: dirs.join(delimiter) };
 }
 
 function readPiVersion() {
-	for (const dir of absolutePathDirectories(process.env)) {
-		if (process.platform === "win32") {
-			const executable = join(dir, "pi.exe");
-			if (isFile(executable)) {
-				return readVersionOutput(executable, ["--version"]);
-			}
-			const script = resolveWindowsPiScript(dir);
-			if (script !== undefined) {
-				return readVersionOutput(process.execPath, [script, "--version"]);
-			}
-		} else {
-			const executable = join(dir, "pi");
-			try {
-				accessSync(executable, constants.X_OK);
-			} catch {
-				continue;
-			}
-			if (isFile(executable)) {
-				return readVersionOutput(executable, ["--version"]);
-			}
-		}
+	const env = buildAbsolutePathEnv();
+	if (env === undefined) {
+		return;
 	}
-	return;
+	return process.platform === "win32"
+		? readVersionOutput(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"], env)
+		: readVersionOutput("pi", ["--version"], env);
 }
 
 function checkPi() {

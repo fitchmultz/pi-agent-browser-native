@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join, win32 } from "node:path";
+import { promisify } from "node:util";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import { getAgentBrowserBinary } from "./process.js";
 
@@ -11,16 +12,17 @@ interface ProcessCmdline {
 }
 
 const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
+const execFileAsync = promisify(execFile);
 
-function readWindowsProcessField(
+async function readWindowsProcessField(
 	pid: number,
 	field: "CommandLine" | "ExecutablePath",
-): string | undefined {
+): Promise<string | undefined> {
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return undefined;
 	}
 	try {
-		const raw = execFileSync(
+		const { stdout } = await execFileAsync(
 			"powershell.exe",
 			[
 				"-NoProfile",
@@ -28,18 +30,19 @@ function readWindowsProcessField(
 				"-Command",
 				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').${field}`,
 			],
-			{ encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
-		).trim();
+			{ encoding: "utf8", timeout: 3_000, windowsHide: true },
+		);
+		const raw = stdout.trim();
 		return raw.length > 0 ? raw : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-function readProcessCmdline(
+async function readProcessCmdline(
 	pid: number,
 	platform: NodeJS.Platform = process.platform,
-): ProcessCmdline | undefined {
+): Promise<ProcessCmdline | undefined> {
 	if (platform === "linux" || platform === "android") {
 		try {
 			const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/u, "");
@@ -49,7 +52,7 @@ function readProcessCmdline(
 		}
 	}
 	if (platform === "win32") {
-		const raw = readWindowsProcessField(pid, "CommandLine");
+		const raw = await readWindowsProcessField(pid, "CommandLine");
 		return raw === undefined ? undefined : { raw };
 	}
 	try {
@@ -138,18 +141,18 @@ export function matchesWindowsDaemonExecutable(
  * Verify a live PID belongs to an `agent-browser` daemon (and not an unrelated process that
  * recycled the PID after the daemon exited).
  */
-export function matchesAgentBrowserDaemonProcess(
+export async function matchesAgentBrowserDaemonProcess(
 	pid: number,
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
-): boolean {
+): Promise<boolean> {
 	if (platform === "win32") {
 		return matchesWindowsDaemonExecutable(
-			readWindowsProcessField(pid, "ExecutablePath"),
+			await readWindowsProcessField(pid, "ExecutablePath"),
 			resolveWindowsAgentBrowser(env),
 		);
 	}
-	const info = readProcessCmdline(pid, platform);
+	const info = await readProcessCmdline(pid, platform);
 	if (info === undefined) {
 		return false;
 	}
@@ -164,43 +167,122 @@ export function matchesAgentBrowserDaemonProcess(
 	return matchesDaemonRaw(info.raw ?? "", configuredBin, configuredBase);
 }
 
-function matchesFlattenedProfile(title: string, profileDir: string, pid: number): boolean {
-	for (const separator of ["=", " "]) {
-		const expected = ` --user-data-dir${separator}${profileDir}`;
-		const index = title.indexOf(expected);
-		if (index === -1) {
-			continue;
-		}
-		const rest = title.slice(index + expected.length);
-		if (rest.length > 0 && !/^ --\S/u.test(rest)) {
-			continue;
-		}
-		try {
-			return readlinkSync(join(profileDir, "SingletonLock")) === `${hostname()}-${pid}`;
-		} catch (error) {
-			// Without the lock, a following switch could be part of a longer profile path.
-			return (
-				rest.length === 0 && error instanceof Error && "code" in error && error.code === "ENOENT"
-			);
+const PROFILE_FLAG = "--user-data-dir";
+const FLATTENED_PROFILE_FLAG = / --user-data-dir[= ]/u;
+const CHROMIUM_EXECUTABLE =
+	/^(?:chromium(?:-browser)?|chrome|chrome-headless-shell|google-chrome(?:-stable)?|brave(?:-browser(?:-stable)?)?)$/iu;
+
+function isBrowserCommand(command: string, executablePath: string | undefined): boolean {
+	return command === executablePath || CHROMIUM_EXECUTABLE.test(basename(command));
+}
+
+// A stale lock can outlive its browser. It can rule out a PID, but cannot identify it alone.
+function readSingletonOwner(profileDir: string, pid: number): "same" | "missing" | "other" {
+	try {
+		return readlinkSync(join(profileDir, "SingletonLock")) === `${hostname()}-${pid}`
+			? "same"
+			: "other";
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "ENOENT"
+			? "missing"
+			: "other";
+	}
+}
+
+function hasFlattenedBrowserCommand(title: string, executablePath: string | undefined): boolean {
+	const first = title.split(/\s/u, 1)[0] ?? "";
+	const command = SCRIPT_INTERPRETERS.has(basename(first))
+		? title.slice(first.length).trimStart()
+		: title;
+	const matchesRecordedCommand =
+		executablePath !== undefined &&
+		(command === executablePath || command.startsWith(`${executablePath} `));
+	return isBrowserCommand(first, undefined) || matchesRecordedCommand;
+}
+
+function matchesFlattenedProfile(
+	title: string,
+	profileDir: string,
+	executablePath: string | undefined,
+	source: "lock" | "ps" | "proc",
+): boolean {
+	if (!hasFlattenedBrowserCommand(title, executablePath)) {
+		return false;
+	}
+	if (source === "lock" && !title.includes(PROFILE_FLAG)) {
+		return true;
+	}
+	const flag = FLATTENED_PROFILE_FLAG.exec(title);
+	if (flag === null) {
+		return false;
+	}
+	const value = title.slice(flag.index + flag[0].length);
+	if (!value.startsWith(profileDir)) {
+		return false;
+	}
+	const rest = value.slice(profileDir.length);
+	// A following switch in a flattened Linux title could be part of a longer profile path.
+	return (
+		rest.length === 0 ||
+		(source !== "proc" && /^ --\S/u.test(rest) && !FLATTENED_PROFILE_FLAG.test(rest))
+	);
+}
+
+function matchesProfileArgs(
+	args: readonly string[],
+	profileDir: string,
+	ownsLock: boolean,
+): boolean {
+	let hasProfile = false;
+	for (const [index, arg] of args.entries()) {
+		if (arg === PROFILE_FLAG || arg.startsWith(`${PROFILE_FLAG}=`)) {
+			if (
+				arg === PROFILE_FLAG
+					? args[index + 1] !== profileDir
+					: arg !== `${PROFILE_FLAG}=${profileDir}`
+			) {
+				return false;
+			}
+			hasProfile = true;
 		}
 	}
-	return false;
+	return hasProfile || (ownsLock && !args.some((arg) => arg.includes(PROFILE_FLAG)));
 }
 
 export function matchesProfileBrowserArgv(
 	argv: readonly string[],
 	profileDir: string,
 	pid: number,
+	executablePath?: string,
 ): boolean {
+	const owner = readSingletonOwner(profileDir, pid);
+	if (owner === "other") {
+		return false;
+	}
+	const first = argv[0];
+	if (first === undefined) {
+		return false;
+	}
 	if (argv.length === 1) {
 		// Chromium's Linux process title joins argv with spaces without escaping.
-		return matchesFlattenedProfile(argv[0] ?? "", profileDir, pid);
+		return matchesFlattenedProfile(
+			first,
+			profileDir,
+			executablePath,
+			owner === "same" ? "lock" : "proc",
+		);
 	}
-	const flag = "--user-data-dir";
-	const expectedArg = `${flag}=${profileDir}`;
-	return argv
-		.slice(1)
-		.some((arg, index) => arg === expectedArg || (arg === flag && argv[index + 2] === profileDir));
+	if (
+		!isBrowserCommand(first, executablePath) &&
+		!(
+			executablePath !== undefined &&
+			SCRIPT_INTERPRETERS.has(basename(first)) &&
+			argv[1] === executablePath
+		)
+	) {
+		return false;
+	}
+	return matchesProfileArgs(argv.slice(1), profileDir, owner === "same");
 }
 
 /**
@@ -208,16 +290,32 @@ export function matchesProfileBrowserArgv(
  * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
  * shared-mode calls or send `SIGTERM` to an unrelated process.
  */
-export function matchesProfileBrowserProcess(pid: number, profileDir: string): boolean {
-	const expectedArg = `--user-data-dir=${profileDir}`;
-	const info = readProcessCmdline(pid);
+export async function matchesProfileBrowserProcess(
+	pid: number,
+	profileDir: string,
+	executablePath?: string,
+): Promise<boolean> {
+	const info = await readProcessCmdline(pid);
 	if (info === undefined) {
 		return false;
 	}
 	if (info.argv !== undefined) {
-		return matchesProfileBrowserArgv(info.argv, profileDir, pid);
+		return matchesProfileBrowserArgv(info.argv, profileDir, pid, executablePath);
 	}
 	const argsLine = info.raw ?? "";
+	if (process.platform !== "win32") {
+		const owner = readSingletonOwner(profileDir, pid);
+		return (
+			owner !== "other" &&
+			matchesFlattenedProfile(
+				argsLine,
+				profileDir,
+				executablePath,
+				owner === "same" ? "lock" : "ps",
+			)
+		);
+	}
+	const expectedArg = `${PROFILE_FLAG}=${profileDir}`;
 	return [expectedArg, `"${expectedArg}"`].some(
 		(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
 	);

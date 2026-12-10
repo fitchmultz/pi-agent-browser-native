@@ -52,6 +52,8 @@ nodeIt(
 
 		mkdirSync(profile);
 		mkdirSync(prefix);
+		assert.equal(matches([title]), false, "a browser command alone needs the lock");
+		assert.equal(matches([title, `--user-data-dir=${profile}`]), true);
 		for (const separator of ["=", " "]) {
 			const flattened = [`${title} --user-data-dir${separator}${profile} --headless`];
 			assert.equal(matches(flattened, prefix), false, "the shorter profile has no lock");
@@ -61,6 +63,16 @@ nodeIt(
 
 		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
 		symlinkSync(`${hostname()}-${pid + 1}`, join(prefix, "SingletonLock"));
+		assert.equal(matches([title]), true, "the lock identifies an otherwise bare browser title");
+		assert.equal(matches([title, "--headless"]), true);
+		assert.equal(matches(["/usr/bin/node", `--user-data-dir=${profile}`]), false);
+		assert.equal(matches([`/usr/bin/node --user-data-dir=${profile}`]), false);
+		assert.equal(matches(["/usr/bin/node"]), false);
+		assert.equal(matches([title, `--user-data-dir=${prefix}`], prefix), false);
+		assert.equal(
+			matches([title, `--user-data-dir=${profile}`, `--user-data-dir=${prefix}`]),
+			false,
+		);
 		for (const separator of ["=", " "]) {
 			const arg = `--user-data-dir${separator}${profile}`;
 			const flattened = [`${title} ${arg} --headless`];
@@ -73,6 +85,7 @@ nodeIt(
 			assert.equal(matches([`${title} ${arg}`]), true);
 			assert.equal(matches([`${title} ${arg}-other --headless`]), false);
 			assert.equal(matches([`${title} ${arg} other --headless`]), false);
+			assert.equal(matches([`${title} ${arg} --user-data-dir=${prefix}`]), false);
 			assert.equal(matches([`${title} --not-${arg} --headless`]), false);
 			assert.equal(matches([title, `description: ${arg}`, "--headless"]), false);
 		}
@@ -80,6 +93,14 @@ nodeIt(
 		assert.equal(matches([title, `--user-data-dir=${profile}`]), true);
 		assert.equal(matches([title, "--user-data-dir", profile]), true);
 		assert.equal(matches([title, "--user-data-dir", "", profile]), false);
+
+		rmSync(join(profile, "SingletonLock"));
+		writeFileSync(join(profile, "SingletonLock"), `${hostname()}-${pid}`);
+		assert.equal(
+			matches([title, `--user-data-dir=${profile}`]),
+			false,
+			"a non-symlink lock is not a missing lock",
+		);
 	},
 );
 
@@ -412,7 +433,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 
 	nodeIt(
 		"computes Linux root/container sandbox, cgroup, and 256 MiB available /dev/shm flags for direct launches",
-		() => {
+		async () => {
 			const MiB = 1024 * 1024;
 			assert.deepEqual(
 				buildLinuxContainerBrowserFlags(
@@ -512,7 +533,10 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				),
 				["--no-sandbox", "--disable-dev-shm-usage"],
 			);
-			assert.equal(matchesAgentBrowserDaemonProcess(99_999_999, process.env, "android"), false);
+			assert.equal(
+				await matchesAgentBrowserDaemonProcess(99_999_999, process.env, "android"),
+				false,
+			);
 		},
 	);
 
@@ -766,14 +790,19 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			};
 			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
 
-			const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
-				stdio: "ignore",
-			});
+			const unrelated = spawn(
+				process.execPath,
+				["-e", "setTimeout(() => {}, 30000)", "--", `--user-data-dir=${profileDir}`],
+				{
+					stdio: "ignore",
+				},
+			);
 			const unrelatedPid = unrelated.pid;
 			if (unrelatedPid === undefined) {
 				throw new Error("Expected unrelated test process PID");
 			}
 			try {
+				symlinkSync(`${hostname()}-${unrelatedPid}`, join(profileDir, "SingletonLock"));
 				writeFileSync(
 					join(profileDir, ".pi-auth.json"),
 					JSON.stringify({ pid: unrelatedPid, executablePath: "/usr/bin/chromium" }),

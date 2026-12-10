@@ -240,7 +240,7 @@ async function startSharedHostProcess(options: {
 	readonly signal?: AbortSignal;
 }): Promise<HostEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+	const liveAuth = await readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
 	if (liveAuth !== undefined) {
 		throw new Error(
 			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
@@ -488,7 +488,7 @@ async function resolveAttachmentLiveness(
 		if (!isProcessAlive(prev.pid)) {
 			return { alive: false, cdpConnected: undefined };
 		}
-		if (matchesAgentBrowserDaemonProcess(prev.pid, env)) {
+		if (await matchesAgentBrowserDaemonProcess(prev.pid, env)) {
 			return { alive: true, cdpConnected: undefined };
 		}
 	}
@@ -741,7 +741,7 @@ async function isRecordedDaemonAlive(
 		if (!isProcessAlive(record.pid)) {
 			return false;
 		}
-		if (matchesAgentBrowserDaemonProcess(record.pid, env)) {
+		if (await matchesAgentBrowserDaemonProcess(record.pid, env)) {
 			return true;
 		}
 	}
@@ -852,7 +852,12 @@ export async function inspectSharedHostStatus(
 		env,
 	);
 	const executablePath = resolveExecutable(config, env);
-	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+	const authPath = authMarkerPath(profileDir);
+	const liveAuth = existsSync(authPath)
+		? await withProfileLock(`${profileDir}.lock`, () =>
+				readLiveProcessMarker(authPath, isProcessAlive),
+			)
+		: undefined;
 	const port = readEndpoint(profileDir)?.port;
 	const running = port !== undefined && (await probeCdpPort(port));
 	return {

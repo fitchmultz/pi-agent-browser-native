@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join, parse } from "node:path
 const require = createRequire(import.meta.url);
 
 /** @param {string} path */
-export function isFile(path) {
+function isFile(path) {
 	try {
 		return statSync(path).isFile();
 	} catch {
@@ -24,7 +24,7 @@ function isNativeExecutable(path) {
 }
 
 /** @param {string} path */
-export function isFullyQualifiedPath(path) {
+function isFullyQualifiedPath(path) {
 	return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
 }
 
@@ -40,7 +40,7 @@ export function* absolutePathDirectories(env) {
 }
 
 /** @param {string} shimDir */
-export function npmShimModules(shimDir) {
+function npmShimModules(shimDir) {
 	// Global npm shims live in the prefix; local shims live in node_modules/.bin.
 	return basename(shimDir).toLowerCase() === ".bin"
 		? dirname(shimDir)

@@ -171,19 +171,19 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			mkdirSync(prefix);
 			if (process.platform === "win32") {
 				writeFileSync(join(cwd, "pi.cmd"), "@echo 0.0.0\r\n");
-				writeFileSync(join(prefix, "pi.cmd"), "@echo 0.0.0\r\n");
-				const pkg = join(prefix, "node_modules", "@earendil-works", "pi-coding-agent");
-				mkdirSync(pkg, { recursive: true });
-				writeFileSync(join(pkg, "package.json"), '{"bin":{"pi":"cli.cjs"}}');
-				writeFileSync(join(pkg, "cli.cjs"), 'console.log("1.9.0");');
+				writeFileSync(join(prefix, "pi.cmd"), "@echo 1.9.0\r\n");
 			} else {
 				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
 				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
 			}
+			const { PATH: _ignoredPath, Path: _ignoredMixedPath, ...baseEnv } = process.env;
 			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
 				cwd,
 				encoding: "utf8",
-				env: { PATH: [".", prefix].join(delimiter) },
+				env:
+					process.platform === "win32"
+						? { ...process.env, PATH: [".", prefix].join(delimiter) }
+						: { ...baseEnv, Path: "", PATH: [".", prefix].join(delimiter) },
 			});
 			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
 		} finally {

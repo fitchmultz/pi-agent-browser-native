@@ -19,16 +19,15 @@ import {
 	DefaultResourceLoader,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import {
-	absolutePathDirectories,
-	isFile,
-	isFullyQualifiedPath,
-	npmShimModules,
-} from "./windows-paths.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const smokePi = process.argv.includes("--smoke-pi");
 const listFiles = process.argv.includes("--list-files");
+const npmExecPath = process.env.npm_execpath;
+const hasNpmExecPath = npmExecPath !== undefined && npmExecPath.length > 0;
+if (!hasNpmExecPath && process.platform === "win32") {
+	throw new Error("On Windows, run npm run verify:package so npm_execpath is set.");
+}
 
 const REQUIRED_PACKED_FILES = [
 	"package.json",
@@ -52,31 +51,19 @@ const FORBIDDEN_PREFIXES = [
 	"scripts/prepare.mjs",
 ];
 
-function findWindowsNpmCli() {
-	for (const dir of absolutePathDirectories(process.env)) {
-		const entry = join(npmShimModules(dir), "npm", "bin", "npm-cli.js");
-		if (isFile(join(dir, "npm.cmd")) && isFile(entry)) {
-			return entry;
-		}
-	}
-	return;
-}
-
 /** @param {string} cwd
  * @param {readonly string[]} args
  */
 function runNpm(cwd, args) {
-	let cli = process.env.npm_execpath;
-	if (process.platform === "win32" && (cli === undefined || !isFullyQualifiedPath(cli))) {
-		cli = findWindowsNpmCli();
-		assert.ok(cli !== undefined, "Could not locate npm's JS CLI on PATH");
-	}
-	const entry = cli === undefined || cli.length === 0 ? [] : [cli];
-	return execFileSync(entry.length > 0 ? process.execPath : "npm", [...entry, ...args], {
-		cwd,
-		encoding: "utf8",
-		maxBuffer: 20 * 1024 * 1024,
-	});
+	return execFileSync(
+		hasNpmExecPath ? process.execPath : "npm",
+		hasNpmExecPath ? [npmExecPath, ...args] : args,
+		{
+			cwd,
+			encoding: "utf8",
+			maxBuffer: 20 * 1024 * 1024,
+		},
+	);
 }
 
 /** @param {string} tempDir */
