@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.68 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Enable best-effort Windows browser support (PAB-221) (#491) ([8e5651e](https://github.com/fitchmultz/pi-agent-browser-native/commit/8e5651e5f299daa780fd4e5ba61bcf89755e4ad0))
+
+### What's Changed
+
+- Enable best-effort Windows browser support (PAB-221) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/491
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.67...v0.9.68
+
 ## 0.9.67 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
