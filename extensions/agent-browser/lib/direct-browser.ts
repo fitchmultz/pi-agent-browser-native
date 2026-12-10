@@ -14,14 +14,14 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
 	resolveWorkingDirectory,
 } from "./config.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
-import { matchesProfileBrowserProcess } from "./process-identity.js";
+import { inspectProfileBrowserProcess } from "./process-identity.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
@@ -146,30 +146,46 @@ export async function readLiveProcessMarker(
 	path: string,
 	isAlive: (pid: number) => boolean,
 	options?: { readonly pruneStale?: boolean },
-): Promise<ProcessMarkerRecord | undefined> {
-	const pruneStale = options?.pruneStale ?? true;
+): Promise<(ProcessMarkerRecord & { readonly identity: "match" | "unknown" }) | undefined> {
 	if (!existsSync(path)) {
 		return undefined;
 	}
+	let record: ProcessMarkerRecord | undefined;
 	try {
-		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
-		if (
-			record === undefined ||
-			!isAlive(record.pid) ||
-			!(await matchesProfileBrowserProcess(record.pid, dirname(path), record.executablePath))
-		) {
-			if (pruneStale) {
-				rmSync(path, { force: true });
-			}
-			return undefined;
-		}
-		return record;
+		record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
 	} catch {
-		if (pruneStale) {
-			rmSync(path, { force: true });
-		}
-		return undefined;
+		// Unreadable marker contents cannot identify a browser.
 	}
+	if (record !== undefined) {
+		try {
+			const identity = isAlive(record.pid)
+				? await inspectProfileBrowserProcess(record.pid, dirname(path), record.executablePath)
+				: "mismatch";
+			if (identity !== "mismatch") {
+				return { ...record, identity };
+			}
+		} catch {
+			// An inspection error is not evidence that the recorded browser is gone.
+			return { ...record, identity: "unknown" };
+		}
+	}
+	if (options?.pruneStale !== false) {
+		rmSync(path, { force: true });
+	}
+	return undefined;
+}
+
+export async function readVerifiedProcessMarker(
+	path: string,
+	isAlive: (pid: number) => boolean,
+): Promise<ProcessMarkerRecord | undefined> {
+	const marker = await readLiveProcessMarker(path, isAlive);
+	if (marker?.identity === "unknown") {
+		throw new Error(
+			`Cannot use shared browser profile ${dirname(path)}: ${basename(path)} points to PID ${marker.pid}, but its process identity could not be verified. Quit the browser using this profile, then retry.`,
+		);
+	}
+	return marker;
 }
 
 export function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
@@ -411,7 +427,7 @@ export async function stopSharedHostLocked(options: {
 	readonly isAlive: (pid: number) => boolean;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
-	const hostRecord = await readLiveProcessMarker(markerPath, options.isAlive);
+	const hostRecord = await readVerifiedProcessMarker(markerPath, options.isAlive);
 	const endpoint = options.readEndpoint(options.profileDir);
 
 	if (hostRecord !== undefined) {
@@ -429,7 +445,7 @@ export async function stopSharedHostLocked(options: {
 		// CDP shutdown can take seconds; the old numeric PID may have been recycled meanwhile.
 		if (
 			!exitedAfterCdp &&
-			(await readLiveProcessMarker(markerPath, options.isAlive))?.pid === hostRecord.pid
+			(await readVerifiedProcessMarker(markerPath, options.isAlive))?.pid === hostRecord.pid
 		) {
 			sendSigtermSafely(hostRecord.pid);
 			await waitForProcessExit(hostRecord.pid, Date.now() + 3_000, options.isAlive);
@@ -452,19 +468,15 @@ export async function stopSharedHostLocked(options: {
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 }
 
-export async function openDirectCleanAuthWindow(options: {
+async function openDirectCleanAuthWindow(options: {
 	readonly directBin: string;
 	readonly hostSession: string;
 	readonly profileDir: string;
 	readonly requestedUrl: string | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly isAlive: (pid: number) => boolean;
+	readonly existingAuth: ProcessMarkerRecord | undefined;
 }): Promise<OpenSharedAuthResult> {
-	const existingAuth = await readLiveProcessMarker(
-		authMarkerPath(options.profileDir),
-		options.isAlive,
-	);
 	const authArgs = [
 		`--user-data-dir=${options.profileDir}`,
 		"--no-first-run",
@@ -473,12 +485,12 @@ export async function openDirectCleanAuthWindow(options: {
 		...buildUpstreamLaunchFlags(options.env, options.cwd),
 		...(options.requestedUrl !== undefined ? [options.requestedUrl] : []),
 	];
-	if (existingAuth !== undefined) {
+	if (options.existingAuth !== undefined) {
 		await spawnDetachedBrowser(options.directBin, authArgs, options.env);
 		return {
 			hostSession: options.hostSession,
 			profileDir: options.profileDir,
-			pid: existingAuth.pid,
+			pid: options.existingAuth.pid,
 			headed: true,
 			cleanAuth: true,
 			...(options.requestedUrl !== undefined ? { url: options.requestedUrl } : {}),
@@ -501,23 +513,16 @@ export async function openDirectCleanAuthWindow(options: {
 	};
 }
 
-export async function closeLiveAuthWindow(
+async function closeLiveAuthWindow(
 	profileDir: string,
+	pid: number,
 	isAlive: (pid: number) => boolean,
 ): Promise<void> {
-	const liveAuth = await readLiveProcessMarker(authMarkerPath(profileDir), isAlive);
-	if (liveAuth === undefined) {
-		return;
-	}
-	sendSigtermSafely(liveAuth.pid);
-	const exited = await waitForProcessExit(
-		liveAuth.pid,
-		Date.now() + PROCESS_EXIT_TIMEOUT_MS,
-		isAlive,
-	);
+	sendSigtermSafely(pid);
+	const exited = await waitForProcessExit(pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS, isAlive);
 	if (!exited) {
 		throw new Error(
-			`Sign-in browser (PID ${liveAuth.pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
+			`Sign-in browser (PID ${pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
 		);
 	}
 	rmSync(authMarkerPath(profileDir), { force: true });
@@ -632,6 +637,8 @@ export async function runSharedAuthWindowLocked(options: {
 	readonly probePort: (port: number) => Promise<boolean>;
 	readonly isAlive: (pid: number) => boolean;
 }): Promise<OpenSharedAuthResult> {
+	const authPath = authMarkerPath(options.profileDir);
+	const liveAuth = await readVerifiedProcessMarker(authPath, options.isAlive);
 	const directBin = resolveDirectBrowserExecutable(options.config, options.env);
 	const useDirect = shouldUseDirectSharedBrowser(
 		directBin,
@@ -649,13 +656,24 @@ export async function runSharedAuthWindowLocked(options: {
 				requestedUrl: options.requestedUrl,
 				cwd: options.cwd,
 				env: options.env,
-				isAlive: options.isAlive,
+				existingAuth: await readVerifiedProcessMarker(authPath, options.isAlive),
 			});
 		}
 		return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
 	}
 
-	await closeLiveAuthWindow(options.profileDir, options.isAlive);
+	if (liveAuth !== undefined) {
+		// Block before closing the auth window if a host also has unverified ownership.
+		const host = await readVerifiedProcessMarker(
+			hostMarkerPath(options.profileDir),
+			options.isAlive,
+		);
+		const auth =
+			host === undefined ? liveAuth : await readVerifiedProcessMarker(authPath, options.isAlive);
+		if (auth !== undefined) {
+			await closeLiveAuthWindow(options.profileDir, auth.pid, options.isAlive);
+		}
+	}
 	await stopSharedHostLocked(options);
 	if (useDirect) {
 		const endpoint = await startDirectHeadlessHost({

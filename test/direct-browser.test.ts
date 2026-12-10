@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { hostname, tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -25,7 +25,10 @@ import {
 	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
-import { startDirectHeadlessHost } from "../extensions/agent-browser/lib/direct-browser.js";
+import {
+	readLiveProcessMarker,
+	startDirectHeadlessHost,
+} from "../extensions/agent-browser/lib/direct-browser.js";
 import {
 	matchesAgentBrowserDaemonProcess,
 	matchesProfileBrowserArgv,
@@ -215,6 +218,96 @@ nodeIt(
 			false,
 		);
 		assert.equal(matchesWindowsDaemonExecutable("C:\\Tools\\agent-browser.exe", daemon), false);
+	},
+);
+
+nodeIt(
+	"keeps Windows profiles occupied when a live browser marker cannot be verified",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-unknown-marker-"));
+		const previousPath = process.env.PATH;
+		process.env.PATH = [dir, previousPath].filter(Boolean).join(delimiter);
+		t.after(() => {
+			if (previousPath === undefined) {
+				delete process.env.PATH;
+			} else {
+				process.env.PATH = previousPath;
+			}
+			rmSync(dir, { recursive: true, force: true });
+		});
+		const powershell = join(dir, "powershell.exe");
+		writeFileSync(powershell, '#!/bin/sh\nprintf "Access denied\\n" >&2\nexit 1\n', {
+			mode: 0o755,
+		});
+		const browser = join(dir, "browser.exe");
+		const launchLog = join(dir, "launch.log");
+		writeFileSync(browser, '#!/bin/sh\nprintf "called\\n" >> "$LAUNCH_LOG"\nexit 1\n', {
+			mode: 0o755,
+		});
+		const profileDir = join(dir, "profiles", "profile");
+		mkdirSync(profileDir, { recursive: true });
+		const portFile = join(profileDir, "DevToolsActivePort");
+		writeFileSync(portFile, "unreachable endpoint");
+		const env = makeIsolatedTestEnv(dir, {
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+			PI_AGENT_BROWSER_BIN: browser,
+			LAUNCH_LOG: launchLog,
+		});
+		const pid = 987_654;
+		const record = JSON.stringify({ pid, executablePath: browser });
+		let denyLiveness = false;
+		const signals: (number | NodeJS.Signals | undefined)[] = [];
+		const realKill = process.kill.bind(process);
+		t.mock.property(process, "platform", "win32");
+		t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+			if (candidate !== pid) {
+				return realKill(candidate, signal);
+			}
+			if (signal !== 0) {
+				signals.push(signal);
+			}
+			if (denyLiveness) {
+				throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+			}
+			return true;
+		});
+
+		for (const markerName of [".pi-auth.json", ".pi-host.json"]) {
+			denyLiveness = markerName === ".pi-auth.json";
+			const marker = join(profileDir, markerName);
+			writeFileSync(marker, record);
+			const config = { mode: "shared", idleTimeoutMs: 0, executablePath: browser } as const;
+			const status = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(status.running, false);
+			assert.equal(status.authWindowPid, undefined);
+			assert.equal(
+				status.unverifiedAuthWindowPid,
+				markerName === ".pi-auth.json" ? pid : undefined,
+			);
+			const options = { config, cwd: dir, env };
+			const expected = /points to PID 987654, but its process identity could not be verified/;
+			await assert.rejects(ensureSharedHost(options), expected);
+			await assert.rejects(
+				ensureSharedHost({ ...options, config: { ...config, idleTimeoutMs: 1_000 } }),
+				expected,
+			);
+			await assert.rejects(openSharedAuthWindow(options), expected);
+			await assert.rejects(openSharedAuthWindow({ ...options, headless: true }), expected);
+			await assert.rejects(stopSharedHost(options), expected);
+			assert.equal(readFileSync(marker, "utf8"), record);
+			assert.equal(readFileSync(portFile, "utf8"), "unreachable endpoint");
+			assert.deepEqual(signals, []);
+			assert.equal(existsSync(launchLog), false);
+			rmSync(marker);
+		}
+
+		// A successful lookup for an unrelated live process is a mismatch, not unknown.
+		writeFileSync(powershell, '#!/bin/sh\nprintf "other.exe --other-flag\\n"\n');
+		const marker = join(profileDir, ".pi-host.json");
+		writeFileSync(marker, record);
+		assert.equal(await readLiveProcessMarker(marker, () => true), undefined);
+		assert.equal(existsSync(marker), false);
 	},
 );
 

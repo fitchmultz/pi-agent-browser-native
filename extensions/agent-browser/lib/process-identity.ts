@@ -359,33 +359,34 @@ export function matchesProfileBrowserArgv(
  * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
  * shared-mode calls or send `SIGTERM` to an unrelated process.
  */
-export async function matchesProfileBrowserProcess(
+export async function inspectProfileBrowserProcess(
 	pid: number,
 	profileDir: string,
 	executablePath?: string,
-): Promise<boolean> {
+): Promise<"match" | "mismatch" | "unknown"> {
 	const info = await readProcessCmdline(pid);
 	if (info === undefined) {
-		return false;
+		return process.platform === "win32" ? "unknown" : "mismatch";
 	}
+	let matches: boolean;
 	if (info.argv !== undefined) {
-		return matchesProfileBrowserArgv(info.argv, profileDir, pid, executablePath);
-	}
-	const argsLine = info.raw ?? "";
-	if (process.platform !== "win32") {
+		matches = matchesProfileBrowserArgv(info.argv, profileDir, pid, executablePath);
+	} else if (process.platform !== "win32") {
 		const owner = readSingletonOwner(profileDir, pid);
-		return (
+		matches =
 			owner !== "other" &&
 			matchesFlattenedProfile(
-				argsLine,
+				info.raw ?? "",
 				profileDir,
 				resolveExecutableVariants(executablePath),
 				owner === "same" ? "lock" : "ps",
-			)
+			);
+	} else {
+		const argsLine = info.raw ?? "";
+		const expectedArg = `${PROFILE_FLAG}=${profileDir}`;
+		matches = [expectedArg, `"${expectedArg}"`].some(
+			(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
 		);
 	}
-	const expectedArg = `${PROFILE_FLAG}=${profileDir}`;
-	return [expectedArg, `"${expectedArg}"`].some(
-		(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
-	);
+	return matches ? "match" : "mismatch";
 }

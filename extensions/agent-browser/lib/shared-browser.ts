@@ -19,8 +19,10 @@ import {
 } from "./config.js";
 import {
 	authMarkerPath,
+	hostMarkerPath,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
+	readVerifiedProcessMarker,
 	resolveDirectBrowserExecutable,
 	runSharedAuthWindowLocked,
 	shouldUseDirectSharedBrowser,
@@ -126,10 +128,11 @@ export function isProcessAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		if (getErrorCode(error) === "ESRCH") {
+		const code = getErrorCode(error);
+		if (code === "ESRCH") {
 			return false;
 		}
-		if (getErrorCode(error) === "EPERM") {
+		if (code === "EPERM" || (process.platform === "win32" && code === "EACCES")) {
 			return true;
 		}
 		throw error;
@@ -219,6 +222,7 @@ export async function stopSharedHost(options: {
 		env,
 	);
 	await withProfileLock(`${profileDir}.lock`, async () => {
+		await readVerifiedProcessMarker(authMarkerPath(profileDir), isProcessAlive);
 		await stopSharedHostLocked({
 			profileDir,
 			hostSession,
@@ -240,7 +244,7 @@ async function startSharedHostProcess(options: {
 	readonly signal?: AbortSignal;
 }): Promise<HostEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	const liveAuth = await readLiveProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir), isProcessAlive);
 	if (liveAuth !== undefined) {
 		throw new Error(
 			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
@@ -272,6 +276,7 @@ async function startSharedHostProcess(options: {
 		});
 	}
 
+	await readVerifiedProcessMarker(hostMarkerPath(profileDir), isProcessAlive);
 	return startAgentBrowserHostProcess({
 		...options,
 		readEndpoint,
@@ -841,6 +846,7 @@ export async function inspectSharedHostStatus(
 	readonly running: boolean;
 	readonly port?: number;
 	readonly authWindowPid?: number;
+	readonly unverifiedAuthWindowPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
@@ -860,7 +866,8 @@ export async function inspectSharedHostStatus(
 	return {
 		running,
 		...(running ? { port } : {}),
-		...(liveAuth !== undefined ? { authWindowPid: liveAuth.pid } : {}),
+		...(liveAuth?.identity === "match" ? { authWindowPid: liveAuth.pid } : {}),
+		...(liveAuth?.identity === "unknown" ? { unverifiedAuthWindowPid: liveAuth.pid } : {}),
 		profileDir,
 		hostSession,
 		profileLabel,

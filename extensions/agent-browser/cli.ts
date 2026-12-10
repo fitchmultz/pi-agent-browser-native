@@ -121,6 +121,19 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 	return 0;
 }
 
+function formatSharedHostStatus(host: Awaited<ReturnType<typeof inspectSharedHostStatus>>): string {
+	if (host.authWindowPid !== undefined) {
+		return `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`;
+	}
+	if (host.unverifiedAuthWindowPid !== undefined) {
+		return `sign-in marker present (PID ${host.unverifiedAuthWindowPid}; process identity could not be verified)`;
+	}
+	if (host.running && host.port !== undefined) {
+		return `running (CDP port ${host.port})`;
+	}
+	return "stopped (starts on first call)";
+}
+
 async function runStatusCommand(rest: readonly string[]): Promise<number> {
 	const { values } = parseArgs({
 		args: [...rest],
@@ -145,12 +158,7 @@ async function runStatusCommand(rest: readonly string[]): Promise<number> {
 		console.log(JSON.stringify(payload, null, 2));
 		return 0;
 	}
-	let hostStatus = "stopped (starts on first call)";
-	if (host.authWindowPid !== undefined) {
-		hostStatus = `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`;
-	} else if (host.running && host.port !== undefined) {
-		hostStatus = `running (CDP port ${host.port})`;
-	}
+	const hostStatus = formatSharedHostStatus(host);
 	console.log(`Browser mode:      ${config.browser.mode}`);
 	console.log(`Shared browser:    ${hostStatus}`);
 	console.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);
