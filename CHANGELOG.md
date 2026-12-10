@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.69 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Omit OS allowlist from package metadata (PAB-222) (#492) ([fbd2ac8](https://github.com/fitchmultz/pi-agent-browser-native/commit/fbd2ac88021ee98db2dd8f53b6aba67bc073aacc))
+
+### What's Changed
+
+- Omit OS allowlist from package metadata (PAB-222) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/492
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.68...v0.9.69
+
 ## 0.9.68 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
