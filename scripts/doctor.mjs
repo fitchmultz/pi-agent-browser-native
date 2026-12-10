@@ -125,24 +125,31 @@ function checkAgentBrowser() {
 }
 
 function buildAbsolutePathEnv() {
-	const dirs = [...absolutePathDirectories(process.env)];
+	if (process.platform === "win32") {
+		const dirs = [...absolutePathDirectories(process.env)];
+		if (dirs.length === 0) {
+			return;
+		}
+		/** @type {NodeJS.ProcessEnv} */
+		const env = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			const upper = key.toUpperCase();
+			if (upper === "PATH" || upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
+				continue;
+			}
+			env[key] = value;
+		}
+		env.PATH = dirs.join(delimiter);
+		env.NoDefaultCurrentDirectoryInExePath = "1";
+		return env;
+	}
+	const dirs = (process.env.PATH ?? "")
+		.split(delimiter)
+		.filter((entry) => entry.length > 0 && isAbsolute(entry));
 	if (dirs.length === 0) {
 		return;
 	}
-	/** @type {NodeJS.ProcessEnv} */
-	const env = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		const upper = key.toUpperCase();
-		if (upper === "PATH" || upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
-			continue;
-		}
-		env[key] = value;
-	}
-	env.PATH = dirs.join(delimiter);
-	if (process.platform === "win32") {
-		env.NoDefaultCurrentDirectoryInExePath = "1";
-	}
-	return env;
+	return { ...process.env, PATH: dirs.join(delimiter) };
 }
 
 function readPiVersion() {

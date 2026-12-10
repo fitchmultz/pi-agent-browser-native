@@ -179,10 +179,10 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
 				cwd,
 				encoding: "utf8",
-				env: {
-					...process.env,
-					PATH: [".", prefix].join(delimiter),
-				},
+				env:
+					process.platform === "win32"
+						? { ...process.env, PATH: [".", prefix].join(delimiter) }
+						: { ...process.env, Path: "", PATH: [".", prefix].join(delimiter) },
 			});
 			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
 		} finally {
