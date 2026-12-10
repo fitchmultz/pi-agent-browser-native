@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
@@ -306,56 +314,59 @@ nodeDescribe("config loading and precedence", () => {
 		},
 	);
 
-	nodeIt(
-		"detects a Windows browser and resolves npm's native agent-browser CLI without a shell",
-		() => {
-			const root = makeTempDir();
-			const browser = join(root, "Google", "Chrome", "Application", "chrome.exe");
-			const cli = join(
-				root,
-				"node_modules",
-				"@agent-browser",
-				"cli-win32-x64-msvc",
-				"bin",
-				"agent-browser.exe",
-			);
-			for (const executable of [browser, cli]) {
-				mkdirSync(dirname(executable), { recursive: true });
-				writeFileSync(executable, "fixture");
-			}
-			writeFileSync(join(root, "agent-browser.cmd"), "");
-			assert.equal(detectPreferredBrowserExecutable({ LOCALAPPDATA: root }, "win32"), browser);
-			assert.equal(resolveWindowsAgentBrowser({ Path: root }), cli);
-		},
-	);
+	nodeIt("detects a Windows browser and skips unusable agent-browser PATH entries", () => {
+		const install = makeTempDir();
+		const browser = join(install, "Google", "Chrome", "Application", "chrome.exe");
+		mkdirSync(dirname(browser), { recursive: true });
+		writeFileSync(browser, "fixture");
+		assert.equal(detectPreferredBrowserExecutable({ LOCALAPPDATA: install }, "win32"), browser);
+
+		const stale = makeTempDir();
+		const relativeDir = makeTempDir();
+		writeFileSync(join(stale, "agent-browser.cmd"), "");
+		writeFileSync(join(relativeDir, "agent-browser.exe"), "relative");
+		const cli = join(install, "agent-browser.exe");
+		writeFileSync(cli, "absolute");
+		const path = ["", relative(process.cwd(), relativeDir), stale, `"${install}"`].join(delimiter);
+		assert.equal(resolveWindowsAgentBrowser({ Path: path }), cli);
+		assert.equal(
+			resolveWindowsAgentBrowser({ Path: path, PI_AGENT_BROWSER_BIN: "agent-browser.exe" }),
+			undefined,
+		);
+	});
 
 	nodeIt(
-		"resolves package-local Windows binaries when npm optional dependencies are omitted",
+		"uses the installed npm shim's native resolver for local and ancestor-hoisted binaries",
 		() => {
-			const root = makeTempDir();
-			const modules = join(root, "node_modules");
-			const bin = join(modules, "agent-browser", "bin");
-			const x64 = join(bin, "agent-browser-win32-x64.exe");
-			const arm64 = join(bin, "agent-browser-win32-arm64.exe");
-			const optional = join(
-				modules,
-				"@agent-browser",
-				"cli-win32-x64-msvc",
-				"bin",
-				"agent-browser.exe",
+			const root = realpathSync(makeTempDir());
+			const modules = join(root, "workspace", "node_modules");
+			const shimDir = join(modules, ".bin");
+			const scripts = join(modules, "agent-browser", "scripts");
+			const optional = join(root, "node_modules", "native-fixture");
+			mkdirSync(shimDir, { recursive: true });
+			mkdirSync(scripts, { recursive: true });
+			mkdirSync(optional, { recursive: true });
+			writeFileSync(join(shimDir, "agent-browser.cmd"), "");
+			writeFileSync(join(dirname(scripts), "package.json"), '{"type":"module"}');
+			writeFileSync(
+				join(scripts, "native.js"),
+				`
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+export const nativeTarget = (os, arch) => os === "win32" ? arch : null;
+export function findNativeBinary(root, arch) {
+	const local = join(root, arch + ".exe");
+	return existsSync(local) ? local : createRequire(import.meta.url).resolve("native-fixture/hoisted.exe");
+}
+`,
 			);
-			const env = { Path: root };
-			mkdirSync(bin, { recursive: true });
-			writeFileSync(join(root, "agent-browser.cmd"), "");
-			writeFileSync(x64, "x64 fixture");
-			assert.equal(resolveWindowsAgentBrowser(env, "x64"), x64);
-			assert.equal(resolveWindowsAgentBrowser(env, "arm64"), x64);
-
-			writeFileSync(arm64, "arm64 fixture");
-			mkdirSync(dirname(optional), { recursive: true });
-			writeFileSync(optional, "optional package fixture");
-			assert.equal(resolveWindowsAgentBrowser(env, "arm64"), arm64);
-			assert.equal(resolveWindowsAgentBrowser(env, "x64"), x64);
+			const hoisted = join(optional, "hoisted.exe");
+			const local = join(dirname(scripts), "arm64.exe");
+			writeFileSync(hoisted, "hoisted native fixture");
+			writeFileSync(local, "local native fixture");
+			assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "x64"), hoisted);
+			assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "arm64"), local);
 		},
 	);
 

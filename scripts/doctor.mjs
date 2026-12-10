@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import {
+	accessSync,
 	closeSync,
+	constants,
 	existsSync,
 	openSync,
 	readFileSync,
@@ -9,6 +11,7 @@ import {
 	realpathSync,
 	statSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
@@ -18,7 +21,13 @@ import {
 	TARGET_AGENT_BROWSER_VERSION,
 } from "./agent-browser-target.mjs";
 
-import { detectWindowsBrowser, resolveWindowsAgentBrowser } from "./windows-paths.mjs";
+import {
+	absolutePathDirectories,
+	detectWindowsBrowser,
+	isFile,
+	npmShimModules,
+	resolveWindowsAgentBrowser,
+} from "./windows-paths.mjs";
 
 export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER_VERSION };
 
@@ -94,46 +103,72 @@ function readVersionOutput(cmd, args) {
 }
 
 function getAgentBrowserBinary() {
-	const override = process.env.PI_AGENT_BROWSER_BIN?.trim();
-	if (override !== undefined && override.length > 0) {
-		return override;
+	if (process.platform === "win32") {
+		return resolveWindowsAgentBrowser(process.env);
 	}
-	return process.platform === "win32"
-		? (resolveWindowsAgentBrowser(process.env) ?? "agent-browser.exe")
-		: "agent-browser";
+	const override = process.env.PI_AGENT_BROWSER_BIN?.trim();
+	return override !== undefined && override.length > 0 ? override : "agent-browser";
 }
 
 function checkAgentBrowser() {
 	const binary = getAgentBrowserBinary();
-	const abRaw = readVersionOutput(binary, ["--version"]);
+	const abRaw = binary === undefined ? undefined : readVersionOutput(binary, ["--version"]);
 	const hasRaw = abRaw !== undefined && abRaw.length > 0;
 	const abVer = hasRaw ? parseSemver(abRaw) : undefined;
 	const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
-	if (abVer && cmpSemver(abVer, abMin) >= 0) {
+	if (binary !== undefined && abVer && cmpSemver(abVer, abMin) >= 0) {
 		console.log(`✓ ${binary} version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
 		return true;
 	}
 	console.log(
-		`✗ ${binary} ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+		`✗ ${binary ?? "agent-browser.exe"} ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
 	);
 	return false;
 }
 
-function readPiVersion() {
-	if (process.platform !== "win32") {
-		return readVersionOutput("pi", ["--version"]);
+/** @param {string} dir */
+function resolveWindowsPiScript(dir) {
+	if (!isFile(join(dir, "pi.cmd"))) {
+		return;
 	}
+	const root = join(npmShimModules(dir), "@earendil-works", "pi-coding-agent");
 	try {
-		// npm's pi.cmd needs a shell. Only this fixed diagnostic command uses one.
-		return execFileSync("cmd.exe", ["/d", "/c", "pi --version"], {
-			cwd: resolveDoctorCwd(),
-			encoding: "utf8",
-			timeout: 8_000,
-			windowsHide: true,
-		}).trim();
+		/** @type {unknown} */
+		const manifest = createRequire(import.meta.url)(join(root, "package.json"));
+		if (isRecord(manifest) && isRecord(manifest.bin) && typeof manifest.bin.pi === "string") {
+			const entry = join(root, manifest.bin.pi);
+			return isFile(entry) ? entry : undefined;
+		}
 	} catch {
 		return;
 	}
+	return;
+}
+
+function readPiVersion() {
+	for (const dir of absolutePathDirectories(process.env)) {
+		if (process.platform === "win32") {
+			const executable = join(dir, "pi.exe");
+			if (isFile(executable)) {
+				return readVersionOutput(executable, ["--version"]);
+			}
+			const script = resolveWindowsPiScript(dir);
+			if (script !== undefined) {
+				return readVersionOutput(process.execPath, [script, "--version"]);
+			}
+		} else {
+			const executable = join(dir, "pi");
+			try {
+				accessSync(executable, constants.X_OK);
+			} catch {
+				continue;
+			}
+			if (isFile(executable)) {
+				return readVersionOutput(executable, ["--version"]);
+			}
+		}
+	}
+	return;
 }
 
 function checkPi() {

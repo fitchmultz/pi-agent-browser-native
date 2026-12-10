@@ -145,14 +145,12 @@ export function resolveWatchdogTimeoutMs(
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
 
-export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string {
-	const override = env.PI_AGENT_BROWSER_BIN?.trim();
-	if (override !== undefined && override.length > 0) {
-		return override;
+export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (process.platform === "win32") {
+		return resolveWindowsAgentBrowser(env);
 	}
-	return process.platform === "win32"
-		? (resolveWindowsAgentBrowser(env) ?? "agent-browser.exe")
-		: "agent-browser";
+	const override = env.PI_AGENT_BROWSER_BIN?.trim();
+	return override !== undefined && override.length > 0 ? override : "agent-browser";
 }
 
 /**
@@ -208,8 +206,6 @@ function buildFinalResult(
  * Resolves promptly even if a detached browser/daemon inherits stdio FDs.
  */
 export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessResult> {
-	const env = options.env ?? process.env;
-	const binary = getAgentBrowserBinary(env);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
 	if (options.signal?.aborted === true) {
@@ -219,6 +215,20 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			exitCode: 130,
 			timedOut: false,
 			aborted: true,
+		});
+	}
+
+	const env = options.env ?? process.env;
+	const binary = getAgentBrowserBinary(env);
+	if (binary === undefined) {
+		return Promise.resolve({
+			stdout: "",
+			stderr: "",
+			exitCode: 127,
+			timedOut: false,
+			aborted: false,
+			spawnError:
+				'Could not resolve "agent-browser.exe". Install it with npm install -g agent-browser or set PI_AGENT_BROWSER_BIN to its absolute path.',
 		});
 	}
 

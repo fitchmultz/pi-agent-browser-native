@@ -12,15 +12,16 @@
  * on signed macOS Chrome/Brave bundles. Positive `browser.idleTimeoutMs` or authenticated proxies
  * delegate headless host lifecycle to `agent-browser`.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
 	resolveWorkingDirectory,
 } from "./config.js";
-import { DEFAULT_TIMEOUT_MS, getAgentBrowserBinary, runAgentBrowser } from "./process.js";
+import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
+import { matchesProfileBrowserProcess } from "./process-identity.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
@@ -124,156 +125,13 @@ export function hostMarkerPath(profileDir: string): string {
 	return join(profileDir, ".pi-host.json");
 }
 
-interface ProcessCmdline {
-	readonly argv?: readonly string[];
-	readonly raw?: string;
-}
-
-const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
-
-function readWindowsProcessCmdline(pid: number): ProcessCmdline | undefined {
-	if (!Number.isSafeInteger(pid) || pid <= 0) {
-		return undefined;
-	}
-	try {
-		const raw = execFileSync(
-			"powershell.exe",
-			[
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').CommandLine`,
-			],
-			{ encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
-		).trim();
-		return raw.length > 0 ? { raw } : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function readProcessCmdline(
-	pid: number,
-	platform: NodeJS.Platform = process.platform,
-): ProcessCmdline | undefined {
-	if (platform === "linux" || platform === "android") {
-		try {
-			const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-			const argv = cmdline.split("\0").filter((part) => part.length > 0);
-			return argv.length > 0 ? { argv } : undefined;
-		} catch {
-			return undefined;
-		}
-	}
-	if (platform === "win32") {
-		return readWindowsProcessCmdline(pid);
-	}
-	try {
-		const raw = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
-			encoding: "utf8",
-			timeout: 1_000,
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		return raw.length > 0 ? { raw } : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function isDaemonBinaryToken(
-	token: string,
-	configuredBin: string,
-	configuredBase: string,
-): boolean {
-	const base = basename(token).toLowerCase();
-	if (
-		base === "agent-browser" ||
-		base.startsWith("agent-browser-") ||
-		base.startsWith("agent-browser.")
-	) {
-		return true;
-	}
-	return configuredBin !== "agent-browser" && (token === configuredBin || base === configuredBase);
-}
-
-function matchesDaemonArgv(
-	argv: readonly string[],
-	configuredBin: string,
-	configuredBase: string,
-): boolean {
-	const first = argv[0];
-	if (first === undefined) {
-		return false;
-	}
-	if (isDaemonBinaryToken(first, configuredBin, configuredBase)) {
-		return true;
-	}
-	if (!SCRIPT_INTERPRETERS.has(basename(first).toLowerCase())) {
-		return false;
-	}
-	for (let i = 1; i < Math.min(argv.length, 4); i++) {
-		const token = argv[i];
-		if (token === undefined || token.startsWith("-")) {
-			return false;
-		}
-		if (SCRIPT_INTERPRETERS.has(basename(token).toLowerCase())) {
-			continue;
-		}
-		return isDaemonBinaryToken(token, configuredBin, configuredBase);
-	}
-	return false;
-}
-
-/**
- * Verify a live PID belongs to an `agent-browser` daemon (and not an unrelated process that
- * recycled the PID after the daemon exited).
- */
-export function matchesAgentBrowserDaemonProcess(
-	pid: number,
-	env: NodeJS.ProcessEnv = process.env,
-	platform: NodeJS.Platform = process.platform,
-): boolean {
-	const info = readProcessCmdline(pid, platform);
-	if (info === undefined) {
-		return false;
-	}
-	const configuredBin = getAgentBrowserBinary(env);
-	const configuredBase = basename(configuredBin).toLowerCase();
-	if (info.argv !== undefined) {
-		return matchesDaemonArgv(info.argv, configuredBin, configuredBase);
-	}
-	const raw = info.raw ?? "";
-	if (isDaemonBinaryToken(raw, configuredBin, configuredBase)) {
-		return true;
-	}
-	if (configuredBin !== "agent-browser" && raw.includes(configuredBin)) {
-		return true;
-	}
-	return matchesDaemonArgv(raw.split(/\s+/u), configuredBin, configuredBase);
-}
-
-/**
- * Verify a live PID actually belongs to a browser launched against `profileDir` so OS PID
- * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
- * shared-mode calls or send `SIGTERM` to an unrelated process.
- */
-function matchesProfileBrowserProcess(pid: number, profileDir: string): boolean {
-	const expectedArg = `--user-data-dir=${profileDir}`;
-	const info = readProcessCmdline(pid);
-	if (info === undefined) {
-		return false;
-	}
-	if (info.argv !== undefined) {
-		return info.argv.includes(expectedArg);
-	}
-	const argsLine = info.raw ?? "";
-	return [expectedArg, `"${expectedArg}"`].some(
-		(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
-	);
-}
-
 function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {
-	if (!isRecord(raw) || typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) {
+	if (
+		!isRecord(raw) ||
+		typeof raw.pid !== "number" ||
+		!Number.isSafeInteger(raw.pid) ||
+		raw.pid <= 0
+	) {
 		return undefined;
 	}
 	return {

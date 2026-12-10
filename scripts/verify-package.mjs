@@ -19,6 +19,12 @@ import {
 	DefaultResourceLoader,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import {
+	absolutePathDirectories,
+	isFile,
+	isFullyQualifiedPath,
+	npmShimModules,
+} from "./windows-paths.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const smokePi = process.argv.includes("--smoke-pi");
@@ -46,11 +52,27 @@ const FORBIDDEN_PREFIXES = [
 	"scripts/prepare.mjs",
 ];
 
+function findWindowsNpmCli() {
+	for (const dir of absolutePathDirectories(process.env)) {
+		const entry = join(npmShimModules(dir), "npm", "bin", "npm-cli.js");
+		if (isFile(join(dir, "npm.cmd")) && isFile(entry)) {
+			return entry;
+		}
+	}
+	return;
+}
+
 /** @param {string} cwd
  * @param {readonly string[]} args
  */
 function runNpm(cwd, args) {
-	return execFileSync("npm", [...args], {
+	let cli = process.env.npm_execpath;
+	if (process.platform === "win32" && (cli === undefined || !isFullyQualifiedPath(cli))) {
+		cli = findWindowsNpmCli();
+		assert.ok(cli !== undefined, "Could not locate npm's JS CLI on PATH");
+	}
+	const entry = cli === undefined || cli.length === 0 ? [] : [cli];
+	return execFileSync(entry.length > 0 ? process.execPath : "npm", [...entry, ...args], {
 		cwd,
 		encoding: "utf8",
 		maxBuffer: 20 * 1024 * 1024,
@@ -118,16 +140,23 @@ async function runPackagedPiSmoke(workDir, tarball) {
 
 	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
 
-	const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
-	const fakeBin = join(fakeBinDir, "agent-browser");
-	writeFileSync(
-		fakeBin,
-		`#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log(${JSON.stringify(fakeVersion)}); process.exit(0); }\nprocess.exit(1);\n`,
-	);
-	chmodSync(fakeBin, 0o755);
-
-	const prevPath = process.env.PATH ?? "";
-	process.env.PATH = `${fakeBinDir}${delimiter}${prevPath}`;
+	const previousPath = process.env.PATH;
+	const previousBin = process.env.PI_AGENT_BROWSER_BIN;
+	const versionOutput =
+		process.platform === "win32" ? process.version : "agent-browser 0.45.0-packaged-smoke";
+	if (process.platform === "win32") {
+		// Use a real native executable for the --version round trip; Windows does not run shebangs.
+		process.env.PI_AGENT_BROWSER_BIN = process.execPath;
+	} else {
+		const fakeBin = join(fakeBinDir, "agent-browser");
+		writeFileSync(
+			fakeBin,
+			`#!/usr/bin/env node\nif (process.argv.includes("--version")) { console.log(${JSON.stringify(versionOutput)}); process.exit(0); }\nprocess.exit(1);\n`,
+		);
+		chmodSync(fakeBin, 0o755);
+		delete process.env.PI_AGENT_BROWSER_BIN;
+		process.env.PATH = `${fakeBinDir}${delimiter}${previousPath ?? ""}`;
+	}
 	try {
 		const loader = new DefaultResourceLoader({
 			cwd: consumerDir,
@@ -154,15 +183,24 @@ async function runPackagedPiSmoke(workDir, tarball) {
 				.map((b) => b.text)
 				.join("\n");
 			assert.ok(
-				text.includes(fakeVersion),
-				`Expected version output "${fakeVersion}", got: ${text}`,
+				text.includes(versionOutput),
+				`Expected version output "${versionOutput}", got: ${text}`,
 			);
 			console.log("✓ Packaged Pi smoke loaded and executed agent_browser cleanly.");
 		} finally {
 			session.dispose();
 		}
 	} finally {
-		process.env.PATH = prevPath;
+		if (previousBin === undefined) {
+			delete process.env.PI_AGENT_BROWSER_BIN;
+		} else {
+			process.env.PI_AGENT_BROWSER_BIN = previousBin;
+		}
+		if (previousPath === undefined) {
+			delete process.env.PATH;
+		} else {
+			process.env.PATH = previousPath;
+		}
 	}
 }
 

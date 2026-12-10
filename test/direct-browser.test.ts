@@ -7,10 +7,11 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -24,15 +25,81 @@ import {
 	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import { startDirectHeadlessHost } from "../extensions/agent-browser/lib/direct-browser.js";
 import {
 	matchesAgentBrowserDaemonProcess,
-	startDirectHeadlessHost,
-} from "../extensions/agent-browser/lib/direct-browser.js";
+	matchesProfileBrowserArgv,
+	matchesWindowsDaemonExecutable,
+} from "../extensions/agent-browser/lib/process-identity.js";
 import { closeServer, expectRecord, listenOnLoopback } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const servers: Server[] = [];
+
+nodeIt(
+	"matches the full Linux Chromium profile even when part of its name looks like a switch",
+	{ skip: process.platform === "win32" },
+	(t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab profiles-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const prefix = join(dir, "main");
+		const profile = `${prefix} --work`;
+		const pid = process.pid;
+		const title = "/opt/chromium/chromium";
+		const matches = (argv: readonly string[], candidate = profile) =>
+			matchesProfileBrowserArgv(argv, candidate, pid);
+
+		mkdirSync(profile);
+		mkdirSync(prefix);
+		for (const separator of ["=", " "]) {
+			const flattened = [`${title} --user-data-dir${separator}${profile} --headless`];
+			assert.equal(matches(flattened, prefix), false, "the shorter profile has no lock");
+			assert.equal(matches(flattened), false, "a switch boundary without a lock is ambiguous");
+			assert.equal(matches([`${title} --user-data-dir${separator}${profile}`]), true);
+		}
+
+		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
+		symlinkSync(`${hostname()}-${pid + 1}`, join(prefix, "SingletonLock"));
+		for (const separator of ["=", " "]) {
+			const arg = `--user-data-dir${separator}${profile}`;
+			const flattened = [`${title} ${arg} --headless`];
+			assert.equal(matches(flattened), true);
+			assert.equal(
+				matches(flattened, prefix),
+				false,
+				"the shorter profile is owned by another PID",
+			);
+			assert.equal(matches([`${title} ${arg}`]), true);
+			assert.equal(matches([`${title} ${arg}-other --headless`]), false);
+			assert.equal(matches([`${title} ${arg} other --headless`]), false);
+			assert.equal(matches([`${title} --not-${arg} --headless`]), false);
+			assert.equal(matches([title, `description: ${arg}`, "--headless"]), false);
+		}
+		assert.equal(matches([`${title} --user-data-dir=${prefix}`], prefix), false);
+		assert.equal(matches([title, `--user-data-dir=${profile}`]), true);
+		assert.equal(matches([title, "--user-data-dir", profile]), true);
+		assert.equal(matches([title, "--user-data-dir", "", profile]), false);
+	},
+);
+
+nodeIt(
+	"identifies a Windows daemon by its executable, never by a path mentioned in arguments",
+	() => {
+		const daemon = "C:\\Program Files\\agent-browser.exe";
+		const unrelated = "C:\\Tools\\other.exe";
+		assert.equal(
+			matchesWindowsDaemonExecutable("c:/program files/AGENT-BROWSER.EXE", daemon),
+			true,
+		);
+		assert.equal(matchesWindowsDaemonExecutable(unrelated, daemon), false);
+		assert.equal(
+			matchesWindowsDaemonExecutable(`"${unrelated}" --input "${daemon}"`, daemon),
+			false,
+		);
+		assert.equal(matchesWindowsDaemonExecutable("C:\\Tools\\agent-browser.exe", daemon), false);
+	},
+);
 
 function makeIsolatedTestEnv(homeDir: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return {
