@@ -48,79 +48,82 @@ function stringEnum<const T extends readonly string[]>(
 	});
 }
 
-export const WebSearchParamsSchema = Type.Object({
-	query: Type.String({
-		minLength: 1,
-		description: "Search query.",
-	}),
-	searchType: Type.Optional(
-		stringEnum(
-			["deep", "deep-lite", "auto", "lite"],
-			"Exa mode (default: configured defaultSearchType, else deep): deep (multi-step research + cited synthesis), deep-lite (fast synthesis), auto (ranked URLs), lite (cached).",
+export const WebSearchParamsSchema = Type.Object(
+	{
+		query: Type.String({
+			minLength: 1,
+			description: "Search query.",
+		}),
+		searchType: Type.Optional(
+			stringEnum(
+				["deep", "deep-lite", "auto", "lite"],
+				"Exa mode (default: configured defaultSearchType, else deep): deep (multi-step research + cited synthesis), deep-lite (fast synthesis), auto (ranked URLs), lite (cached).",
+			),
 		),
-	),
-	objective: Type.Optional(
-		Type.String({
-			description: "Exa highlight focus.",
-		}),
-	),
-	synthesize: Type.Optional(
-		Type.Boolean({
-			description: "Exa deep/deep-lite synthesis (default true).",
-		}),
-	),
-	additionalQueries: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			maxItems: 10,
-			description: "Exa deep/deep-lite query variants.",
-		}),
-	),
-	count: Type.Optional(
-		Type.Integer({
-			minimum: 1,
-			maximum: EXA_MAX_RESULTS,
-			description: "Max results (default 5; Brave <=20).",
-		}),
-	),
-	includeDomains: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			maxItems: EXA_MAX_DOMAINS,
-			description: "Exa domain/path/wildcard allowlist.",
-		}),
-	),
-	excludeDomains: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			maxItems: EXA_MAX_DOMAINS,
-			description: "Exa domain/path/wildcard blocklist.",
-		}),
-	),
-	freshness: Type.Optional(
-		stringEnum(["pd", "pw", "pm", "py"], "Recency: pd/pw/pm/py (day/week/month/year)."),
-	),
-	country: Type.Optional(
-		Type.String({
-			pattern: "^[A-Za-z]{2}$",
-			description: "2-letter ISO country.",
-		}),
-	),
-	safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
-	provider: Type.Optional(stringEnum(["auto", "exa", "brave"], "Provider.")),
-	offset: Type.Optional(
-		Type.Integer({
-			minimum: 0,
-			maximum: 9,
-			description: "Brave page offset.",
-		}),
-	),
-	searchLang: Type.Optional(
-		Type.String({
-			description: "Brave search_lang (e.g. en, ja, zh-hans).",
-		}),
-	),
-});
+		objective: Type.Optional(
+			Type.String({
+				description: "Exa highlight focus.",
+			}),
+		),
+		synthesize: Type.Optional(
+			Type.Boolean({
+				description: "Exa deep/deep-lite synthesis (default true).",
+			}),
+		),
+		additionalQueries: Type.Optional(
+			Type.Array(Type.String(), {
+				minItems: 1,
+				maxItems: 10,
+				description: "Exa deep/deep-lite query variants.",
+			}),
+		),
+		count: Type.Optional(
+			Type.Integer({
+				minimum: 1,
+				maximum: EXA_MAX_RESULTS,
+				description: "Max results (default 5; Brave <=20).",
+			}),
+		),
+		includeDomains: Type.Optional(
+			Type.Array(Type.String(), {
+				minItems: 1,
+				maxItems: EXA_MAX_DOMAINS,
+				description: "Exa domain/path/wildcard allowlist.",
+			}),
+		),
+		excludeDomains: Type.Optional(
+			Type.Array(Type.String(), {
+				minItems: 1,
+				maxItems: EXA_MAX_DOMAINS,
+				description: "Exa domain/path/wildcard blocklist.",
+			}),
+		),
+		freshness: Type.Optional(
+			stringEnum(["pd", "pw", "pm", "py"], "Recency: pd/pw/pm/py (day/week/month/year)."),
+		),
+		country: Type.Optional(
+			Type.String({
+				pattern: "^[A-Za-z]{2}$",
+				description: "2-letter ISO country.",
+			}),
+		),
+		safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
+		provider: Type.Optional(stringEnum(["auto", "exa", "brave"], "Provider.")),
+		offset: Type.Optional(
+			Type.Integer({
+				minimum: 0,
+				maximum: 9,
+				description: "Brave page offset.",
+			}),
+		),
+		searchLang: Type.Optional(
+			Type.String({
+				description: "Brave search_lang (e.g. en, ja, zh-hans).",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
 
 export const WebSearchOutputSchema = Type.Object({
 	ok: Type.Boolean(),
