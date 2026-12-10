@@ -164,23 +164,24 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		},
 	);
 
-	nodeIt("doctor runs the Pi launcher found by the platform's PATH lookup", () => {
+	nodeIt("doctor checks the absolute Pi installation on PATH instead of a local launcher", () => {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-doctor-path-"));
 		try {
 			const prefix = join(cwd, "installed");
 			mkdirSync(prefix);
 			if (process.platform === "win32") {
+				writeFileSync(join(cwd, "pi.cmd"), "@echo 0.0.0\r\n");
 				writeFileSync(join(prefix, "pi.cmd"), "@echo 1.9.0\r\n");
 			} else {
-				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
-				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
 			}
 			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
 				cwd,
 				encoding: "utf8",
 				env: {
 					...process.env,
-					PATH: process.platform === "win32" ? prefix : [".", prefix].join(delimiter),
+					PATH: [".", prefix].join(delimiter),
 				},
 			});
 			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);

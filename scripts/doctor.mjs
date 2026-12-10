@@ -18,7 +18,11 @@ import {
 	TARGET_AGENT_BROWSER_VERSION,
 } from "./agent-browser-target.mjs";
 
-import { detectWindowsBrowser, resolveWindowsAgentBrowser } from "./windows-paths.mjs";
+import {
+	absolutePathDirectories,
+	detectWindowsBrowser,
+	resolveWindowsAgentBrowser,
+} from "./windows-paths.mjs";
 
 export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER_VERSION };
 
@@ -80,13 +84,16 @@ function resolveDoctorPath(targetPath) {
 
 /** @param {string} cmd
  * @param {readonly string[]} args
+ * @param {NodeJS.ProcessEnv} [env]
  */
-function readVersionOutput(cmd, args) {
+function readVersionOutput(cmd, args, env) {
 	try {
 		return execFileSync(cmd, [...args], {
 			cwd: resolveDoctorCwd(),
 			encoding: "utf8",
 			timeout: 8_000,
+			windowsHide: true,
+			...(env ? { env } : {}),
 		}).trim();
 	} catch {
 		return;
@@ -117,10 +124,35 @@ function checkAgentBrowser() {
 	return false;
 }
 
+function buildAbsolutePathEnv() {
+	const dirs = [...absolutePathDirectories(process.env)];
+	if (dirs.length === 0) {
+		return;
+	}
+	/** @type {NodeJS.ProcessEnv} */
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		const upper = key.toUpperCase();
+		if (upper === "PATH" || upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
+			continue;
+		}
+		env[key] = value;
+	}
+	env.PATH = dirs.join(delimiter);
+	if (process.platform === "win32") {
+		env.NoDefaultCurrentDirectoryInExePath = "1";
+	}
+	return env;
+}
+
 function readPiVersion() {
+	const env = buildAbsolutePathEnv();
+	if (env === undefined) {
+		return;
+	}
 	return process.platform === "win32"
-		? readVersionOutput(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"])
-		: readVersionOutput("pi", ["--version"]);
+		? readVersionOutput(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"], env)
+		: readVersionOutput("pi", ["--version"], env);
 }
 
 function checkPi() {

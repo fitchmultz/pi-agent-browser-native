@@ -29,7 +29,7 @@ function isFullyQualifiedPath(path) {
 }
 
 /** @param {NodeJS.ProcessEnv} env */
-function* absolutePathDirectories(env) {
+export function* absolutePathDirectories(env) {
 	const path = Object.entries(env).find(([name]) => name.toUpperCase() === "PATH")?.[1];
 	for (const entry of path?.split(delimiter) ?? []) {
 		const dir = entry.replace(/^"|"$/gu, "");
