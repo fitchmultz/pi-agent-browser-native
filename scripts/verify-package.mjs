@@ -116,8 +116,7 @@ async function runPackagedPiSmoke(workDir, tarball) {
 		"Published package must have zero runtime dependencies",
 	);
 
-	assert.ok("os" in manifest);
-	assert.deepEqual(manifest.os, ["darwin", "linux", "android", "win32"]);
+	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
 
 	const fakeVersion = "agent-browser 0.45.0-packaged-smoke";
 	const fakeBin = join(fakeBinDir, "agent-browser");
