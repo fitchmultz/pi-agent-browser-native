@@ -417,6 +417,17 @@ export async function startDirectHeadlessHost(options: {
 	}
 }
 
+async function resolveHostRecord(
+	markerPath: string,
+	isAlive: (pid: number) => boolean,
+	existingHost: ProcessMarkerRecord | null | undefined,
+): Promise<ProcessMarkerRecord | undefined> {
+	if (existingHost !== undefined) {
+		return existingHost ?? undefined;
+	}
+	return readVerifiedProcessMarker(markerPath, isAlive);
+}
+
 export async function stopSharedHostLocked(options: {
 	readonly profileDir: string;
 	readonly hostSession: string;
@@ -428,10 +439,7 @@ export async function stopSharedHostLocked(options: {
 	readonly existingHost?: ProcessMarkerRecord | null;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
-	const hostRecord =
-		options.existingHost !== undefined
-			? (options.existingHost ?? undefined)
-			: await readVerifiedProcessMarker(markerPath, options.isAlive);
+	const hostRecord = await resolveHostRecord(markerPath, options.isAlive, options.existingHost);
 	const endpoint = options.readEndpoint(options.profileDir);
 
 	if (hostRecord !== undefined) {
@@ -653,8 +661,6 @@ export async function runSharedAuthWindowLocked(options: {
 	if (options.headed) {
 		await stopSharedHostLocked(options);
 		if (useDirect) {
-			const existingAuth =
-				liveAuth !== undefined && options.isAlive(liveAuth.pid) ? liveAuth : undefined;
 			return openDirectCleanAuthWindow({
 				directBin,
 				hostSession: options.hostSession,
@@ -662,7 +668,7 @@ export async function runSharedAuthWindowLocked(options: {
 				requestedUrl: options.requestedUrl,
 				cwd: options.cwd,
 				env: options.env,
-				existingAuth,
+				existingAuth: await readVerifiedProcessMarker(authPath, options.isAlive),
 			});
 		}
 		return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
@@ -676,10 +682,7 @@ export async function runSharedAuthWindowLocked(options: {
 			null;
 		await closeLiveAuthWindow(options.profileDir, liveAuth.pid, options.isAlive);
 	}
-	await stopSharedHostLocked({
-		...options,
-		...(existingHost !== undefined ? { existingHost } : {}),
-	});
+	await stopSharedHostLocked({ ...options, existingHost });
 	if (useDirect) {
 		const endpoint = await startDirectHeadlessHost({
 			executablePath: directBin,
