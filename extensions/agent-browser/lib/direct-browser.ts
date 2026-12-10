@@ -436,7 +436,7 @@ export async function stopSharedHostLocked(options: {
 	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
 	readonly probePort: (port: number) => Promise<boolean>;
 	readonly isAlive: (pid: number) => boolean;
-	readonly existingHost?: ProcessMarkerRecord | null;
+	readonly existingHost?: ProcessMarkerRecord | null | undefined;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
 	const hostRecord = await resolveHostRecord(markerPath, options.isAlive, options.existingHost);
