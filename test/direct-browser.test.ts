@@ -105,6 +105,102 @@ nodeIt(
 );
 
 nodeIt(
+	"matches macOS Chrome/Brave names and symlinked recorded executable paths without deleting markers on status",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-canonical-browser-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const profile = join(dir, "profile");
+		mkdirSync(profile);
+		const pid = process.pid;
+		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
+
+		for (const macBrowser of [
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+		]) {
+			assert.equal(
+				matchesProfileBrowserArgv([macBrowser, `--user-data-dir=${profile}`], profile, pid),
+				true,
+			);
+			assert.equal(
+				matchesProfileBrowserArgv(
+					[`${macBrowser} --user-data-dir=${profile} --headless`],
+					profile,
+					pid,
+				),
+				true,
+			);
+			assert.equal(matchesProfileBrowserArgv([macBrowser], profile, pid), true);
+		}
+		assert.equal(
+			matchesProfileBrowserArgv(
+				[
+					`/usr/bin/python3 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${profile}`,
+				],
+				profile,
+				pid,
+			),
+			false,
+		);
+
+		assert.equal(
+			matchesProfileBrowserArgv(
+				["/opt/chromium/chrome-headless-shell", `--user-data-dir=${profile}`],
+				profile,
+				pid,
+			),
+			true,
+		);
+		assert.equal(
+			matchesProfileBrowserArgv(
+				[`/opt/chromium/chrome-headless-shell --user-data-dir=${profile}`],
+				profile,
+				pid,
+			),
+			true,
+		);
+
+		const realBin = join(dir, "custom-browser-real");
+		const linkBin = join(dir, "custom-browser-link");
+		writeFileSync(realBin, "#!/bin/sh\n", { mode: 0o755 });
+		symlinkSync(realBin, linkBin);
+		assert.equal(
+			matchesProfileBrowserArgv([realBin, `--user-data-dir=${profile}`], profile, pid, linkBin),
+			true,
+		);
+		assert.equal(
+			matchesProfileBrowserArgv([`${realBin} --user-data-dir=${profile}`], profile, pid, linkBin),
+			true,
+		);
+		assert.equal(
+			matchesProfileBrowserArgv(
+				["/bin/sh", "/tmp/unrelated/chrome", `--user-data-dir=${profile}`],
+				profile,
+				pid,
+				linkBin,
+			),
+			false,
+		);
+
+		// inspectSharedHostStatus reads stale auth markers without waiting on the profile lock or deleting them.
+		const profileRoot = join(dir, "profiles");
+		const profileDir = join(profileRoot, "profile");
+		mkdirSync(profileDir, { recursive: true });
+		const authPath = join(profileDir, ".pi-auth.json");
+		const lockPath = `${profileDir}.lock`;
+		writeFileSync(authPath, JSON.stringify({ pid: 999_999, launchedAt: Date.now() }));
+		writeFileSync(lockPath, JSON.stringify({ pid: process.pid }));
+		const status = await inspectSharedHostStatus({ mode: "shared", idleTimeoutMs: 0 }, undefined, {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		});
+		assert.equal(status.authWindowPid, undefined);
+		assert.equal(existsSync(authPath), true, "read-only status must not delete stale auth markers");
+	},
+);
+
+nodeIt(
 	"identifies a Windows daemon by its executable, never by a path mentioned in arguments",
 	() => {
 		const daemon = "C:\\Program Files\\agent-browser.exe";
@@ -814,7 +910,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 
 				const status = await inspectSharedHostStatus(config, undefined, env);
 				assert.equal(status.authWindowPid, undefined);
-				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
+				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
 
 				await stopSharedHost({ config, cwd: dir, env });
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);

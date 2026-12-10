@@ -853,11 +853,8 @@ export async function inspectSharedHostStatus(
 	);
 	const executablePath = resolveExecutable(config, env);
 	const authPath = authMarkerPath(profileDir);
-	const liveAuth = existsSync(authPath)
-		? await withProfileLock(`${profileDir}.lock`, () =>
-				readLiveProcessMarker(authPath, isProcessAlive),
-			)
-		: undefined;
+	// Read-only status skips the profile lock and leaves stale marker cleanup to mutating paths.
+	const liveAuth = await readLiveProcessMarker(authPath, isProcessAlive, { pruneStale: false });
 	const port = readEndpoint(profileDir)?.port;
 	const running = port !== undefined && (await probeCdpPort(port));
 	return {

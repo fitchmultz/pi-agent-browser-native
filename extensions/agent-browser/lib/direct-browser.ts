@@ -145,7 +145,9 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 export async function readLiveProcessMarker(
 	path: string,
 	isAlive: (pid: number) => boolean,
+	options?: { readonly pruneStale?: boolean },
 ): Promise<ProcessMarkerRecord | undefined> {
+	const pruneStale = options?.pruneStale ?? true;
 	if (!existsSync(path)) {
 		return undefined;
 	}
@@ -156,12 +158,16 @@ export async function readLiveProcessMarker(
 			!isAlive(record.pid) ||
 			!(await matchesProfileBrowserProcess(record.pid, dirname(path), record.executablePath))
 		) {
-			rmSync(path, { force: true });
+			if (pruneStale) {
+				rmSync(path, { force: true });
+			}
 			return undefined;
 		}
 		return record;
 	} catch {
-		rmSync(path, { force: true });
+		if (pruneStale) {
+			rmSync(path, { force: true });
+		}
 		return undefined;
 	}
 }
