@@ -176,13 +176,14 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
 				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
 			}
+			const { PATH: _ignoredPath, Path: _ignoredMixedPath, ...baseEnv } = process.env;
 			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
 				cwd,
 				encoding: "utf8",
 				env:
 					process.platform === "win32"
 						? { ...process.env, PATH: [".", prefix].join(delimiter) }
-						: { ...process.env, Path: "", PATH: [".", prefix].join(delimiter) },
+						: { ...baseEnv, Path: "", PATH: [".", prefix].join(delimiter) },
 			});
 			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
 		} finally {
