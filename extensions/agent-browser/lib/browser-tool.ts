@@ -55,44 +55,47 @@ import { renderOverflow } from "./spill.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
 
-export const AgentBrowserParamsSchema = Type.Object({
-	args: Type.Array(Type.String(), {
-		minItems: 1,
-		description:
-			'Raw `agent-browser` CLI arguments without the binary name, e.g. `["open", "https://example.com"]` or `["snapshot", "-i"]`.',
-	}),
-	stdin: Type.Optional(
-		Type.String({
+export const AgentBrowserParamsSchema = Type.Object(
+	{
+		args: Type.Array(Type.String(), {
+			minItems: 1,
 			description:
-				"Optional stdin payload (for `eval --stdin`, `batch`, `auth save --password-stdin`, etc.).",
+				'Raw `agent-browser` CLI arguments without the binary name, e.g. `["open", "https://example.com"]` or `["snapshot", "-i"]`.',
 		}),
-	),
-	sessionMode: Type.Optional(
-		Type.Union([Type.Literal("auto"), Type.Literal("fresh")], {
-			description:
-				'Session routing mode: `"auto"` (default, persistent shared browser in an isolated tab) or `"fresh"` (isolated unauthenticated browser reused until closed).',
-		}),
-	),
-	profile: Type.Optional(
-		Type.String({
-			description:
-				'Optional named persistent shared profile (e.g. `"work"` or `"personal"`) when using shared browser mode.',
-		}),
-	),
-	outputPath: Type.Optional(
-		Type.String({
-			description:
-				"Write the full command output to this file path (relative to cwd or absolute) and return a concise summary.",
-		}),
-	),
-	timeoutMs: Type.Optional(
-		Type.Number({
-			minimum: 1_000,
-			maximum: 600_000,
-			description: "Command timeout in milliseconds (default: 60000).",
-		}),
-	),
-});
+		stdin: Type.Optional(
+			Type.String({
+				description:
+					"Optional stdin payload (for `eval --stdin`, `batch`, `auth save --password-stdin`, etc.).",
+			}),
+		),
+		sessionMode: Type.Optional(
+			Type.Union([Type.Literal("auto"), Type.Literal("fresh")], {
+				description:
+					'Session routing mode: `"auto"` (default, persistent shared browser in an isolated tab) or `"fresh"` (isolated unauthenticated browser reused until closed).',
+			}),
+		),
+		profile: Type.Optional(
+			Type.String({
+				description:
+					'Optional named persistent shared profile (e.g. `"work"` or `"personal"`) when using shared browser mode.',
+			}),
+		),
+		outputPath: Type.Optional(
+			Type.String({
+				description:
+					"Write the full command output to this file path (relative to cwd or absolute) and return a concise summary.",
+			}),
+		),
+		timeoutMs: Type.Optional(
+			Type.Number({
+				minimum: 1_000,
+				maximum: 600_000,
+				description: "Command timeout in milliseconds (default: 60000).",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
 
 export const AgentBrowserOutputSchema = Type.Object({
 	ok: Type.Boolean(),
