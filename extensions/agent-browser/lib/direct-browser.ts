@@ -142,10 +142,10 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 	};
 }
 
-export function readLiveProcessMarker(
+export async function readLiveProcessMarker(
 	path: string,
 	isAlive: (pid: number) => boolean,
-): ProcessMarkerRecord | undefined {
+): Promise<ProcessMarkerRecord | undefined> {
 	if (!existsSync(path)) {
 		return undefined;
 	}
@@ -154,7 +154,7 @@ export function readLiveProcessMarker(
 		if (
 			record === undefined ||
 			!isAlive(record.pid) ||
-			!matchesProfileBrowserProcess(record.pid, dirname(path))
+			!(await matchesProfileBrowserProcess(record.pid, dirname(path), record.executablePath))
 		) {
 			rmSync(path, { force: true });
 			return undefined;
@@ -404,7 +404,8 @@ export async function stopSharedHostLocked(options: {
 	readonly probePort: (port: number) => Promise<boolean>;
 	readonly isAlive: (pid: number) => boolean;
 }): Promise<void> {
-	const hostRecord = readLiveProcessMarker(hostMarkerPath(options.profileDir), options.isAlive);
+	const markerPath = hostMarkerPath(options.profileDir);
+	const hostRecord = await readLiveProcessMarker(markerPath, options.isAlive);
 	const endpoint = options.readEndpoint(options.profileDir);
 
 	if (hostRecord !== undefined) {
@@ -419,11 +420,15 @@ export async function stopSharedHostLocked(options: {
 					options.isAlive,
 				)
 			: !options.isAlive(hostRecord.pid);
-		if (!exitedAfterCdp) {
+		// CDP shutdown can take seconds; the old numeric PID may have been recycled meanwhile.
+		if (
+			!exitedAfterCdp &&
+			(await readLiveProcessMarker(markerPath, options.isAlive))?.pid === hostRecord.pid
+		) {
 			sendSigtermSafely(hostRecord.pid);
 			await waitForProcessExit(hostRecord.pid, Date.now() + 3_000, options.isAlive);
 		}
-		rmSync(hostMarkerPath(options.profileDir), { force: true });
+		rmSync(markerPath, { force: true });
 		rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 		return;
 	}
@@ -450,7 +455,10 @@ export async function openDirectCleanAuthWindow(options: {
 	readonly env: NodeJS.ProcessEnv;
 	readonly isAlive: (pid: number) => boolean;
 }): Promise<OpenSharedAuthResult> {
-	const existingAuth = readLiveProcessMarker(authMarkerPath(options.profileDir), options.isAlive);
+	const existingAuth = await readLiveProcessMarker(
+		authMarkerPath(options.profileDir),
+		options.isAlive,
+	);
 	const authArgs = [
 		`--user-data-dir=${options.profileDir}`,
 		"--no-first-run",
@@ -491,7 +499,7 @@ export async function closeLiveAuthWindow(
 	profileDir: string,
 	isAlive: (pid: number) => boolean,
 ): Promise<void> {
-	const liveAuth = readLiveProcessMarker(authMarkerPath(profileDir), isAlive);
+	const liveAuth = await readLiveProcessMarker(authMarkerPath(profileDir), isAlive);
 	if (liveAuth === undefined) {
 		return;
 	}

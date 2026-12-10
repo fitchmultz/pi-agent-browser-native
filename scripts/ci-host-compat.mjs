@@ -79,7 +79,7 @@ try {
 		execute("npm", ["run", "check:compat"]);
 	} else if (mode === "smoke") {
 		execute("npm", ["run", "build"]);
-		execute("node", ["scripts/verify-package.mjs", "--smoke-pi"]);
+		execute("npm", ["run", "verify:package"]);
 		execute("npm", ["run", "typecheck"]);
 	} else {
 		retainInstalledHost = true;

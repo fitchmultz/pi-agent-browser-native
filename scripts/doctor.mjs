@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import {
-	accessSync,
 	closeSync,
-	constants,
 	existsSync,
 	openSync,
 	readFileSync,
@@ -11,7 +9,6 @@ import {
 	realpathSync,
 	statSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
@@ -21,13 +18,7 @@ import {
 	TARGET_AGENT_BROWSER_VERSION,
 } from "./agent-browser-target.mjs";
 
-import {
-	absolutePathDirectories,
-	detectWindowsBrowser,
-	isFile,
-	npmShimModules,
-	resolveWindowsAgentBrowser,
-} from "./windows-paths.mjs";
+import { detectWindowsBrowser, resolveWindowsAgentBrowser } from "./windows-paths.mjs";
 
 export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER_VERSION };
 
@@ -126,49 +117,10 @@ function checkAgentBrowser() {
 	return false;
 }
 
-/** @param {string} dir */
-function resolveWindowsPiScript(dir) {
-	if (!isFile(join(dir, "pi.cmd"))) {
-		return;
-	}
-	const root = join(npmShimModules(dir), "@earendil-works", "pi-coding-agent");
-	try {
-		/** @type {unknown} */
-		const manifest = createRequire(import.meta.url)(join(root, "package.json"));
-		if (isRecord(manifest) && isRecord(manifest.bin) && typeof manifest.bin.pi === "string") {
-			const entry = join(root, manifest.bin.pi);
-			return isFile(entry) ? entry : undefined;
-		}
-	} catch {
-		return;
-	}
-	return;
-}
-
 function readPiVersion() {
-	for (const dir of absolutePathDirectories(process.env)) {
-		if (process.platform === "win32") {
-			const executable = join(dir, "pi.exe");
-			if (isFile(executable)) {
-				return readVersionOutput(executable, ["--version"]);
-			}
-			const script = resolveWindowsPiScript(dir);
-			if (script !== undefined) {
-				return readVersionOutput(process.execPath, [script, "--version"]);
-			}
-		} else {
-			const executable = join(dir, "pi");
-			try {
-				accessSync(executable, constants.X_OK);
-			} catch {
-				continue;
-			}
-			if (isFile(executable)) {
-				return readVersionOutput(executable, ["--version"]);
-			}
-		}
-	}
-	return;
+	return process.platform === "win32"
+		? readVersionOutput(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"])
+		: readVersionOutput("pi", ["--version"]);
 }
 
 function checkPi() {
