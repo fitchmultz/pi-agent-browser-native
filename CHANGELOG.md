@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.67 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Close agent_browser and agent_browser_web_search input schemas (PEA-243) (#490) ([4f3aeb5](https://github.com/fitchmultz/pi-agent-browser-native/commit/4f3aeb5568765ac839a848d2d7c5b8c278c80954))
+
+### What's Changed
+
+- Close agent_browser and agent_browser_web_search input schemas (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/490
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.66...v0.9.67
+
 ## 0.9.66 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->
