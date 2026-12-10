@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.71 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Simplify Windows launchers and guard Chromium profile ownership (PAB-223) (#494) ([73a374c](https://github.com/fitchmultz/pi-agent-browser-native/commit/73a374cbff669c705e9bf5310300aa7b1b7a5d36))
+
+### What's Changed
+
+- Simplify Windows launchers and guard Chromium profile ownership (PAB-223) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/494
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.70...v0.9.71
+
 ## 0.9.70 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
