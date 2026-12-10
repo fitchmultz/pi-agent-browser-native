@@ -321,11 +321,41 @@ nodeDescribe("config loading and precedence", () => {
 			);
 			for (const executable of [browser, cli]) {
 				mkdirSync(dirname(executable), { recursive: true });
-				writeFileSync(executable, "");
+				writeFileSync(executable, "fixture");
 			}
 			writeFileSync(join(root, "agent-browser.cmd"), "");
 			assert.equal(detectPreferredBrowserExecutable({ LOCALAPPDATA: root }, "win32"), browser);
 			assert.equal(resolveWindowsAgentBrowser({ Path: root }), cli);
+		},
+	);
+
+	nodeIt(
+		"resolves package-local Windows binaries when npm optional dependencies are omitted",
+		() => {
+			const root = makeTempDir();
+			const modules = join(root, "node_modules");
+			const bin = join(modules, "agent-browser", "bin");
+			const x64 = join(bin, "agent-browser-win32-x64.exe");
+			const arm64 = join(bin, "agent-browser-win32-arm64.exe");
+			const optional = join(
+				modules,
+				"@agent-browser",
+				"cli-win32-x64-msvc",
+				"bin",
+				"agent-browser.exe",
+			);
+			const env = { Path: root };
+			mkdirSync(bin, { recursive: true });
+			writeFileSync(join(root, "agent-browser.cmd"), "");
+			writeFileSync(x64, "x64 fixture");
+			assert.equal(resolveWindowsAgentBrowser(env, "x64"), x64);
+			assert.equal(resolveWindowsAgentBrowser(env, "arm64"), x64);
+
+			writeFileSync(arm64, "arm64 fixture");
+			mkdirSync(dirname(optional), { recursive: true });
+			writeFileSync(optional, "optional package fixture");
+			assert.equal(resolveWindowsAgentBrowser(env, "arm64"), arm64);
+			assert.equal(resolveWindowsAgentBrowser(env, "x64"), x64);
 		},
 	);
 
