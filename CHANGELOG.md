@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.76 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: harden browser process ownership, CDP verification, startup locking, Windows discovery, and mock-keychain fallback (#499) ([b3810b4](https://github.com/fitchmultz/pi-agent-browser-native/commit/b3810b4a5a94d31c0b2749bef957124fa1da6193))
+
+### What's Changed
+
+- fix: harden browser process ownership, CDP verification, startup locking, Windows discovery, and mock-keychain fallback by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/499
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.75...v0.9.76
+
 ## 0.9.75 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
