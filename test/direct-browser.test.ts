@@ -5,6 +5,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -26,14 +27,19 @@ import {
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 import {
+	buildDirectBrowserFlags,
 	readLiveProcessMarker,
+	runSharedAuthWindowLocked,
 	startDirectHeadlessHost,
 } from "../extensions/agent-browser/lib/direct-browser.js";
 import {
+	inspectProfileBrowserProcess,
 	matchesAgentBrowserDaemonProcess,
 	matchesProfileBrowserArgv,
+	readProcessCreationTime,
 	matchesWindowsDaemonExecutable,
 } from "../extensions/agent-browser/lib/process-identity.js";
+import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
 import { closeServer, expectRecord, listenOnLoopback } from "./helpers.js";
 
 const execFileAsync = promisify(execFile);
@@ -66,8 +72,8 @@ nodeIt(
 
 		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
 		symlinkSync(`${hostname()}-${pid + 1}`, join(prefix, "SingletonLock"));
-		assert.equal(matches([title]), true, "the lock identifies an otherwise bare browser title");
-		assert.equal(matches([title, "--headless"]), true);
+		assert.equal(matches([title]), false, "a stale lock does not identify a bare browser title");
+		assert.equal(matches([title, "--headless"]), false);
 		assert.equal(matches(["/usr/bin/node", `--user-data-dir=${profile}`]), false);
 		assert.equal(matches([`/usr/bin/node --user-data-dir=${profile}`]), false);
 		assert.equal(matches(["/usr/bin/node"]), false);
@@ -134,7 +140,7 @@ nodeIt(
 				),
 				true,
 			);
-			assert.equal(matchesProfileBrowserArgv([macBrowser], profile, pid), true);
+			assert.equal(matchesProfileBrowserArgv([macBrowser], profile, pid), false);
 		}
 		assert.equal(
 			matchesProfileBrowserArgv(
@@ -193,13 +199,38 @@ nodeIt(
 		const authPath = join(profileDir, ".pi-auth.json");
 		const lockPath = `${profileDir}.lock`;
 		writeFileSync(authPath, JSON.stringify({ pid: 999_999, launchedAt: Date.now() }));
-		writeFileSync(lockPath, JSON.stringify({ pid: process.pid }));
-		const status = await inspectSharedHostStatus({ mode: "shared", idleTimeoutMs: 0 }, undefined, {
-			...process.env,
-			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		await withProfileLock(lockPath, async () => {
+			const contents = readdirSync(lockPath);
+			assert.equal(contents.length, 1);
+			const owner = join(lockPath, contents[0] ?? "");
+			const token = readFileSync(owner, "utf8");
+			assert.equal(Number(token.split("\n")[0]), process.pid);
+			let timeout: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const status = await Promise.race([
+					inspectSharedHostStatus({ mode: "shared", idleTimeoutMs: 0 }, undefined, {
+						...process.env,
+						PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+					}),
+					new Promise<never>((_, reject) => {
+						timeout = setTimeout(
+							() => reject(new Error("Status waited on the profile lock")),
+							2_000,
+						);
+					}),
+				]);
+				assert.equal(status.authWindowPid, undefined);
+				assert.equal(
+					existsSync(authPath),
+					true,
+					"read-only status must not delete stale auth markers",
+				);
+				assert.deepEqual(readdirSync(lockPath), contents);
+				assert.equal(readFileSync(owner, "utf8"), token);
+			} finally {
+				clearTimeout(timeout);
+			}
 		});
-		assert.equal(status.authWindowPid, undefined);
-		assert.equal(existsSync(authPath), true, "read-only status must not delete stale auth markers");
 	},
 );
 
@@ -277,7 +308,7 @@ nodeIt(
 			denyLiveness = markerName === ".pi-auth.json";
 			const marker = join(profileDir, markerName);
 			writeFileSync(marker, record);
-			const config = { mode: "shared", idleTimeoutMs: 0, executablePath: browser } as const;
+			const config = { mode: "shared", idleTimeoutMs: 0 } as const;
 			const status = await inspectSharedHostStatus(config, undefined, env);
 			assert.equal(status.running, false);
 			assert.equal(status.authWindowPid, undefined);
@@ -285,6 +316,7 @@ nodeIt(
 				status.unverifiedAuthWindowPid,
 				markerName === ".pi-auth.json" ? pid : undefined,
 			);
+			assert.equal(status.unverifiedHostPid, markerName === ".pi-host.json" ? pid : undefined);
 			const options = { config, cwd: dir, env };
 			const expected = /points to PID 987654, but its process identity could not be verified/;
 			await assert.rejects(ensureSharedHost(options), expected);
@@ -303,10 +335,15 @@ nodeIt(
 		}
 
 		// A successful lookup for an unrelated live process is a mismatch, not unknown.
-		writeFileSync(powershell, '#!/bin/sh\nprintf "other.exe --other-flag\\n"\n');
+		writeFileSync(
+			powershell,
+			`#!/bin/sh
+printf '%s\\n' '${JSON.stringify({ ExecutablePath: "C:\\other.exe", CreationDate: "earlier", CommandLine: "other.exe --other-flag" })}'
+`,
+		);
 		const marker = join(profileDir, ".pi-host.json");
 		writeFileSync(marker, record);
-		assert.equal(await readLiveProcessMarker(marker, () => true), undefined);
+		assert.equal(await readLiveProcessMarker(marker), undefined);
 		assert.equal(existsSync(marker), false);
 	},
 );
@@ -336,6 +373,168 @@ function makeIsolatedTestEnv(homeDir: string, overrides: NodeJS.ProcessEnv): Nod
 		...overrides,
 	};
 }
+
+nodeIt(
+	"keeps live markers when ps, procfs, or SingletonLock inspection fails, and rejects recycled browser PIDs",
+	{
+		skip: process.platform === "win32",
+	},
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-inspection-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const profile = join(dir, "profile");
+		mkdirSync(profile);
+		const marker = join(profile, ".pi-host.json");
+		const ps = join(dir, "ps");
+		const pid = 2_000_000_000;
+		t.mock.method(process, "kill", (candidate: number, signal: NodeJS.Signals | number) => {
+			assert.equal(candidate, pid);
+			assert.equal(signal, 0);
+			return true;
+		});
+		const originalPath = process.env.PATH;
+		process.env.PATH = dir;
+		t.after(() => {
+			if (originalPath === undefined) {
+				delete process.env.PATH;
+			} else {
+				process.env.PATH = originalPath;
+			}
+		});
+		const platform = t.mock.property(process, "platform", "linux");
+		writeFileSync(marker, JSON.stringify({ pid }));
+		assert.equal(
+			(await readLiveProcessMarker(marker))?.identity,
+			"unknown",
+			"unreadable /proc is not ESRCH",
+		);
+		assert.equal(existsSync(marker), true);
+		platform.mock.restore();
+		t.mock.property(process, "platform", "darwin");
+		assert.equal((await readLiveProcessMarker(marker))?.identity, "unknown", "missing ps");
+		const start = "Tue Jan  1 01:02:03 2030";
+		const mockPs = (command: string) =>
+			writeFileSync(ps, `#!/bin/sh\nprintf '%s\\n' '${start} ${command}'\n`, { mode: 0o755 });
+		mockPs("/opt/chromium/chromium --headless");
+		const lock = join(profile, "SingletonLock");
+		symlinkSync(`${hostname()}-${pid}`, lock);
+		assert.equal(
+			(await readLiveProcessMarker(marker))?.identity,
+			"unknown",
+			"bare browser plus old singleton",
+		);
+		writeFileSync(marker, JSON.stringify({ pid, creationTime: start }));
+		assert.equal((await readLiveProcessMarker(marker))?.identity, "match");
+		rmSync(lock);
+		writeFileSync(lock, "not a symlink");
+		mockPs(`/opt/chromium/chromium --user-data-dir=${profile}`);
+		assert.equal(
+			(await readLiveProcessMarker(marker))?.identity,
+			"unknown",
+			"SingletonLock EINVAL",
+		);
+		assert.equal(existsSync(marker), true);
+		rmSync(lock);
+		writeFileSync(marker, JSON.stringify({ pid, creationTime: "previous browser" }));
+		assert.equal(await readLiveProcessMarker(marker), undefined);
+		assert.equal(
+			existsSync(marker),
+			false,
+			"exact browser and profile do not override a different birth",
+		);
+	},
+);
+
+nodeIt("retains a malformed process marker without treating it as confirmed dead", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-malformed-marker-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const marker = join(dir, ".pi-host.json");
+	writeFileSync(marker, '{"pid":');
+	await assert.rejects(
+		readLiveProcessMarker(marker),
+		/Cannot verify shared browser process marker/u,
+	);
+	assert.equal(readFileSync(marker, "utf8"), '{"pid":');
+});
+
+nodeIt(
+	"Windows requires a browser image and an exact profile argv; headless rechecks the auth birth after host preflight",
+	{
+		skip: process.platform === "win32",
+	},
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-auth-recheck-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const profileDir = join(dir, "profile with spaces");
+		mkdirSync(profileDir);
+		const auth = join(profileDir, ".pi-auth.json");
+		const host = join(profileDir, ".pi-host.json");
+		const query = join(dir, "powershell.exe");
+		const sequence = join(dir, "sequence");
+		const authPid = 987_012;
+		const hostPid = 987_013;
+		const image = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+		const reply = (
+			creation: string,
+			executable = image,
+			command = `"${image}" --user-data-dir="${profileDir}" --headless`,
+		) =>
+			JSON.stringify({ ExecutablePath: executable, CreationDate: creation, CommandLine: command });
+		const emit = (response: string) => `printf '%s\\n' '${response}'`;
+		writeFileSync(query, `#!/bin/sh\n${emit(reply("original"))}\n`, { mode: 0o755 });
+		const originalPath = process.env.PATH;
+		process.env.PATH = dir;
+		t.after(() => {
+			if (originalPath === undefined) {
+				delete process.env.PATH;
+			} else {
+				process.env.PATH = originalPath;
+			}
+		});
+		t.mock.property(process, "platform", "win32");
+		t.mock.method(process, "kill", (_pid: number, signal: NodeJS.Signals | number) => {
+			assert.equal(signal, 0, "must not signal a recycled auth PID");
+			return true;
+		});
+		assert.equal((await inspectProfileBrowserProcess({ pid: authPid }, profileDir)).kind, "match");
+		for (const response of [
+			reply("original", "C:\\other.exe"),
+			reply("original", image, `"${image}" "--notes=--user-data-dir ${profileDir}"`),
+			reply("original", image, `"${image}" "--user-data-dir=${profileDir} suffix"`),
+		]) {
+			writeFileSync(query, `#!/bin/sh\n${emit(response)}\n`);
+			assert.equal(
+				(await inspectProfileBrowserProcess({ pid: authPid }, profileDir)).kind,
+				"mismatch",
+			);
+		}
+		writeFileSync(auth, JSON.stringify({ pid: authPid, creationTime: "original" }));
+		writeFileSync(host, JSON.stringify({ pid: hostPid, creationTime: "host" }));
+		writeFileSync(
+			query,
+			`#!/bin/sh
+case "$*" in
+*${authPid}*) if [ -e '${sequence}' ]; then ${emit(reply("recycled"))}; else ${emit(reply("original"))}; fi ;;
+*${hostPid}*) if [ -e '${sequence}' ]; then exit 1; fi; : > '${sequence}'; ${emit(reply("host"))} ;;
+esac
+`,
+		);
+		await assert.rejects(
+			runSharedAuthWindowLocked({
+				config: { mode: "shared", idleTimeoutMs: 0 },
+				hostSession: "fixture",
+				profileDir,
+				headed: false,
+				requestedUrl: undefined,
+				cwd: dir,
+				env: {},
+			}),
+			/\.pi-host\.json points to PID .* identity could not be verified/u,
+		);
+		assert.equal(existsSync(auth), false);
+		assert.equal(existsSync(host), true);
+	},
+);
 
 interface LaunchEntry {
 	readonly pid: number;
@@ -395,7 +594,12 @@ async function startMockCdpServer(): Promise<{ readonly port: number }> {
 	const server = createServer((req, res) => {
 		if (req.url === "/json/version") {
 			res.writeHead(200, { "content-type": "application/json" });
-			res.end(JSON.stringify({ Browser: "Brave/Fake" }));
+			res.end(
+				JSON.stringify({
+					Browser: "Brave/Fake",
+					webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}/devtools/browser/fixture`,
+				}),
+			);
 			return;
 		}
 		res.writeHead(404);
@@ -419,7 +623,7 @@ const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
 const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
 if (args.includes("--remote-debugging-port=0") && dataDir) {
 	fs.mkdirSync(dataDir, { recursive: true });
-	const writePort = () => fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${port}\\n/devtools/browser\\n");
+	const writePort = () => fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${port}\\n/devtools/browser/fixture\\n");
 	if (${portDelayMs} > 0) setTimeout(writePort, ${portDelayMs}); else writePort();
 }
 process.on("SIGTERM", () => process.exit(0));
@@ -443,7 +647,7 @@ const profIdx = args.indexOf("--profile");
 if (profIdx !== -1 && args.includes("open")) {
 	const profileDir = args[profIdx + 1];
 	fs.mkdirSync(profileDir, { recursive: true });
-	fs.writeFileSync(path.join(profileDir, "DevToolsActivePort"), "${port}\\n/devtools/browser\\n");
+	fs.writeFileSync(path.join(profileDir, "DevToolsActivePort"), "${port}\\n/devtools/browser/fixture\\n");
 }
 process.stdout.write(JSON.stringify({ success: true, data: {} }));
 `,
@@ -467,12 +671,187 @@ afterEach(async () => {
 	}
 });
 
+nodeIt(
+	"uses a mock Keychain only for a macOS browser home without Keychains or an explicit store",
+	(t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-keychains-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		t.mock.property(process, "platform", "darwin");
+		const env = makeIsolatedTestEnv(dir, {});
+		assert.ok(buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
+		assert.equal(
+			buildDirectBrowserFlags({ ...env, AGENT_BROWSER_ARGS: "--use-mock-keychain" }, dir).filter(
+				(arg) => arg === "--use-mock-keychain",
+			).length,
+			1,
+		);
+		assert.ok(
+			!buildDirectBrowserFlags(
+				{
+					...env,
+					AGENT_BROWSER_ARGS: "--password-store=basic",
+				},
+				dir,
+			).includes("--use-mock-keychain"),
+		);
+		mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+		assert.ok(!buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
+	},
+);
+
 nodeDescribe("direct clean auth & real-keychain shared host", () => {
+	nodeIt(
+		"never publishes the PID of a launcher that exits zero during the startup check",
+		{
+			skip: process.platform === "win32",
+		},
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-exited-launcher-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "launcher");
+			writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			const agent = makeFakeAgentBin(dir, join(dir, "agent.log"), 0);
+			const env = makeIsolatedTestEnv(dir, {
+				PI_AGENT_BROWSER_BIN: agent,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			const config = { mode: "shared", idleTimeoutMs: 0, executablePath: bin } as const;
+			await assert.rejects(
+				openSharedAuthWindow({ config, cwd: dir, env }),
+				/exited immediately \(code 0\)|did not leave a live, verified profile owner/u,
+			);
+			await assert.rejects(
+				ensureSharedHost({ config, cwd: dir, env }),
+				/exited immediately \(code 0\)|did not leave a live, verified profile owner/u,
+			);
+			assert.equal(existsSync(join(dir, "profile", ".pi-auth.json")), false);
+			assert.equal(existsSync(join(dir, "profile", ".pi-host.json")), false);
+		},
+	);
+
+	nodeIt(
+		"keeps the live host marker if SIGTERM does not stop it and never sends CDP to a reused port",
+		{
+			skip: process.platform === "win32",
+		},
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-host-still-running-"));
+			tempDirs.push(dir);
+			let id = "fixture";
+			let upgradeAttempts = 0;
+			const server = createServer((req, res) => {
+				res.end(
+					JSON.stringify({
+						webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}/devtools/browser/${id}`,
+					}),
+				);
+			});
+			server.on("upgrade", (_req, socket) => {
+				upgradeAttempts++;
+				socket.destroy();
+			});
+			servers.push(server);
+			const port = await listenOnLoopback(server);
+			const launchLog = join(dir, "browser.log");
+			const chrome = makeFakeBrowser(dir, launchLog, port);
+			const agent = makeFakeAgentBin(dir, join(dir, "agent.log"), port);
+			const env = makeIsolatedTestEnv(dir, {
+				PI_AGENT_BROWSER_BIN: agent,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_EXECUTABLE_PATH: chrome,
+			});
+			const config = { mode: "shared", idleTimeoutMs: 0 } as const;
+			const options = { config, cwd: dir, env };
+			try {
+				const host = await ensureSharedHost(options);
+				const marker = join(host.profileDir, ".pi-host.json");
+				const portFile = join(host.profileDir, "DevToolsActivePort");
+				const record = readFileSync(marker, "utf8");
+				const pid = parseLaunchEntries(launchLog)[0]?.pid;
+				assert.ok(pid !== undefined);
+				const birth = await readProcessCreationTime(pid);
+				assert.ok(birth !== undefined);
+				assert.equal(expectRecord(JSON.parse(record), "host marker").creationTime, birth);
+				assert.equal(
+					(await inspectSharedHostStatus(config, undefined, env)).executablePath,
+					chrome,
+				);
+				id = "replacement";
+				writeFileSync(portFile, `${port}\n/devtools/browser/${id}\n`);
+				const status = await inspectSharedHostStatus(config, undefined, env);
+				assert.equal(status.port, undefined);
+				assert.equal(status.hostPid, pid);
+
+				const realKill = process.kill.bind(process);
+				let termAttempts = 0;
+				t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+					if (candidate === pid && signal === "SIGTERM") {
+						termAttempts++;
+						return true;
+					}
+					return realKill(candidate, signal);
+				});
+				await assert.rejects(stopSharedHost(options), /Shared browser .* is still running/u);
+				assert.equal(upgradeAttempts, 0);
+				assert.equal(termAttempts, 1);
+				assert.equal(readFileSync(marker, "utf8"), record);
+				assert.ok(existsSync(portFile));
+				assert.equal(parseLaunchEntries(launchLog).length, 1);
+			} finally {
+				t.mock.restoreAll();
+				killLoggedPids(launchLog);
+			}
+		},
+	);
+
+	nodeIt(
+		"CLI status reports an unverified host while showing the launch executable override",
+		{
+			skip: process.platform === "win32",
+		},
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-cli-host-status-"));
+			tempDirs.push(dir);
+			const profile = join(dir, "profile");
+			mkdirSync(profile);
+			const bin = join(dir, "fake-browser");
+			writeFileSync(bin, "#!/usr/bin/env node\nsetTimeout(() => {}, 30_000);\n", { mode: 0o755 });
+			const browser = spawn(bin, [], { stdio: "ignore" });
+			try {
+				assert.ok(browser.pid !== undefined);
+				symlinkSync(`${hostname()}-${browser.pid}`, join(profile, "SingletonLock"));
+				const marker = join(profile, ".pi-host.json");
+				writeFileSync(marker, JSON.stringify({ pid: browser.pid, executablePath: bin }));
+				const cli = resolvePath("scripts/config-cli.mjs");
+				const env = makeIsolatedTestEnv(dir, {
+					AGENT_BROWSER_EXECUTABLE_PATH: bin,
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-config.json"),
+					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				});
+				const text = await execFileAsync(process.execPath, [cli, "status"], { cwd: dir, env });
+				assert.match(text.stdout, /host marker present .* process identity could not be verified/u);
+				const json = await execFileAsync(process.execPath, [cli, "status", "--json"], {
+					cwd: dir,
+					env,
+				});
+				const data = expectRecord(
+					expectRecord(JSON.parse(json.stdout), "status").sharedBrowser,
+					"host",
+				);
+				assert.equal(data.executablePath, bin);
+				assert.equal(data.unverifiedHostPid, browser.pid);
+				assert.ok(existsSync(marker));
+			} finally {
+				browser.kill();
+			}
+		},
+	);
 	nodeIt(
 		"launches /browser-auth cleanly without remote debugging or mock keychain and switches to direct headless host",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-direct-auth-"));
 			tempDirs.push(dir);
+			mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
 			const logPath = join(dir, "browser-launches.jsonl");
 			const agentLogPath = join(dir, "agent-calls.jsonl");
 			const cdp = await startMockCdpServer();
@@ -612,7 +991,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 							cwd: dir,
 							env,
 						}),
-					/exited before DevToolsActivePort/iu,
+					/exited immediately|exited before DevToolsActivePort/iu,
 				);
 			} finally {
 				killLoggedPids(logPath);
@@ -1049,16 +1428,6 @@ setInterval(() => {}, 60_000);
 				profileDir,
 				cwd: dir,
 				env: process.env,
-				readEndpoint: () => undefined,
-				probePort: () => Promise.resolve(false),
-				isAlive: (pid) => {
-					try {
-						process.kill(pid, 0);
-						return true;
-					} catch {
-						return false;
-					}
-				},
 				signal: ac.signal,
 			});
 			for (let i = 0; i < 40 && !existsSync(pidFile); i++) {

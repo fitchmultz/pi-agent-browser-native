@@ -122,14 +122,24 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 }
 
 function formatSharedHostStatus(host: Awaited<ReturnType<typeof inspectSharedHostStatus>>): string {
+	let auth: string | undefined;
 	if (host.authWindowPid !== undefined) {
-		return `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`;
+		auth = `sign-in window open (PID ${host.authWindowPid}; quit or run /browser-auth --headless when done)`;
+	} else if (host.unverifiedAuthWindowPid !== undefined) {
+		auth = `sign-in marker present (PID ${host.unverifiedAuthWindowPid}; process identity could not be verified)`;
 	}
-	if (host.unverifiedAuthWindowPid !== undefined) {
-		return `sign-in marker present (PID ${host.unverifiedAuthWindowPid}; process identity could not be verified)`;
+	if (host.unverifiedHostPid !== undefined) {
+		const warning = `host marker present (PID ${host.unverifiedHostPid}; process identity could not be verified)`;
+		return auth === undefined ? warning : `${auth}; ${warning}`;
+	}
+	if (auth !== undefined) {
+		return auth;
 	}
 	if (host.running && host.port !== undefined) {
 		return `running (CDP port ${host.port})`;
+	}
+	if (host.hostPid !== undefined) {
+		return `running (PID ${host.hostPid}; CDP endpoint unavailable)`;
 	}
 	return "stopped (starts on first call)";
 }

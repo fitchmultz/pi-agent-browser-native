@@ -226,8 +226,29 @@ export function sanitizeProfileName(name: string): string {
  * Guard against ever opening a live personal Brave or Chrome user-data directory in-place.
  * Opening a live browser directory concurrently from another process corrupts SQLite/Keychain DBs.
  */
+function canonicalizeExistingAncestor(path: string): string {
+	const suffix: string[] = [];
+	for (let ancestor = path; ; ancestor = dirname(ancestor)) {
+		try {
+			return join(realpathSync.native(ancestor), ...suffix);
+		} catch (error) {
+			// Only ascend past missing children. An unreadable ancestor cannot be declared safe.
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
+				throw error;
+			}
+			if (ancestor === dirname(ancestor)) {
+				return path;
+			}
+			suffix.unshift(basename(ancestor));
+		}
+	}
+}
+
 export function isLiveSystemBrowserDir(dirPath: string): boolean {
-	const normalized = resolvePathSafe(dirPath).split(sep).join("/").toLowerCase();
+	const absolute = resolvePathSafe(dirPath);
+	const paths = [absolute, canonicalizeExistingAncestor(absolute)].map((path) =>
+		path.split(sep).join("/").toLowerCase(),
+	);
 	const forbiddenFragments = [
 		"/library/application support/bravesoftware/brave-browser",
 		"/library/application support/google/chrome",
@@ -238,9 +259,12 @@ export function isLiveSystemBrowserDir(dirPath: string): boolean {
 		"/bravesoftware/brave-browser/user data",
 		"/google/chrome/user data",
 		"/chromium/user data",
+		"/library/application support/microsoft edge",
+		"/.config/microsoft-edge",
+		"/microsoft/edge/user data",
 	];
-	return forbiddenFragments.some(
-		(fragment) => normalized.endsWith(fragment) || normalized.includes(`${fragment}/`),
+	return paths.some((path) =>
+		forbiddenFragments.some((fragment) => path.endsWith(fragment) || path.includes(`${fragment}/`)),
 	);
 }
 
@@ -421,14 +445,14 @@ export function detectPreferredBrowserExecutable(
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
 ): string | undefined {
+	if (platform === "win32") {
+		return detectWindowsBrowser(env);
+	}
 	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
 		return undefined; // Let agent-browser honor the explicit environment variable natively.
 	}
 	if (platform === "darwin") {
 		return DARWIN_BROWSER_CANDIDATES.find((candidate) => existsSync(candidate));
-	}
-	if (platform === "win32") {
-		return detectWindowsBrowser(env);
 	}
 	const searchDirs = collectUnixBrowserSearchDirs(env, platform);
 	for (const name of UNIX_BROWSER_NAMES) {

@@ -49,15 +49,29 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 	let server: Server;
 	let baseUrl: string;
 	let tempDir: string;
-	const savedProfileRoot = process.env.PI_AGENT_BROWSER_PROFILE_ROOT;
-	const savedMode = process.env.PI_AGENT_BROWSER_MODE;
-	const savedGlobalCfg = process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG;
+	let env: NodeJS.ProcessEnv;
+	const runtime = { freshSessions: new Set<string>() };
+	const sessions = new Set<string>();
+
+	function trackSession(session: string | undefined): void {
+		if (session !== undefined) {
+			sessions.add(session);
+		}
+	}
 
 	before(async () => {
-		tempDir = mkdtempSync(join(tmpdir(), "piab-real-upstream-"));
-		process.env.PI_AGENT_BROWSER_PROFILE_ROOT = join(tempDir, "profiles");
-		process.env.PI_AGENT_BROWSER_MODE = "shared";
-		process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG = join(tempDir, "no-config.json");
+		tempDir = mkdtempSync(join(tmpdir(), "pa-"));
+		env = {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(tempDir, "profiles"),
+			PI_AGENT_BROWSER_MODE: "shared",
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tempDir, "no-config.json"),
+			PI_INTERCOM_ROOT_SESSION_ID: "",
+			PI_INTERCOM_PARENT_SESSION_ID: "",
+			PI_SUBAGENT_CHILD: "0",
+			AGENT_BROWSER_SOCKET_DIR: tempDir,
+			...(process.platform === "darwin" ? { AGENT_BROWSER_ARGS: "--use-mock-keychain" } : {}),
+		};
 
 		server = createServer((req, res) => {
 			if (req.url === "/alpha") {
@@ -76,32 +90,29 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 
 	after(async () => {
 		// Clean up test-owned shared host & sessions.
-		const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
-		await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
-		await closeServer(server);
-		rmSync(tempDir, { recursive: true, force: true });
-		if (savedProfileRoot === undefined) {
-			delete process.env.PI_AGENT_BROWSER_PROFILE_ROOT;
-		} else {
-			process.env.PI_AGENT_BROWSER_PROFILE_ROOT = savedProfileRoot;
-		}
-		if (savedMode === undefined) {
-			delete process.env.PI_AGENT_BROWSER_MODE;
-		} else {
-			process.env.PI_AGENT_BROWSER_MODE = savedMode;
-		}
-		if (savedGlobalCfg === undefined) {
-			delete process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG;
-		} else {
-			process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG = savedGlobalCfg;
+		try {
+			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false, env });
+			await stopSharedHost({
+				config: cfg.browser,
+				profileOverride: "real-test",
+				cwd: tempDir,
+				env,
+			});
+		} finally {
+			await Promise.all(
+				[...sessions, ...runtime.freshSessions].map((session) =>
+					runAgentBrowser({ args: ["--session", session, "close"], cwd: tempDir, env }),
+				),
+			);
+			await closeServer(server);
+			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 
 	nodeIt(
 		"shares cookies/localStorage/IndexedDB across concurrent isolated agent tabs and persists across host restart",
 		async () => {
-			const runtime = { freshSessions: new Set<string>() };
-			const tool = createBrowserTool(createTestEventsPi(), runtime);
+			const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
 			const ctxA = await createTestToolContext(tempDir, "real-agent-A");
 			const ctxB = await createTestToolContext(tempDir, "real-agent-B");
 
@@ -113,6 +124,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				undefined,
 				ctxA,
 			);
+			trackSession(openA.details.session);
 			assert.equal(openA.isError, false, getFirstText(openA.content));
 
 			const fillPipe = await tool.execute(
@@ -164,6 +176,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				undefined,
 				ctxB,
 			);
+			trackSession(openB.details.session);
 			assert.equal(openB.isError, false);
 
 			const urlA = await tool.execute(
@@ -230,6 +243,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 					runAgentBrowser({
 						args: ["--session", freshSession, "close"],
 						cwd: tempDir,
+						env,
 					}),
 				),
 			);
@@ -250,17 +264,23 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				undefined,
 				ctxB,
 			);
-			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false });
-			await stopSharedHost({ config: cfg.browser, profileOverride: "real-test", cwd: tempDir });
+			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false, env });
+			await stopSharedHost({
+				config: cfg.browser,
+				profileOverride: "real-test",
+				cwd: tempDir,
+				env,
+			});
 
 			const ctxC = await createTestToolContext(tempDir, "real-agent-C");
-			await tool.execute(
+			const openC = await tool.execute(
 				"r12",
 				{ args: ["open", `${baseUrl}/alpha`], profile: "real-test" },
 				undefined,
 				undefined,
 				ctxC,
 			);
+			trackSession(openC.details.session);
 			const readC = await tool.execute(
 				"r13",
 				{
@@ -313,6 +333,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			await runAgentBrowser({
 				args: ["--session", cSession, "close"],
 				cwd: tempDir,
+				env,
 			});
 			const reopenC = await tool.execute(
 				"r13b",

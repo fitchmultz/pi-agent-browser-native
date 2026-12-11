@@ -1,27 +1,20 @@
-import {
-	existsSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	statSync,
-	rmSync,
-	unlinkSync,
-	writeFileSync,
-	closeSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import type { ParsedArgv } from "./argv.js";
 import {
-	type BrowserConfig,
-	detectPreferredBrowserExecutable,
-	getSharedProfilesRoot,
-	resolveSharedProfileDir,
-} from "./config.js";
+	type BrowserEndpoint,
+	browserWebSocketUrl,
+	CDP_PROBE_TIMEOUT_MS,
+	parseBrowserEndpoint,
+	readBrowserEndpoint,
+	verifyBrowserEndpoint,
+} from "./browser-cdp.js";
+import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
 	hostMarkerPath,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
+	readRecordedHostEndpoint,
 	readVerifiedProcessMarker,
 	resolveDirectBrowserExecutable,
 	runSharedAuthWindowLocked,
@@ -30,8 +23,9 @@ import {
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
 } from "./direct-browser.js";
-import { DEFAULT_TIMEOUT_MS, runAgentBrowser, withBackgroundEnv } from "./process.js";
-import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
+import { runAgentBrowser, withBackgroundEnv } from "./process.js";
+import { matchesAgentBrowserDaemonProcess, probeProcess } from "./process-identity.js";
+import { withProfileLock } from "./profile-lock.js";
 import {
 	applyTabSyncUpdates,
 	type AttachedSessionRecord,
@@ -54,27 +48,14 @@ export {
 } from "./direct-browser.js";
 export { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError };
 
-interface HostEndpoint {
-	readonly port: number;
-	readonly browserId?: string;
-}
-
-export interface SharedHostInfo extends HostEndpoint {
+export interface SharedHostInfo extends BrowserEndpoint {
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
 }
 
-const LOCK_POLL_MS = 100;
-/** Localhost loopback TCP connect/refuse settles in <5ms; 1s absorbs cold CI startup jitter. */
-const CDP_PROBE_TIMEOUT_MS = 1_000;
-
 function hasText(value: string | undefined): value is string {
 	return value !== undefined && value.length > 0;
-}
-
-function isValidPort(value: unknown): value is number {
-	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65_535;
 }
 
 function formatFailureDetail(stderr: string, stdout: string, exitCode: number): string {
@@ -82,34 +63,20 @@ function formatFailureDetail(stderr: string, stdout: string, exitCode: number): 
 	return combined.length > 0 ? combined : `exit ${exitCode}`;
 }
 
-function readEndpoint(profileDir: string): HostEndpoint | undefined {
-	const portFile = join(profileDir, "DevToolsActivePort");
-	if (!existsSync(portFile)) {
+async function verifiedProfileEndpoint(profileDir: string): Promise<BrowserEndpoint | undefined> {
+	const endpoint = readBrowserEndpoint(profileDir);
+	if (endpoint === undefined) {
 		return undefined;
 	}
-	try {
-		const [firstLine, browserId] = readFileSync(portFile, "utf8").trim().split(/\r?\n/u);
-		if (!hasText(firstLine)) {
-			return undefined;
-		}
-		const port = Number.parseInt(firstLine, 10);
-		return isValidPort(port) ? { port, ...(hasText(browserId) ? { browserId } : {}) } : undefined;
-	} catch {
+	const recorded = readRecordedHostEndpoint(profileDir);
+	if (
+		recorded === null ||
+		(recorded !== undefined &&
+			(recorded.port !== endpoint.port || recorded.browserId !== endpoint.browserId))
+	) {
 		return undefined;
 	}
-}
-
-/** Fast loopback probe (~1 ms) to confirm the shared browser CDP endpoint is actually serving. */
-export async function probeCdpPort(port: number): Promise<boolean> {
-	try {
-		const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-			signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
-		});
-		await response.body?.cancel();
-		return response.ok;
-	} catch {
-		return false;
-	}
+	return (await verifyBrowserEndpoint(endpoint)) ? endpoint : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -120,92 +87,8 @@ function getErrorCode(error: unknown): string | undefined {
 	return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
-export function isProcessAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) {
-		return false;
-	}
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		const code = getErrorCode(error);
-		if (code === "ESRCH") {
-			return false;
-		}
-		if (code === "EPERM") {
-			return true;
-		}
-		throw error;
-	}
-}
-
-function isLockStale(lockPath: string): boolean {
-	try {
-		const content = readFileSync(lockPath, "utf8").trim();
-		const pid = Number(content);
-		// A competing process may not have published its PID yet.
-		return Number.isInteger(pid) && pid > 0
-			? !isProcessAlive(pid)
-			: Date.now() - statSync(lockPath).mtimeMs > 2_000;
-	} catch {
-		return false;
-	}
-}
-
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolvePromise) => {
-		// Keep timer ref'd so standalone CLI top-level `await` cannot exit 13 mid-poll.
-		setTimeout(resolvePromise, ms);
-	});
-}
-
-async function acquireLockFile(lockPath: string, deadline: number): Promise<void> {
-	try {
-		const fd = openSync(lockPath, "wx", 0o600);
-		writeFileSync(fd, `${process.pid}\n`);
-		closeSync(fd);
-		return;
-	} catch (error) {
-		if (getErrorCode(error) !== "EEXIST") {
-			throw error;
-		}
-		if (isLockStale(lockPath)) {
-			try {
-				unlinkSync(lockPath);
-			} catch {
-				// Another process beat us to removing the stale lock.
-			}
-			return acquireLockFile(lockPath, deadline);
-		}
-		if (Date.now() >= deadline) {
-			throw new Error(`Timed out waiting for shared browser startup lock (${lockPath}).`, {
-				cause: error,
-			});
-		}
-		await sleep(LOCK_POLL_MS);
-		return acquireLockFile(lockPath, deadline);
-	}
-}
-
-async function withProfileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
-	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-	await acquireLockFile(lockPath, Date.now() + DEFAULT_TIMEOUT_MS);
-	try {
-		return await fn();
-	} finally {
-		try {
-			unlinkSync(lockPath);
-		} catch {
-			// Ignore if already cleaned up.
-		}
-	}
-}
-
-function resolveExecutable(config: BrowserConfig, env: NodeJS.ProcessEnv): string | undefined {
-	if (hasText(config.executablePath)) {
-		return config.executablePath;
-	}
-	return detectPreferredBrowserExecutable(env);
+function isProcessAlive(pid: number): boolean {
+	return probeProcess(pid) !== "dead";
 }
 
 /** Gracefully stop the persistent shared browser host so cookies and storage flush cleanly. */
@@ -222,15 +105,12 @@ export async function stopSharedHost(options: {
 		env,
 	);
 	await withProfileLock(`${profileDir}.lock`, async () => {
-		await readVerifiedProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+		await readVerifiedProcessMarker(authMarkerPath(profileDir));
 		await stopSharedHostLocked({
 			profileDir,
 			hostSession,
 			cwd: options.cwd,
 			env,
-			readEndpoint,
-			probePort: probeCdpPort,
-			isAlive: isProcessAlive,
 		});
 	});
 }
@@ -242,9 +122,9 @@ async function startSharedHostProcess(options: {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
-}): Promise<HostEndpoint> {
+}): Promise<BrowserEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir), isProcessAlive);
+	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir));
 	if (liveAuth !== undefined) {
 		throw new Error(
 			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
@@ -260,28 +140,21 @@ async function startSharedHostProcess(options: {
 			hostSession,
 			cwd,
 			env,
-			readEndpoint,
-			probePort: probeCdpPort,
-			isAlive: isProcessAlive,
 		});
 		return startDirectHeadlessHost({
 			executablePath: directBin,
 			profileDir,
 			cwd,
 			env,
-			readEndpoint,
-			probePort: probeCdpPort,
-			isAlive: isProcessAlive,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	}
 
-	await readVerifiedProcessMarker(hostMarkerPath(profileDir), isProcessAlive);
-	return startAgentBrowserHostProcess({
-		...options,
-		readEndpoint,
-		probePort: probeCdpPort,
-	});
+	const host = await readVerifiedProcessMarker(hostMarkerPath(profileDir));
+	if (host !== undefined) {
+		await stopSharedHostLocked(options);
+	}
+	return startAgentBrowserHostProcess(options);
 }
 
 /**
@@ -302,15 +175,15 @@ export async function ensureSharedHost(options: {
 		env,
 	);
 
-	const existing = readEndpoint(profileDir);
-	if (existing && (await probeCdpPort(existing.port))) {
+	const existing = await verifiedProfileEndpoint(profileDir);
+	if (existing !== undefined) {
 		return { ...existing, profileDir, hostSession, profileLabel };
 	}
 
 	const lockPath = `${profileDir}.lock`;
 	return withProfileLock(lockPath, async () => {
-		const rechecked = readEndpoint(profileDir);
-		if (rechecked && (await probeCdpPort(rechecked.port))) {
+		const rechecked = await verifiedProfileEndpoint(profileDir);
+		if (rechecked !== undefined) {
 			return { ...rechecked, profileDir, hostSession, profileLabel };
 		}
 		const endpoint = await startSharedHostProcess({
@@ -440,6 +313,10 @@ async function disconnectDaemon(
 }
 
 async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
+	const endpoint = parseBrowserEndpoint(record.port, record.browserId);
+	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
+		return CLOSED;
+	}
 	const failed: string[] = [];
 	for (const targetId of getOwnedTargets(record)) {
 		const status = await closeTargetViaCdp(record.port, targetId);
@@ -480,7 +357,7 @@ function isSameHost(prev: AttachedSessionRecord | undefined, host: SharedHostInf
 	if (!prev || prev.port !== host.port) {
 		return false;
 	}
-	return !hasText(prev.browserId) || prev.browserId === host.browserId;
+	return prev.browserId === host.browserId;
 }
 
 async function resolveAttachmentLiveness(
@@ -559,12 +436,15 @@ async function attachSessionTab(options: {
 	readonly signal?: AbortSignal;
 }): Promise<string | undefined> {
 	const { sessionName, host, cwd, env, background, existingTarget } = options;
+	if (!(await verifyBrowserEndpoint(host))) {
+		throw new Error(`Shared browser endpoint changed on CDP port ${host.port}; retry the call.`);
+	}
 	const result = await runAgentBrowser({
 		args: [
 			"--session",
 			sessionName,
 			"--cdp",
-			String(host.port),
+			browserWebSocketUrl(host),
 			"--pin-tab",
 			"--idle-timeout",
 			"1800000",
@@ -613,7 +493,7 @@ async function persistAttachedMarker(options: {
 }): Promise<void> {
 	const record: AttachedSessionRecord = {
 		port: options.host.port,
-		...(hasText(options.host.browserId) ? { browserId: options.host.browserId } : {}),
+		browserId: options.host.browserId,
 		owners: options.owners,
 		...(hasText(options.targetId) ? { targetId: options.targetId } : {}),
 		ownedTargetIds: options.ownedTargetIds,
@@ -831,11 +711,20 @@ export async function openSharedAuthWindow(options: {
 			requestedUrl,
 			cwd: options.cwd,
 			env,
-			readEndpoint,
-			probePort: probeCdpPort,
-			isAlive: isProcessAlive,
 		});
 	});
+}
+
+function markerStatus(
+	marker: Awaited<ReturnType<typeof readLiveProcessMarker>>,
+	verified: "authWindowPid" | "hostPid",
+	unverified: "unverifiedAuthWindowPid" | "unverifiedHostPid",
+): Partial<Record<typeof verified | typeof unverified, number>> {
+	return marker === undefined
+		? {}
+		: {
+				[marker.identity === "match" ? verified : unverified]: marker.pid,
+			};
 }
 
 export async function inspectSharedHostStatus(
@@ -847,6 +736,8 @@ export async function inspectSharedHostStatus(
 	readonly port?: number;
 	readonly authWindowPid?: number;
 	readonly unverifiedAuthWindowPid?: number;
+	readonly hostPid?: number;
+	readonly unverifiedHostPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
@@ -857,17 +748,18 @@ export async function inspectSharedHostStatus(
 		profileOverride,
 		env,
 	);
-	const executablePath = resolveExecutable(config, env);
-	const authPath = authMarkerPath(profileDir);
+	const executablePath = resolveDirectBrowserExecutable(config, env);
 	// Read-only status skips the profile lock and leaves stale marker cleanup to mutating paths.
-	const liveAuth = await readLiveProcessMarker(authPath, isProcessAlive, { pruneStale: false });
-	const port = readEndpoint(profileDir)?.port;
-	const running = port !== undefined && (await probeCdpPort(port));
+	const [liveAuth, liveHost, endpoint] = await Promise.all([
+		readLiveProcessMarker(authMarkerPath(profileDir), { pruneStale: false }),
+		readLiveProcessMarker(hostMarkerPath(profileDir), { pruneStale: false }),
+		verifiedProfileEndpoint(profileDir),
+	]);
 	return {
-		running,
-		...(running ? { port } : {}),
-		...(liveAuth?.identity === "match" ? { authWindowPid: liveAuth.pid } : {}),
-		...(liveAuth?.identity === "unknown" ? { unverifiedAuthWindowPid: liveAuth.pid } : {}),
+		running: endpoint !== undefined || liveHost?.identity === "match",
+		...(endpoint !== undefined ? { port: endpoint.port } : {}),
+		...markerStatus(liveHost, "hostPid", "unverifiedHostPid"),
+		...markerStatus(liveAuth, "authWindowPid", "unverifiedAuthWindowPid"),
 		profileDir,
 		hostSession,
 		profileLabel,

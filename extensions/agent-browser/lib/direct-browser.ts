@@ -13,15 +13,25 @@
  * delegate headless host lifecycle to `agent-browser`.
  */
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { isWindowsExecutable } from "../../../scripts/windows-paths.mjs";
+import {
+	type BrowserEndpoint,
+	browserWebSocketUrl,
+	parseBrowserEndpoint,
+	readBrowserEndpoint,
+	verifyBrowserEndpoint,
+} from "./browser-cdp.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
 	resolveWorkingDirectory,
 } from "./config.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
-import { inspectProfileBrowserProcess } from "./process-identity.js";
+import { inspectProfileBrowserProcess, probeProcess } from "./process-identity.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
@@ -35,11 +45,6 @@ export {
 	type UpstreamLaunchFlagsResult,
 } from "./upstream-launch-flags.js";
 
-export interface DirectHostEndpoint {
-	readonly port: number;
-	readonly browserId?: string;
-}
-
 export interface OpenSharedAuthResult {
 	readonly hostSession: string;
 	readonly profileDir: string;
@@ -50,15 +55,20 @@ export interface OpenSharedAuthResult {
 	readonly url?: string;
 }
 
-export interface ProcessMarkerRecord {
+interface ProcessMarkerRecord {
 	readonly pid: number;
-	readonly port?: number;
-	readonly browserId?: string;
+	readonly creationTime?: string;
 	readonly executablePath?: string;
+	readonly endpoint?: BrowserEndpoint;
 }
 
+type VerifiedMarker = ProcessMarkerRecord & {
+	readonly identity: "match";
+	readonly creationTime: string;
+};
+type LiveMarker = VerifiedMarker | (ProcessMarkerRecord & { readonly identity: "unknown" });
+
 const POLL_MS = 100;
-const CDP_PROBE_TIMEOUT_MS = 1_000;
 /** Match `ensureSharedHost`'s 30s upstream launch budget for cold browser startup on slower CI VMs. */
 const DIRECT_HOST_READY_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 /** Match `shared-browser`'s existing 5s host-close grace window for graceful profile flush. */
@@ -67,6 +77,20 @@ const CDP_CLOSE_TIMEOUT_MS = 3_000;
 
 function hasText(value: string | undefined): value is string {
 	return value !== undefined && value.length > 0;
+}
+
+export function buildDirectBrowserFlags(env: NodeJS.ProcessEnv, cwd: string): string[] {
+	const args = [...buildLinuxContainerBrowserFlags(env), ...buildUpstreamLaunchFlags(env, cwd)];
+	// A sandboxed HOME has no Keychain. Without this flag Chrome/Brave can block on a
+	// desktop SecurityAgent prompt instead of launching.
+	if (
+		process.platform === "darwin" &&
+		!existsSync(join(env.HOME ?? homedir(), "Library", "Keychains")) &&
+		!args.some((arg) => arg === "--use-mock-keychain" || arg.startsWith("--password-store="))
+	) {
+		args.push("--use-mock-keychain");
+	}
+	return args;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,12 +128,16 @@ export function resolveDirectBrowserExecutable(
 	env: NodeJS.ProcessEnv,
 ): string | undefined {
 	if (hasText(config.executablePath)) {
-		if (!existsSync(config.executablePath)) {
+		if (
+			process.platform === "win32"
+				? !isWindowsExecutable(config.executablePath)
+				: !existsSync(config.executablePath)
+		) {
 			throw new Error(`Configured browser executable not found: ${config.executablePath}`);
 		}
 		return config.executablePath;
 	}
-	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
+	if (process.platform !== "win32" && hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
 		return existsSync(env.AGENT_BROWSER_EXECUTABLE_PATH)
 			? env.AGENT_BROWSER_EXECUTABLE_PATH
 			: undefined;
@@ -134,109 +162,113 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 	) {
 		return undefined;
 	}
+	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
 	return {
 		pid: raw.pid,
-		...(typeof raw.port === "number" ? { port: raw.port } : {}),
-		...(typeof raw.browserId === "string" ? { browserId: raw.browserId } : {}),
+		...(typeof raw.creationTime === "string" && raw.creationTime.length > 0
+			? { creationTime: raw.creationTime }
+			: {}),
+		...(endpoint === undefined ? {} : { endpoint }),
 		...(typeof raw.executablePath === "string" ? { executablePath: raw.executablePath } : {}),
 	};
 }
 
-export async function readLiveProcessMarker(
-	path: string,
-	isAlive: (pid: number) => boolean,
-	options?: { readonly pruneStale?: boolean },
-): Promise<(ProcessMarkerRecord & { readonly identity: "match" | "unknown" }) | undefined> {
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	let record: ProcessMarkerRecord | undefined;
+function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
 	try {
-		record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
-	} catch {
-		// Unreadable marker contents cannot identify a browser.
-	}
-	if (record !== undefined) {
-		try {
-			const identity = isAlive(record.pid)
-				? await inspectProfileBrowserProcess(record.pid, dirname(path), record.executablePath)
-				: "mismatch";
-			if (identity !== "mismatch") {
-				return { ...record, identity };
-			}
-		} catch {
-			// An inspection error is not evidence that the recorded browser is gone.
-			return { ...record, identity: "unknown" };
+		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
+		if (record !== undefined) {
+			return record;
 		}
+		throw new Error("Invalid process marker");
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+			return undefined;
+		}
+		throw new Error(`Cannot verify shared browser process marker ${path}.`, { cause: error });
 	}
-	if (options?.pruneStale !== false) {
-		rmSync(path, { force: true });
-	}
-	return undefined;
 }
 
-export async function readVerifiedProcessMarker(
+export function readRecordedHostEndpoint(profileDir: string): BrowserEndpoint | null | undefined {
+	const marker = readProcessMarker(hostMarkerPath(profileDir));
+	return marker === undefined ? undefined : (marker.endpoint ?? null);
+}
+
+export async function readLiveProcessMarker(
 	path: string,
-	isAlive: (pid: number) => boolean,
-): Promise<ProcessMarkerRecord | undefined> {
-	const marker = await readLiveProcessMarker(path, isAlive);
+	options?: { readonly pruneStale?: boolean },
+): Promise<LiveMarker | undefined> {
+	const record = readProcessMarker(path);
+	if (record === undefined) {
+		return undefined;
+	}
+	const ownership = await inspectProfileBrowserProcess(record, dirname(path));
+	switch (ownership.kind) {
+		case "match":
+			return { ...record, identity: "match", creationTime: ownership.creationTime };
+		case "unknown":
+			return { ...record, identity: "unknown" };
+		case "dead":
+		case "mismatch":
+			if (options?.pruneStale !== false) {
+				rmSync(path, { force: true });
+			}
+			return undefined;
+	}
+}
+
+function unverifiedMarkerError(path: string, pid: number): Error {
+	return new Error(
+		`Cannot use shared browser profile ${dirname(path)}: ${basename(path)} points to PID ${pid}, but its process identity could not be verified. Quit the browser using this profile, then retry.`,
+	);
+}
+
+export async function readVerifiedProcessMarker(path: string): Promise<VerifiedMarker | undefined> {
+	const marker = await readLiveProcessMarker(path);
 	if (marker?.identity === "unknown") {
-		throw new Error(
-			`Cannot use shared browser profile ${dirname(path)}: ${basename(path)} points to PID ${marker.pid}, but its process identity could not be verified. Quit the browser using this profile, then retry.`,
-		);
+		throw unverifiedMarkerError(path, marker.pid);
 	}
 	return marker;
 }
 
-export function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
-	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
-	renameSync(temp, path);
+function writeProcessMarker(
+	path: string,
+	record: ProcessMarkerRecord & { readonly creationTime: string },
+): void {
+	const temp = `${path}.${randomUUID()}.tmp`;
+	writeFileSync(
+		temp,
+		JSON.stringify({
+			pid: record.pid,
+			creationTime: record.creationTime,
+			executablePath: record.executablePath,
+			...record.endpoint,
+		}),
+		{ flag: "wx", mode: 0o600 },
+	);
+	try {
+		renameSync(temp, path);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		throw error;
+	}
 }
 
-export async function waitForProcessExit(
-	pid: number,
-	deadline: number,
-	isAlive: (candidate: number) => boolean,
-): Promise<boolean> {
-	if (!isAlive(pid)) {
+async function waitForProcessExit(pid: number, deadline: number): Promise<boolean> {
+	if (probeProcess(pid) === "dead") {
 		return true;
 	}
 	if (Date.now() >= deadline) {
 		return false;
 	}
 	await sleepRef(POLL_MS);
-	return waitForProcessExit(pid, deadline, isAlive);
-}
-
-async function fetchCdpBrowserWebSocketUrl(port: number): Promise<string | undefined> {
-	try {
-		const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-			signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
-		});
-		if (!response.ok) {
-			await response.body?.cancel();
-			return undefined;
-		}
-		const payload: unknown = await response.json();
-		return isRecord(payload) && typeof payload.webSocketDebuggerUrl === "string"
-			? payload.webSocketDebuggerUrl
-			: undefined;
-	} catch {
-		return undefined;
-	}
+	return waitForProcessExit(pid, deadline);
 }
 
 /**
- * Gracefully shut down a CDP browser host via `Browser.close` over Node's native WebSocket so
- * Chromium flushes all cookies, localStorage, and IndexedDB to disk cleanly before exiting.
+ * Gracefully shut down the recorded CDP browser so Chromium flushes profile data.
  */
-export async function closeHostViaCdp(endpoint: DirectHostEndpoint): Promise<boolean> {
-	const fallbackWs = hasText(endpoint.browserId)
-		? `ws://127.0.0.1:${endpoint.port}${endpoint.browserId}`
-		: undefined;
-	const wsUrl = (await fetchCdpBrowserWebSocketUrl(endpoint.port)) ?? fallbackWs;
-	if (wsUrl === undefined) {
+async function closeHostViaCdp(endpoint: BrowserEndpoint): Promise<boolean> {
+	if (!(await verifyBrowserEndpoint(endpoint))) {
 		return false;
 	}
 	return new Promise<boolean>((resolvePromise) => {
@@ -258,7 +290,7 @@ export async function closeHostViaCdp(endpoint: DirectHostEndpoint): Promise<boo
 			}
 			finish(sent);
 		}, CDP_CLOSE_TIMEOUT_MS);
-		const ws = new WebSocket(wsUrl);
+		const ws = new WebSocket(browserWebSocketUrl(endpoint));
 		ws.addEventListener("open", () => {
 			sent = true;
 			ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
@@ -268,7 +300,7 @@ export async function closeHostViaCdp(endpoint: DirectHostEndpoint): Promise<boo
 	});
 }
 
-export async function spawnDetachedBrowser(
+async function spawnDetachedBrowser(
 	executablePath: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
@@ -299,7 +331,7 @@ export async function spawnDetachedBrowser(
 			}
 		};
 		const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-			if (!settled && (code !== 0 || signal !== null)) {
+			if (!settled) {
 				const reason = signal !== null ? `signal ${signal}` : `code ${String(code)}`;
 				finishError(
 					new Error(`Browser executable (${executablePath}) exited immediately (${reason}).`),
@@ -328,6 +360,9 @@ export async function spawnDetachedBrowser(
 				return;
 			}
 			settleTimer = setTimeout(() => {
+				if (child.exitCode !== null || child.signalCode !== null || probeProcess(pid) === "dead") {
+					onExit(child.exitCode, child.signalCode);
+				}
 				if (!settled) {
 					settled = true;
 					cleanup();
@@ -338,36 +373,53 @@ export async function spawnDetachedBrowser(
 	});
 }
 
+type LaunchedBrowser = VerifiedMarker & { readonly executablePath: string };
+
+async function captureLaunchedProcess(
+	pid: number,
+	executablePath: string,
+	markerPath: string,
+): Promise<LaunchedBrowser> {
+	const ownership = await inspectProfileBrowserProcess(
+		{ pid, executablePath },
+		dirname(markerPath),
+	);
+	if (ownership.kind !== "match") {
+		throw new Error(
+			`Browser executable (${executablePath}) did not leave a live, verified profile owner (PID ${pid}).`,
+		);
+	}
+	return { identity: "match", pid, executablePath, creationTime: ownership.creationTime };
+}
+
 async function waitForDirectHostEndpoint(options: {
-	readonly pid: number;
-	readonly executablePath: string;
+	readonly browser: LaunchedBrowser;
 	readonly profileDir: string;
 	readonly deadline: number;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
-	readonly isAlive: (pid: number) => boolean;
 	readonly signal?: AbortSignal;
-}): Promise<DirectHostEndpoint> {
+}): Promise<BrowserEndpoint> {
 	options.signal?.throwIfAborted();
-	const endpoint = options.readEndpoint(options.profileDir);
-	if (endpoint !== undefined && (await options.probePort(endpoint.port))) {
+	const markerPath = hostMarkerPath(options.profileDir);
+	const endpoint = readBrowserEndpoint(options.profileDir);
+	if (endpoint !== undefined && (await verifyBrowserEndpoint(endpoint))) {
 		options.signal?.throwIfAborted();
-		writeProcessMarker(hostMarkerPath(options.profileDir), {
-			pid: options.pid,
-			port: endpoint.port,
-			...(endpoint.browserId !== undefined ? { browserId: endpoint.browserId } : {}),
-			executablePath: options.executablePath,
-		});
-		return endpoint;
+		const ownership = await inspectProfileBrowserProcess(options.browser, options.profileDir);
+		if (ownership.kind === "match") {
+			writeProcessMarker(markerPath, { ...options.browser, endpoint });
+			return endpoint;
+		}
+		if (ownership.kind === "unknown") {
+			throw unverifiedMarkerError(markerPath, options.browser.pid);
+		}
 	}
-	if (!options.isAlive(options.pid)) {
+	if (probeProcess(options.browser.pid) === "dead") {
 		throw new Error(
-			`Shared persistent browser (${options.executablePath}) exited before DevToolsActivePort in ${options.profileDir} became ready.`,
+			`Shared persistent browser (${options.browser.executablePath}) exited before DevToolsActivePort in ${options.profileDir} became ready.`,
 		);
 	}
 	if (Date.now() >= options.deadline) {
 		throw new Error(
-			`Timed out waiting for shared persistent browser (${options.executablePath}) DevToolsActivePort in ${options.profileDir}.`,
+			`Timed out waiting for shared persistent browser (${options.browser.executablePath}) DevToolsActivePort in ${options.profileDir}.`,
 		);
 	}
 	await sleepRef(POLL_MS, options.signal);
@@ -379,11 +431,8 @@ export async function startDirectHeadlessHost(options: {
 	readonly profileDir: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
-	readonly isAlive: (pid: number) => boolean;
 	readonly signal?: AbortSignal;
-}): Promise<DirectHostEndpoint> {
+}): Promise<BrowserEndpoint> {
 	options.signal?.throwIfAborted();
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 	const args = [
@@ -395,37 +444,48 @@ export async function startDirectHeadlessHost(options: {
 		"--disable-blink-features=AutomationControlled",
 		"--hide-scrollbars",
 		"--window-size=1280,720",
-		...buildLinuxContainerBrowserFlags(options.env),
-		...buildUpstreamLaunchFlags(options.env, options.cwd),
+		...buildDirectBrowserFlags(options.env, options.cwd),
 		"about:blank",
 	];
-	const pid = await spawnDetachedBrowser(options.executablePath, args, options.env);
+	const pid = await spawnDetachedBrowser(options.executablePath, args, options.env, {
+		verifyStayAliveMs: POLL_MS,
+	});
+	const markerPath = hostMarkerPath(options.profileDir);
+	const browser = await captureLaunchedProcess(pid, options.executablePath, markerPath);
+	writeProcessMarker(markerPath, browser);
 	try {
 		return await waitForDirectHostEndpoint({
-			pid,
-			executablePath: options.executablePath,
+			browser,
 			profileDir: options.profileDir,
 			deadline: Date.now() + DIRECT_HOST_READY_TIMEOUT_MS,
-			readEndpoint: options.readEndpoint,
-			probePort: options.probePort,
-			isAlive: options.isAlive,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	} catch (error) {
-		sendSigtermSafely(pid);
+		const ownership = await inspectProfileBrowserProcess(browser, options.profileDir);
+		if (ownership.kind === "match") {
+			sendSigtermSafely(pid);
+		}
 		throw error;
 	}
 }
 
-async function resolveHostRecord(
+async function terminateMarkedBrowser(
 	markerPath: string,
-	isAlive: (pid: number) => boolean,
-	existingHost: ProcessMarkerRecord | null | undefined,
-): Promise<ProcessMarkerRecord | undefined> {
-	if (existingHost !== undefined) {
-		return existingHost ?? undefined;
+	browser: VerifiedMarker,
+	graceMs: number,
+	stillRunning: string,
+): Promise<void> {
+	const ownership = await inspectProfileBrowserProcess(browser, dirname(markerPath));
+	if (ownership.kind === "unknown") {
+		throw unverifiedMarkerError(markerPath, browser.pid);
 	}
-	return readVerifiedProcessMarker(markerPath, isAlive);
+	if (ownership.kind === "match") {
+		sendSigtermSafely(browser.pid);
+		if (!(await waitForProcessExit(browser.pid, Date.now() + graceMs))) {
+			throw new Error(stillRunning);
+		}
+	}
+	rmSync(markerPath, { force: true });
 }
 
 export async function stopSharedHostLocked(options: {
@@ -433,49 +493,36 @@ export async function stopSharedHostLocked(options: {
 	readonly hostSession: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
-	readonly isAlive: (pid: number) => boolean;
-	readonly existingHost?: ProcessMarkerRecord | null | undefined;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
-	const hostRecord = await resolveHostRecord(markerPath, options.isAlive, options.existingHost);
-	const endpoint = options.readEndpoint(options.profileDir);
-
-	if (hostRecord !== undefined) {
-		const closedViaCdp =
-			endpoint !== undefined && (await options.probePort(endpoint.port))
-				? await closeHostViaCdp(endpoint)
-				: false;
-		const exitedAfterCdp = closedViaCdp
-			? await waitForProcessExit(
-					hostRecord.pid,
-					Date.now() + PROCESS_EXIT_TIMEOUT_MS,
-					options.isAlive,
-				)
-			: !options.isAlive(hostRecord.pid);
-		// CDP shutdown can take seconds; the old numeric PID may have been recycled meanwhile.
+	const marker = readProcessMarker(markerPath);
+	const host = await readVerifiedProcessMarker(markerPath);
+	if (host !== undefined) {
+		const closedViaCdp = host.endpoint !== undefined && (await closeHostViaCdp(host.endpoint));
 		if (
-			!exitedAfterCdp &&
-			(await readVerifiedProcessMarker(markerPath, options.isAlive))?.pid === hostRecord.pid
+			closedViaCdp &&
+			(await waitForProcessExit(host.pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS))
 		) {
-			sendSigtermSafely(hostRecord.pid);
-			await waitForProcessExit(hostRecord.pid, Date.now() + 3_000, options.isAlive);
+			rmSync(markerPath, { force: true });
+		} else {
+			await terminateMarkedBrowser(
+				markerPath,
+				host,
+				3_000,
+				`Shared browser (PID ${host.pid}) is still running. Quit the browser using this profile, then retry.`,
+			);
 		}
-		rmSync(markerPath, { force: true });
-		rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
-		return;
-	}
-
-	await runAgentBrowser({
-		args: ["--session", options.hostSession, "close"],
-		cwd: options.cwd,
-		env: options.env,
-		timeoutMs: 10_000,
-	});
-	if (endpoint !== undefined && (await options.probePort(endpoint.port))) {
-		await closeHostViaCdp(endpoint);
-		await sleepRef(250);
+	} else {
+		const endpoint = marker === undefined ? readBrowserEndpoint(options.profileDir) : undefined;
+		await runAgentBrowser({
+			args: ["--session", options.hostSession, "close"],
+			cwd: options.cwd,
+			env: options.env,
+			timeoutMs: 10_000,
+		});
+		if (endpoint !== undefined && (await closeHostViaCdp(endpoint))) {
+			await sleepRef(250);
+		}
 	}
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 }
@@ -493,8 +540,7 @@ async function openDirectCleanAuthWindow(options: {
 		`--user-data-dir=${options.profileDir}`,
 		"--no-first-run",
 		"--no-default-browser-check",
-		...buildLinuxContainerBrowserFlags(options.env),
-		...buildUpstreamLaunchFlags(options.env, options.cwd),
+		...buildDirectBrowserFlags(options.env, options.cwd),
 		...(options.requestedUrl !== undefined ? [options.requestedUrl] : []),
 	];
 	if (options.existingAuth !== undefined) {
@@ -511,10 +557,8 @@ async function openDirectCleanAuthWindow(options: {
 	const pid = await spawnDetachedBrowser(options.directBin, authArgs, options.env, {
 		verifyStayAliveMs: POLL_MS,
 	});
-	writeProcessMarker(authMarkerPath(options.profileDir), {
-		pid,
-		executablePath: options.directBin,
-	});
+	const markerPath = authMarkerPath(options.profileDir);
+	writeProcessMarker(markerPath, await captureLaunchedProcess(pid, options.directBin, markerPath));
 	return {
 		hostSession: options.hostSession,
 		profileDir: options.profileDir,
@@ -523,21 +567,6 @@ async function openDirectCleanAuthWindow(options: {
 		cleanAuth: true,
 		...(options.requestedUrl !== undefined ? { url: options.requestedUrl } : {}),
 	};
-}
-
-async function closeLiveAuthWindow(
-	profileDir: string,
-	pid: number,
-	isAlive: (pid: number) => boolean,
-): Promise<void> {
-	sendSigtermSafely(pid);
-	const exited = await waitForProcessExit(pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS, isAlive);
-	if (!exited) {
-		throw new Error(
-			`Sign-in browser (PID ${pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
-		);
-	}
-	rmSync(authMarkerPath(profileDir), { force: true });
 }
 
 export interface HostLaunchOptions {
@@ -590,12 +619,8 @@ async function launchFallbackAuthWindow(options: {
 	readonly url: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
 }): Promise<OpenSharedAuthResult> {
-	const executablePath = hasText(options.config.executablePath)
-		? options.config.executablePath
-		: detectPreferredBrowserExecutable(options.env);
+	const executablePath = resolveDirectBrowserExecutable(options.config, options.env);
 	const launchArgs = buildHostLaunchArgs({
 		hostSession: options.hostSession,
 		profileDir: options.profileDir,
@@ -621,8 +646,8 @@ async function launchFallbackAuthWindow(options: {
 			: `switch shared browser (${options.hostSession}) to headless mode`;
 		throw new Error(`Failed to ${verb}: ${detail}`);
 	}
-	const port = options.readEndpoint(options.profileDir)?.port;
-	if (port === undefined || !(await options.probePort(port))) {
+	const endpoint = readBrowserEndpoint(options.profileDir);
+	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
 		throw new Error(
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
@@ -630,7 +655,7 @@ async function launchFallbackAuthWindow(options: {
 	return {
 		hostSession: options.hostSession,
 		profileDir: options.profileDir,
-		port,
+		port: endpoint.port,
 		headed: options.headed,
 		cleanAuth: false,
 		url: options.url,
@@ -645,12 +670,9 @@ export async function runSharedAuthWindowLocked(options: {
 	readonly requestedUrl: string | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
-	readonly isAlive: (pid: number) => boolean;
 }): Promise<OpenSharedAuthResult> {
 	const authPath = authMarkerPath(options.profileDir);
-	const liveAuth = await readVerifiedProcessMarker(authPath, options.isAlive);
+	const liveAuth = await readVerifiedProcessMarker(authPath);
 	const directBin = resolveDirectBrowserExecutable(options.config, options.env);
 	const useDirect = shouldUseDirectSharedBrowser(
 		directBin,
@@ -668,30 +690,29 @@ export async function runSharedAuthWindowLocked(options: {
 				requestedUrl: options.requestedUrl,
 				cwd: options.cwd,
 				env: options.env,
-				existingAuth: await readVerifiedProcessMarker(authPath, options.isAlive),
+				existingAuth: await readVerifiedProcessMarker(authPath),
 			});
 		}
 		return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
 	}
 
-	let existingHost: ProcessMarkerRecord | null | undefined;
 	if (liveAuth !== undefined) {
-		// Block before closing the auth window if a host also has unverified ownership.
-		existingHost =
-			(await readVerifiedProcessMarker(hostMarkerPath(options.profileDir), options.isAlive)) ??
-			null;
-		await closeLiveAuthWindow(options.profileDir, liveAuth.pid, options.isAlive);
+		// Preflight the host first, then recheck the auth process immediately before signaling.
+		await readVerifiedProcessMarker(hostMarkerPath(options.profileDir));
+		await terminateMarkedBrowser(
+			authPath,
+			liveAuth,
+			PROCESS_EXIT_TIMEOUT_MS,
+			`Sign-in browser (PID ${liveAuth.pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
+		);
 	}
-	await stopSharedHostLocked({ ...options, existingHost });
+	await stopSharedHostLocked(options);
 	if (useDirect) {
 		const endpoint = await startDirectHeadlessHost({
 			executablePath: directBin,
 			profileDir: options.profileDir,
 			cwd: options.cwd,
 			env: options.env,
-			readEndpoint: options.readEndpoint,
-			probePort: options.probePort,
-			isAlive: options.isAlive,
 		});
 		return {
 			hostSession: options.hostSession,
@@ -711,10 +732,8 @@ export async function startAgentBrowserHostProcess(options: {
 	readonly config: BrowserConfig;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly readEndpoint: (profileDir: string) => DirectHostEndpoint | undefined;
-	readonly probePort: (port: number) => Promise<boolean>;
 	readonly signal?: AbortSignal;
-}): Promise<DirectHostEndpoint> {
+}): Promise<BrowserEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
 	const stalePortFile = join(profileDir, "DevToolsActivePort");
 	if (existsSync(stalePortFile)) {
@@ -726,9 +745,7 @@ export async function startAgentBrowserHostProcess(options: {
 		env,
 		timeoutMs: 5_000,
 	});
-	const executablePath = hasText(config.executablePath)
-		? config.executablePath
-		: detectPreferredBrowserExecutable(env);
+	const executablePath = resolveDirectBrowserExecutable(config, env);
 	const launchArgs = buildHostLaunchArgs({
 		hostSession,
 		profileDir,
@@ -751,8 +768,8 @@ export async function startAgentBrowserHostProcess(options: {
 		const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
 		throw new Error(`Failed to start shared persistent browser (${hostSession}): ${detail}`);
 	}
-	const endpoint = options.readEndpoint(profileDir);
-	if (endpoint === undefined || !(await options.probePort(endpoint.port))) {
+	const endpoint = readBrowserEndpoint(profileDir);
+	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
 		throw new Error(
 			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 		);
