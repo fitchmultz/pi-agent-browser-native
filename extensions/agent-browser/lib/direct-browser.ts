@@ -38,13 +38,6 @@ import {
 	resolveUpstreamLaunchFlags,
 } from "./upstream-launch-flags.js";
 
-export {
-	buildLinuxContainerBrowserFlags,
-	buildUpstreamLaunchFlags,
-	resolveUpstreamLaunchFlags,
-	type UpstreamLaunchFlagsResult,
-} from "./upstream-launch-flags.js";
-
 export interface OpenSharedAuthResult {
 	readonly hostSession: string;
 	readonly profileDir: string;
