@@ -298,6 +298,14 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		assert.equal((await closeSharedAttachedSession(options)).closed, true);
 		assert.equal(existsSync(marker), false);
 		assert.deepEqual(cdp.closedTargets, []);
+
+		// Empty ownedTargetIds skips CDP verification even when /json/version is inconclusive.
+		const emptyOwnedRecord = { ...record, owners: [], ownedTargetIds: [] };
+		writeFileSync(marker, JSON.stringify(emptyOwnedRecord));
+		cdp.versionStatus = "timeout";
+		assert.equal((await closeSharedAttachedSession(options)).closed, true);
+		assert.equal(existsSync(marker), false);
+		assert.deepEqual(cdp.closedTargets, []);
 	});
 
 	nodeIt(

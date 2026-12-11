@@ -308,6 +308,10 @@ async function disconnectDaemon(
 }
 
 async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
+	const ownedTargets = getOwnedTargets(record);
+	if (ownedTargets.length === 0) {
+		return CLOSED;
+	}
 	const endpoint = parseBrowserEndpoint(record.port, record.browserId);
 	if (endpoint === undefined) {
 		return CLOSED;
@@ -324,7 +328,7 @@ async function closeRecordedTarget(record: AttachedSessionRecord): Promise<Close
 		};
 	}
 	const failed: string[] = [];
-	for (const targetId of getOwnedTargets(record)) {
+	for (const targetId of ownedTargets) {
 		const status = await closeTargetViaCdp(record.port, targetId);
 		if (status === "host-down") {
 			return CLOSED;
