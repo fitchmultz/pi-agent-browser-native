@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.75 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade Pi devDependencies to 1.9.1 (PEA-244) (#498) ([e9368d7](https://github.com/fitchmultz/pi-agent-browser-native/commit/e9368d7c703497076ac1a091a8f20c59da9ee5b1))
+
+### What's Changed
+
+- chore: upgrade Pi devDependencies to 1.9.1 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/498
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.74...v0.9.75
+
 ## 0.9.74 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
