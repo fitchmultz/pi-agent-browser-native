@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.77 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade dev dependencies to latest and drop redundant re-exports (#500) ([2f02bc4](https://github.com/fitchmultz/pi-agent-browser-native/commit/2f02bc4d88f4dab359cf270cade4c8bca926b81f))
+
+### What's Changed
+
+- chore: upgrade dev dependencies and drop redundant re-exports by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/500
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.76...v0.9.77
+
 ## 0.9.76 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
