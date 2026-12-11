@@ -52,17 +52,32 @@ async function startMockCdpServer(): Promise<{
 	port: number;
 	closedTargets: string[];
 	failTarget: string | undefined;
+	versionOverride: unknown;
+	versionStatus: number | "timeout";
 }> {
 	const closedTargets: string[] = [];
-	const failState: { target: string | undefined } = { target: undefined };
+	const failState: {
+		target: string | undefined;
+		version: unknown;
+		versionStatus: number | "timeout";
+	} = {
+		target: undefined,
+		version: undefined,
+		versionStatus: 200,
+	};
 	const server = createServer((req, res) => {
 		if (req.url === "/json/version") {
-			res.writeHead(200, { "content-type": "application/json" });
+			if (failState.versionStatus === "timeout") {
+				return;
+			}
+			res.writeHead(failState.versionStatus, { "content-type": "application/json" });
 			res.end(
-				JSON.stringify({
-					Browser: "Brave/158",
-					webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser",
-				}),
+				JSON.stringify(
+					failState.version ?? {
+						Browser: "Brave/158",
+						webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}/devtools/browser/fixture`,
+					},
+				),
 			);
 			return;
 		}
@@ -105,6 +120,12 @@ async function startMockCdpServer(): Promise<{
 		set failTarget(value: string | undefined) {
 			failState.target = value;
 		},
+		set versionOverride(value: unknown) {
+			failState.version = value;
+		},
+		set versionStatus(value: number | "timeout") {
+			failState.versionStatus = value;
+		},
 	};
 }
 
@@ -125,7 +146,7 @@ const profileIdx = args.indexOf("--profile");
 if (profileIdx !== -1 && args.includes("open")) {
 	const pdir = args[profileIdx + 1];
 	fs.mkdirSync(pdir, { recursive: true });
-	fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdpPort}\\n/devtools/browser\\n");
+	fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdpPort}\\n/devtools/browser/fixture\\n");
 	console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
 	process.exit(0);
 }
@@ -172,6 +193,121 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
+	nodeIt(
+		"replaces stale CDP metadata and passes the verified browser ID when attaching",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-cdp-identity-"));
+			tempDirs.push(dir);
+			const cdp = await startMockCdpServer();
+			const profile = join(dir, "profile");
+			mkdirSync(profile);
+			const portFile = join(profile, "DevToolsActivePort");
+			writeFileSync(portFile, `${cdp.port}\n/devtools/browser/old-owner\n`);
+			const log = join(dir, "calls.jsonl");
+			const env = {
+				...process.env,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(dir, log, cdp.port),
+			};
+			const host = await ensureSharedHost({
+				config: { mode: "shared", idleTimeoutMs: 10_000 },
+				cwd: dir,
+				env,
+			});
+			assert.equal(host.browserId, "/devtools/browser/fixture");
+			assert.match(readFileSync(log, "utf8"), /"open","about:blank"/u);
+			assert.match(readFileSync(portFile, "utf8"), /\/devtools\/browser\/fixture/u);
+			await assert.rejects(
+				ensureSessionAttachedToSharedHost({
+					host: { ...host, browserId: "/devtools/browser/old-owner" },
+					sessionName: "old",
+					cwd: dir,
+					env,
+				}),
+				/Shared browser endpoint changed/u,
+			);
+			cdp.versionOverride = { Browser: "Similar server, but no browser WebSocket" };
+			await assert.rejects(
+				ensureSessionAttachedToSharedHost({ host, sessionName: "http-only", cwd: dir, env }),
+				/Shared browser endpoint changed/u,
+			);
+			assert.doesNotMatch(readFileSync(log, "utf8"), /"--cdp"/u);
+			cdp.versionOverride = undefined;
+			await ensureSessionAttachedToSharedHost({ host, sessionName: "verified", cwd: dir, env });
+			assert.ok(
+				readFileSync(log, "utf8").includes(`"--cdp","ws://127.0.0.1:${cdp.port}${host.browserId}"`),
+			);
+		},
+	);
+	nodeIt("retains shared tab ownership until endpoint cleanup can be verified", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-cleanup-"));
+		tempDirs.push(cwd);
+		const cdp = await startMockCdpServer();
+		const log = join(cwd, "calls.jsonl");
+		const sessionName = "retry-cleanup";
+		const env = {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
+			FAKE_DAEMON_ACTIVE: "1",
+		};
+		const options = { sessionName, cwd, env };
+		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
+		const record = {
+			port: cdp.port,
+			browserId: "/devtools/browser/fixture",
+			owners: [process.pid],
+			targetId: "T_ORPHAN",
+			ownedTargetIds: ["T_ORPHAN"],
+		};
+		mkdirSync(join(cwd, ".pi-tabs"));
+		writeFileSync(marker, JSON.stringify(record));
+
+		cdp.versionStatus = "timeout";
+		const timedOut = await closeSharedAttachedSession(options);
+		assert.equal(timedOut.closed, false);
+		assert.match(timedOut.stderr, /retry cleanup/u);
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), record);
+
+		cdp.versionStatus = 503;
+		const released = await closeSharedAttachedSession({ ...options, ownerPid: process.pid });
+		assert.equal(released.closed, false);
+		const releasedRecord = { ...record, owners: [] };
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
+
+		const replacementBrowserId = "/devtools/browser/replacement";
+		const host = {
+			port: cdp.port,
+			browserId: replacementBrowserId,
+			profileDir: join(cwd, "profile"),
+			hostSession: "pi-shared-browser",
+			profileLabel: "profile",
+		};
+		await assert.rejects(
+			ensureSessionAttachedToSharedHost({ ...options, host, forceReattach: true }),
+			/retry cleanup/u,
+		);
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
+		assert.deepEqual(cdp.closedTargets, []);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"close"|"--cdp"/u);
+
+		cdp.versionStatus = 200;
+		cdp.versionOverride = {
+			webSocketDebuggerUrl: `ws://127.0.0.1:${cdp.port}${replacementBrowserId}`,
+		};
+		assert.equal((await closeSharedAttachedSession(options)).closed, true);
+		assert.equal(existsSync(marker), false);
+		assert.deepEqual(cdp.closedTargets, []);
+
+		// Empty ownedTargetIds skips CDP verification even when /json/version is inconclusive.
+		const emptyOwnedRecord = { ...record, owners: [], ownedTargetIds: [] };
+		writeFileSync(marker, JSON.stringify(emptyOwnedRecord));
+		cdp.versionStatus = "timeout";
+		assert.equal((await closeSharedAttachedSession(options)).closed, true);
+		assert.equal(existsSync(marker), false);
+		assert.deepEqual(cdp.closedTargets, []);
+	});
+
 	nodeIt(
 		"holds a root tab across worker replacement and until the last live consumer quits",
 		async () => {
@@ -290,7 +426,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			assert.ok(
 				callsAfterAttach.some(
 					(line) =>
-						line.includes(`"--cdp","${port}"`) &&
+						line.includes(`"--cdp","ws://127.0.0.1:${port}/devtools/browser/fixture"`) &&
 						line.includes('"--pin-tab"') &&
 						line.includes('"--idle-timeout","1800000"') &&
 						line.includes('"backgroundEnv":"1"'),
@@ -314,7 +450,13 @@ nodeDescribe("shared persistent browser orchestration", () => {
 
 			writeFileSync(
 				join(host1.profileDir, ".pi-tabs", "pi-root-dead.json"),
-				JSON.stringify({ port, pid: 99_999_999, targetId: "T_ORPHAN", updatedAt: Date.now() }),
+				JSON.stringify({
+					port,
+					browserId: host1.browserId,
+					pid: 99_999_999,
+					targetId: "T_ORPHAN",
+					updatedAt: Date.now(),
+				}),
 			);
 			await ensureSessionAttachedToSharedHost({
 				sessionName: "pi-root-dead",
@@ -347,7 +489,13 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const failMarkerPath = join(host1.profileDir, ".pi-tabs", "pi-root-fail.json");
 			writeFileSync(
 				failMarkerPath,
-				JSON.stringify({ port, pid: 99_999_999, targetId: "T_FAIL", updatedAt: Date.now() }),
+				JSON.stringify({
+					port,
+					browserId: host1.browserId,
+					pid: 99_999_999,
+					targetId: "T_FAIL",
+					updatedAt: Date.now(),
+				}),
 			);
 			const failedClose = await closeSharedAttachedSession({
 				sessionName: "pi-root-fail",
@@ -370,12 +518,13 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			await closeServer(unusedPortServer);
 			writeFileSync(
 				join(host1.profileDir, "DevToolsActivePort"),
-				`${deadPort}\n/devtools/browser\n`,
+				`${deadPort}\n/devtools/browser/fixture\n`,
 			);
 			writeFileSync(
 				downMarkerPath,
 				JSON.stringify({
 					port: deadPort,
+					browserId: host1.browserId,
 					pid: 99_999_999,
 					targetId: "T_GONE",
 					updatedAt: Date.now(),
@@ -400,7 +549,10 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				"closing a dead session when host is down must spawn zero subprocesses",
 			);
 			// Restore live DevToolsActivePort for remaining subtests.
-			writeFileSync(join(host1.profileDir, "DevToolsActivePort"), `${port}\n/devtools/browser\n`);
+			writeFileSync(
+				join(host1.profileDir, "DevToolsActivePort"),
+				`${port}\n/devtools/browser/fixture\n`,
+			);
 
 			// Defense-in-depth detector matches upstream 0.45.0 `data.lifecycle`:
 			// healthy reused attached sessions report `browserLaunched: true, launched: false, reused: true`,
@@ -558,7 +710,7 @@ const profileIdx = args.indexOf("--profile");
 if (profileIdx !== -1 && args.includes("open")) {
 	const pdir = args[profileIdx + 1];
 	fs.mkdirSync(pdir, { recursive: true });
-	fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser\\n");
+	fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser/fixture\\n");
 	console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
 	process.exit(0);
 }

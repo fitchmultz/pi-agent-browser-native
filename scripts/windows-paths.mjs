@@ -1,8 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { basename, delimiter, dirname, isAbsolute, join, parse } from "node:path";
-
-const require = createRequire(import.meta.url);
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, delimiter, dirname, extname, isAbsolute, join, parse } from "node:path";
 
 /** @param {string} path */
 function isFile(path) {
@@ -14,13 +11,62 @@ function isFile(path) {
 }
 
 /** @param {string} path */
-function isNativeExecutable(path) {
-	try {
-		const stat = statSync(path);
-		return stat.isFile() && stat.size > 0;
-	} catch {
+export function isWindowsExecutable(path) {
+	if (!isFullyQualifiedPath(path) || extname(path).toLowerCase() !== ".exe" || !isFile(path)) {
 		return false;
 	}
+	let fd;
+	try {
+		fd = openSync(path, "r");
+		return hasPeHeader(fd);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			closeSync(fd);
+		}
+	}
+}
+
+/** @param {number} fd */
+function hasPeHeader(fd) {
+	const stat = fstatSync(fd);
+	const header = Buffer.alloc(64);
+	if (
+		!stat.isFile() ||
+		stat.size < header.length ||
+		readSync(fd, header, 0, header.length, 0) !== header.length ||
+		header.readUInt16LE(0) !== 0x5a4d
+	) {
+		return false;
+	}
+	const offset = header.readUInt32LE(60);
+	const pePrefixSize = 26; // signature, COFF header, and optional header magic
+	if (
+		offset < header.length ||
+		offset + pePrefixSize > stat.size ||
+		readSync(fd, header, 0, pePrefixSize, offset) !== pePrefixSize ||
+		header.readUInt32LE(0) !== 0x00004550
+	) {
+		return false;
+	}
+	return hasExecutableCoffHeader(header, stat.size - offset);
+}
+
+/** @param {Buffer} header
+ * @param {number} remainingBytes
+ */
+function hasExecutableCoffHeader(header, remainingBytes) {
+	const sectionCount = header.readUInt16LE(6);
+	const optionalSize = header.readUInt16LE(20);
+	const characteristics = header.readUInt16LE(22);
+	const magic = header.readUInt16LE(24);
+	return (
+		(characteristics & 0x2002) === 0x0002 &&
+		sectionCount > 0 &&
+		((magic === 0x10b && optionalSize >= 96) || (magic === 0x20b && optionalSize >= 112)) &&
+		24 + optionalSize + sectionCount * 40 <= remainingBytes
+	);
 }
 
 /** @param {string} path */
@@ -39,59 +85,52 @@ export function* absolutePathDirectories(env) {
 	}
 }
 
-/** @param {string} shimDir */
-function npmShimModules(shimDir) {
-	// Global npm shims live in the prefix; local shims live in node_modules/.bin.
-	return basename(shimDir).toLowerCase() === ".bin"
-		? dirname(shimDir)
-		: join(shimDir, "node_modules");
-}
-
 /** @param {string} shimDir
  * @param {NodeJS.Architecture} arch
  */
 function resolveNpmNativeExecutable(shimDir, arch) {
-	if (!isFile(join(shimDir, "agent-browser.cmd"))) {
+	if ((arch !== "x64" && arch !== "arm64") || !isFile(join(shimDir, "agent-browser.cmd"))) {
 		return;
 	}
+	const modules =
+		basename(shimDir).toLowerCase() === ".bin" ? dirname(shimDir) : join(shimDir, "node_modules");
+	let packageRoot;
 	try {
-		const packageRoot = realpathSync(join(npmShimModules(shimDir), "agent-browser"));
-		/** @type {unknown} */
-		const native = require(join(packageRoot, "scripts", "native.js"));
-		if (!isNativeResolver(native)) {
-			return;
-		}
-		const target = native.nativeTarget("win32", arch);
-		if (target !== null) {
-			const binary = native.findNativeBinary(packageRoot, target);
-			if (
-				typeof binary === "string" &&
-				isFullyQualifiedPath(binary) &&
-				isNativeExecutable(binary)
-			) {
-				return binary;
-			}
-		}
+		packageRoot = realpathSync(join(modules, "agent-browser"));
 	} catch {
-		// A stale shim or incomplete install must not mask a usable later PATH entry.
 		return;
 	}
-	return;
+	// Match the published npm layout as data. Never load the package's resolver into Pi.
+	for (const candidate of arch === "arm64" ? ["arm64", "x64"] : ["x64"]) {
+		const exe = join(packageRoot, "bin", `agent-browser-win32-${candidate}.exe`);
+		if (isWindowsExecutable(exe)) {
+			return exe;
+		}
+	}
+	return resolveHoistedNativeExecutable(packageRoot);
 }
 
-/**
- * @param {unknown} value
- * @returns {value is {nativeTarget: (os: "win32", arch: NodeJS.Architecture) => unknown, findNativeBinary: (root: string, target: unknown) => unknown}}
- */
-function isNativeResolver(value) {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"nativeTarget" in value &&
-		typeof value.nativeTarget === "function" &&
-		"findNativeBinary" in value &&
-		typeof value.findNativeBinary === "function"
-	);
+/** @param {string} packageRoot */
+function resolveHoistedNativeExecutable(packageRoot) {
+	// ARM64 Windows can use the published x64 package through emulation.
+	for (let dir = packageRoot; ; dir = dirname(dir)) {
+		if (basename(dir).toLowerCase() !== "node_modules") {
+			const exe = join(
+				dir,
+				"node_modules",
+				"@agent-browser",
+				"cli-win32-x64-msvc",
+				"bin",
+				"agent-browser.exe",
+			);
+			if (isWindowsExecutable(exe)) {
+				return exe;
+			}
+		}
+		if (dir === dirname(dir)) {
+			return;
+		}
+	}
 }
 
 /**
@@ -102,12 +141,12 @@ function isNativeResolver(value) {
  */
 export function resolveWindowsAgentBrowser(env, arch = process.arch) {
 	const override = env.PI_AGENT_BROWSER_BIN?.trim();
-	if (override !== undefined && override.length > 0) {
-		return isFullyQualifiedPath(override) && isNativeExecutable(override) ? override : undefined;
+	if (override !== undefined && isWindowsExecutable(override)) {
+		return override;
 	}
 	for (const dir of absolutePathDirectories(env)) {
 		const executable = join(dir, "agent-browser.exe");
-		if (isNativeExecutable(executable)) {
+		if (isWindowsExecutable(executable)) {
 			return executable;
 		}
 		const cli = resolveNpmNativeExecutable(dir, arch);
@@ -120,6 +159,10 @@ export function resolveWindowsAgentBrowser(env, arch = process.arch) {
 
 /** @param {NodeJS.ProcessEnv} env */
 export function detectWindowsBrowser(env) {
+	const override = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	if (override !== undefined && isWindowsExecutable(override)) {
+		return override;
+	}
 	const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA];
 	for (const executable of [
 		["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
@@ -127,11 +170,11 @@ export function detectWindowsBrowser(env) {
 		["Chromium", "Application", "chrome.exe"],
 	]) {
 		for (const root of roots) {
-			if (root === undefined || root.length === 0) {
+			if (root === undefined || !isFullyQualifiedPath(root)) {
 				continue;
 			}
 			const candidate = join(root, ...executable);
-			if (isFile(candidate)) {
+			if (isWindowsExecutable(candidate)) {
 				return candidate;
 			}
 		}

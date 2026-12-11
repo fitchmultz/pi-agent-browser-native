@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	realpathSync,
@@ -28,6 +29,19 @@ import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
 import { resolveWindowsAgentBrowser } from "../scripts/windows-paths.mjs";
 
 const tempDirs: string[] = [];
+
+function writePeFixture(path: string): void {
+	const header = Buffer.alloc(512);
+	header.write("MZ");
+	header.writeUInt32LE(64, 60);
+	header.write("PE\0\0", 64);
+	header.writeUInt16LE(0x8664, 68); // AMD64
+	header.writeUInt16LE(1, 70); // sections
+	header.writeUInt16LE(240, 84); // optional header length
+	header.writeUInt16LE(2, 86); // executable
+	header.writeUInt16LE(0x20b, 88); // PE32+
+	writeFileSync(path, header);
+}
 
 function makeTempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "piab-config-test-"));
@@ -318,57 +332,71 @@ nodeDescribe("config loading and precedence", () => {
 		const install = makeTempDir();
 		const browser = join(install, "Google", "Chrome", "Application", "chrome.exe");
 		mkdirSync(dirname(browser), { recursive: true });
-		writeFileSync(browser, "fixture");
-		assert.equal(detectPreferredBrowserExecutable({ LOCALAPPDATA: install }, "win32"), browser);
+		writePeFixture(browser);
+		const earlier = makeTempDir();
+		const brave = join(earlier, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+		mkdirSync(dirname(brave), { recursive: true });
+		writeFileSync(brave, "");
+		assert.equal(
+			detectPreferredBrowserExecutable(
+				{
+					ProgramFiles: earlier,
+					LOCALAPPDATA: install,
+					AGENT_BROWSER_EXECUTABLE_PATH: brave,
+				},
+				"win32",
+			),
+			browser,
+		);
+		assert.equal(
+			detectPreferredBrowserExecutable({ AGENT_BROWSER_EXECUTABLE_PATH: browser }, "win32"),
+			browser,
+		);
 
 		const stale = makeTempDir();
 		const relativeDir = makeTempDir();
 		writeFileSync(join(stale, "agent-browser.cmd"), "");
-		writeFileSync(join(relativeDir, "agent-browser.exe"), "relative");
+		writePeFixture(join(relativeDir, "agent-browser.exe"));
+		writeFileSync(join(stale, "agent-browser.exe"), "not a PE file");
 		const cli = join(install, "agent-browser.exe");
-		writeFileSync(cli, "absolute");
+		writePeFixture(cli);
 		const path = ["", relative(process.cwd(), relativeDir), stale, `"${install}"`].join(delimiter);
 		assert.equal(resolveWindowsAgentBrowser({ Path: path }), cli);
 		assert.equal(
 			resolveWindowsAgentBrowser({ Path: path, PI_AGENT_BROWSER_BIN: "agent-browser.exe" }),
-			undefined,
+			cli,
 		);
 	});
 
-	nodeIt(
-		"uses the installed npm shim's native resolver for local and ancestor-hoisted binaries",
-		() => {
-			const root = realpathSync(makeTempDir());
-			const modules = join(root, "workspace", "node_modules");
-			const shimDir = join(modules, ".bin");
-			const scripts = join(modules, "agent-browser", "scripts");
-			const optional = join(root, "node_modules", "native-fixture");
-			mkdirSync(shimDir, { recursive: true });
-			mkdirSync(scripts, { recursive: true });
-			mkdirSync(optional, { recursive: true });
-			writeFileSync(join(shimDir, "agent-browser.cmd"), "");
-			writeFileSync(join(dirname(scripts), "package.json"), '{"type":"module"}');
-			writeFileSync(
-				join(scripts, "native.js"),
-				`
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join } from "node:path";
-export const nativeTarget = (os, arch) => os === "win32" ? arch : null;
-export function findNativeBinary(root, arch) {
-	const local = join(root, arch + ".exe");
-	return existsSync(local) ? local : createRequire(import.meta.url).resolve("native-fixture/hoisted.exe");
-}
+	nodeIt("reads known npm layouts without executing the installed package's resolver", () => {
+		const root = realpathSync(makeTempDir());
+		const modules = join(root, "workspace", "node_modules");
+		const shimDir = join(modules, ".bin");
+		const packageRoot = join(modules, "agent-browser");
+		const scripts = join(packageRoot, "scripts");
+		const optional = join(root, "node_modules", "@agent-browser", "cli-win32-x64-msvc", "bin");
+		mkdirSync(shimDir, { recursive: true });
+		mkdirSync(scripts, { recursive: true });
+		mkdirSync(optional, { recursive: true });
+		mkdirSync(join(packageRoot, "bin"));
+		writeFileSync(join(shimDir, "agent-browser.cmd"), "@echo off\n");
+		const sideEffect = join(root, "resolver-executed");
+		writeFileSync(
+			join(scripts, "native.js"),
+			`
+require("node:fs").writeFileSync(${JSON.stringify(sideEffect)}, "executed");
+throw new Error("Should never load");
 `,
-			);
-			const hoisted = join(optional, "hoisted.exe");
-			const local = join(dirname(scripts), "arm64.exe");
-			writeFileSync(hoisted, "hoisted native fixture");
-			writeFileSync(local, "local native fixture");
-			assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "x64"), hoisted);
-			assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "arm64"), local);
-		},
-	);
+		);
+		const hoisted = join(optional, "agent-browser.exe");
+		const local = join(packageRoot, "bin", "agent-browser-win32-arm64.exe");
+		writePeFixture(hoisted);
+		writePeFixture(local);
+		writeFileSync(join(packageRoot, "bin", "agent-browser-win32-x64.exe"), "");
+		assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "x64"), hoisted);
+		assert.equal(resolveWindowsAgentBrowser({ Path: shimDir }, "arm64"), local);
+		assert.equal(existsSync(sideEffect), false);
+	});
 
 	nodeIt("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
 		assert.equal(
@@ -396,6 +424,30 @@ export function findNativeBinary(root, arch) {
 				}),
 			/Refusing to open live system browser profile directory/,
 		);
+	});
+
+	nodeIt("rejects aliases and nonexistent children of live browser profiles", () => {
+		const dir = makeTempDir();
+		for (const root of [
+			"Google/Chrome/User Data",
+			"BraveSoftware/Brave-Browser/User Data",
+			"Microsoft/Edge/User Data",
+		]) {
+			const profile = join(dir, root);
+			mkdirSync(profile, { recursive: true });
+			const alias = join(dir, `alias-${root.split("/")[0] ?? ""}`);
+			symlinkSync(profile, alias, "junction");
+			assert.equal(isLiveSystemBrowserDir(alias), true);
+			assert.throws(
+				() =>
+					resolveSharedProfileDir({
+						mode: "shared",
+						idleTimeoutMs: 0,
+						sharedProfileDir: join(alias, "new", "child"),
+					}),
+				/Refusing to open live system browser profile directory/,
+			);
+		}
 	});
 
 	nodeIt("resolves named shared profiles and round-trips setConfigKey", () => {

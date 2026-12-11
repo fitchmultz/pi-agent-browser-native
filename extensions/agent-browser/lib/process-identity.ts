@@ -17,12 +17,39 @@ interface ProcessCmdline {
 }
 
 const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
+// Chromium's shell launchers must exec the browser, not be recorded as the owner.
+const BROWSER_SCRIPT_INTERPRETERS = new Set(["env", "node"]);
 const execFileAsync = promisify(execFile);
 
-async function readWindowsProcessField(
-	pid: number,
-	field: "CommandLine" | "ExecutablePath",
-): Promise<string | undefined> {
+function errorCode(error: unknown): unknown {
+	return error instanceof Error && "code" in error ? error.code : undefined;
+}
+
+interface WindowsProcess {
+	readonly executablePath?: string;
+	readonly creationTime?: string;
+	readonly commandLine?: string;
+}
+
+function nonemptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function parseWindowsProcess(raw: unknown): WindowsProcess | undefined {
+	if (typeof raw !== "object" || raw === null) {
+		return undefined;
+	}
+	const executablePath = nonemptyString("ExecutablePath" in raw ? raw.ExecutablePath : undefined);
+	const creationTime = nonemptyString("CreationDate" in raw ? raw.CreationDate : undefined);
+	const commandLine = nonemptyString("CommandLine" in raw ? raw.CommandLine : undefined);
+	return {
+		...(executablePath !== undefined ? { executablePath } : {}),
+		...(creationTime !== undefined ? { creationTime } : {}),
+		...(commandLine !== undefined ? { commandLine } : {}),
+	};
+}
+
+async function readWindowsProcess(pid: number): Promise<WindowsProcess | undefined> {
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return undefined;
 	}
@@ -33,12 +60,11 @@ async function readWindowsProcessField(
 				"-NoProfile",
 				"-NonInteractive",
 				"-Command",
-				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').${field}`,
+				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' | Select-Object ExecutablePath, CreationDate, CommandLine | ConvertTo-Json -Compress`,
 			],
 			{ encoding: "utf8", timeout: 3_000, windowsHide: true },
 		);
-		const raw = stdout.trim();
-		return raw.length > 0 ? raw : undefined;
+		return parseWindowsProcess(JSON.parse(stdout));
 	} catch {
 		return undefined;
 	}
@@ -56,17 +82,8 @@ async function readProcessCmdline(
 			return undefined;
 		}
 	}
-	if (platform === "win32") {
-		const raw = await readWindowsProcessField(pid, "CommandLine");
-		return raw === undefined ? undefined : { raw };
-	}
 	try {
-		const raw = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "args="], {
-			encoding: "utf8",
-			timeout: 1_000,
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		return raw.length > 0 ? { raw } : undefined;
+		return readPs(pid, true);
 	} catch {
 		return undefined;
 	}
@@ -153,7 +170,7 @@ export async function matchesAgentBrowserDaemonProcess(
 ): Promise<boolean> {
 	if (platform === "win32") {
 		return matchesWindowsDaemonExecutable(
-			await readWindowsProcessField(pid, "ExecutablePath"),
+			(await readWindowsProcess(pid))?.executablePath,
 			resolveWindowsAgentBrowser(env),
 		);
 	}
@@ -213,15 +230,16 @@ function isBrowserCommand(command: string, executableVariants: readonly string[]
 }
 
 // A stale lock can outlive its browser. It can rule out a PID, but cannot identify it alone.
-function readSingletonOwner(profileDir: string, pid: number): "same" | "missing" | "other" {
+function readSingletonOwner(
+	profileDir: string,
+	pid: number,
+): "same" | "missing" | "other" | "unknown" {
 	try {
 		return readlinkSync(join(profileDir, "SingletonLock")) === `${hostname()}-${pid}`
 			? "same"
 			: "other";
 	} catch (error) {
-		return error instanceof Error && "code" in error && error.code === "ENOENT"
-			? "missing"
-			: "other";
+		return errorCode(error) === "ENOENT" ? "missing" : "unknown";
 	}
 }
 
@@ -232,10 +250,14 @@ function matchesRecordedFlattenedCommand(
 	if (executableVariants.length === 0) {
 		return false;
 	}
-	const first = title.split(/\s/u, 1)[0] ?? "";
-	const command = SCRIPT_INTERPRETERS.has(basename(first))
-		? title.slice(first.length).trimStart()
-		: title;
+	let command = title;
+	for (let i = 0; i < 3; i++) {
+		const first = command.split(/\s/u, 1)[0] ?? "";
+		if (!BROWSER_SCRIPT_INTERPRETERS.has(basename(first))) {
+			break;
+		}
+		command = command.slice(first.length).trimStart();
+	}
 	if (
 		executableVariants.some((variant) => command === variant || command.startsWith(`${variant} `))
 	) {
@@ -267,39 +289,35 @@ function hasFlattenedBrowserCommand(title: string, executableVariants: readonly 
 	return KNOWN_UNIX_BROWSER_BASENAMES.has(basename(first).toLowerCase());
 }
 
-function matchesFlattenedProfile(
+type ProfileArgument = "match" | "mismatch" | "missing" | "unknown";
+
+function inspectFlattenedProfile(
 	title: string,
 	profileDir: string,
-	executableVariants: readonly string[],
-	source: "lock" | "ps" | "proc",
-): boolean {
-	if (!hasFlattenedBrowserCommand(title, executableVariants)) {
-		return false;
-	}
-	if (source === "lock" && !title.includes(PROFILE_FLAG)) {
-		return true;
-	}
+	allowSwitchBoundary: boolean,
+): ProfileArgument {
 	const flag = FLATTENED_PROFILE_FLAG.exec(title);
 	if (flag === null) {
-		return false;
+		return "missing";
 	}
 	const value = title.slice(flag.index + flag[0].length);
 	if (!value.startsWith(profileDir)) {
-		return false;
+		return "mismatch";
 	}
 	const rest = value.slice(profileDir.length);
-	// A following switch in a flattened Linux title could be part of a longer profile path.
-	return (
-		rest.length === 0 ||
-		(source !== "proc" && /^ --\S/u.test(rest) && !FLATTENED_PROFILE_FLAG.test(rest))
-	);
+	if (rest.length === 0) {
+		return "match";
+	}
+	if (FLATTENED_PROFILE_FLAG.test(rest)) {
+		return "mismatch";
+	}
+	if (/^ --\S/u.test(rest)) {
+		return allowSwitchBoundary ? "match" : "unknown";
+	}
+	return "mismatch";
 }
 
-function matchesProfileArgs(
-	args: readonly string[],
-	profileDir: string,
-	ownsLock: boolean,
-): boolean {
+function inspectProfileArgs(args: readonly string[], profileDir: string): ProfileArgument {
 	let hasProfile = false;
 	for (const [index, arg] of args.entries()) {
 		if (arg === PROFILE_FLAG || arg.startsWith(`${PROFILE_FLAG}=`)) {
@@ -308,12 +326,159 @@ function matchesProfileArgs(
 					? args[index + 1] !== profileDir
 					: arg !== `${PROFILE_FLAG}=${profileDir}`
 			) {
-				return false;
+				return "mismatch";
 			}
 			hasProfile = true;
 		}
 	}
-	return hasProfile || (ownsLock && !args.some((arg) => arg.includes(PROFILE_FLAG)));
+	return hasProfile ? "match" : "missing";
+}
+
+// Windows CRT argument decoding: whitespace outside quotes delimits an argument, and
+// backslashes immediately before a quote determine whether it is a literal quote.
+function windowsArgs(commandLine: string): string[] {
+	const args: string[] = [];
+	const tokens = commandLine.matchAll(/([^"\\\s]+)|(\\*)(")|([\\]+)|(\s+)/gu);
+	let arg = "";
+	let quoted = false;
+	let started = false;
+	for (const [token, , slashes, quote, , space] of tokens) {
+		if (quote !== undefined) {
+			const count = slashes?.length ?? 0;
+			arg += "\\".repeat(Math.floor(count / 2));
+			if (count % 2 === 0) {
+				quoted = !quoted;
+			} else {
+				arg += '"';
+			}
+		} else if (space !== undefined && !quoted) {
+			if (started) {
+				args.push(arg);
+				arg = "";
+				started = false;
+			}
+			continue;
+		} else {
+			arg += token;
+		}
+		started = true;
+	}
+	if (started) {
+		args.push(arg);
+	}
+	return args;
+}
+
+interface ProcessIdentity {
+	readonly pid: number;
+	readonly creationTime?: string;
+}
+
+export type ProcessOwnership =
+	| { readonly kind: "match"; readonly pid: number; readonly creationTime: string }
+	| { readonly kind: "dead" | "mismatch" | "unknown" };
+
+export function probeProcess(pid: number): "live" | "dead" | "unknown" {
+	if (!Number.isSafeInteger(pid) || pid <= 0) {
+		return "unknown";
+	}
+	try {
+		process.kill(pid, 0);
+		return "live";
+	} catch (error) {
+		switch (errorCode(error)) {
+			case "ESRCH":
+				return "dead";
+			case "EPERM":
+				return "live";
+			default:
+				return "unknown";
+		}
+	}
+}
+
+function linuxCreationTime(pid: number): string {
+	const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	// comm is parenthesized and can itself contain spaces and closing parentheses.
+	const tick = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+	if (tick === undefined || !/^\d+$/u.test(tick)) {
+		throw new Error("Missing process start time");
+	}
+	return tick;
+}
+
+function readPs(pid: number, withCommand: boolean): { creationTime: string; raw?: string } {
+	const output = execFileSync(
+		"ps",
+		["-ww", "-p", String(pid), "-o", "lstart=", ...(withCommand ? ["-o", "args="] : [])],
+		{
+			encoding: "utf8",
+			env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+			timeout: 1_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		},
+	).trim();
+	const start = /^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}/u.exec(output)?.[0];
+	if (start === undefined) {
+		throw new Error("Missing process start time");
+	}
+	return {
+		creationTime: start,
+		...(withCommand ? { raw: output.slice(start.length).trimStart() } : {}),
+	};
+}
+
+export async function readProcessCreationTime(pid: number): Promise<string | undefined> {
+	try {
+		if (process.platform === "linux" || process.platform === "android") {
+			return linuxCreationTime(pid);
+		}
+		if (process.platform === "win32") {
+			return (await readWindowsProcess(pid))?.creationTime;
+		}
+		return readPs(pid, false).creationTime;
+	} catch {
+		return undefined;
+	}
+}
+
+function inspectUnixArgv(
+	argv: readonly string[],
+	profileDir: string,
+	variants: readonly string[],
+): ProfileArgument {
+	const [first, script] = argv;
+	if (first === undefined) {
+		return "unknown";
+	}
+	if (isBrowserCommand(first, variants)) {
+		return inspectProfileArgs(argv.slice(1), profileDir);
+	}
+	return BROWSER_SCRIPT_INTERPRETERS.has(basename(first)) &&
+		script !== undefined &&
+		matchesRecordedExecutable(script, variants)
+		? inspectProfileArgs(argv.slice(2), profileDir)
+		: "mismatch";
+}
+
+function inspectUnixCommand(
+	info: ProcessCmdline,
+	profileDir: string,
+	executablePath: string | undefined,
+	ownsLock: boolean,
+): ProfileArgument {
+	const variants = resolveExecutableVariants(executablePath);
+	const argv = info.argv;
+	if (argv !== undefined && argv.length !== 1) {
+		return inspectUnixArgv(argv, profileDir, variants);
+	}
+	const title = info.raw ?? argv?.[0] ?? "";
+	if (title.length === 0) {
+		return "unknown";
+	}
+	return hasFlattenedBrowserCommand(title, variants)
+		? inspectFlattenedProfile(title, profileDir, argv === undefined || ownsLock)
+		: "mismatch";
 }
 
 export function matchesProfileBrowserArgv(
@@ -323,70 +488,120 @@ export function matchesProfileBrowserArgv(
 	executablePath?: string,
 ): boolean {
 	const owner = readSingletonOwner(profileDir, pid);
-	if (owner === "other") {
-		return false;
-	}
-	const first = argv[0];
-	if (first === undefined) {
-		return false;
-	}
-	const executableVariants = resolveExecutableVariants(executablePath);
-	if (argv.length === 1) {
-		// Chromium's Linux process title joins argv with spaces without escaping.
-		return matchesFlattenedProfile(
-			first,
-			profileDir,
-			executableVariants,
-			owner === "same" ? "lock" : "proc",
-		);
-	}
-	if (
-		!isBrowserCommand(first, executableVariants) &&
-		!(
-			executableVariants.length > 0 &&
-			SCRIPT_INTERPRETERS.has(basename(first)) &&
-			argv[1] !== undefined &&
-			matchesRecordedExecutable(argv[1], executableVariants)
-		)
-	) {
-		return false;
-	}
-	return matchesProfileArgs(argv.slice(1), profileDir, owner === "same");
+	return (
+		(owner === "same" || owner === "missing") &&
+		inspectUnixCommand({ argv }, profileDir, executablePath, owner === "same") === "match"
+	);
 }
 
-/**
- * Verify a live PID actually belongs to a browser launched against `profileDir` so OS PID
- * recycling after a crash cannot make a stale `.pi-auth.json` / `.pi-host.json` marker block
- * shared-mode calls or send `SIGTERM` to an unrelated process.
- */
-export async function inspectProfileBrowserProcess(
-	pid: number,
+interface BrowserProcessRecord extends ProcessIdentity {
+	readonly executablePath?: string;
+}
+
+interface ProfileObservation {
+	readonly creationTime: string;
+	readonly profile: ProfileArgument;
+}
+
+function isWindowsBrowserImage(image: string, configured: string | undefined): boolean {
+	const base = win32.basename(image).toLowerCase();
+	return (
+		matchesWindowsDaemonExecutable(image, configured) ||
+		base === "msedge.exe" ||
+		(base.endsWith(".exe") && KNOWN_UNIX_BROWSER_BASENAMES.has(base.slice(0, -4)))
+	);
+}
+
+async function observeWindowsBrowser(
+	record: BrowserProcessRecord,
 	profileDir: string,
-	executablePath?: string,
-): Promise<"match" | "mismatch" | "unknown"> {
-	const info = await readProcessCmdline(pid);
-	if (info === undefined) {
-		return process.platform === "win32" ? "unknown" : "mismatch";
+): Promise<ProfileObservation | undefined> {
+	const entry = await readWindowsProcess(record.pid);
+	if (
+		entry?.executablePath === undefined ||
+		entry.commandLine === undefined ||
+		entry.creationTime === undefined
+	) {
+		return undefined;
 	}
-	let matches: boolean;
-	if (info.argv !== undefined) {
-		matches = matchesProfileBrowserArgv(info.argv, profileDir, pid, executablePath);
-	} else if (process.platform !== "win32") {
-		const owner = readSingletonOwner(profileDir, pid);
-		matches =
-			owner !== "other" &&
-			matchesFlattenedProfile(
-				info.raw ?? "",
-				profileDir,
-				resolveExecutableVariants(executablePath),
-				owner === "same" ? "lock" : "ps",
-			);
-	} else {
-		const argsLine = info.raw ?? "";
-		const expectedArg = `${PROFILE_FLAG}=${profileDir}`;
-		matches = [expectedArg, `"${expectedArg}"`].some(
-			(arg) => argsLine.includes(` ${arg} `) || argsLine.endsWith(` ${arg}`),
-		);
+	const profile = isWindowsBrowserImage(entry.executablePath, record.executablePath)
+		? inspectProfileArgs(windowsArgs(entry.commandLine).slice(1), profileDir)
+		: "mismatch";
+	return { creationTime: entry.creationTime, profile };
+}
+
+function readUnixSnapshot(pid: number): (ProcessCmdline & { creationTime: string }) | undefined {
+	if (process.platform !== "linux" && process.platform !== "android") {
+		return readPs(pid, true);
 	}
-	return matches ? "match" : "mismatch";
+	const creationTime = linuxCreationTime(pid);
+	const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/u, "");
+	return cmdline.length > 0 && linuxCreationTime(pid) === creationTime
+		? { creationTime, argv: cmdline.split("\0") }
+		: undefined;
+}
+
+function hasDifferentCreationTime(record: ProcessIdentity, actual: string): boolean {
+	return record.creationTime !== undefined && record.creationTime !== actual;
+}
+
+function observeUnixBrowser(
+	record: BrowserProcessRecord,
+	profileDir: string,
+): ProfileObservation | undefined {
+	const snapshot = readUnixSnapshot(record.pid);
+	const owner = readSingletonOwner(profileDir, record.pid);
+	if (snapshot === undefined || owner === "unknown") {
+		return undefined;
+	}
+	const { creationTime } = snapshot;
+	if (owner === "other" || hasDifferentCreationTime(record, creationTime)) {
+		return { creationTime, profile: "mismatch" };
+	}
+	const profile = inspectUnixCommand(snapshot, profileDir, record.executablePath, owner === "same");
+	if (profile === "missing" && (owner === "same" || record.creationTime !== undefined)) {
+		return {
+			creationTime,
+			profile: owner === "same" && record.creationTime !== undefined ? "match" : "unknown",
+		};
+	}
+	return { creationTime, profile };
+}
+
+async function observeBrowser(
+	record: BrowserProcessRecord,
+	profileDir: string,
+): Promise<ProfileObservation | undefined> {
+	try {
+		return process.platform === "win32"
+			? await observeWindowsBrowser(record, profileDir)
+			: observeUnixBrowser(record, profileDir);
+	} catch {
+		return undefined;
+	}
+}
+
+/** A failed lookup never proves absence or a conflicting identity. */
+export async function inspectProfileBrowserProcess(
+	record: BrowserProcessRecord,
+	profileDir: string,
+): Promise<ProcessOwnership> {
+	const { pid } = record;
+	const liveness = probeProcess(pid);
+	if (liveness !== "live") {
+		return { kind: liveness };
+	}
+	const observed = await observeBrowser(record, profileDir);
+	const current = probeProcess(pid);
+	if (current !== "live") {
+		return { kind: current };
+	}
+	if (observed === undefined || observed.profile === "unknown") {
+		return { kind: "unknown" };
+	}
+	const { creationTime, profile } = observed;
+	if (profile !== "match" || hasDifferentCreationTime(record, creationTime)) {
+		return { kind: "mismatch" };
+	}
+	return { kind: "match", pid, creationTime };
 }
