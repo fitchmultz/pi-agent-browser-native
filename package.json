@@ -62,11 +62,11 @@
 		"@earendil-works/pi-tui": "1.9.1",
 		"@types/node": "26.6.11",
 		"esbuild": "0.28.2",
-		"oxfmt": "0.81.0",
-		"oxlint": "1.96.0",
-		"tsrs": "7.1.0-beta.tsrs8",
+		"oxfmt": "0.82.0",
+		"oxlint": "1.97.0",
+		"tsrs": "7.1.0-rc.2",
 		"tsx": "4.23.15",
-		"typebox": "1.4.7",
+		"typebox": "1.4.8",
 		"typescript": "7.0.2"
 	},
 	"peerDependencies": {
@@ -90,7 +90,7 @@
 		}
 	},
 	"overrides": {
-		"minimatch": "11.0.10"
+		"minimatch": "11.0.12"
 	},
 	"engines": {
 		"node": ">=24.22.3 <25 || >=26.13.1"

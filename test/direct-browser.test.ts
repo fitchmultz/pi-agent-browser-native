@@ -18,14 +18,16 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-	buildLinuxContainerBrowserFlags,
-	buildUpstreamLaunchFlags,
 	ensureSharedHost,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
-	resolveUpstreamLaunchFlags,
 	stopSharedHost,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import {
+	buildLinuxContainerBrowserFlags,
+	buildUpstreamLaunchFlags,
+	resolveUpstreamLaunchFlags,
+} from "../extensions/agent-browser/lib/upstream-launch-flags.js";
 import {
 	buildDirectBrowserFlags,
 	readLiveProcessMarker,

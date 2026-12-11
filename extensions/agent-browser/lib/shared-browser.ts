@@ -41,12 +41,6 @@ import {
 	writeAttachedMarker,
 } from "./tab-sync.js";
 
-export {
-	buildLinuxContainerBrowserFlags,
-	buildUpstreamLaunchFlags,
-	type OpenSharedAuthResult,
-	resolveUpstreamLaunchFlags,
-} from "./direct-browser.js";
 export { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError };
 
 export interface SharedHostInfo extends BrowserEndpoint {
