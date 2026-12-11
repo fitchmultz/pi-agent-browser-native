@@ -268,7 +268,7 @@ async function waitForProcessExit(pid: number, deadline: number): Promise<boolea
  * Gracefully shut down the recorded CDP browser so Chromium flushes profile data.
  */
 async function closeHostViaCdp(endpoint: BrowserEndpoint): Promise<boolean> {
-	if (!(await verifyBrowserEndpoint(endpoint))) {
+	if ((await verifyBrowserEndpoint(endpoint)) !== "match") {
 		return false;
 	}
 	return new Promise<boolean>((resolvePromise) => {
@@ -401,7 +401,7 @@ async function waitForDirectHostEndpoint(options: {
 	options.signal?.throwIfAborted();
 	const markerPath = hostMarkerPath(options.profileDir);
 	const endpoint = readBrowserEndpoint(options.profileDir);
-	if (endpoint !== undefined && (await verifyBrowserEndpoint(endpoint))) {
+	if (endpoint !== undefined && (await verifyBrowserEndpoint(endpoint)) === "match") {
 		options.signal?.throwIfAborted();
 		const ownership = await inspectProfileBrowserProcess(options.browser, options.profileDir);
 		if (ownership.kind === "match") {
@@ -647,7 +647,7 @@ async function launchFallbackAuthWindow(options: {
 		throw new Error(`Failed to ${verb}: ${detail}`);
 	}
 	const endpoint = readBrowserEndpoint(options.profileDir);
-	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
+	if (endpoint === undefined || (await verifyBrowserEndpoint(endpoint)) !== "match") {
 		throw new Error(
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
@@ -769,7 +769,7 @@ export async function startAgentBrowserHostProcess(options: {
 		throw new Error(`Failed to start shared persistent browser (${hostSession}): ${detail}`);
 	}
 	const endpoint = readBrowserEndpoint(profileDir);
-	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
+	if (endpoint === undefined || (await verifyBrowserEndpoint(endpoint)) !== "match") {
 		throw new Error(
 			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 		);

@@ -39,7 +39,32 @@ export function browserWebSocketUrl(endpoint: BrowserEndpoint): string {
 	return `ws://127.0.0.1:${endpoint.port}${endpoint.browserId}`;
 }
 
-export async function verifyBrowserEndpoint(endpoint: BrowserEndpoint): Promise<boolean> {
+export function isCdpConnectionRefused(error: unknown): boolean {
+	const cause: unknown = error instanceof Error ? error.cause : undefined;
+	return (
+		typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ECONNREFUSED"
+	);
+}
+
+function readProbedBrowserId(info: unknown, port: number): string | undefined {
+	if (
+		typeof info !== "object" ||
+		info === null ||
+		!("webSocketDebuggerUrl" in info) ||
+		typeof info.webSocketDebuggerUrl !== "string"
+	) {
+		return undefined;
+	}
+	const url = URL.parse(info.webSocketDebuggerUrl);
+	const actual = parseBrowserEndpoint(port, url?.pathname);
+	return actual !== undefined && url?.href === browserWebSocketUrl(actual)
+		? actual.browserId
+		: undefined;
+}
+
+export async function verifyBrowserEndpoint(
+	endpoint: BrowserEndpoint,
+): Promise<"match" | "mismatch" | "inconclusive"> {
 	try {
 		const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, {
 			redirect: "error",
@@ -47,20 +72,14 @@ export async function verifyBrowserEndpoint(endpoint: BrowserEndpoint): Promise<
 		});
 		if (!response.ok) {
 			await response.body?.cancel();
-			return false;
+			return "inconclusive";
 		}
-		const info: unknown = await response.json();
-		if (
-			typeof info !== "object" ||
-			info === null ||
-			!("webSocketDebuggerUrl" in info) ||
-			typeof info.webSocketDebuggerUrl !== "string"
-		) {
-			return false;
+		const browserId = readProbedBrowserId(await response.json(), endpoint.port);
+		if (browserId === undefined) {
+			return "inconclusive";
 		}
-		const url = new URL(info.webSocketDebuggerUrl);
-		return url.href === browserWebSocketUrl(endpoint);
-	} catch {
-		return false;
+		return browserId === endpoint.browserId ? "match" : "mismatch";
+	} catch (error) {
+		return isCdpConnectionRefused(error) ? "mismatch" : "inconclusive";
 	}
 }

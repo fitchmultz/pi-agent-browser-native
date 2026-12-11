@@ -53,15 +53,24 @@ async function startMockCdpServer(): Promise<{
 	closedTargets: string[];
 	failTarget: string | undefined;
 	versionOverride: unknown;
+	versionStatus: number | "timeout";
 }> {
 	const closedTargets: string[] = [];
-	const failState: { target: string | undefined; version: unknown } = {
+	const failState: {
+		target: string | undefined;
+		version: unknown;
+		versionStatus: number | "timeout";
+	} = {
 		target: undefined,
 		version: undefined,
+		versionStatus: 200,
 	};
 	const server = createServer((req, res) => {
 		if (req.url === "/json/version") {
-			res.writeHead(200, { "content-type": "application/json" });
+			if (failState.versionStatus === "timeout") {
+				return;
+			}
+			res.writeHead(failState.versionStatus, { "content-type": "application/json" });
 			res.end(
 				JSON.stringify(
 					failState.version ?? {
@@ -113,6 +122,9 @@ async function startMockCdpServer(): Promise<{
 		},
 		set versionOverride(value: unknown) {
 			failState.version = value;
+		},
+		set versionStatus(value: number | "timeout") {
+			failState.versionStatus = value;
 		},
 	};
 }
@@ -227,6 +239,67 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			);
 		},
 	);
+	nodeIt("retains shared tab ownership until endpoint cleanup can be verified", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-cleanup-"));
+		tempDirs.push(cwd);
+		const cdp = await startMockCdpServer();
+		const log = join(cwd, "calls.jsonl");
+		const sessionName = "retry-cleanup";
+		const env = {
+			...process.env,
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
+			FAKE_DAEMON_ACTIVE: "1",
+		};
+		const options = { sessionName, cwd, env };
+		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
+		const record = {
+			port: cdp.port,
+			browserId: "/devtools/browser/fixture",
+			owners: [process.pid],
+			targetId: "T_ORPHAN",
+			ownedTargetIds: ["T_ORPHAN"],
+		};
+		mkdirSync(join(cwd, ".pi-tabs"));
+		writeFileSync(marker, JSON.stringify(record));
+
+		cdp.versionStatus = "timeout";
+		const timedOut = await closeSharedAttachedSession(options);
+		assert.equal(timedOut.closed, false);
+		assert.match(timedOut.stderr, /retry cleanup/u);
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), record);
+
+		cdp.versionStatus = 503;
+		const released = await closeSharedAttachedSession({ ...options, ownerPid: process.pid });
+		assert.equal(released.closed, false);
+		const releasedRecord = { ...record, owners: [] };
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
+
+		const replacementBrowserId = "/devtools/browser/replacement";
+		const host = {
+			port: cdp.port,
+			browserId: replacementBrowserId,
+			profileDir: join(cwd, "profile"),
+			hostSession: "pi-shared-browser",
+			profileLabel: "profile",
+		};
+		await assert.rejects(
+			ensureSessionAttachedToSharedHost({ ...options, host, forceReattach: true }),
+			/retry cleanup/u,
+		);
+		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
+		assert.deepEqual(cdp.closedTargets, []);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"close"|"--cdp"/u);
+
+		cdp.versionStatus = 200;
+		cdp.versionOverride = {
+			webSocketDebuggerUrl: `ws://127.0.0.1:${cdp.port}${replacementBrowserId}`,
+		};
+		assert.equal((await closeSharedAttachedSession(options)).closed, true);
+		assert.equal(existsSync(marker), false);
+		assert.deepEqual(cdp.closedTargets, []);
+	});
+
 	nodeIt(
 		"holds a root tab across worker replacement and until the last live consumer quits",
 		async () => {

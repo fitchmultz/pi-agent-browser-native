@@ -4,6 +4,7 @@ import {
 	type BrowserEndpoint,
 	browserWebSocketUrl,
 	CDP_PROBE_TIMEOUT_MS,
+	isCdpConnectionRefused,
 	parseBrowserEndpoint,
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
@@ -76,15 +77,11 @@ async function verifiedProfileEndpoint(profileDir: string): Promise<BrowserEndpo
 	) {
 		return undefined;
 	}
-	return (await verifyBrowserEndpoint(endpoint)) ? endpoint : undefined;
+	return (await verifyBrowserEndpoint(endpoint)) === "match" ? endpoint : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function getErrorCode(error: unknown): string | undefined {
-	return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -285,9 +282,7 @@ async function closeTargetViaCdp(
 		}
 		return "failed";
 	} catch (error) {
-		return error instanceof Error && getErrorCode(error.cause) === "ECONNREFUSED"
-			? "host-down"
-			: "failed";
+		return isCdpConnectionRefused(error) ? "host-down" : "failed";
 	}
 }
 
@@ -314,8 +309,19 @@ async function disconnectDaemon(
 
 async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
 	const endpoint = parseBrowserEndpoint(record.port, record.browserId);
-	if (endpoint === undefined || !(await verifyBrowserEndpoint(endpoint))) {
+	if (endpoint === undefined) {
 		return CLOSED;
+	}
+	const verification = await verifyBrowserEndpoint(endpoint);
+	if (verification === "mismatch") {
+		return CLOSED;
+	}
+	if (verification === "inconclusive") {
+		return {
+			closed: false,
+			stdout: "",
+			stderr: `Could not verify the shared browser on CDP port ${record.port}; retry cleanup.`,
+		};
 	}
 	const failed: string[] = [];
 	for (const targetId of getOwnedTargets(record)) {
@@ -436,7 +442,7 @@ async function attachSessionTab(options: {
 	readonly signal?: AbortSignal;
 }): Promise<string | undefined> {
 	const { sessionName, host, cwd, env, background, existingTarget } = options;
-	if (!(await verifyBrowserEndpoint(host))) {
+	if ((await verifyBrowserEndpoint(host)) !== "match") {
 		throw new Error(`Shared browser endpoint changed on CDP port ${host.port}; retry the call.`);
 	}
 	const result = await runAgentBrowser({
@@ -669,12 +675,15 @@ export async function closeSharedAttachedSession(options: {
 			}
 		}
 		const target = await closeRecordedTarget(record);
+		if (!target.closed) {
+			return target;
+		}
 		const alive = await isRecordedDaemonAlive(record, sessionName, cwd, env);
 		const daemon = alive ? await disconnectDaemon(sessionName, cwd, env) : CLOSED;
-		if (target.closed && daemon.closed) {
+		if (daemon.closed) {
 			rmSync(location, { force: true });
 		}
-		return target.closed ? daemon : target;
+		return daemon;
 	});
 }
 
