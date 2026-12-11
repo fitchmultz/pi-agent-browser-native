@@ -22,7 +22,6 @@ import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { detectPreferredBrowserExecutable } from "../extensions/agent-browser/lib/config.js";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
-	MINIMUM_PI_VERSION,
 	TARGET_AGENT_BROWSER_VERSION,
 } from "../scripts/agent-browser-target.mjs";
 import { createTestExtensionHarness, getFirstText } from "./helpers.js";
@@ -112,7 +111,11 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					: {};
 			assert.equal("agent-browser" in devDeps, false, "Do not bundle agent-browser in devDeps");
 			assert.equal("agent-browser" in peerDeps, false, "Do not declare agent-browser in peerDeps");
-			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-coding-agent"), MINIMUM_PI_VERSION);
+			const piDevVersion: unknown = Reflect.get(devDeps, "@earendil-works/pi-coding-agent");
+			assert.ok(typeof piDevVersion === "string");
+			assert.match(piDevVersion, /^\d+\.\d+\.\d+$/u);
+			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-ai"), piDevVersion);
+			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-tui"), piDevVersion);
 
 			const cli = { cwd: repoRoot, encoding: "utf8" as const };
 			const isSourceFile = (path: string) => /\.[cm]?[jt]sx?$/u.test(path);
