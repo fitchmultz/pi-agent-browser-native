@@ -19,6 +19,7 @@ import {
 	runAgentBrowser,
 } from "../extensions/agent-browser/lib/process.js";
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
+import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import { renderOverflow } from "../extensions/agent-browser/lib/spill.js";
 import {
 	createTestEventsPi,
@@ -231,7 +232,7 @@ nodeDescribe("agent_browser tool execution", () => {
 		assert.equal(runtime.freshSessions.size, 0);
 	});
 
-	nodeIt("keeps the URL read JSON contract and tracks its isolated daemon", async () => {
+	nodeIt("keeps the URL read JSON contract on the root daemon", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-tool-read-"));
 		tempDirs.push(dir);
 		const logPath = join(dir, "calls.jsonl");
@@ -245,6 +246,7 @@ nodeDescribe("agent_browser tool execution", () => {
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "shared",
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: configPath,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			},
 		});
 		const ctx = await createTestToolContext(dir);
@@ -269,8 +271,7 @@ nodeDescribe("agent_browser tool execution", () => {
 
 		const inline = await tool.execute("read", { args: ["read", url] }, undefined, undefined, ctx);
 		assert.deepEqual(expectRecord(inline.structuredContent, "inline read").data, data);
-		const [session] = runtime.bypassSessions;
-		assert.ok(session !== undefined);
+		const session = buildRootSessionName(ctx.sessionManager.getSessionId());
 		assert.deepEqual(
 			readFileSync(logPath, "utf8")
 				.trim()
@@ -281,7 +282,7 @@ nodeDescribe("agent_browser tool execution", () => {
 				["--session", session, "--json", "read", url],
 			],
 		);
-		assert.equal(runtime.bypassSessions.size, 1);
+		assert.equal(runtime.bypassSessions.size, 0);
 	});
 
 	nodeIt(

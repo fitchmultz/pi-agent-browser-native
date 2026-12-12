@@ -49,6 +49,7 @@ import {
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
 	isStaleCdpError,
+	retainSharedSessionOwner,
 	syncAttachedSessionTabs,
 } from "./shared-browser.js";
 import { renderOverflow } from "./spill.js";
@@ -250,17 +251,18 @@ interface SharedRunRequest {
 	readonly sessionName: string;
 	readonly runArgs: readonly string[];
 	readonly childEnv: NodeJS.ProcessEnv;
+	readonly background: boolean;
 	readonly overflow: NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]>;
 	readonly useJsonEnvelope: boolean;
 }
 
+function needsSharedTab(parsed: ParsedArgv): boolean {
+	// Confirm and deny may complete a URL read parked in the root daemon before any tab exists.
+	return !parsed.readsExplicitUrl && parsed.command !== "confirm" && parsed.command !== "deny";
+}
+
 async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResult> {
 	const { ctx, sessionName, runArgs, childEnv, overflow, useJsonEnvelope } = req;
-	const enableBackground =
-		!ctx.parsed.isInspection &&
-		!ctx.parsed.isStatelessLocal &&
-		!ctx.parsed.explicitHeaded &&
-		ctx.parsed.explicitBackground !== false;
 	const attach = async (forceReattach: boolean): Promise<void> => {
 		const host = await ensureSharedHost({
 			config: ctx.config,
@@ -275,7 +277,7 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			host,
 			cwd: ctx.cwd,
 			env: childEnv,
-			background: enableBackground,
+			background: req.background,
 			...(forceReattach ? { forceReattach: true } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
@@ -290,6 +292,16 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			timeoutMs: ctx.timeoutMs,
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
+	if (!needsSharedTab(ctx.parsed)) {
+		await retainSharedSessionOwner({
+			sessionName,
+			ownerPid: ctx.ownerPid,
+			config: ctx.config,
+			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+			env: ctx.env,
+		});
+		return { proc: await runOnce() };
+	}
 	await attach(false);
 	const proc = await runOnce();
 	if (!shouldReattachSharedCall(proc)) {
@@ -392,6 +404,7 @@ async function runRoutedBrowserProcess(
 			sessionName: callCtx.route.sessionName,
 			runArgs: effectiveArgs,
 			childEnv,
+			background: enableBackground,
 			overflow,
 			useJsonEnvelope,
 		});

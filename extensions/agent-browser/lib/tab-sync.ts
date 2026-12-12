@@ -9,14 +9,21 @@ export interface TabSyncUpdate {
 	readonly targetId: string;
 }
 
-export interface AttachedSessionRecord {
-	readonly port: number;
-	readonly browserId?: string;
+interface SessionOwners {
 	readonly pid?: number;
-	readonly targetId?: string;
-	readonly ownedTargetIds?: string[];
 	readonly owners: number[];
 }
+
+export interface AttachedSessionRecord extends SessionOwners {
+	readonly port: number;
+	readonly browserId?: string;
+	readonly targetId?: string;
+	readonly ownedTargetIds?: string[];
+}
+
+export type SharedSessionRecord =
+	| AttachedSessionRecord
+	| (SessionOwners & { readonly daemonOnly: true; readonly port?: never });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -49,21 +56,32 @@ export function markerPath(directory: string, sessionName: string): string {
 	return join(directory, ".pi-tabs", `${sessionName}.json`);
 }
 
-export function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
+function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
+	if (!isRecord(record)) {
+		return undefined;
+	}
+	const owners = parseNumberArray(record.owners);
+	const pid = typeof record.pid === "number" ? { pid: record.pid } : {};
+	if (record.daemonOnly === true && record.port === undefined) {
+		return { daemonOnly: true, owners, ...pid };
+	}
+	if (!isValidPort(record.port)) {
+		return undefined;
+	}
+	const ownedTargetIds = parseStringArray(record.ownedTargetIds);
+	return {
+		port: record.port,
+		...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
+		...pid,
+		...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
+		...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
+		owners,
+	};
+}
+
+export function readSessionMarker(path: string): SharedSessionRecord | undefined {
 	try {
-		const record: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isRecord(record) || !isValidPort(record.port)) {
-			return undefined;
-		}
-		const ownedTargetIds = parseStringArray(record.ownedTargetIds);
-		return {
-			port: record.port,
-			...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
-			...(typeof record.pid === "number" ? { pid: record.pid } : {}),
-			...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
-			...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
-			owners: parseNumberArray(record.owners),
-		};
+		return parseSessionRecord(JSON.parse(readFileSync(path, "utf8")));
 	} catch (error) {
 		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") {
 			return undefined;
@@ -72,7 +90,7 @@ export function readAttachedMarker(path: string): AttachedSessionRecord | undefi
 	}
 }
 
-export function writeAttachedMarker(path: string, record: AttachedSessionRecord): void {
+export function writeSessionMarker(path: string, record: SharedSessionRecord): void {
 	const temp = `${path}.${process.pid}.tmp`;
 	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
 	renameSync(temp, path);

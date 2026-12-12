@@ -96,14 +96,14 @@ nodeDescribe("parseArgv", () => {
 		const url = "https://example.com/docs";
 		const readRoute = plan(["read", url]);
 		assert.ok(readRoute.sessionName !== undefined);
-		assert.match(readRoute.sessionName, /^pi-bypass-/u);
+		assert.equal(readRoute.sessionName, buildRootSessionName("read-fixture"));
 		for (const args of [
 			["read", url],
 			["read", "--filter", "Overview", "--llms", "index", "example.com/docs"],
 		]) {
 			const route = plan(args);
-			assert.equal(route.kind, "direct", args.join(" "));
-			assert.equal(route.effectiveMode, "bypass");
+			assert.equal(route.kind, "shared", args.join(" "));
+			assert.equal(route.effectiveMode, "shared");
 			assert.deepEqual(route.injectedFlags, ["--session", readRoute.sessionName]);
 		}
 		assert.notEqual(plan(["read", url], "other-root").sessionName, readRoute.sessionName);
