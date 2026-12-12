@@ -251,6 +251,7 @@ export interface ParsedArgv {
 	readonly commandIndex: number;
 	readonly isInspection: boolean;
 	readonly isStatelessLocal: boolean;
+	readonly readsExplicitUrl: boolean;
 	readonly isClose: boolean;
 	readonly isCloseAll: boolean;
 	readonly explicitSession: string | undefined;
@@ -578,7 +579,6 @@ function doesStateBypassSharedHost(state: Readonly<ScanState>): boolean {
 export function parseArgv(args: readonly string[]): ParsedArgv {
 	const state = scanArgvTokens(args);
 	const bypassesSharedHost = doesStateBypassSharedHost(state);
-	const readsExplicitUrl = state.command === "read" && state.subcommand !== undefined;
 	const bypassSignature =
 		bypassesSharedHost && state.explicitSession === undefined
 			? computeBypassSignature(state)
@@ -589,9 +589,8 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		subcommand: state.subcommand,
 		commandIndex: state.commandIndex,
 		isInspection: state.isInspection,
-		isStatelessLocal:
-			isStatelessLocalCommand(state.command, state.subcommand) ||
-			(readsExplicitUrl && !bypassesSharedHost),
+		isStatelessLocal: isStatelessLocalCommand(state.command, state.subcommand),
+		readsExplicitUrl: state.command === "read" && state.subcommand !== undefined,
 		isClose,
 		isCloseAll: isClose && state.explicitCloseAll,
 		explicitSession: state.explicitSession,

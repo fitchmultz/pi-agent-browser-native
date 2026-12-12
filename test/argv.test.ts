@@ -87,21 +87,26 @@ nodeDescribe("parseArgv", () => {
 	});
 
 	nodeIt("reads explicit URLs without a shared browser and keeps active-tab reads attached", () => {
-		const plan = (args: string[]) =>
+		const plan = (args: string[], rootSessionId = "read-fixture") =>
 			planSessionRoute({
 				parsed: parseArgv(args),
 				config: { mode: "shared", idleTimeoutMs: 0 },
-				rootSessionId: "read-fixture",
+				rootSessionId,
 			});
 		const url = "https://example.com/docs";
+		const readRoute = plan(["read", url]);
+		assert.ok(readRoute.sessionName !== undefined);
+		assert.match(readRoute.sessionName, /^pi-bypass-/u);
 		for (const args of [
 			["read", url],
 			["read", "--filter", "Overview", "--llms", "index", "example.com/docs"],
 		]) {
 			const route = plan(args);
-			assert.equal(route.kind, "stateless", args.join(" "));
-			assert.deepEqual(route.injectedFlags, []);
+			assert.equal(route.kind, "direct", args.join(" "));
+			assert.equal(route.effectiveMode, "bypass");
+			assert.deepEqual(route.injectedFlags, ["--session", readRoute.sessionName]);
 		}
+		assert.notEqual(plan(["read", url], "other-root").sessionName, readRoute.sessionName);
 		for (const args of [
 			["read"],
 			["read", "--filter", url],

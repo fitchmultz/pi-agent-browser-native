@@ -137,9 +137,19 @@ function buildProfileOrEphemeralRoute(
 
 function planConfiguredModeRoute(
 	mode: BrowserMode,
-	rootName: string,
+	rootSessionId: string,
 	config: BrowserConfig,
+	readsExplicitUrl: boolean,
 ): SessionRoute {
+	if (mode === "shared" && readsExplicitUrl) {
+		return buildDirectSessionRoute(
+			undefined,
+			buildBypassSessionName(rootSessionId, "read-url"),
+			false,
+			"bypass",
+		);
+	}
+	const rootName = buildRootSessionName(rootSessionId);
 	if (mode === "shared") {
 		return {
 			kind: "shared",
@@ -184,6 +194,7 @@ function buildDirectSessionRoute(
  * - Wrapper-managed fresh session: isolated ephemeral session (bypasses shared host & profile defaults).
  * - Explicit `--session` or conflicting launch flags (`--state`, `--allowed-domains`, `--cdp`,
  *   `--profile`, `--engine firefox`, `--headed`, etc.): pass straight through with zero interference.
+ * - Shared-mode URL reads: use a dedicated per-root daemon without attaching a browser tab.
  * - Default root session: routes per `config.mode` (`shared` | `auto-connect` | `profile` | `ephemeral`).
  */
 export function planSessionRoute(options: {
@@ -232,7 +243,6 @@ export function planSessionRoute(options: {
 		);
 	}
 
-	const rootName = buildRootSessionName(rootSessionId);
 	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
-	return planConfiguredModeRoute(mode, rootName, config);
+	return planConfiguredModeRoute(mode, rootSessionId, config, parsed.readsExplicitUrl);
 }
