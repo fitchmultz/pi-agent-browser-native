@@ -157,6 +157,7 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 		cwd: ctx.cwd,
 		env: ctx.env,
+		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
 	const failureRaw = pickNonEmpty(closed.stderr, closed.stdout);
 	const rawText = closed.closed
@@ -252,18 +253,10 @@ interface SharedRunRequest {
 	readonly runArgs: readonly string[];
 	readonly childEnv: NodeJS.ProcessEnv;
 	readonly background: boolean;
-	readonly useJsonEnvelope: boolean;
 }
 
 function approvalResult(proc: RunProcessResult): RoutedRunResult {
 	return { proc, useJsonEnvelope: true };
-}
-
-function forceJsonCapture(args: readonly string[]): readonly string[] {
-	const endOfFlags = args.indexOf("--");
-	return endOfFlags === -1
-		? [...args, "--json"]
-		: [...args.slice(0, endOfFlags), "--json", ...args.slice(endOfFlags)];
 }
 
 async function runWithSharedTab(
@@ -306,10 +299,15 @@ async function runWithSharedTab(
 }
 
 async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResult> {
-	const { ctx, sessionName, runArgs, childEnv, useJsonEnvelope } = req;
+	const { ctx, sessionName, runArgs, childEnv } = req;
+	if (ctx.parsed.explicitJson === false) {
+		throw new Error(
+			"Shared browser commands require JSON to track approvals. Remove --json false, or specify --session to use native plain-text output in a separate session.",
+		);
+	}
 	const run = async (): Promise<RoutedRunResult> => {
 		const proc = await runAgentBrowser({
-			args: useJsonEnvelope ? runArgs : forceJsonCapture(runArgs),
+			args: runArgs,
 			renderOverflow: createOverflowRenderer(ctx, true),
 			cwd: ctx.cwd,
 			env: childEnv,
@@ -442,7 +440,6 @@ async function runRoutedBrowserProcess(
 			runArgs: effectiveArgs,
 			childEnv,
 			background: enableBackground,
-			useJsonEnvelope,
 		});
 	}
 	const proc = await runAgentBrowser({
@@ -572,9 +569,6 @@ export function createBrowserTool(
 
 			const callCtx = buildCallContext({ cwd, params, ctx, activeFreshSessions, env, signal });
 			trackManagedSession(runtime, callCtx, true);
-			if (isSharedCloseRoute(callCtx)) {
-				return executeSharedClose(callCtx);
-			}
 
 			const useJsonEnvelope =
 				!callCtx.parsed.isInspection &&
@@ -582,6 +576,9 @@ export function createBrowserTool(
 				callCtx.parsed.explicitJson !== false;
 			let routed: RoutedRunResult;
 			try {
+				if (isSharedCloseRoute(callCtx)) {
+					return await executeSharedClose(callCtx);
+				}
 				routed = await runRoutedBrowserProcess(callCtx, useJsonEnvelope);
 			} catch (error) {
 				if (signal?.aborted === true) {

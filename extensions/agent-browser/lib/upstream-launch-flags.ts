@@ -7,7 +7,7 @@
  *   fallback, bypass precedence, trailing-slash normalization, and credential stripping.
  */
 import { existsSync, readFileSync, statfsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export interface UpstreamLaunchFlagsResult {
 	readonly flags: string[];
@@ -20,6 +20,7 @@ interface UpstreamLaunchConfig {
 	readonly proxyBypass?: string;
 	readonly userAgent?: string;
 	readonly ignoreHttpsErrors?: boolean;
+	readonly namespace?: string;
 }
 
 const MIN_DEV_SHM_AVAILABLE_BYTES = 256 * 1024 * 1024;
@@ -228,7 +229,12 @@ function readAgentBrowserJsonConfig(
 	const userAgent = readTrimmedStringField(parsed, "userAgent");
 	return {
 		...(userAgent !== undefined ? { userAgent } : {}),
-		...(projectAllowlistOnly ? {} : readTrustedConfigFields(parsed)),
+		...(projectAllowlistOnly
+			? {}
+			: {
+					...readTrustedConfigFields(parsed),
+					...(typeof parsed.namespace === "string" ? { namespace: parsed.namespace } : {}),
+				}),
 	};
 }
 
@@ -247,6 +253,20 @@ function mergeUpstreamConfigLayers(
 		? readAgentBrowserJsonConfig(join(cwd, "agent-browser.json"), true)
 		: {};
 	return { ...homeLayer, ...projectLayer };
+}
+
+export function resolveUpstreamNamespace(
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	home: string,
+): string {
+	if (env.AGENT_BROWSER_NAMESPACE !== undefined) {
+		return env.AGENT_BROWSER_NAMESPACE;
+	}
+	const explicit = env.AGENT_BROWSER_CONFIG;
+	const path =
+		explicit === undefined ? join(home, ".agent-browser", "config.json") : resolve(cwd, explicit);
+	return readAgentBrowserJsonConfig(path, false).namespace ?? "";
 }
 
 function isTruthyEnvFlag(value: string | undefined): boolean {

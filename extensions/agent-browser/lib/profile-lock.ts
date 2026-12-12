@@ -14,10 +14,16 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { DEFAULT_TIMEOUT_MS } from "./process.js";
+import { DEFAULT_TIMEOUT_MS, MAX_DERIVED_EVAL_WATCHDOG_MS } from "./process.js";
 import { probeProcess, readProcessCreationTime } from "./process-identity.js";
 
 const LOCK_POLL_MS = 100;
+const LOCK_WAIT_MS = {
+	startup: DEFAULT_TIMEOUT_MS,
+	// The holder can be running an eval with the longest supported watchdog.
+	session: MAX_DERIVED_EVAL_WATCHDOG_MS,
+} as const;
+type LockKind = keyof typeof LOCK_WAIT_MS;
 let selfCreationTime: string | undefined;
 
 function code(error: unknown): unknown {
@@ -96,8 +102,14 @@ async function reclaimDirectory(lockPath: string): Promise<void> {
 	}
 }
 
-async function acquireLock(stage: string, lockPath: string, signal?: AbortSignal): Promise<void> {
-	const deadline = Date.now() + DEFAULT_TIMEOUT_MS;
+async function acquireLock(
+	stage: string,
+	lockPath: string,
+	kind: LockKind,
+	signal?: AbortSignal,
+): Promise<void> {
+	const timeoutMs = LOCK_WAIT_MS[kind];
+	const deadline = Date.now() + timeoutMs;
 	for (;;) {
 		signal?.throwIfAborted();
 		try {
@@ -113,18 +125,22 @@ async function acquireLock(stage: string, lockPath: string, signal?: AbortSignal
 			await reclaimLock(lockPath);
 			signal?.throwIfAborted();
 			if (Date.now() >= deadline) {
-				throw new Error(`Timed out waiting for shared browser startup lock (${lockPath}).`, {
-					cause: error,
-				});
+				throw new Error(
+					`Timed out after ${timeoutMs / 1000}s waiting for shared browser ${kind} lock (${lockPath}).`,
+					{
+						cause: error,
+					},
+				);
 			}
 			await sleep(LOCK_POLL_MS, undefined, { signal });
 		}
 	}
 }
 
-export async function withProfileLock<T>(
+async function withLock<T>(
 	lockPath: string,
 	fn: () => Promise<T>,
+	kind: LockKind,
 	signal?: AbortSignal,
 ): Promise<T> {
 	signal?.throwIfAborted();
@@ -136,7 +152,7 @@ export async function withProfileLock<T>(
 		writeFileSync(join(stage, entry), `${process.pid}\n${selfCreationTime ?? ""}\n`, {
 			mode: 0o600,
 		});
-		await acquireLock(stage, lockPath, signal);
+		await acquireLock(stage, lockPath, kind, signal);
 	} catch (error) {
 		rmSync(stage, { recursive: true, force: true });
 		throw error;
@@ -148,4 +164,20 @@ export async function withProfileLock<T>(
 		unlinkSync(join(lockPath, entry));
 		removeEmptyLock(lockPath);
 	}
+}
+
+export function withProfileLock<T>(
+	lockPath: string,
+	fn: () => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	return withLock(lockPath, fn, "startup", signal);
+}
+
+export function withSessionLock<T>(
+	lockPath: string,
+	fn: () => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	return withLock(lockPath, fn, "session", signal);
 }

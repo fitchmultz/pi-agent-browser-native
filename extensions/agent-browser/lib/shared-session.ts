@@ -1,6 +1,10 @@
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { type RunProcessResult, runAgentBrowser } from "./process.js";
+import type { RunProcessResult } from "./process.js";
+import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
+import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 import {
 	type AttachedSessionRecord,
 	type Approval,
@@ -19,65 +23,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface DaemonInfo {
-	readonly active: boolean;
-	readonly pid?: number;
-	readonly cdpConnected: boolean;
+// Mirrors the local inventory in agent-browser 0.45.0 (connection.rs:get_socket_dir).
+function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
+	const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) ?? homedir();
+	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
+	const runtime = env.XDG_RUNTIME_DIR ?? "";
+	let base = override;
+	if (base.length === 0) {
+		base = runtime.length > 0 ? join(runtime, "agent-browser") : join(home, ".agent-browser");
+		if (runtime.length === 0 && home.length === 0) {
+			base = join(tmpdir(), "agent-browser");
+		}
+	}
+	const component = resolveUpstreamNamespace(env, cwd, home)
+		.replace(/([^\p{Alphabetic}\p{Number}])[^\p{Alphabetic}\p{Number}]*/gu, (_run, first: string) =>
+			first === "_" ? "_" : "-",
+		)
+		.replace(/^[-_]|[-_]$/gu, "");
+	const namespace = Array.from(component, (char) => char.toLowerCase()).join("");
+	return namespace.length > 0
+		? resolve(cwd, base, "namespaces", namespace, "run")
+		: resolve(cwd, base);
 }
 
-const INACTIVE_DAEMON_INFO: DaemonInfo = { active: false, cdpConnected: false };
-
-function isCdpConnectedRuntime(runtime: unknown): boolean {
-	if (!isRecord(runtime)) {
-		return false;
-	}
-	const effectiveLaunch = isRecord(runtime.effectiveLaunch) ? runtime.effectiveLaunch : undefined;
-	// When attached via `--cdp`, effectiveLaunch.browserLaunched is false (or runtime.cdpUrl/cdpPort is set).
-	return (
-		typeof runtime.cdpUrl === "string" ||
-		typeof runtime.cdpPort === "number" ||
-		effectiveLaunch?.browserLaunched === false ||
-		runtime.browserLaunched === true
-	);
-}
-
-function parseDaemonInfoPayload(stdout: string): DaemonInfo {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(stdout);
-	} catch {
-		return INACTIVE_DAEMON_INFO;
-	}
-	if (!isRecord(parsed) || parsed.success !== true || !isRecord(parsed.data)) {
-		return INACTIVE_DAEMON_INFO;
-	}
-	const active = parsed.data.active === true;
-	const pid =
-		typeof parsed.data.pid === "number" && Number.isInteger(parsed.data.pid)
-			? parsed.data.pid
-			: undefined;
-	return {
-		active,
-		...(pid !== undefined ? { pid } : {}),
-		cdpConnected: isCdpConnectedRuntime(parsed.data.runtime),
-	};
-}
-
-export async function queryAttachedDaemonInfo(
+/** Read the local PID sidecar without dispatching anything to the daemon. */
+export async function readActiveDaemonPid(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-): Promise<DaemonInfo> {
-	const info = await runAgentBrowser({
-		args: ["--session", sessionName, "--json", "session", "info"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
-	if (info.exitCode !== 0) {
-		return INACTIVE_DAEMON_INFO;
+): Promise<number | undefined> {
+	let value: string;
+	try {
+		value = readFileSync(join(daemonInventoryDir(cwd, env), `${sessionName}.pid`), "utf8").trim();
+	} catch (error) {
+		if (isRecord(error) && error.code === "ENOENT") {
+			return undefined;
+		}
+		throw error;
 	}
-	return parseDaemonInfoPayload(info.stdout);
+	if (!/^\d+$/u.test(value)) {
+		return undefined;
+	}
+	const pid = Number(value);
+	return Number.isSafeInteger(pid) && pid > 0 && (await matchesAgentBrowserDaemonProcess(pid, env))
+		? pid
+		: undefined;
 }
 
 export function isSameHost(
@@ -106,7 +96,9 @@ async function persistAttachedMarker(
 		readonly ownedTargetIds: string[];
 	},
 ): Promise<void> {
+	const pid = await readActiveDaemonPid(options.sessionName, options.cwd, options.env);
 	const record: AttachedSessionRecord = {
+		...(pid !== undefined ? { pid } : {}),
 		port: options.host.port,
 		browserId: options.host.browserId,
 		owners: options.owners,
@@ -114,10 +106,6 @@ async function persistAttachedMarker(
 		ownedTargetIds: options.ownedTargetIds,
 	};
 	writeSessionMarker(options.path, record);
-	const { pid } = await queryAttachedDaemonInfo(options.sessionName, options.cwd, options.env);
-	if (pid !== undefined) {
-		writeSessionMarker(options.path, { ...record, pid });
-	}
 	if (options.legacy !== options.path) {
 		rmSync(options.legacy, { force: true });
 	}
@@ -178,8 +166,8 @@ export async function readLiveAttachmentRecord(
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
 	}
-	const info = await queryAttachedDaemonInfo(sessionName, cwd, env);
-	if (info.active && pending.daemonPid !== undefined && pending.daemonPid === info.pid) {
+	const pid = await readActiveDaemonPid(sessionName, cwd, env);
+	if (pid !== undefined && pid === pending.daemonPid) {
 		return { record: stored, expired: false };
 	}
 	const record = clearPendingApproval(stored);
@@ -229,7 +217,7 @@ async function recordPendingApproval(
 	},
 ): Promise<void> {
 	const { path, record, approval, attachment, sessionName, cwd, env } = options;
-	const { pid } = await queryAttachedDaemonInfo(sessionName, cwd, env);
+	const pid = await readActiveDaemonPid(sessionName, cwd, env);
 	writeSessionMarker(path, {
 		...record,
 		pendingApproval: {
