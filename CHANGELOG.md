@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.9.78 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade Pi devDependencies to 1.10.0 (PEA-246) (#501) ([e0d9465](https://github.com/fitchmultz/pi-agent-browser-native/commit/e0d9465c16e52948a03b49141719f44c44b7fbae))
+
+### What's Changed
+
+- Test against Pi 1.10.0 (PEA-246) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/501
+- Read explicit URLs without starting a shared browser by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/502
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.77...v0.9.78
+
 ## 0.9.77 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
