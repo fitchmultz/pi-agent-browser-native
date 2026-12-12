@@ -13,7 +13,7 @@ import {
 	utimesSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -315,6 +315,45 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
+	nodeIt(
+		"uses the Unix account home for native inventory when HOME is empty or unset",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-account-home-"));
+			tempDirs.push(dir);
+			const log = join(dir, "calls.jsonl");
+			const bin = makeFakeAgentBrowser(dir, log, 0);
+			const pid = spawnFakeDaemonProcess(bin);
+			const accountHome = join(dir, "account");
+			const inventory = join(accountHome, ".agent-browser", "namespaces", "account", "run");
+			mkdirSync(inventory, { recursive: true });
+			writeFileSync(join(accountHome, ".agent-browser", "config.json"), '{"namespace":"account"}');
+			writeFileSync(join(inventory, "fixture.pid"), String(pid));
+			const userInfo = t.mock.method(os, "userInfo", () => ({
+				username: "fixture",
+				uid: 1000,
+				gid: 1000,
+				shell: "/bin/sh",
+				homedir: accountHome,
+			}));
+			for (const HOME of ["", undefined]) {
+				const env = { HOME, PI_AGENT_BROWSER_BIN: bin };
+				assert.equal(await readActiveDaemonPid("fixture", dir, env), pid);
+			}
+			userInfo.mock.mockImplementation(() => {
+				throw new Error("No account data");
+			});
+			t.mock.method(os, "tmpdir", () => dir);
+			mkdirSync(join(dir, "agent-browser"));
+			writeFileSync(join(dir, "agent-browser", "fixture.pid"), String(pid));
+			assert.equal(
+				await readActiveDaemonPid("fixture", dir, { HOME: "", PI_AGENT_BROWSER_BIN: bin }),
+				pid,
+			);
+			assert.equal(existsSync(log), false);
+		},
+	);
+
 	nodeIt(
 		"follows symlinks before resolving parent components in native socket and config paths",
 		{ skip: process.platform === "win32" },

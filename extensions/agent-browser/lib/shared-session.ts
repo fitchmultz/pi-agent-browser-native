@@ -1,5 +1,5 @@
 import { readFileSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import os from "node:os";
 import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { resolveNativePath } from "./config.js";
@@ -24,16 +24,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function daemonHome(env: NodeJS.ProcessEnv): string {
+	if (process.platform === "win32") {
+		return env.USERPROFILE ?? os.homedir();
+	}
+	const home = env.HOME ?? "";
+	if (home.length > 0) {
+		return home;
+	}
+	try {
+		return os.userInfo().homedir;
+	} catch {
+		return "";
+	}
+}
+
 // Mirrors the local inventory in agent-browser 0.45.0 (connection.rs:get_socket_dir).
 function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
-	const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) ?? homedir();
+	const home = daemonHome(env);
 	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
 	const runtime = env.XDG_RUNTIME_DIR ?? "";
 	let base = override;
 	if (base.length === 0) {
 		base = runtime.length > 0 ? `${runtime}${sep}agent-browser` : `${home}${sep}.agent-browser`;
 		if (runtime.length === 0 && home.length === 0) {
-			base = `${tmpdir()}${sep}agent-browser`;
+			base = `${os.tmpdir()}${sep}agent-browser`;
 		}
 	}
 	const component = resolveUpstreamNamespace(env, cwd, home)
