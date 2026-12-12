@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgv, type ParsedArgv } from "./argv.js";
+import { type BrowserEndpoint, parseBrowserEndpoint } from "./browser-cdp.js";
 
 export type TabSyncAction = "new" | "switch" | "close";
 
@@ -12,6 +13,16 @@ export interface TabSyncUpdate {
 interface SessionOwners {
 	readonly pid?: number;
 	readonly owners: number[];
+	readonly pendingAttachment?: PendingAttachment;
+}
+
+export interface AttachmentApproval {
+	readonly id: string;
+	readonly action: string;
+}
+
+export interface PendingAttachment extends BrowserEndpoint, AttachmentApproval {
+	readonly existingTarget?: string;
 }
 
 export interface AttachedSessionRecord extends SessionOwners {
@@ -56,14 +67,35 @@ export function markerPath(directory: string, sessionName: string): string {
 	return join(directory, ".pi-tabs", `${sessionName}.json`);
 }
 
+function parsePendingAttachment(raw: unknown): PendingAttachment | undefined {
+	if (!isRecord(raw)) {
+		return undefined;
+	}
+	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
+	const id = nonEmptyString(raw.id);
+	const action = nonEmptyString(raw.action);
+	const existingTarget = nonEmptyString(raw.existingTarget);
+	return endpoint !== undefined && id !== undefined && action !== undefined
+		? { ...endpoint, id, action, ...(existingTarget !== undefined ? { existingTarget } : {}) }
+		: undefined;
+}
+
+function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
+	const pendingAttachment = parsePendingAttachment(record.pendingAttachment);
+	return {
+		owners: parseNumberArray(record.owners),
+		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
+		...(pendingAttachment !== undefined ? { pendingAttachment } : {}),
+	};
+}
+
 function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
 	if (!isRecord(record)) {
 		return undefined;
 	}
-	const owners = parseNumberArray(record.owners);
-	const pid = typeof record.pid === "number" ? { pid: record.pid } : {};
+	const owners = parseSessionOwners(record);
 	if (record.daemonOnly === true && record.port === undefined) {
-		return { daemonOnly: true, owners, ...pid };
+		return { daemonOnly: true, ...owners };
 	}
 	if (!isValidPort(record.port)) {
 		return undefined;
@@ -72,10 +104,9 @@ function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
 	return {
 		port: record.port,
 		...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
-		...pid,
+		...owners,
 		...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
 		...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
-		owners,
 	};
 }
 
@@ -104,15 +135,27 @@ export function getOwnedTargets(record: AttachedSessionRecord): string[] {
 	return targetId !== undefined ? [targetId] : [];
 }
 
-export function extractTargetId(stdout: string): string | undefined {
-	const parsed = parseJsonSafe(stdout);
-	if (!isRecord(parsed) || !isRecord(parsed.data)) {
-		return undefined;
-	}
-	return nonEmptyString(parsed.data.targetId);
+export function readResponseData(response: unknown): Record<string, unknown> | undefined {
+	return isRecord(response) && response.success === true && isRecord(response.data)
+		? response.data
+		: undefined;
 }
 
-function parseJsonSafe(stdout: string): unknown {
+export function readAttachmentApproval(
+	data: Record<string, unknown> | undefined,
+): AttachmentApproval | undefined {
+	if (data?.confirmation_required !== true) {
+		return undefined;
+	}
+	const id = nonEmptyString(data.confirmation_id);
+	const action = nonEmptyString(data.action);
+	if (id === undefined || action === undefined) {
+		throw new Error("Shared tab attachment returned a confirmation without an ID or action.");
+	}
+	return { id, action };
+}
+
+export function parseJsonSafe(stdout: string): unknown {
 	const trimmed = stdout.trim();
 	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
 		return undefined;

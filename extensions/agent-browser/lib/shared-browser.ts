@@ -24,18 +24,26 @@ import {
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
 } from "./direct-browser.js";
-import { runAgentBrowser, withBackgroundEnv } from "./process.js";
+import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { matchesAgentBrowserDaemonProcess, probeProcess } from "./process-identity.js";
 import { withProfileLock } from "./profile-lock.js";
+import {
+	type AttachmentAttempt,
+	isSameHost,
+	queryAttachedDaemonInfo,
+	recordAttachmentAttempt,
+} from "./shared-session.js";
 import {
 	applyTabSyncUpdates,
 	type AttachedSessionRecord,
 	didUnexpectedlyLaunchLocalBrowser,
 	extractTabSyncUpdates,
-	extractTargetId,
 	getOwnedTargets,
 	isStaleCdpError,
 	markerPath,
+	parseJsonSafe,
+	readAttachmentApproval,
+	readResponseData,
 	readSessionMarker,
 	type SharedSessionRecord,
 	type TabSyncUpdate,
@@ -190,67 +198,6 @@ export async function ensureSharedHost(options: {
 	});
 }
 
-interface DaemonInfo {
-	readonly active: boolean;
-	readonly pid?: number;
-	readonly cdpConnected: boolean;
-}
-
-const INACTIVE_DAEMON_INFO: DaemonInfo = { active: false, cdpConnected: false };
-
-function isCdpConnectedRuntime(runtime: unknown): boolean {
-	if (!isRecord(runtime)) {
-		return false;
-	}
-	const effectiveLaunch = isRecord(runtime.effectiveLaunch) ? runtime.effectiveLaunch : undefined;
-	// When attached via `--cdp`, effectiveLaunch.browserLaunched is false (or runtime.cdpUrl/cdpPort is set).
-	return (
-		typeof runtime.cdpUrl === "string" ||
-		typeof runtime.cdpPort === "number" ||
-		effectiveLaunch?.browserLaunched === false ||
-		runtime.browserLaunched === true
-	);
-}
-
-function parseDaemonInfoPayload(stdout: string): DaemonInfo {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(stdout);
-	} catch {
-		return INACTIVE_DAEMON_INFO;
-	}
-	if (!isRecord(parsed) || parsed.success !== true || !isRecord(parsed.data)) {
-		return INACTIVE_DAEMON_INFO;
-	}
-	const active = parsed.data.active === true;
-	const pid =
-		typeof parsed.data.pid === "number" && Number.isInteger(parsed.data.pid)
-			? parsed.data.pid
-			: undefined;
-	return {
-		active,
-		...(pid !== undefined ? { pid } : {}),
-		cdpConnected: isCdpConnectedRuntime(parsed.data.runtime),
-	};
-}
-
-async function queryAttachedDaemonInfo(
-	sessionName: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<DaemonInfo> {
-	const info = await runAgentBrowser({
-		args: ["--session", sessionName, "--json", "session", "info"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
-	if (info.exitCode !== 0) {
-		return INACTIVE_DAEMON_INFO;
-	}
-	return parseDaemonInfoPayload(info.stdout);
-}
-
 /**
  * Close an orphaned page target directly through Chromium's loopback CDP HTTP endpoint
  * (`PUT /json/close/<targetId>`). Bypasses the host daemon's cached tab list and never
@@ -358,13 +305,6 @@ async function hasTarget(port: number, targetId: string): Promise<boolean> {
 	);
 }
 
-function isSameHost(prev: AttachedSessionRecord | undefined, host: SharedHostInfo): boolean {
-	if (!prev || prev.port !== host.port) {
-		return false;
-	}
-	return prev.browserId === host.browserId;
-}
-
 async function resolveAttachmentLiveness(
 	prev: AttachedSessionRecord | undefined,
 	sessionName: string,
@@ -461,6 +401,23 @@ async function resolveReusableTarget(
 	return (await hasTarget(port, prev.targetId)) ? prev.targetId : undefined;
 }
 
+function decodeAttachmentAttempt(
+	result: RunProcessResult,
+	existingTarget: string | undefined,
+	sessionName: string,
+): AttachmentAttempt {
+	const data = readResponseData(parseJsonSafe(result.stdout));
+	const approval = readAttachmentApproval(data);
+	if (approval !== undefined) {
+		return { approval, proc: result };
+	}
+	const targetId = existingTarget ?? data?.targetId;
+	if (typeof targetId !== "string" || !hasText(targetId)) {
+		throw new Error(`Shared tab attachment for "${sessionName}" returned no target ID.`);
+	}
+	return { targetId };
+}
+
 async function attachSessionTab(options: {
 	readonly sessionName: string;
 	readonly host: SharedHostInfo;
@@ -469,7 +426,7 @@ async function attachSessionTab(options: {
 	readonly background: boolean;
 	readonly existingTarget: string | undefined;
 	readonly signal?: AbortSignal;
-}): Promise<string | undefined> {
+}): Promise<AttachmentAttempt> {
 	const { sessionName, host, cwd, env, background, existingTarget } = options;
 	if ((await verifyBrowserEndpoint(host)) !== "match") {
 		throw new Error(`Shared browser endpoint changed on CDP port ${host.port}; retry the call.`);
@@ -496,7 +453,7 @@ async function attachSessionTab(options: {
 		const detail = formatFailureDetail(result.stderr, result.stdout, result.exitCode);
 		throw new Error(result.spawnError ?? `Failed to attach session "${sessionName}": ${detail}`);
 	}
-	return existingTarget ?? extractTargetId(result.stdout);
+	return decodeAttachmentAttempt(result, existingTarget, sessionName);
 }
 
 function reusableAttachment(
@@ -508,52 +465,12 @@ function reusableAttachment(
 	return sameHost &&
 		prev !== undefined &&
 		prev.owners.length > 0 &&
+		prev.pendingAttachment === undefined &&
 		liveness.alive &&
 		liveness.cdpConnected !== false &&
 		!forceReattach
 		? prev
 		: undefined;
-}
-
-async function persistAttachedMarker(options: {
-	readonly path: string;
-	readonly legacy: string;
-	readonly host: SharedHostInfo;
-	readonly owners: number[];
-	readonly targetId: string | undefined;
-	readonly ownedTargetIds: string[];
-	readonly sessionName: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-}): Promise<void> {
-	const record: AttachedSessionRecord = {
-		port: options.host.port,
-		browserId: options.host.browserId,
-		owners: options.owners,
-		...(hasText(options.targetId) ? { targetId: options.targetId } : {}),
-		ownedTargetIds: options.ownedTargetIds,
-	};
-	writeSessionMarker(options.path, record);
-	const { pid } = await queryAttachedDaemonInfo(options.sessionName, options.cwd, options.env);
-	if (pid !== undefined) {
-		writeSessionMarker(options.path, { ...record, pid });
-	}
-	if (options.legacy !== options.path) {
-		rmSync(options.legacy, { force: true });
-	}
-}
-
-function resolveNextOwnedTargets(
-	prev: AttachedSessionRecord | undefined,
-	sameHost: boolean,
-	existingTarget: string | undefined,
-	targetId: string | undefined,
-): string[] {
-	const owned = new Set<string>(sameHost && prev !== undefined ? getOwnedTargets(prev) : []);
-	if (existingTarget === undefined && hasText(targetId)) {
-		owned.add(targetId);
-	}
-	return [...owned];
 }
 
 /** One daemon name per Pi root, including when its selected profile changes. */
@@ -566,12 +483,12 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	readonly background?: boolean;
 	readonly forceReattach?: boolean;
 	readonly signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<RunProcessResult | undefined> {
 	const env = options.env ?? process.env;
 	const { sessionName, host, cwd } = options;
 	const path = markerPath(getSharedProfilesRoot(env), sessionName);
 	const legacy = markerPath(host.profileDir, sessionName);
-	await withProfileLock(`${path}.lock`, async () => {
+	return withProfileLock(`${path}.lock`, async () => {
 		options.signal?.throwIfAborted();
 		const record = readSessionMarker(path) ?? readSessionMarker(legacy);
 		const prev = record?.port !== undefined ? record : undefined;
@@ -595,7 +512,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			env,
 		});
 		const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
-		const targetId = await attachSessionTab({
+		const attempt = await attachSessionTab({
 			sessionName,
 			host,
 			cwd,
@@ -604,14 +521,14 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			existingTarget,
 			...(options.signal ? { signal: options.signal } : {}),
 		});
-		const ownedTargetIds = resolveNextOwnedTargets(prev, sameHost, existingTarget, targetId);
-		await persistAttachedMarker({
+		return recordAttachmentAttempt({
 			path,
 			legacy,
 			host,
 			owners,
-			targetId,
-			ownedTargetIds,
+			prev: sameHost ? prev : undefined,
+			existingTarget,
+			attempt,
 			sessionName,
 			cwd,
 			env,

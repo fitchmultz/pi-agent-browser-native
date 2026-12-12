@@ -171,8 +171,12 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 	if (policy !== -1) state.deny = JSON.parse(fs.readFileSync(args[policy + 1], "utf8")).deny;
 	const confirmation = args.indexOf("--confirm-actions");
 	if (confirmation !== -1) state.confirm = args[confirmation + 1];
-	if (args.includes("--cdp")) state.attached = true;
 	const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
+	const park = (action, id) => {
+		state.pending = { action, id };
+		save();
+		reply({ confirmation_required: true, confirmation_id: id, action });
+	};
 	if (args.includes("read")) {
 		if (state.deny?.includes("read")) {
 			save();
@@ -180,22 +184,29 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 			process.exit(1);
 		}
 		if (state.confirm === "read") {
-			state.pending = "read";
-			save();
-			reply({ confirmation_required: true, confirmation_id: "fixture-approval", action: "read" });
+			park("read", "fixture-approval");
 		}
+	}
+	if (args.includes("tab") && args.includes("new") && state.confirm === "tab_new") {
+		park("tab_new", "fixture-tab-approval");
 	}
 	if (args.includes("confirm") || args.includes("deny")) {
 		const confirmationIndex = args.findIndex((arg) => arg === "confirm" || arg === "deny");
-		if (args[confirmationIndex + 1] !== "fixture-approval" || state.pending === undefined) {
+		const pending = state.pending;
+		if (pending === undefined || args[confirmationIndex + 1] !== pending.id) {
 			console.log(JSON.stringify({ success: false, error: "No pending confirmation" }));
 			process.exit(1);
 		}
-		const action = state.pending;
 		delete state.pending;
+		if (args.includes("confirm") && pending.action === "tab_new") {
+			state.attached = true;
+			save();
+			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } });
+		}
 		save();
-		reply({ action });
+		reply({ action: pending.action, ...(args.includes("deny") ? { denied: true } : {}) });
 	}
+	if (args.includes("--cdp")) state.attached = true;
 	save();
 }
 if (args.includes("session") && args.includes("info")) {
@@ -241,6 +252,49 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
+	nodeIt("surfaces a parked first attachment and owns the tab only after confirm", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
+		tempDirs.push(cwd);
+		const cdp = await startMockCdpServer();
+		const log = join(cwd, "calls.jsonl");
+		const env = {
+			...process.env,
+			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
+			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+			PI_AGENT_BROWSER_MODE: "shared",
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			FAKE_TRACK_ROOT_STATE: "1",
+		};
+		const rootId = "approval-root";
+		const ctx = await createTestToolContext(cwd, rootId);
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const run = (args: string[]) => tool.execute("approval", { args }, undefined, undefined, ctx);
+		const marker = join(cwd, ".pi-tabs", `${buildRootSessionName(rootId)}.json`);
+		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
+		assert.equal(
+			(await run(["--confirm-actions", "tab_new", "read", "https://example.com/docs"])).isError,
+			false,
+		);
+		for (const resolution of ["deny", "confirm"]) {
+			const parked = await run(["get", "title"]);
+			const data = expectRecord(expectRecord(parked.structuredContent, "parked").data, "approval");
+			assert.equal(data.confirmation_required, true);
+			assert.equal(data.confirmation_id, "fixture-tab-approval");
+			assert.equal(record().port, undefined);
+			assert.doesNotMatch(readFileSync(log, "utf8"), /"get","title"/u);
+			assert.equal((await run([resolution, data.confirmation_id])).isError, false);
+		}
+		assert.equal(record().port, cdp.port);
+		assert.equal(record().targetId, "T2");
+		assert.deepEqual(record().ownedTargetIds, ["T2"]);
+		const beforeRetry = readFileSync(log, "utf8").length;
+		assert.equal((await run(["get", "title"])).isError, false);
+		assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeRetry), /"--cdp"/u);
+		assert.equal((await run(["close"])).isError, false);
+		assert.deepEqual(cdp.closedTargets, ["T2"]);
+	});
+
 	nodeIt("enforces the root's action policy on a later URL read without reattaching", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-policy-read-"));
 		tempDirs.push(cwd);
