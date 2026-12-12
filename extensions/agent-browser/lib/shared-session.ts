@@ -1,7 +1,8 @@
 import { readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
+import { resolveNativePath } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
@@ -30,9 +31,9 @@ function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
 	const runtime = env.XDG_RUNTIME_DIR ?? "";
 	let base = override;
 	if (base.length === 0) {
-		base = runtime.length > 0 ? join(runtime, "agent-browser") : join(home, ".agent-browser");
+		base = runtime.length > 0 ? `${runtime}${sep}agent-browser` : `${home}${sep}.agent-browser`;
 		if (runtime.length === 0 && home.length === 0) {
-			base = join(tmpdir(), "agent-browser");
+			base = `${tmpdir()}${sep}agent-browser`;
 		}
 	}
 	const component = resolveUpstreamNamespace(env, cwd, home)
@@ -41,9 +42,8 @@ function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
 		)
 		.replace(/^[-_]|[-_]$/gu, "");
 	const namespace = Array.from(component, (char) => char.toLowerCase()).join("");
-	return namespace.length > 0
-		? resolve(cwd, base, "namespaces", namespace, "run")
-		: resolve(cwd, base);
+	const directory = namespace.length > 0 ? [base, "namespaces", namespace, "run"].join(sep) : base;
+	return resolveNativePath(directory, cwd);
 }
 
 /** Read the local PID sidecar without dispatching anything to the daemon. */
@@ -54,7 +54,7 @@ export async function readActiveDaemonPid(
 ): Promise<number | undefined> {
 	let value: string;
 	try {
-		value = readFileSync(join(daemonInventoryDir(cwd, env), `${sessionName}.pid`), "utf8").trim();
+		value = readFileSync(`${daemonInventoryDir(cwd, env)}${sep}${sessionName}.pid`, "utf8").trim();
 	} catch (error) {
 		if (isRecord(error) && error.code === "ENOENT") {
 			return undefined;

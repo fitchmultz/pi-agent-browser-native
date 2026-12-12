@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
 import {
@@ -184,6 +184,18 @@ export function resolvePathSafe(targetPath: string, baseDir?: string): string {
 		return resolve(targetPath);
 	}
 	return resolve(resolveWorkingDirectory(baseDir), targetPath);
+}
+
+/** Use the CLI's working directory without normalizing symlinks followed by `..` in its paths. */
+export function resolveNativePath(targetPath: string, cwd: string): string {
+	const root = parse(targetPath).root;
+	if (root !== "" && !(sep === "\\" && (root.length === 1 || root.endsWith(":")))) {
+		return targetPath;
+	}
+	const base = resolveWorkingDirectory(cwd);
+	// On Windows, resolve a drive-relative or root-relative prefix, never the path after it.
+	const parent = root === "" ? base : resolve(base, root);
+	return `${parent}${parent.endsWith(sep) ? "" : sep}${targetPath.slice(root.length)}`;
 }
 
 export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {

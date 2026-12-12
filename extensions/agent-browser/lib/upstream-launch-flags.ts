@@ -7,7 +7,8 @@
  *   fallback, bypass precedence, trailing-slash normalization, and credential stripping.
  */
 import { existsSync, readFileSync, statfsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, sep } from "node:path";
+import { resolveNativePath } from "./config.js";
 
 export interface UpstreamLaunchFlagsResult {
 	readonly flags: string[];
@@ -264,8 +265,13 @@ export function resolveUpstreamNamespace(
 		return env.AGENT_BROWSER_NAMESPACE;
 	}
 	const explicit = env.AGENT_BROWSER_CONFIG;
-	const path =
-		explicit === undefined ? join(home, ".agent-browser", "config.json") : resolve(cwd, explicit);
+	if (explicit === undefined && home.length === 0) {
+		return "";
+	}
+	const path = resolveNativePath(
+		explicit ?? [home, ".agent-browser", "config.json"].join(sep),
+		cwd,
+	);
 	return readAgentBrowserJsonConfig(path, false).namespace ?? "";
 }
 

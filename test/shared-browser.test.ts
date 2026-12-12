@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	readdirSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 	utimesSync,
 } from "node:fs";
@@ -29,6 +30,8 @@ import {
 	openSharedAuthWindow,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
+import { readActiveDaemonPid } from "../extensions/agent-browser/lib/shared-session.js";
+import { resolveUpstreamNamespace } from "../extensions/agent-browser/lib/upstream-launch-flags.js";
 import {
 	closeServer,
 	createTestEventsPi,
@@ -312,6 +315,40 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
+	nodeIt(
+		"follows symlinks before resolving parent components in native socket and config paths",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-inventory-"));
+			tempDirs.push(dir);
+			const cwd = join(dir, "cwd");
+			const bin = makeFakeAgentBrowser(dir, join(dir, "calls.jsonl"), 0);
+			const pid = spawnFakeDaemonProcess(bin);
+			mkdirSync(join(cwd, "a"), { recursive: true });
+			mkdirSync(join(cwd, "b", "nested"), { recursive: true });
+			symlinkSync(join(cwd, "b", "nested"), join(cwd, "a", "link"), "dir");
+			writeFileSync(join(cwd, "a", "config.json"), JSON.stringify({ namespace: "wrong" }));
+			writeFileSync(join(cwd, "b", "config.json"), JSON.stringify({ namespace: "right" }));
+			const inventory = join(cwd, "b", "run", "namespaces", "right", "run");
+			mkdirSync(inventory, { recursive: true });
+			writeFileSync(join(inventory, "fixture.pid"), String(pid));
+			for (const prefix of ["", `${cwd}/`]) {
+				const env = {
+					PI_AGENT_BROWSER_BIN: bin,
+					AGENT_BROWSER_CONFIG: `${prefix}a/link/../config.json`,
+					AGENT_BROWSER_SOCKET_DIR: `${prefix}a/link/../run`,
+				};
+				assert.deepEqual(
+					{
+						namespace: resolveUpstreamNamespace(env, cwd, dir),
+						pid: await readActiveDaemonPid("fixture", cwd, env),
+					},
+					{ namespace: "right", pid },
+				);
+			}
+		},
+	);
+
 	async function setupTabApproval(confirmActions = "tab_new") {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
 		tempDirs.push(cwd);
