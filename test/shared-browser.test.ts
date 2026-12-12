@@ -155,12 +155,17 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 	const session = args[args.indexOf("--session") + 1];
 	const statePath = path.join(${JSON.stringify(dir)}, session + ".fixture.json");
 	const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
-	const reply = (data) => {
-		console.log(JSON.stringify({ success: true, data, error: null }));
-		process.exit(0);
+	const reply = (data, pad = false) => {
+		const output = JSON.stringify({ success: true, data, error: null });
+		if (pad) {
+			process.stdout.write(output + " ".repeat(270_000), () => process.exit(0));
+		} else {
+			console.log(output);
+			process.exit(0);
+		}
 	};
 	if (args.includes("session") && args.includes("info")) {
-		reply({ active: state.active === true, runtime: { browserLaunched: state.attached === true } });
+		reply({ active: state.active === true, pid: state.pid ?? process.ppid, runtime: { browserLaunched: state.attached === true } });
 	}
 	if (args.includes("close")) {
 		fs.rmSync(statePath, { force: true });
@@ -188,20 +193,25 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 		}
 	}
 	if (args.includes("tab") && args.includes("new") && state.confirm === "tab_new") {
-		park("tab_new", "fixture-tab-approval");
+		park("tab_new", "fixture-tab-" + require("node:crypto").randomUUID());
 	}
 	if (args.includes("confirm") || args.includes("deny")) {
-		const confirmationIndex = args.findIndex((arg) => arg === "confirm" || arg === "deny");
 		const pending = state.pending;
-		if (pending === undefined || args[confirmationIndex + 1] !== pending.id) {
+		if (pending === undefined) {
 			console.log(JSON.stringify({ success: false, error: "No pending confirmation" }));
 			process.exit(1);
 		}
 		delete state.pending;
+		const json = args.lastIndexOf("--json");
+		if (args.includes("deny") && (json === -1 || args[json + 1] === "false")) {
+			save();
+			console.log("✓ Action denied");
+			process.exit(0);
+		}
 		if (args.includes("confirm") && pending.action === "tab_new") {
 			state.attached = true;
 			save();
-			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } });
+			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } }, process.env.FAKE_APPROVAL_OVERFLOW === "1");
 		}
 		save();
 		reply({ action: pending.action, ...(args.includes("deny") ? { denied: true } : {}) });
@@ -252,12 +262,12 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
-	nodeIt("surfaces a parked first attachment and owns the tab only after confirm", async () => {
+	async function setupTabApproval() {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
 		tempDirs.push(cwd);
 		const cdp = await startMockCdpServer();
 		const log = join(cwd, "calls.jsonl");
-		const env = {
+		const env: NodeJS.ProcessEnv = {
 			...process.env,
 			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
 			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
@@ -270,21 +280,89 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		const ctx = await createTestToolContext(cwd, rootId);
 		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
 		const run = (args: string[]) => tool.execute("approval", { args }, undefined, undefined, ctx);
-		const marker = join(cwd, ".pi-tabs", `${buildRootSessionName(rootId)}.json`);
+		const sessionName = buildRootSessionName(rootId);
+		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
 		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
+		const park = async () => {
+			const parked = await run(["--json", "get", "title"]);
+			const data = expectRecord(expectRecord(parked.structuredContent, "parked").data, "approval");
+			assert.equal(data.confirmation_required, true);
+			assert.equal(typeof data.confirmation_id, "string");
+			return String(data.confirmation_id);
+		};
 		assert.equal(
 			(await run(["--confirm-actions", "tab_new", "read", "https://example.com/docs"])).isError,
 			false,
 		);
+		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
+	}
+
+	nodeIt("retries an outstanding attachment without replacing its approval", async () => {
+		const { cwd, log, sessionName, run, record, park } = await setupTabApproval();
+		const firstId = await park();
+		assert.equal(await park(), firstId);
+		const textRetry = await run(["--json", "false", "get", "title"]);
+		assert.equal(parseJsonRecord(getFirstText(textRetry.content)).confirmation_id, firstId);
 		for (const resolution of ["deny", "confirm"]) {
-			const parked = await run(["get", "title"]);
-			const data = expectRecord(expectRecord(parked.structuredContent, "parked").data, "approval");
-			assert.equal(data.confirmation_required, true);
-			assert.equal(data.confirmation_id, "fixture-tab-approval");
-			assert.equal(record().port, undefined);
-			assert.doesNotMatch(readFileSync(log, "utf8"), /"get","title"/u);
-			assert.equal((await run([resolution, data.confirmation_id])).isError, false);
+			assert.equal((await run([resolution, "wrong-id"])).isError, true);
 		}
+		const firstCalls = readFileSync(log, "utf8");
+		assert.equal(firstCalls.match(/"tab","new","about:blank"/gu)?.length, 1);
+		assert.doesNotMatch(firstCalls, /"get","title"|"wrong-id"/u);
+		assert.equal(record().port, undefined);
+
+		const denied = await run(["deny", firstId]);
+		assert.equal(denied.isError, false);
+		assert.equal(record().pendingAttachment, undefined);
+		assert.equal(record().port, undefined);
+
+		const staleId = await park();
+		const statePath = join(cwd, `${sessionName}.fixture.json`);
+		// Simulate the root daemon being replaced while a marker survives on disk.
+		writeFileSync(statePath, JSON.stringify({ active: true, pid: 23456, confirm: "tab_new" }));
+		assert.equal((await run(["confirm", staleId])).isError, true);
+		assert.doesNotMatch(readFileSync(log, "utf8"), new RegExp(`"confirm","${staleId}"`, "u"));
+		const currentId = await park();
+		assert.notEqual(currentId, staleId);
+		assert.equal((await run(["confirm", staleId])).isError, true);
+		writeFileSync(statePath, JSON.stringify({ active: true, pid: 34567, confirm: "tab_new" }));
+		const restartedId = await park();
+		assert.notEqual(restartedId, currentId);
+		const resolved = await run(["--json", "deny", restartedId]);
+		assert.deepEqual(parseJsonRecord(getFirstText(resolved.content)), {
+			success: true,
+			data: { action: "tab_new", denied: true },
+			error: null,
+		});
+	});
+
+	nodeIt("renders tracked resolutions as plain text inline and in saved output", async () => {
+		const { cwd, cdp, log, env, ctx, tool, run, record, park } = await setupTabApproval();
+		const firstId = await park();
+		const denied = await run(["--json", "false", "deny", firstId]);
+		assert.equal(denied.isError, false);
+		assert.deepEqual(parseJsonRecord(getFirstText(denied.content)), {
+			action: "tab_new",
+			denied: true,
+		});
+		assert.equal(record().pendingAttachment, undefined);
+
+		const currentId = await park();
+		env.FAKE_APPROVAL_OVERFLOW = "1";
+		const outputPath = join(cwd, "approved.txt");
+		const approved = await tool.execute(
+			"approval",
+			{ args: ["--json", "false", "confirm", currentId], outputPath },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(approved.isError, false);
+		assert.deepEqual(parseJsonRecord(readFileSync(outputPath, "utf8")), {
+			confirmed: true,
+			action: "tab_new",
+			result: { id: currentId, success: true, data: { targetId: "T2" } },
+		});
 		assert.equal(record().port, cdp.port);
 		assert.equal(record().targetId, "T2");
 		assert.deepEqual(record().ownedTargetIds, ["T2"]);

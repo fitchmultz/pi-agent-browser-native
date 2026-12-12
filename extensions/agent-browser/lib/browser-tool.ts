@@ -244,8 +244,8 @@ async function syncSharedTabsAfterRun(
 
 interface RoutedRunResult {
 	readonly proc: RunProcessResult;
+	readonly useJsonEnvelope: boolean;
 	readonly tabSyncWarning?: string;
-	readonly attachmentApproval?: true;
 }
 
 interface SharedRunRequest {
@@ -254,7 +254,6 @@ interface SharedRunRequest {
 	readonly runArgs: readonly string[];
 	readonly childEnv: NodeJS.ProcessEnv;
 	readonly background: boolean;
-	readonly overflow: NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]>;
 	readonly useJsonEnvelope: boolean;
 }
 
@@ -265,9 +264,9 @@ function needsSharedTab(parsed: ParsedArgv): boolean {
 
 async function runSharedWithoutTab(
 	req: SharedRunRequest,
-	run: (args: readonly string[]) => Promise<RunProcessResult>,
+	run: (forceJson?: boolean) => Promise<RoutedRunResult>,
 ): Promise<RoutedRunResult> {
-	const { ctx, sessionName, runArgs, useJsonEnvelope } = req;
+	const { ctx, sessionName } = req;
 	await retainSharedSessionOwner({
 		sessionName,
 		ownerPid: ctx.ownerPid,
@@ -275,23 +274,20 @@ async function runSharedWithoutTab(
 		...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 		env: ctx.env,
 	});
-	const confirmationId = ctx.parsed.command === "read" ? undefined : ctx.parsed.subcommand;
-	if (confirmationId === undefined) {
-		return { proc: await run(runArgs) };
+	if (ctx.parsed.command === "read") {
+		return run();
 	}
-	return {
-		proc: await runSharedAttachmentConfirmation({
-			sessionName,
-			confirmationId,
-			cwd: ctx.cwd,
-			env: ctx.env,
-			run: (needsJson) => run(needsJson && !useJsonEnvelope ? [...runArgs, "--json"] : runArgs),
-		}),
-	};
+	return runSharedAttachmentConfirmation({
+		sessionName,
+		confirmationId: ctx.parsed.subcommand,
+		cwd: ctx.cwd,
+		env: ctx.env,
+		run,
+	});
 }
 
 async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResult> {
-	const { ctx, sessionName, runArgs, childEnv, overflow, useJsonEnvelope } = req;
+	const { ctx, sessionName, runArgs, childEnv, useJsonEnvelope } = req;
 	const attach = async (forceReattach: boolean) => {
 		const host = await ensureSharedHost({
 			config: ctx.config,
@@ -311,38 +307,47 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
 	};
-	const runOnce = (args = runArgs): Promise<RunProcessResult> =>
-		runAgentBrowser({
-			args,
-			renderOverflow: overflow,
+	const runOnce = async (forceJson = false): Promise<RoutedRunResult> => {
+		const captureJson = useJsonEnvelope || forceJson;
+		const proc = await runAgentBrowser({
+			args: forceJson && !useJsonEnvelope ? [...runArgs, "--json"] : runArgs,
+			renderOverflow: createOverflowRenderer(ctx, captureJson),
 			cwd: ctx.cwd,
 			env: childEnv,
 			...(ctx.params.stdin !== undefined ? { stdin: ctx.params.stdin } : {}),
 			timeoutMs: ctx.timeoutMs,
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
+		return { proc, useJsonEnvelope: captureJson };
+	};
 	if (!needsSharedTab(ctx.parsed)) {
 		return runSharedWithoutTab(req, runOnce);
 	}
 	const parked = await attach(false);
 	if (parked !== undefined) {
-		return { proc: parked, attachmentApproval: true };
+		return { proc: parked, useJsonEnvelope: true };
 	}
-	const proc = await runOnce();
+	const result = await runOnce();
+	const { proc } = result;
 	if (!shouldReattachSharedCall(proc)) {
 		const tabSyncWarning = await syncSharedTabsAfterRun(ctx, sessionName, proc, useJsonEnvelope);
-		return { proc, ...(hasText(tabSyncWarning) ? { tabSyncWarning } : {}) };
+		return { ...result, ...(hasText(tabSyncWarning) ? { tabSyncWarning } : {}) };
 	}
 	if (hasText(proc.spill?.path) && !hasText(ctx.params.outputPath)) {
 		rmSync(proc.spill.path, { force: true });
 	}
 	const reattachApproval = await attach(true);
 	if (reattachApproval !== undefined) {
-		return { proc: reattachApproval, attachmentApproval: true };
+		return { proc: reattachApproval, useJsonEnvelope: true };
 	}
 	const retried = await runOnce();
-	const tabSyncWarning = await syncSharedTabsAfterRun(ctx, sessionName, retried, useJsonEnvelope);
-	return { proc: retried, ...(hasText(tabSyncWarning) ? { tabSyncWarning } : {}) };
+	const tabSyncWarning = await syncSharedTabsAfterRun(
+		ctx,
+		sessionName,
+		retried.proc,
+		useJsonEnvelope,
+	);
+	return { ...retried, ...(hasText(tabSyncWarning) ? { tabSyncWarning } : {}) };
 }
 
 function resolveManagedFreshSession(
@@ -425,7 +430,6 @@ async function runRoutedBrowserProcess(
 		...(useJsonEnvelope && callCtx.parsed.explicitJson !== true ? ["--json"] : []),
 		...callCtx.params.args,
 	];
-	const overflow = createOverflowRenderer(callCtx, useJsonEnvelope);
 	if (callCtx.route.kind === "shared" && hasText(callCtx.route.sessionName)) {
 		return attachAndRunShared({
 			ctx: callCtx,
@@ -433,20 +437,19 @@ async function runRoutedBrowserProcess(
 			runArgs: effectiveArgs,
 			childEnv,
 			background: enableBackground,
-			overflow,
 			useJsonEnvelope,
 		});
 	}
 	const proc = await runAgentBrowser({
 		args: effectiveArgs,
-		renderOverflow: overflow,
+		renderOverflow: createOverflowRenderer(callCtx, useJsonEnvelope),
 		cwd: callCtx.cwd,
 		env: childEnv,
 		...(callCtx.params.stdin !== undefined ? { stdin: callCtx.params.stdin } : {}),
 		timeoutMs: callCtx.timeoutMs,
 		...(callCtx.signal ? { signal: callCtx.signal } : {}),
 	});
-	return { proc };
+	return { proc, useJsonEnvelope };
 }
 
 function finalizeProcessResult(
@@ -588,7 +591,7 @@ export function createBrowserTool(
 			return finalizeProcessResult(
 				routed.proc,
 				callCtx,
-				useJsonEnvelope || routed.attachmentApproval === true,
+				routed.useJsonEnvelope,
 				routed.tabSyncWarning,
 			);
 		},

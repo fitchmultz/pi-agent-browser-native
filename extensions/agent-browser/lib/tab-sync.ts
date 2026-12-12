@@ -22,6 +22,7 @@ export interface AttachmentApproval {
 }
 
 export interface PendingAttachment extends BrowserEndpoint, AttachmentApproval {
+	readonly daemonPid?: number;
 	readonly existingTarget?: string;
 }
 
@@ -76,7 +77,13 @@ function parsePendingAttachment(raw: unknown): PendingAttachment | undefined {
 	const action = nonEmptyString(raw.action);
 	const existingTarget = nonEmptyString(raw.existingTarget);
 	return endpoint !== undefined && id !== undefined && action !== undefined
-		? { ...endpoint, id, action, ...(existingTarget !== undefined ? { existingTarget } : {}) }
+		? {
+				...endpoint,
+				id,
+				action,
+				...(typeof raw.daemonPid === "number" ? { daemonPid: raw.daemonPid } : {}),
+				...(existingTarget !== undefined ? { existingTarget } : {}),
+			}
 		: undefined;
 }
 

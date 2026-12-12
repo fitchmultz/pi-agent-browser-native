@@ -31,7 +31,9 @@ import {
 	type AttachmentAttempt,
 	isSameHost,
 	queryAttachedDaemonInfo,
+	readLiveAttachmentRecord,
 	recordAttachmentAttempt,
+	replayAttachmentApproval,
 } from "./shared-session.js";
 import {
 	applyTabSyncUpdates,
@@ -425,7 +427,7 @@ async function attachSessionTab(options: {
 	readonly env: NodeJS.ProcessEnv;
 	readonly background: boolean;
 	readonly existingTarget: string | undefined;
-	readonly signal?: AbortSignal;
+	readonly signal: AbortSignal | undefined;
 }): Promise<AttachmentAttempt> {
 	const { sessionName, host, cwd, env, background, existingTarget } = options;
 	if ((await verifyBrowserEndpoint(host)) !== "match") {
@@ -465,7 +467,6 @@ function reusableAttachment(
 	return sameHost &&
 		prev !== undefined &&
 		prev.owners.length > 0 &&
-		prev.pendingAttachment === undefined &&
 		liveness.alive &&
 		liveness.cdpConnected !== false &&
 		!forceReattach
@@ -490,9 +491,13 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	const legacy = markerPath(host.profileDir, sessionName);
 	return withProfileLock(`${path}.lock`, async () => {
 		options.signal?.throwIfAborted();
-		const record = readSessionMarker(path) ?? readSessionMarker(legacy);
-		const prev = record?.port !== undefined ? record : undefined;
+		const { record } = await readLiveAttachmentRecord({ path, legacy, sessionName, cwd, env });
 		const owners = liveOwners(record, options.ownerPid ?? process.pid);
+		if (record?.pendingAttachment !== undefined) {
+			refreshOwnersMarkerIfNeeded(path, legacy, record, owners);
+			return replayAttachmentApproval(record.pendingAttachment);
+		}
+		const prev = record?.port !== undefined ? record : undefined;
 		const sameHost = isSameHost(prev, host);
 		const liveness = await resolveAttachmentLiveness(prev, sessionName, cwd, env);
 		const forceReattach = options.forceReattach === true;
@@ -519,7 +524,7 @@ export async function ensureSessionAttachedToSharedHost(options: {
 			env,
 			background: options.background ?? true,
 			existingTarget,
-			...(options.signal ? { signal: options.signal } : {}),
+			signal: options.signal,
 		});
 		return recordAttachmentAttempt({
 			path,
