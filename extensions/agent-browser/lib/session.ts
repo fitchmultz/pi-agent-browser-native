@@ -112,13 +112,11 @@ export function isDirectoryAvailable(dirPath: string): boolean {
 function buildProfileOrEphemeralRoute(
 	mode: "profile" | "ephemeral",
 	rootName: string,
-	parsed: ParsedArgv,
 	config: BrowserConfig,
 ): SessionRoute {
 	const flags = ["--session", rootName];
 	const executablePath = nonEmpty(config.executablePath);
-	const isProfile = mode === "profile" && !parsed.bypassesProfileDefault;
-	if (isProfile) {
+	if (mode === "profile") {
 		const profileName = nonEmpty(config.defaultProfile?.name);
 		const profilePolicy = config.defaultProfile?.policy ?? "always";
 		if (profileName !== undefined && profilePolicy === "always") {
@@ -132,7 +130,7 @@ function buildProfileOrEphemeralRoute(
 		kind: "direct",
 		sessionName: rootName,
 		isFresh: false,
-		effectiveMode: isProfile ? "profile" : "ephemeral",
+		effectiveMode: mode,
 		injectedFlags: flags,
 	};
 }
@@ -140,7 +138,6 @@ function buildProfileOrEphemeralRoute(
 function planConfiguredModeRoute(
 	mode: BrowserMode,
 	rootName: string,
-	parsed: ParsedArgv,
 	config: BrowserConfig,
 ): SessionRoute {
 	if (mode === "shared") {
@@ -161,7 +158,7 @@ function planConfiguredModeRoute(
 			injectedFlags: ["--session", rootName, "--auto-connect", "--pin-tab"],
 		};
 	}
-	return buildProfileOrEphemeralRoute(mode, rootName, parsed, config);
+	return buildProfileOrEphemeralRoute(mode, rootName, config);
 }
 
 function buildDirectSessionRoute(
@@ -235,7 +232,6 @@ export function planSessionRoute(options: {
 		);
 	}
 
-	const rootName = buildRootSessionName(rootSessionId);
 	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
-	return planConfiguredModeRoute(mode, rootName, parsed, config);
+	return planConfiguredModeRoute(mode, buildRootSessionName(rootSessionId), config);
 }

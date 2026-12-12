@@ -45,6 +45,9 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	capture: { type: "string" },
 	enable: { type: "string" },
 	"ca-cert": { type: "string" },
+	// `read` may have no URL. These options' values are not URL operands.
+	filter: { type: "string" },
+	llms: { type: "string" },
 	// Screenshot-local value flags so positional output path extraction skips option values.
 	selector: { type: "string", short: "s" },
 	format: { type: "string" },
@@ -248,15 +251,14 @@ export interface ParsedArgv {
 	readonly commandIndex: number;
 	readonly isInspection: boolean;
 	readonly isStatelessLocal: boolean;
+	readonly readsExplicitUrl: boolean;
 	readonly isClose: boolean;
 	readonly isCloseAll: boolean;
 	readonly explicitSession: string | undefined;
 	readonly explicitJson: boolean | undefined;
-	readonly explicitEngine: string | undefined;
 	readonly explicitHeaded: boolean;
 	readonly explicitBackground: boolean | undefined;
 	readonly bypassesSharedHost: boolean;
-	readonly bypassesProfileDefault: boolean;
 	readonly bypassSignature?: string;
 	readonly screenshotPath: string | undefined;
 	readonly evalTimeoutMs: number | undefined;
@@ -309,7 +311,6 @@ interface ScanState {
 	isInspection: boolean;
 	explicitSession: string | undefined;
 	explicitJson: boolean | undefined;
-	explicitEngine: string | undefined;
 	explicitHeaded: boolean;
 	explicitBackground: boolean | undefined;
 	explicitAutoConnect: boolean;
@@ -329,7 +330,6 @@ function createScanState(): ScanState {
 		isInspection: false,
 		explicitSession: undefined,
 		explicitJson: undefined,
-		explicitEngine: undefined,
 		explicitHeaded: false,
 		explicitBackground: undefined,
 		explicitAutoConnect: false,
@@ -395,11 +395,12 @@ function patchBoolOption(
 
 function patchEngineOption(state: Readonly<ScanState>, value: string): Partial<ScanState> {
 	const lower = value.toLowerCase();
-	const nonChrome = lower !== "chrome" && lower !== "chromium";
+	if (lower === "chrome" || lower === "chromium") {
+		return {};
+	}
 	return {
-		explicitEngine: value,
-		bypassesFromOtherFlags: state.bypassesFromOtherFlags || nonChrome,
-		...(nonChrome ? { bypassEntries: appendBypassEntry(state, `engine=${lower}`) } : {}),
+		bypassesFromOtherFlags: true,
+		bypassEntries: appendBypassEntry(state, `engine=${lower}`),
 	};
 }
 
@@ -589,15 +590,14 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		commandIndex: state.commandIndex,
 		isInspection: state.isInspection,
 		isStatelessLocal: isStatelessLocalCommand(state.command, state.subcommand),
+		readsExplicitUrl: state.command === "read" && state.subcommand !== undefined,
 		isClose,
 		isCloseAll: isClose && state.explicitCloseAll,
 		explicitSession: state.explicitSession,
 		explicitJson: state.explicitJson,
-		explicitEngine: state.explicitEngine,
 		explicitHeaded: state.explicitHeaded,
 		explicitBackground: state.explicitBackground,
 		bypassesSharedHost,
-		bypassesProfileDefault: bypassesSharedHost,
 		...(bypassSignature !== undefined ? { bypassSignature } : {}),
 		screenshotPath: state.screenshotPath,
 		evalTimeoutMs: state.evalTimeoutMs,

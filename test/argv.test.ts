@@ -30,7 +30,6 @@ nodeDescribe("parseArgv", () => {
 		const parsed = parseArgv(["wait", "#btn", "--state", "visible"]);
 		assert.equal(parsed.command, "wait");
 		assert.equal(parsed.bypassesSharedHost, false);
-		assert.equal(parsed.bypassesProfileDefault, false);
 	});
 
 	nodeIt("bypasses shared host and profile defaults for conflicting launch flags", () => {
@@ -46,11 +45,6 @@ nodeDescribe("parseArgv", () => {
 		]) {
 			const parsed = parseArgv(args);
 			assert.equal(parsed.bypassesSharedHost, true, `expected bypass for ${args.join(" ")}`);
-			assert.equal(
-				parsed.bypassesProfileDefault,
-				true,
-				`expected profile bypass for ${args.join(" ")}`,
-			);
 		}
 	});
 
@@ -90,6 +84,40 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parseArgv(["session", "list"]).isStatelessLocal, true);
 		assert.equal(parseArgv(["close"]).isClose, true);
 		assert.equal(parseArgv(["close", "--all"]).isCloseAll, true);
+	});
+
+	nodeIt("reads explicit URLs without a shared browser and keeps active-tab reads attached", () => {
+		const plan = (args: string[], rootSessionId = "read-fixture") =>
+			planSessionRoute({
+				parsed: parseArgv(args),
+				config: { mode: "shared", idleTimeoutMs: 0 },
+				rootSessionId,
+			});
+		const url = "https://example.com/docs";
+		const readRoute = plan(["read", url]);
+		assert.ok(readRoute.sessionName !== undefined);
+		assert.equal(readRoute.sessionName, buildRootSessionName("read-fixture"));
+		for (const args of [
+			["read", url],
+			["read", "--filter", "Overview", "--llms", "index", "example.com/docs"],
+		]) {
+			const route = plan(args);
+			assert.equal(route.kind, "shared", args.join(" "));
+			assert.equal(route.effectiveMode, "shared");
+			assert.deepEqual(route.injectedFlags, ["--session", readRoute.sessionName]);
+		}
+		assert.notEqual(plan(["read", url], "other-root").sessionName, readRoute.sessionName);
+		for (const args of [
+			["read"],
+			["read", "--filter", url],
+			["read", "--llms", "full"],
+			["read", "--require-md", "--timeout", "1000"],
+		]) {
+			assert.equal(plan(args).kind, "shared", args.join(" "));
+		}
+		const explicit = plan(["--session", "named", "read", url]);
+		assert.equal(explicit.kind, "direct");
+		assert.equal(explicit.sessionName, "named");
 	});
 
 	nodeIt("extracts screenshot output path around command options", () => {

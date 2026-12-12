@@ -53,6 +53,10 @@ By default (`browser.mode: "shared"`), `agent_browser` maintains one long-lived 
 
 Pass raw `agent-browser` CLI tokens in `args` (omit the `agent-browser` binary name). Multi-line JavaScript and `batch` JSON arrays go in `stdin`.
 
+`read <url>` fetches the URL without opening the shared browser. Omit the URL to read the current browser tab, including when using `--filter`.
+
+Shared commands use JSON internally to track approvals and reject `--json false`. For native plain text, including `--content-boundaries` and `--max-output`, specify an explicit `--session` to run outside the shared session.
+
 ```json
 { "args": ["open", "https://example.com"] }
 ```

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import { isExistingDirectory, resolveWorkingDirectory } from "./config.js";
-import type { TabSyncUpdate } from "./tab-sync.js";
+import type { Approval, TabSyncUpdate } from "./tab-sync.js";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
 const CAPTURE_BYTES = 256 * 1024;
@@ -26,6 +26,8 @@ export interface SpillResult {
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
 	readonly tabUpdates?: readonly TabSyncUpdate[];
+	readonly approval?: Approval;
+	readonly confirmation?: Record<string, unknown>;
 	readonly screenshots?: string[];
 	readonly hasStructuredData?: boolean;
 	readonly structuredData?: unknown;

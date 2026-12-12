@@ -10,11 +10,89 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { it } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
+import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
+import {
+	DEFAULT_TIMEOUT_MS,
+	MAX_DERIVED_EVAL_WATCHDOG_MS,
+} from "../extensions/agent-browser/lib/process.js";
+import {
+	closeSharedAttachedSession,
+	withSharedSessionOwner,
+} from "../extensions/agent-browser/lib/shared-browser.js";
+import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
 
 const exec = promisify(execFile);
+
+await it("lets session commands and close wait beyond the startup deadline", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-session-wait-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	t.mock.timers.enable({ apis: ["Date"], now: 0 });
+	const env = { PI_AGENT_BROWSER_PROFILE_ROOT: dir, AGENT_BROWSER_SOCKET_DIR: dir };
+	const options = {
+		cwd: dir,
+		env,
+		config: { mode: "shared" as const, idleTimeoutMs: DEFAULT_TIMEOUT_MS },
+	};
+	const startup = join(dir, "profile.lock");
+	const command = `${markerPath(dir, "command")}.lock`;
+	const close = `${markerPath(dir, "close")}.lock`;
+	const timed = `${markerPath(dir, "timed")}.lock`;
+	for (const path of [startup, command, close, timed]) {
+		mkdirSync(path, { recursive: true });
+		writeFileSync(join(path, "owner-held"), `${process.pid}\n`);
+	}
+	const run = (sessionName: string) =>
+		withSharedSessionOwner({ ...options, sessionName, ownerPid: process.pid }, async () => "ran");
+	const controller = new AbortController();
+	const attemptingStartup = assert.rejects(
+		withProfileLock(startup, async () => "unexpected"),
+		/startup lock/u,
+	);
+	const attemptingCommand = run("command");
+	const attemptingClose = closeSharedAttachedSession({
+		...options,
+		sessionName: "close",
+		signal: controller.signal,
+	});
+	const attemptingTimed = run("timed");
+	// Observe rejections immediately while changing the clock under independent contenders.
+	const outcomes = Promise.allSettled([
+		attemptingStartup,
+		attemptingCommand,
+		attemptingClose,
+		attemptingTimed,
+	]);
+	const ready = AbortSignal.timeout(2_500);
+	const queued = (path: string) =>
+		readdirSync(dirname(path)).some((entry) => entry.startsWith(`${basename(path)}.pending-`));
+	try {
+		while (![startup, command, close, timed].every(queued)) {
+			await sleep(10, undefined, { signal: ready });
+		}
+		t.mock.timers.setTime(DEFAULT_TIMEOUT_MS + 1);
+		await attemptingStartup;
+		// Give every contender a poll while the original owners still hold their locks.
+		await sleep(150, undefined, { signal: ready });
+		assert.ok(queued(command), "a session command should still be queued after 60 seconds");
+		assert.ok(queued(close), "close should still be queued after 60 seconds");
+		t.mock.timers.setTime(MAX_DERIVED_EVAL_WATCHDOG_MS - 1);
+		rmSync(command, { recursive: true });
+		assert.equal(await attemptingCommand, "ran");
+		controller.abort();
+		await assert.rejects(attemptingClose, { name: "AbortError" });
+		t.mock.timers.setTime(MAX_DERIVED_EVAL_WATCHDOG_MS);
+		await assert.rejects(attemptingTimed, /shared browser session lock/u);
+	} finally {
+		for (const path of [startup, command, close, timed]) {
+			rmSync(path, { recursive: true, force: true });
+		}
+		await outcomes;
+	}
+});
 
 await it("serializes independent processes racing to replace a recycled-PID lock", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "piab-lock-race-"));

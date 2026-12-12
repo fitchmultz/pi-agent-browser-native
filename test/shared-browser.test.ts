@@ -6,30 +6,39 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 	utimesSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { getSharedProfilesRoot } from "../extensions/agent-browser/lib/config.js";
+import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
 import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
-	ensureSessionAttachedToSharedHost,
+	ensureSessionAttachedLocked,
 	ensureSharedHost,
 	openSharedAuthWindow,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
+import { readActiveDaemonPid } from "../extensions/agent-browser/lib/shared-session.js";
+import { resolveUpstreamNamespace } from "../extensions/agent-browser/lib/upstream-launch-flags.js";
 import {
 	closeServer,
 	createTestEventsPi,
 	createTestExtensionContext,
 	createTestExtensionHarness,
 	createTestToolContext,
+	expectRecord,
 	getFirstText,
 	listenOnLoopback,
 	parseJsonRecord,
@@ -40,11 +49,29 @@ const tempDirs: string[] = [];
 const servers: Server[] = [];
 const spawnedDaemons: ChildProcess[] = [];
 
+function ensureSessionAttachedToSharedHost(
+	options: Parameters<typeof ensureSessionAttachedLocked>[0],
+) {
+	const path = markerPath(getSharedProfilesRoot(options.env), options.sessionName);
+	return withProfileLock(`${path}.lock`, () => ensureSessionAttachedLocked(options));
+}
+
 function spawnFakeDaemonProcess(fakeBin: string): number {
-	const child = spawn(fakeBin, ["--fake-daemon"], { stdio: "ignore" });
+	// Immediate PID checks must see Node, not the transient /usr/bin/env shebang launcher.
+	const child = spawn(process.execPath, [fakeBin, "--fake-daemon"], { stdio: "ignore" });
 	spawnedDaemons.push(child);
 	assert.ok(child.pid !== undefined, "expected fake daemon child to have a pid");
 	return child.pid;
+}
+
+function fakeRootEnv(dir: string, log: string, port: number) {
+	const bin = makeFakeAgentBrowser(dir, log, port);
+	return {
+		PI_AGENT_BROWSER_BIN: bin,
+		AGENT_BROWSER_SOCKET_DIR: dir,
+		FAKE_DAEMON_PID: String(spawnFakeDaemonProcess(bin)),
+		FAKE_TRACK_ROOT_STATE: "1",
+	};
 }
 
 async function startMockCdpServer(): Promise<{
@@ -150,12 +177,107 @@ if (profileIdx !== -1 && args.includes("open")) {
 	console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
 	process.exit(0);
 }
-if (args.includes("session") && args.includes("info")) {
-	const active = process.env.FAKE_DAEMON_ACTIVE === "1";
-	const pid = Number(process.env.FAKE_DAEMON_PID || process.ppid);
-	console.log(JSON.stringify({ success: true, data: { active, pid, runtime: active ? { browserLaunched: true } : null } }));
-	process.exit(0);
+if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
+	const session = args[args.indexOf("--session") + 1];
+	const pidPath = path.join(${JSON.stringify(dir)}, session + ".pid");
+	const statePath = path.join(${JSON.stringify(dir)}, session + ".fixture.json");
+	const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
+	const reply = (data, pad = false) => {
+		const output = JSON.stringify({ success: true, data, error: null });
+		if (pad) {
+			process.stdout.write(output + " ".repeat(270_000), () => process.exit(0));
+		} else {
+			console.log(output);
+			process.exit(0);
+		}
+	};
+	if (args.includes("session") && args.includes("info")) {
+		if (state.active && state.confirm?.split(",").includes("session_info")) {
+			state.pending = { action: "session_info", id: "fixture-info-approval" };
+			fs.writeFileSync(statePath, JSON.stringify(state));
+			reply({ active: true, pid: Number(process.env.FAKE_DAEMON_PID), runtime: { confirmation_required: true, confirmation_id: state.pending.id, action: state.pending.action } });
+		}
+		reply({ active: state.active === true, pid: state.pid ?? process.ppid, runtime: { browserLaunched: state.attached === true } });
+	}
+	if (args.includes("close")) {
+		fs.rmSync(statePath, { force: true });
+		fs.rmSync(pidPath, { force: true });
+		reply({ closed: true });
+	}
+	state.active = true;
+	fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
+	const policy = args.indexOf("--action-policy");
+	if (policy !== -1) state.deny = JSON.parse(fs.readFileSync(args[policy + 1], "utf8")).deny;
+	const confirmation = args.indexOf("--confirm-actions");
+	if (confirmation !== -1) state.confirm = args[confirmation + 1];
+	const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
+	const park = (action, id, url) => {
+		state.pending = { action, id, url };
+		save();
+		reply({ confirmation_required: true, confirmation_id: id, action });
+	};
+	if (args.includes("read")) {
+		state.readLocked = fs.existsSync(path.join(${JSON.stringify(dir)}, ".pi-tabs", session + ".json.lock"));
+		const hold = process.env.FAKE_HOLD_READ;
+		if (hold && args.includes(hold)) {
+			const release = path.join(${JSON.stringify(dir)}, "read.release");
+			fs.writeFileSync(path.join(${JSON.stringify(dir)}, "read.started"), "");
+			while (!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
+		if (state.deny?.includes("read")) {
+			save();
+			console.log(JSON.stringify({ success: false, error: "Action 'read' denied by policy" }));
+			process.exit(1);
+		}
+		if (state.confirm?.split(",").includes("read")) {
+			park("read", "fixture-read-" + require("node:crypto").randomUUID(), args[args.indexOf("read") + 1]);
+		}
+		const json = args.lastIndexOf("--json");
+		const limit = args.indexOf("--max-output");
+		if (limit !== -1 && args.includes("--content-boundaries")) {
+			const content = "Native plain page text that should be truncated";
+			if (json !== -1 && args[json + 1] !== "false") reply({ content });
+			const max = Number(args[limit + 1]);
+			console.log('--- AGENT_BROWSER_PAGE_CONTENT nonce=fixture origin=' + args[args.indexOf("read") + 1] + ' ---\\n' +
+				content.slice(0, max) + '\\n[truncated: showing ' + max + ' of ' + content.length + ' chars. Use --max-output to adjust]\\n--- END_AGENT_BROWSER_PAGE_CONTENT nonce=fixture ---');
+			process.exit(0);
+		}
+	}
+	if (args.includes("tab") && args.includes("new") && state.confirm?.split(",").includes("tab_new")) {
+		park("tab_new", "fixture-tab-" + require("node:crypto").randomUUID());
+	}
+	if (args.some((arg, i) => arg === "click" && args[i - 1] !== "--confirm-actions") && state.confirm?.split(",").includes("click")) {
+		park("click", "fixture-click-" + require("node:crypto").randomUUID());
+	}
+	if (args.includes("confirm") || args.includes("deny")) {
+		const pending = state.pending;
+		if (pending === undefined) {
+			console.log(JSON.stringify({ success: false, error: "No pending confirmation" }));
+			process.exit(1);
+		}
+		delete state.pending;
+		const json = args.lastIndexOf("--json");
+		if (args.includes("deny") && (json === -1 || args[json + 1] === "false")) {
+			save();
+			console.log("✓ Action denied");
+			process.exit(0);
+		}
+		if (args.includes("confirm") && pending.action === "tab_new") {
+			state.attached = true;
+			save();
+			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } }, process.env.FAKE_APPROVAL_OVERFLOW === "1");
+		}
+		save();
+		if (args.includes("confirm")) {
+			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { url: pending.url } } });
+		}
+		reply({ action: pending.action, ...(args.includes("deny") ? { denied: true } : {}) });
+	}
+	if (args.includes("--cdp")) state.attached = true;
+	save();
 }
+const pidPath = path.join(${JSON.stringify(dir)}, args[args.indexOf("--session") + 1] + ".pid");
+if (args.includes("--cdp") && process.env.FAKE_DAEMON_PID) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
 if (args.includes("tab") && args.includes("new")) {
 	console.log(JSON.stringify({ success: true, data: { tabId: "t2", targetId: "T2", url: "about:blank" }, error: null }));
 	process.exit(0);
@@ -165,6 +287,7 @@ if (args.includes("tab") && args.includes("close")) {
 	process.exit(0);
 }
 if (args.includes("close")) {
+	fs.rmSync(pidPath, { force: true });
 	console.log(JSON.stringify({ success: true, data: { closed: true }, error: null }));
 	process.exit(0);
 }
@@ -193,6 +316,457 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
+	nodeIt(
+		"uses the Unix account home for native inventory when HOME is empty or unset",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-account-home-"));
+			tempDirs.push(dir);
+			// Inventory only inspects a PID. Use the running test host, never a child mid-startup.
+			const { pid, execPath: bin } = process;
+			const accountHome = join(dir, "account");
+			const inventory = join(accountHome, ".agent-browser", "namespaces", "account", "run");
+			mkdirSync(inventory, { recursive: true });
+			writeFileSync(join(accountHome, ".agent-browser", "config.json"), '{"namespace":"account"}');
+			writeFileSync(join(inventory, "fixture.pid"), String(pid));
+			const userInfo = t.mock.method(os, "userInfo", () => ({
+				username: "fixture",
+				uid: 1000,
+				gid: 1000,
+				shell: "/bin/sh",
+				homedir: accountHome,
+			}));
+			for (const HOME of ["", undefined]) {
+				const env = { HOME, PI_AGENT_BROWSER_BIN: bin };
+				assert.equal(await readActiveDaemonPid("fixture", dir, env), pid);
+			}
+			userInfo.mock.mockImplementation(() => {
+				throw new Error("No account data");
+			});
+			t.mock.method(os, "tmpdir", () => dir);
+			mkdirSync(join(dir, "agent-browser"));
+			writeFileSync(join(dir, "agent-browser", "fixture.pid"), String(pid));
+			assert.equal(
+				await readActiveDaemonPid("fixture", dir, { HOME: "", PI_AGENT_BROWSER_BIN: bin }),
+				pid,
+			);
+		},
+	);
+
+	nodeIt(
+		"follows symlinks before resolving parent components in native socket and config paths",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-inventory-"));
+			tempDirs.push(dir);
+			const cwd = join(dir, "cwd");
+			const { pid, execPath: bin } = process;
+			mkdirSync(join(cwd, "a"), { recursive: true });
+			mkdirSync(join(cwd, "b", "nested"), { recursive: true });
+			symlinkSync(join(cwd, "b", "nested"), join(cwd, "a", "link"), "dir");
+			writeFileSync(join(cwd, "a", "config.json"), JSON.stringify({ namespace: "wrong" }));
+			writeFileSync(join(cwd, "b", "config.json"), JSON.stringify({ namespace: "right" }));
+			const inventory = join(cwd, "b", "run", "namespaces", "right", "run");
+			mkdirSync(inventory, { recursive: true });
+			writeFileSync(join(inventory, "fixture.pid"), String(pid));
+			for (const prefix of ["", `${cwd}/`]) {
+				const env = {
+					PI_AGENT_BROWSER_BIN: bin,
+					AGENT_BROWSER_CONFIG: `${prefix}a/link/../config.json`,
+					AGENT_BROWSER_SOCKET_DIR: `${prefix}a/link/../run`,
+				};
+				assert.deepEqual(
+					{
+						namespace: resolveUpstreamNamespace(env, cwd, dir),
+						pid: await readActiveDaemonPid("fixture", cwd, env),
+					},
+					{ namespace: "right", pid },
+				);
+			}
+		},
+	);
+
+	async function setupTabApproval(confirmActions = "tab_new") {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
+		tempDirs.push(cwd);
+		const cdp = await startMockCdpServer();
+		const log = join(cwd, "calls.jsonl");
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
+			...fakeRootEnv(cwd, log, cdp.port),
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+			PI_AGENT_BROWSER_MODE: "shared",
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+		};
+		const rootId = "approval-root";
+		const ctx = await createTestToolContext(cwd, rootId);
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const run = (args: string[], signal?: AbortSignal) =>
+			tool.execute("approval", { args }, signal, undefined, ctx);
+		const sessionName = buildRootSessionName(rootId);
+		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
+		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
+		const park = async () => {
+			const parked = await run(["--json", "get", "title"]);
+			const data = expectRecord(expectRecord(parked.structuredContent, "parked").data, "approval");
+			assert.equal(data.confirmation_required, true);
+			assert.equal(typeof data.confirmation_id, "string");
+			return String(data.confirmation_id);
+		};
+		const initial = await run([
+			"--json",
+			"--confirm-actions",
+			confirmActions,
+			"read",
+			`http://127.0.0.1:${cdp.port}/initial`,
+		]);
+		assert.equal(initial.isError, false);
+		const initialData = expectRecord(parseJsonRecord(getFirstText(initial.content)).data);
+		if (initialData.confirmation_required === true) {
+			assert.equal(initialData.action, "read");
+			assert.equal((await run(["deny", String(initialData.confirmation_id)])).isError, false);
+		}
+		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
+	}
+
+	nodeIt("never replaces a read approval with a policy-gated daemon info probe", async () => {
+		const { cdp, log, run } = await setupTabApproval("read,session_info");
+		const url = `http://127.0.0.1:${cdp.port}/original-read`;
+		const read = await run(["read", url]);
+		const data = expectRecord(expectRecord(read.structuredContent).data);
+		assert.equal(data.action, "read");
+		const approval = String(data.confirmation_id);
+		assert.deepEqual(
+			expectRecord((await run(["read", `${url}/replacement`])).structuredContent).data,
+			data,
+		);
+		const confirmed = await run(["confirm", approval]);
+		assert.equal(confirmed.isError, false);
+		const result = expectRecord(expectRecord(confirmed.structuredContent).data);
+		assert.deepEqual(result.result, { id: approval, success: true, data: { url } });
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"session","info"/u);
+	});
+
+	nodeIt("keeps native bounded plain reads intact with an explicit session", async () => {
+		const { cdp, log, run } = await setupTabApproval();
+		const url = `http://127.0.0.1:${cdp.port}/bounded`;
+		const args = ["--json", "false", "--content-boundaries", "--max-output", "12", "read", url];
+		const shared = await run(args);
+		assert.equal(shared.isError, true);
+		assert.match(getFirstText(shared.content), /--session/u);
+		assert.equal(readFileSync(log, "utf8").includes(url), false);
+		const direct = await run(["--session", "bounded-fixture", ...args]);
+		assert.equal(direct.isError, false);
+		const text = getFirstText(direct.content);
+		assert.match(
+			text,
+			/--- AGENT_BROWSER_PAGE_CONTENT nonce=fixture origin=http:\/\/127\.0\.0\.1:\d+\/bounded ---\nNative plain\n\[truncated: showing 12 of \d+ chars\. Use --max-output to adjust\]\n--- END_AGENT_BROWSER_PAGE_CONTENT nonce=fixture ---/u,
+		);
+		assert.doesNotMatch(text, /page text that should/u);
+	});
+
+	nodeIt("protects a parked read from another URL and from tab attachment", async () => {
+		const { cdp, cwd, log, run, record, sessionName } = await setupTabApproval("read");
+		const firstUrl = `http://127.0.0.1:${cdp.port}/first`;
+		const secondUrl = `http://127.0.0.1:${cdp.port}/second`;
+		const read = async (url: string) =>
+			expectRecord(
+				parseJsonRecord(getFirstText((await run(["--json", "read", url])).content)).data,
+			);
+		const first = await read(firstUrl);
+		assert.equal(first.action, "read");
+		assert.equal(first.confirmation_required, true);
+		assert.deepEqual(await read(secondUrl), first);
+		assert.deepEqual(parseJsonRecord(getFirstText((await run(["get", "title"])).content)), first);
+		assert.equal(readFileSync(log, "utf8").includes(secondUrl), false);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"--cdp"|"get","title"/u);
+		assert.equal((await run(["confirm", "wrong-read-id"])).isError, true);
+		assert.equal((await run(["deny", "wrong-read-id"])).isError, true);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"wrong-read-id"/u);
+		const firstId = String(first.confirmation_id);
+		const resolution = await run(["--json", "confirm", firstId]);
+		assert.equal(resolution.isError, false);
+		const confirmed = expectRecord(parseJsonRecord(getFirstText(resolution.content)).data);
+		assert.deepEqual(confirmed.result, { id: firstId, success: true, data: { url: firstUrl } });
+
+		const second = await read(secondUrl);
+		assert.notEqual(second.confirmation_id, firstId);
+		assert.equal((await run(["deny", firstId])).isError, true);
+		const statePath = join(cwd, `${sessionName}.fixture.json`);
+		writeFileSync(statePath, JSON.stringify({ active: true, confirm: "read" }));
+		writeFileSync(join(cwd, `${sessionName}.pid`), String(process.pid));
+		const expired = await run(["deny", String(second.confirmation_id)]);
+		assert.equal(expired.isError, true);
+		assert.match(getFirstText(expired.content), /expired/u);
+		assert.doesNotMatch(
+			readFileSync(log, "utf8"),
+			new RegExp(`"deny","${String(second.confirmation_id)}"`, "u"),
+		);
+		assert.equal(record().targetId, undefined);
+		assert.notEqual((await read(secondUrl)).confirmation_id, second.confirmation_id);
+	});
+
+	nodeIt("cancels a queued URL read while the root lock is still held", async () => {
+		const { cwd, cdp, env, log, run } = await setupTabApproval();
+		const holdUrl = `http://127.0.0.1:${cdp.port}/hold`;
+		const queuedUrl = `http://127.0.0.1:${cdp.port}/queued`;
+		env.FAKE_HOLD_READ = holdUrl;
+		const held = run(["read", holdUrl]);
+		const controller = new AbortController();
+		let queued: ReturnType<typeof run> | undefined;
+		const deadline = AbortSignal.timeout(2_500);
+		const waitFor = async (ready: () => boolean) => {
+			while (!ready()) {
+				await sleep(10, undefined, { signal: deadline });
+			}
+		};
+		try {
+			await waitFor(() => existsSync(join(cwd, "read.started")));
+			queued = run(["read", queuedUrl], controller.signal);
+			await waitFor(() =>
+				readdirSync(join(cwd, ".pi-tabs")).some((entry) => entry.includes(".lock.pending-")),
+			);
+			controller.abort();
+			const cancelled = await Promise.race([queued, sleep(500, undefined, { signal: deadline })]);
+			assert.ok(cancelled, "the cancelled read must settle before the first read is released");
+			assert.equal(cancelled.details.aborted, true);
+			assert.doesNotMatch(readFileSync(log, "utf8"), /\/queued/u);
+		} finally {
+			writeFileSync(join(cwd, "read.release"), "");
+			await Promise.all([held, queued]);
+		}
+		assert.equal((await held).isError, false);
+		assert.equal((await run(["read", queuedUrl])).isError, false);
+	});
+
+	nodeIt("tracks approvals from ordinary shared commands without replacing their tab", async () => {
+		const { cdp, log, run, record } = await setupTabApproval("click");
+		const url = `http://127.0.0.1:${cdp.port}/next`;
+		const parked = await run(["click", "--", "#control"]);
+		const approval = parseJsonRecord(getFirstText(parked.content));
+		assert.equal(approval.action, "click");
+		assert.equal(approval.confirmation_required, true);
+		assert.equal(record().targetId, "T2");
+		assert.deepEqual(parseJsonRecord(getFirstText((await run(["read", url])).content)), approval);
+		assert.equal((await run(["confirm", String(approval.confirmation_id)])).isError, false);
+		assert.equal((await run(["get", "title"])).isError, false);
+		assert.equal(record().targetId, "T2");
+		const calls = readFileSync(log, "utf8");
+		assert.equal(calls.match(/"--cdp"/gu)?.length, 1);
+		assert.match(calls, /"click","--","#control"/u);
+	});
+
+	nodeIt("retries an outstanding attachment without replacing its approval", async () => {
+		const { cwd, log, sessionName, run, record, park } = await setupTabApproval();
+		const firstId = await park();
+		assert.equal(await park(), firstId);
+		const textRetry = await run(["--json", "false", "get", "title"]);
+		assert.equal(textRetry.isError, true);
+		for (const resolution of ["deny", "confirm"]) {
+			assert.equal((await run([resolution, "wrong-id"])).isError, true);
+		}
+		const firstCalls = readFileSync(log, "utf8");
+		assert.equal(firstCalls.match(/"tab","new","about:blank"/gu)?.length, 1);
+		assert.doesNotMatch(firstCalls, /"get","title"|"wrong-id"/u);
+		assert.equal(record().port, undefined);
+
+		const denied = await run(["deny", firstId]);
+		assert.equal(denied.isError, false);
+		assert.equal(record().pendingApproval, undefined);
+		assert.equal(record().port, undefined);
+
+		const staleId = await park();
+		const statePath = join(cwd, `${sessionName}.fixture.json`);
+		// Simulate the root daemon being replaced while a marker survives on disk.
+		writeFileSync(statePath, JSON.stringify({ active: true, confirm: "tab_new" }));
+		rmSync(join(cwd, `${sessionName}.pid`));
+		assert.equal((await run(["confirm", staleId])).isError, true);
+		assert.doesNotMatch(readFileSync(log, "utf8"), new RegExp(`"confirm","${staleId}"`, "u"));
+		const currentId = await park();
+		assert.notEqual(currentId, staleId);
+		assert.equal((await run(["confirm", staleId])).isError, true);
+		writeFileSync(statePath, JSON.stringify({ active: true, confirm: "tab_new" }));
+		rmSync(join(cwd, `${sessionName}.pid`));
+		const restartedId = await park();
+		assert.notEqual(restartedId, currentId);
+		const resolved = await run(["--json", "deny", restartedId]);
+		assert.deepEqual(parseJsonRecord(getFirstText(resolved.content)), {
+			success: true,
+			data: { action: "tab_new", denied: true },
+			error: null,
+		});
+	});
+
+	nodeIt(
+		"preserves the tab approval when plain output is rejected and settles a spilled replay",
+		async () => {
+			const { cwd, cdp, log, env, ctx, tool, run, record, park } = await setupTabApproval();
+			const firstId = await park();
+			assert.equal((await run(["--json", "false", "deny", firstId])).isError, true);
+			assert.equal(await park(), firstId);
+			const denied = await run(["deny", firstId]);
+			assert.equal(denied.isError, false);
+			assert.deepEqual(parseJsonRecord(getFirstText(denied.content)), {
+				action: "tab_new",
+				denied: true,
+			});
+			assert.equal(record().pendingApproval, undefined);
+
+			const currentId = await park();
+			env.FAKE_APPROVAL_OVERFLOW = "1";
+			const outputPath = join(cwd, "approved.txt");
+			const approved = await tool.execute(
+				"approval",
+				{ args: ["confirm", currentId], outputPath },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(approved.isError, false);
+			assert.deepEqual(parseJsonRecord(readFileSync(outputPath, "utf8")), {
+				confirmed: true,
+				action: "tab_new",
+				result: { id: currentId, success: true, data: { targetId: "T2" } },
+			});
+			assert.equal(record().port, cdp.port);
+			assert.equal(record().targetId, "T2");
+			assert.deepEqual(record().ownedTargetIds, ["T2"]);
+			const beforeRetry = readFileSync(log, "utf8").length;
+			assert.equal((await run(["get", "title"])).isError, false);
+			assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeRetry), /"--cdp"/u);
+			assert.equal((await run(["close"])).isError, false);
+			assert.deepEqual(cdp.closedTargets, ["T2"]);
+		},
+	);
+
+	nodeIt(
+		"keeps a parked tab approval intact when a URL read would also require approval",
+		async () => {
+			const { cwd, cdp, log, sessionName, run, record, park } =
+				await setupTabApproval("tab_new,read");
+			const id = await park();
+			const url = `http://127.0.0.1:${cdp.port}/protected-read`;
+			for (const format of [["--json"], []]) {
+				const result = await run([...format, "read", url]);
+				assert.equal(result.isError, false);
+				const output = parseJsonRecord(getFirstText(result.content));
+				const data = format.length === 1 ? output.data : output;
+				assert.deepEqual(data, {
+					confirmation_required: true,
+					confirmation_id: id,
+					action: "tab_new",
+				});
+			}
+			assert.equal(readFileSync(log, "utf8").includes(url), false);
+			assert.equal(await park(), id);
+			const approved = await run(["--json", "confirm", id]);
+			assert.equal(approved.isError, false);
+			assert.equal(record().targetId, "T2");
+			assert.equal(record().pendingApproval, undefined);
+
+			const read = await run(["--json", "read", url]);
+			assert.equal(read.isError, false);
+			const data = expectRecord(parseJsonRecord(getFirstText(read.content)).data);
+			assert.equal(data.action, "read");
+			assert.equal(data.confirmation_required, true);
+			const state = parseJsonRecord(readFileSync(join(cwd, `${sessionName}.fixture.json`), "utf8"));
+			assert.equal(state.readLocked, true);
+			assert.equal((await run(["deny", String(data.confirmation_id)])).isError, false);
+		},
+	);
+
+	nodeIt("enforces the root's action policy on a later URL read without reattaching", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-policy-read-"));
+		tempDirs.push(cwd);
+		const { port } = await startMockCdpServer();
+		const log = join(cwd, "calls.jsonl");
+		const env = {
+			...process.env,
+			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
+			...fakeRootEnv(cwd, log, port),
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+			PI_AGENT_BROWSER_MODE: "shared",
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+		};
+		const rootId = "policy-root";
+		const ctx = await createTestToolContext(cwd, rootId);
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const policy = join(cwd, "policy.json");
+		writeFileSync(policy, JSON.stringify({ default: "allow", deny: ["read"] }));
+		const setPolicy = await tool.execute(
+			"policy",
+			{ args: ["--action-policy", policy, "get", "title"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(setPolicy.isError, false);
+		const beforeRead = readFileSync(log, "utf8").length;
+		const url = "https://example.com/docs";
+		const read = await tool.execute("read", { args: ["read", url] }, undefined, undefined, ctx);
+		assert.equal(read.isError, true);
+		assert.match(getFirstText(read.content), /denied by policy/u);
+		const readCall = readFileSync(log, "utf8").slice(beforeRead).trim();
+		assert.deepEqual(parseJsonRecord(readCall).args, [
+			"--session",
+			buildRootSessionName(rootId),
+			"--json",
+			"read",
+			url,
+		]);
+	});
+
+	nodeIt(
+		"resolves URL read confirmations and attaches later without replacing the root daemon",
+		async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-cold-read-"));
+			tempDirs.push(cwd);
+			const { port } = await startMockCdpServer();
+			const log = join(cwd, "calls.jsonl");
+			const env = {
+				...process.env,
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
+				...fakeRootEnv(cwd, log, port),
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			};
+			const ctx = await createTestToolContext(cwd, "cold-root");
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const run = (args: string[]) => tool.execute("read", { args }, undefined, undefined, ctx);
+			const url = "https://example.com/docs";
+			for (const resolution of ["confirm", "deny"]) {
+				const request = await run(["--confirm-actions", "read", "read", url]);
+				const output = expectRecord(request.structuredContent, "read");
+				const data = expectRecord(output.data, "read approval");
+				assert.equal(data.confirmation_required, true);
+				assert.match(String(data.confirmation_id), /^fixture-read-/u);
+				const response = await run([resolution, String(data.confirmation_id)]);
+				assert.equal(response.isError, false);
+				assert.match(JSON.stringify(response.structuredContent), /"action":"read"/u);
+			}
+			assert.doesNotMatch(readFileSync(log, "utf8"), /"--cdp"|"open"/u);
+
+			assert.equal((await run(["get", "title"])).isError, false);
+			const calls = readFileSync(log, "utf8");
+			assert.match(calls, /"--cdp".*"tab","new","about:blank"/u);
+			const root = buildRootSessionName("cold-root");
+			const rootCalls = calls
+				.split("\n")
+				.filter((line) => line.includes(root))
+				.join("\n");
+			assert.doesNotMatch(rootCalls, /,"close"\]/u);
+
+			assert.equal((await run(["close"])).isError, false);
+			assert.equal((await run(["read", url])).isError, false);
+			const daemonState = join(cwd, `${root}.fixture.json`);
+			assert.equal(existsSync(daemonState), true);
+			assert.equal((await run(["close"])).isError, false);
+			assert.equal(existsSync(daemonState), false);
+		},
+	);
+
 	nodeIt(
 		"replaces stale CDP metadata and passes the verified browser ID when attaching",
 		async () => {
@@ -248,9 +822,9 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		const env = {
 			...process.env,
 			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
-			PI_AGENT_BROWSER_BIN: makeFakeAgentBrowser(cwd, log, cdp.port),
-			FAKE_DAEMON_ACTIVE: "1",
+			...fakeRootEnv(cwd, log, cdp.port),
 		};
+		writeFileSync(join(cwd, `${sessionName}.pid`), env.FAKE_DAEMON_PID);
 		const options = { sessionName, cwd, env };
 		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
 		const record = {
@@ -289,7 +863,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		);
 		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
 		assert.deepEqual(cdp.closedTargets, []);
-		assert.doesNotMatch(readFileSync(log, "utf8"), /"close"|"--cdp"/u);
+		assert.equal(existsSync(log), false);
 
 		cdp.versionStatus = 200;
 		cdp.versionOverride = {
@@ -321,6 +895,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				...process.env,
 				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: fakeBin,
+				AGENT_BROWSER_SOCKET_DIR: cwd,
 				FAKE_DAEMON_PID: String(fakeDaemonPid),
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -396,6 +971,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				AGENT_BROWSER_ARGS: "--disable-gpu",
 				AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: fakeBin,
+				AGENT_BROWSER_SOCKET_DIR: dir,
 				FAKE_DAEMON_PID: String(fakeDaemonPid),
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
 			};
@@ -616,7 +1192,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				sessionName: "pi-root-aaa",
 				host: host1,
 				cwd: dir,
-				env: { ...env, FAKE_DAEMON_ACTIVE: "1" },
+				env,
 			});
 			const callsAfterSubagent = readFileSync(logPath, "utf8").trim().split("\n");
 			const subagentCalls = callsAfterSubagent.slice(callsAfterDeadReattach.length);
@@ -627,7 +1203,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				sessionName: "pi-root-aaa",
 				config,
 				cwd: dir,
-				env: { ...env, FAKE_DAEMON_ACTIVE: "1" },
+				env,
 			});
 			assert.equal(closeRes.closed, true);
 			const closeCalls = readFileSync(logPath, "utf8")
@@ -714,12 +1290,9 @@ if (profileIdx !== -1 && args.includes("open")) {
 	console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
 	process.exit(0);
 }
-if (args.includes("session") && args.includes("info")) {
-	const active = process.env.FAKE_DAEMON_ACTIVE === "1";
-	const pid = Number(process.env.FAKE_DAEMON_PID || 0);
-	console.log(JSON.stringify({ success: true, data: { active, pid, runtime: active ? { browserLaunched: true } : null } }));
-	process.exit(0);
-}
+const pidPath = path.join(${JSON.stringify(dir)}, args[args.indexOf("--session") + 1] + ".pid");
+if (args.includes("--cdp")) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
+if (args.includes("close") && !args.includes("tab")) fs.rmSync(pidPath, { force: true });
 if (args.includes("tab") && args.includes("new")) {
 	if (args.includes("https://third.example") && process.env.FAULT_MARKER_PATH) {
 		fs.rmSync(process.env.FAULT_MARKER_PATH, { force: true });
@@ -792,6 +1365,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 				...process.env,
 				AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: fakeBin,
+				AGENT_BROWSER_SOCKET_DIR: dir,
 				FAKE_DAEMON_PID: String(fakeDaemonPid),
 				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-config.json"),
@@ -928,15 +1502,19 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			// 3) Recycled non-agent-browser PID in .pi-tabs marker is NOT trusted as live.
 			writeFileSync(marker, JSON.stringify({ ...rec, pid: process.pid }));
 			const callsBeforeRecycled = readFileSync(logPath, "utf8").trim().split("\n").length;
-			await tool.execute("s7", { args: ["get", "title"] }, undefined, undefined, ctx);
+			assert.equal(
+				(await tool.execute("s7", { args: ["get", "title"] }, undefined, undefined, ctx)).isError,
+				false,
+			);
 			const callsAfterRecycled = readFileSync(logPath, "utf8")
 				.trim()
 				.split("\n")
 				.slice(callsBeforeRecycled);
 			assert.ok(
-				callsAfterRecycled.some((line) => line.includes('"session","info"')),
-				"recycled unrelated PID must fall back to session info instead of fast-pathing",
+				callsAfterRecycled.some((line) => line.includes('"--cdp"')),
+				"recycled unrelated PID must reattach instead of fast-pathing",
 			);
+			assert.doesNotMatch(callsAfterRecycled.join("\n"), /"session","info"/u);
 
 			// 4) Failed shared close omits structuredContent and honors outputPath; successful close closes T3 & T4 (never T_OTHER).
 			cdp.failTarget = "T3";

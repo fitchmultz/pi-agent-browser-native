@@ -19,6 +19,7 @@ import {
 	runAgentBrowser,
 } from "../extensions/agent-browser/lib/process.js";
 import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
+import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import { renderOverflow } from "../extensions/agent-browser/lib/spill.js";
 import {
 	createTestEventsPi,
@@ -49,6 +50,11 @@ process.stdin.on("end", () => {
 
 	if (args.includes("--version")) {
 		console.log("agent-browser 0.45.0-fake");
+		process.exit(0);
+	}
+	if (args.includes("read")) {
+		const data = { url: args[args.indexOf("read") + 1], source: "accept-markdown", content: "# Fixture page" };
+		console.log(args.includes("--json") ? JSON.stringify({ success: true, data, error: null }) : data.content);
 		process.exit(0);
 	}
 	if (args.includes("screenshot")) {
@@ -182,6 +188,7 @@ nodeDescribe("agent_browser tool execution", () => {
 		tempDirs.push(dir);
 		const logPath = join(dir, "calls.jsonl");
 		process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, logPath);
+		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
 
 		const runtime = { freshSessions: new Set<string>() };
 		const tool = createBrowserTool(createTestEventsPi(), runtime);
@@ -211,17 +218,71 @@ nodeDescribe("agent_browser tool execution", () => {
 		const opened = await runFresh(["open", "https://example.com"]);
 		assert.ok(opened !== null);
 		assert.equal(await runFresh(["get", "title"]), opened);
+		assert.equal(await runFresh(["read", "https://example.com/docs"]), opened);
 		assert.deepEqual([...runtime.freshSessions], [opened]);
 
 		assert.equal(await runFresh(["close"]), opened);
 		assert.equal(runtime.freshSessions.size, 0);
-		const reopened = await runFresh(["open", "https://example.com"]);
+		const reopened = await runFresh(["read", "https://example.com/docs"]);
 		assert.ok(reopened !== null);
 		assert.notEqual(reopened, opened);
 		assert.deepEqual([...runtime.freshSessions], [reopened]);
 
 		assert.equal(await runFresh(["close", "--all"]), null);
 		assert.equal(runtime.freshSessions.size, 0);
+	});
+
+	nodeIt("keeps the URL read JSON contract on the root daemon", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-tool-read-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		const bin = makeFakeBinary(dir, logPath);
+		const configPath = join(dir, "config.json");
+		writeFileSync(configPath, JSON.stringify({ browser: { executablePath: bin } }));
+		const runtime = { freshSessions: new Set<string>(), bypassSessions: new Set<string>() };
+		const tool = createBrowserTool(createTestEventsPi(), runtime, {
+			env: {
+				...process.env,
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: configPath,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			},
+		});
+		const ctx = await createTestToolContext(dir);
+		const url = "https://example.com/docs";
+		const data = { url, source: "accept-markdown", content: "# Fixture page" };
+		const outputPath = join(dir, "read.json");
+		const saved = await tool.execute(
+			"read",
+			{ args: ["read", url, "--json"], outputPath },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(saved.isError, false);
+		assert.deepEqual(parseJsonRecord(getFirstText(saved.content)), { success: true, outputPath });
+		assert.deepEqual(parseJsonRecord(readFileSync(outputPath, "utf8")), {
+			success: true,
+			data,
+			error: null,
+		});
+		assert.deepEqual(expectRecord(saved.structuredContent, "saved read").data, data);
+
+		const inline = await tool.execute("read", { args: ["read", url] }, undefined, undefined, ctx);
+		assert.deepEqual(expectRecord(inline.structuredContent, "inline read").data, data);
+		const session = buildRootSessionName(ctx.sessionManager.getSessionId());
+		assert.deepEqual(
+			readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => parseJsonRecord(line).args),
+			[
+				["--session", session, "read", url, "--json"],
+				["--session", session, "--json", "read", url],
+			],
+		);
+		assert.equal(runtime.bypassSessions.size, 0);
 	});
 
 	nodeIt(

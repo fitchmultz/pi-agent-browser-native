@@ -16,7 +16,7 @@ import {
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
 import { redactChunks } from "./redact.js";
-import { classifyTabAction, type TabSyncUpdate } from "./tab-sync.js";
+import { type Approval, classifyTabAction, readApproval, type TabSyncUpdate } from "./tab-sync.js";
 
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 const MAX_BATCH_FAILURE_SUMMARIES = 20;
@@ -277,6 +277,8 @@ interface RenderedOverflow {
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
 	readonly tabUpdates?: TabSyncUpdate[];
+	readonly approval?: Approval;
+	readonly confirmation?: Record<string, unknown>;
 	readonly structured?: OverflowStructuredSpec;
 }
 
@@ -286,7 +288,56 @@ interface BatchStepFinding {
 	readonly failureLine?: string;
 	readonly unexpectedLocalBrowser: boolean;
 	readonly tabUpdate?: TabSyncUpdate;
+	readonly approval?: Approval;
 	readonly screenshot?: string;
+}
+
+function readSpilledApproval(doc: Document, data: Span | undefined): Approval | undefined {
+	if (data === undefined || !isJsonBool(doc, doc.field(data, "confirmation_required"), true)) {
+		return undefined;
+	}
+	return readApproval({
+		confirmation_required: true,
+		confirmation_id: readSmallJsonString(doc, doc.field(data, "confirmation_id")),
+		action: readSmallJsonString(doc, doc.field(data, "action")),
+	});
+}
+
+function readSpilledConfirmation(
+	doc: Document,
+	data: Span | undefined,
+): Record<string, unknown> | undefined {
+	if (data === undefined) {
+		return undefined;
+	}
+	const action = readSmallJsonString(doc, doc.field(data, "action"));
+	if (isJsonBool(doc, doc.field(data, "denied"), true)) {
+		return { action, denied: true };
+	}
+	const result = doc.field(data, "result");
+	if (result === undefined || !isJsonBool(doc, doc.field(data, "confirmed"), true)) {
+		return undefined;
+	}
+	// The replay payload can be large; ownership only needs its ID, status and small metadata.
+	const replayData = doc.field(result, "data");
+	const approval = readSpilledApproval(doc, replayData);
+	return {
+		action,
+		confirmed: true,
+		result: {
+			id: readSmallJsonString(doc, doc.field(result, "id")),
+			success: isJsonBool(doc, doc.field(result, "success"), true),
+			data:
+				approval !== undefined
+					? { confirmation_required: true, confirmation_id: approval.id, action: approval.action }
+					: {
+							targetId:
+								replayData === undefined
+									? undefined
+									: readSmallJsonString(doc, doc.field(replayData, "targetId")),
+						},
+		},
+	};
 }
 
 function inspectBatchStep(
@@ -313,11 +364,13 @@ function inspectBatchStep(
 		};
 	}
 	const tabUpdate = extractBatchStepTabUpdateFromDoc(doc, step, result);
+	const approval = readSpilledApproval(doc, result);
 	const screenshot = result ? resolveScreenshotFromSpan(doc, result, true, options) : undefined;
 	return {
 		failed: false,
 		unexpectedLocalBrowser,
 		...(tabUpdate !== undefined ? { tabUpdate } : {}),
+		...(approval !== undefined ? { approval } : {}),
 		...(hasText(screenshot) ? { screenshot } : {}),
 	};
 }
@@ -347,6 +400,21 @@ function collectBatchFindings(
 	return findings;
 }
 
+function batchMetadata(
+	findings: readonly BatchStepFinding[],
+): Pick<RenderedOverflow, "errorCode" | "unexpectedLocalBrowser" | "approval" | "tabUpdates"> {
+	const approval = findings.findLast((finding) => finding.approval !== undefined)?.approval;
+	const errorCode = findings.find((f) => f.failed && f.errorCode !== undefined)?.errorCode;
+	const unexpectedLocalBrowser = findings.some((f) => f.unexpectedLocalBrowser);
+	const tabUpdates = findings.flatMap((f) => (f.tabUpdate !== undefined ? [f.tabUpdate] : []));
+	return {
+		...(errorCode !== undefined ? { errorCode } : {}),
+		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
+		...(tabUpdates.length > 0 ? { tabUpdates } : {}),
+		...(approval !== undefined ? { approval } : {}),
+	};
+}
+
 function renderBatchOverflow(
 	doc: Document,
 	root: Span,
@@ -355,12 +423,9 @@ function renderBatchOverflow(
 ): RenderedOverflow {
 	const findings = collectBatchFindings(doc, root, options);
 	const ok = initialOk && findings.every((f) => !f.failed);
-	const errorCode = findings.find((f) => f.failed && f.errorCode !== undefined)?.errorCode;
-	const unexpectedLocalBrowser = findings.some((f) => f.unexpectedLocalBrowser);
 	const failureLines = findings.flatMap((f) =>
 		f.failureLine !== undefined ? [f.failureLine] : [],
 	);
-	const tabUpdates = findings.flatMap((f) => (f.tabUpdate !== undefined ? [f.tabUpdate] : []));
 	const screenshots = ok
 		? [
 				...new Set(findings.flatMap((f) => (f.screenshot !== undefined ? [f.screenshot] : []))),
@@ -374,9 +439,7 @@ function renderBatchOverflow(
 		ok,
 		content,
 		screenshots,
-		...(errorCode !== undefined ? { errorCode } : {}),
-		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
-		...(tabUpdates.length > 0 ? { tabUpdates } : {}),
+		...batchMetadata(findings),
 		...(ok ? { structured: { kind: "batchFromHead" } } : {}),
 	};
 }
@@ -440,6 +503,18 @@ function buildNonEnvelopeOverflow(initial: {
 	};
 }
 
+function readSpilledApprovalFields(
+	doc: Document,
+	data: Span | undefined,
+): Pick<RenderedOverflow, "approval" | "confirmation"> {
+	const approval = readSpilledApproval(doc, data);
+	const confirmation = readSpilledConfirmation(doc, data);
+	return {
+		...(approval !== undefined ? { approval } : {}),
+		...(confirmation !== undefined ? { confirmation } : {}),
+	};
+}
+
 function renderObjectOverflow(
 	doc: Document,
 	root: Span,
@@ -470,6 +545,7 @@ function renderObjectOverflow(
 		ok,
 		content,
 		screenshots,
+		...readSpilledApprovalFields(doc, data),
 		...(errorCode !== undefined ? { errorCode } : {}),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
 		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
@@ -655,6 +731,8 @@ function buildSpillResultRecord(
 		: {};
 	return {
 		ok: rendered.ok,
+		...(rendered.approval !== undefined ? { approval: rendered.approval } : {}),
+		...(rendered.confirmation !== undefined ? { confirmation: rendered.confirmation } : {}),
 		...(written.path !== undefined ? { path: written.path } : {}),
 		...(rendered.errorCode !== undefined ? { errorCode: rendered.errorCode } : {}),
 		...(rendered.unexpectedLocalBrowser === true ? { unexpectedLocalBrowser: true } : {}),

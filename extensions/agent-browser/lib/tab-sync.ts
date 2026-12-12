@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgv, type ParsedArgv } from "./argv.js";
+import { type BrowserEndpoint, parseBrowserEndpoint } from "./browser-cdp.js";
 
 export type TabSyncAction = "new" | "switch" | "close";
 
@@ -9,14 +10,36 @@ export interface TabSyncUpdate {
 	readonly targetId: string;
 }
 
-export interface AttachedSessionRecord {
+interface SessionOwners {
+	readonly pid?: number;
+	readonly owners: number[];
+	readonly pendingApproval?: PendingApproval;
+}
+
+export interface Approval {
+	readonly id: string;
+	readonly action: string;
+}
+
+export interface ApprovalAttachment extends BrowserEndpoint {
+	readonly existingTarget?: string;
+}
+
+export interface PendingApproval extends Approval {
+	readonly daemonPid?: number;
+	readonly attachment?: ApprovalAttachment;
+}
+
+export interface AttachedSessionRecord extends SessionOwners {
 	readonly port: number;
 	readonly browserId?: string;
-	readonly pid?: number;
 	readonly targetId?: string;
 	readonly ownedTargetIds?: string[];
-	readonly owners: number[];
 }
+
+export type SharedSessionRecord =
+	| AttachedSessionRecord
+	| (SessionOwners & { readonly daemonOnly: true; readonly port?: never });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -49,21 +72,67 @@ export function markerPath(directory: string, sessionName: string): string {
 	return join(directory, ".pi-tabs", `${sessionName}.json`);
 }
 
-export function readAttachedMarker(path: string): AttachedSessionRecord | undefined {
+function parseApprovalAttachment(raw: unknown): ApprovalAttachment | undefined {
+	if (!isRecord(raw)) {
+		return undefined;
+	}
+	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
+	const existingTarget = nonEmptyString(raw.existingTarget);
+	return endpoint === undefined
+		? undefined
+		: { ...endpoint, ...(existingTarget !== undefined ? { existingTarget } : {}) };
+}
+
+function parsePendingApproval(raw: unknown): PendingApproval | undefined {
+	if (!isRecord(raw)) {
+		return undefined;
+	}
+	const id = nonEmptyString(raw.id);
+	const action = nonEmptyString(raw.action);
+	const attachment = parseApprovalAttachment(raw.attachment);
+	return id !== undefined && action !== undefined
+		? {
+				id,
+				action,
+				...(typeof raw.daemonPid === "number" ? { daemonPid: raw.daemonPid } : {}),
+				...(attachment !== undefined ? { attachment } : {}),
+			}
+		: undefined;
+}
+
+function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
+	const pendingApproval = parsePendingApproval(record.pendingApproval);
+	return {
+		owners: parseNumberArray(record.owners),
+		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
+		...(pendingApproval !== undefined ? { pendingApproval } : {}),
+	};
+}
+
+function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
+	if (!isRecord(record)) {
+		return undefined;
+	}
+	const owners = parseSessionOwners(record);
+	if (record.daemonOnly === true && record.port === undefined) {
+		return { daemonOnly: true, ...owners };
+	}
+	if (!isValidPort(record.port)) {
+		return undefined;
+	}
+	const ownedTargetIds = parseStringArray(record.ownedTargetIds);
+	return {
+		port: record.port,
+		...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
+		...owners,
+		...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
+		...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
+	};
+}
+
+export function readSessionMarker(path: string): SharedSessionRecord | undefined {
 	try {
-		const record: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isRecord(record) || !isValidPort(record.port)) {
-			return undefined;
-		}
-		const ownedTargetIds = parseStringArray(record.ownedTargetIds);
-		return {
-			port: record.port,
-			...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
-			...(typeof record.pid === "number" ? { pid: record.pid } : {}),
-			...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
-			...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
-			owners: parseNumberArray(record.owners),
-		};
+		return parseSessionRecord(JSON.parse(readFileSync(path, "utf8")));
 	} catch (error) {
 		if (error instanceof SyntaxError || getErrorCode(error) === "ENOENT") {
 			return undefined;
@@ -72,7 +141,7 @@ export function readAttachedMarker(path: string): AttachedSessionRecord | undefi
 	}
 }
 
-export function writeAttachedMarker(path: string, record: AttachedSessionRecord): void {
+export function writeSessionMarker(path: string, record: SharedSessionRecord): void {
 	const temp = `${path}.${process.pid}.tmp`;
 	writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
 	renameSync(temp, path);
@@ -86,15 +155,25 @@ export function getOwnedTargets(record: AttachedSessionRecord): string[] {
 	return targetId !== undefined ? [targetId] : [];
 }
 
-export function extractTargetId(stdout: string): string | undefined {
-	const parsed = parseJsonSafe(stdout);
-	if (!isRecord(parsed) || !isRecord(parsed.data)) {
-		return undefined;
-	}
-	return nonEmptyString(parsed.data.targetId);
+export function readResponseData(response: unknown): Record<string, unknown> | undefined {
+	return isRecord(response) && response.success === true && isRecord(response.data)
+		? response.data
+		: undefined;
 }
 
-function parseJsonSafe(stdout: string): unknown {
+export function readApproval(data: unknown): Approval | undefined {
+	if (!isRecord(data) || data.confirmation_required !== true) {
+		return undefined;
+	}
+	const id = nonEmptyString(data.confirmation_id);
+	const action = nonEmptyString(data.action);
+	if (id === undefined || action === undefined) {
+		throw new Error("Browser returned a confirmation without an ID or action.");
+	}
+	return { id, action };
+}
+
+export function parseJsonSafe(stdout: string): unknown {
 	const trimmed = stdout.trim();
 	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
 		return undefined;
