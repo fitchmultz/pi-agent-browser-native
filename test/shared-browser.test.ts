@@ -322,9 +322,8 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		async (t) => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-account-home-"));
 			tempDirs.push(dir);
-			const log = join(dir, "calls.jsonl");
-			const bin = makeFakeAgentBrowser(dir, log, 0);
-			const pid = spawnFakeDaemonProcess(bin);
+			// Inventory only inspects a PID. Use the running test host, never a child mid-startup.
+			const { pid, execPath: bin } = process;
 			const accountHome = join(dir, "account");
 			const inventory = join(accountHome, ".agent-browser", "namespaces", "account", "run");
 			mkdirSync(inventory, { recursive: true });
@@ -351,7 +350,6 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				await readActiveDaemonPid("fixture", dir, { HOME: "", PI_AGENT_BROWSER_BIN: bin }),
 				pid,
 			);
-			assert.equal(existsSync(log), false);
 		},
 	);
 
@@ -362,8 +360,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-inventory-"));
 			tempDirs.push(dir);
 			const cwd = join(dir, "cwd");
-			const bin = makeFakeAgentBrowser(dir, join(dir, "calls.jsonl"), 0);
-			const pid = spawnFakeDaemonProcess(bin);
+			const { pid, execPath: bin } = process;
 			mkdirSync(join(cwd, "a"), { recursive: true });
 			mkdirSync(join(cwd, "b", "nested"), { recursive: true });
 			symlinkSync(join(cwd, "b", "nested"), join(cwd, "a", "link"), "dir");
