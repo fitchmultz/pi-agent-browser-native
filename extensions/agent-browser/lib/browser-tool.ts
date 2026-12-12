@@ -49,10 +49,10 @@ import {
 	ensureSessionAttachedToSharedHost,
 	ensureSharedHost,
 	isStaleCdpError,
-	retainSharedSessionOwner,
 	syncAttachedSessionTabs,
+	withSharedSessionOwner,
 } from "./shared-browser.js";
-import { runSharedAttachmentConfirmation } from "./shared-session.js";
+import { replayAttachmentApproval, runSharedAttachmentConfirmation } from "./shared-session.js";
 import { renderOverflow } from "./spill.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
@@ -267,23 +267,33 @@ async function runSharedWithoutTab(
 	run: (forceJson?: boolean) => Promise<RoutedRunResult>,
 ): Promise<RoutedRunResult> {
 	const { ctx, sessionName } = req;
-	await retainSharedSessionOwner({
-		sessionName,
-		ownerPid: ctx.ownerPid,
-		config: ctx.config,
-		...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
-		env: ctx.env,
-	});
-	if (ctx.parsed.command === "read") {
-		return run();
-	}
-	return runSharedAttachmentConfirmation({
-		sessionName,
-		confirmationId: ctx.parsed.subcommand,
-		cwd: ctx.cwd,
-		env: ctx.env,
-		run,
-	});
+	return withSharedSessionOwner(
+		{
+			sessionName,
+			ownerPid: ctx.ownerPid,
+			config: ctx.config,
+			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+			cwd: ctx.cwd,
+			env: ctx.env,
+		},
+		async (state) => {
+			if (ctx.parsed.readsExplicitUrl) {
+				// The daemon has one approval slot; a parked read would replace the attachment.
+				const pending = state.record.pendingAttachment;
+				return pending === undefined
+					? run()
+					: { proc: replayAttachmentApproval(pending), useJsonEnvelope: true };
+			}
+			return runSharedAttachmentConfirmation({
+				...state,
+				sessionName,
+				confirmationId: ctx.parsed.subcommand,
+				cwd: ctx.cwd,
+				env: ctx.env,
+				run,
+			});
+		},
+	);
 }
 
 async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResult> {

@@ -1,13 +1,10 @@
 import { rmSync } from "node:fs";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { getSharedProfilesRoot } from "./config.js";
 import { type RunProcessResult, runAgentBrowser } from "./process.js";
-import { withProfileLock } from "./profile-lock.js";
 import {
 	type AttachedSessionRecord,
 	type AttachmentApproval,
 	getOwnedTargets,
-	markerPath,
 	parseJsonSafe,
 	type PendingAttachment,
 	readAttachmentApproval,
@@ -313,40 +310,39 @@ async function applyApprovedAttachment(options: {
 	});
 }
 
-/** Correlate a native approval with an internal tab attachment, not an arbitrary approved command. */
+/** Resolve a native approval under the root lock, correlating an internal tab attachment when present. */
 export async function runSharedAttachmentConfirmation<
 	T extends { readonly proc: RunProcessResult },
 >(options: {
+	readonly path: string;
+	readonly record: SharedSessionRecord;
+	readonly expired: boolean;
 	readonly sessionName: string;
 	readonly confirmationId: string | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly run: (forceJson?: boolean) => Promise<T>;
 }): Promise<T> {
-	const { sessionName, confirmationId, cwd, env, run } = options;
-	const path = markerPath(getSharedProfilesRoot(env), sessionName);
-	return withProfileLock(`${path}.lock`, async () => {
-		const { record, expired } = await readLiveAttachmentRecord({ path, sessionName, cwd, env });
-		const pending = record?.pendingAttachment;
-		if (expired) {
-			throw new Error("The shared-tab approval expired. Retry the browser command.");
-		}
-		if (record === undefined || pending === undefined) {
-			return run();
-		}
-		if (pending.id !== confirmationId) {
-			throw new Error(`Resolve the outstanding shared-tab approval using ID "${pending.id}".`);
-		}
-		const result = await run(true);
-		await settleSharedAttachmentApproval({
-			path,
-			record,
-			pending,
-			proc: result.proc,
-			sessionName,
-			cwd,
-			env,
-		});
-		return result;
+	const { path, record, expired, sessionName, confirmationId, cwd, env, run } = options;
+	const pending = record.pendingAttachment;
+	if (expired) {
+		throw new Error("The shared-tab approval expired. Retry the browser command.");
+	}
+	if (pending === undefined) {
+		return run();
+	}
+	if (pending.id !== confirmationId) {
+		throw new Error(`Resolve the outstanding shared-tab approval using ID "${pending.id}".`);
+	}
+	const result = await run(true);
+	await settleSharedAttachmentApproval({
+		path,
+		record,
+		pending,
+		proc: result.proc,
+		sessionName,
+		cwd,
+		env,
 	});
+	return result;
 }

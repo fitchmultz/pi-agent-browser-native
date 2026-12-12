@@ -343,28 +343,45 @@ function liveOwners(record: SharedSessionRecord | undefined, ownerPid: number): 
 	return [...new Set([...(record?.owners ?? []).filter(isProcessAlive), ownerPid])];
 }
 
-/** Own the shared root daemon without starting or attaching its browser. */
-export async function retainSharedSessionOwner(options: {
-	readonly sessionName: string;
-	readonly ownerPid: number;
-	readonly config: BrowserConfig;
-	readonly profileOverride?: string;
-	readonly env: NodeJS.ProcessEnv;
-}): Promise<void> {
-	const { sessionName, ownerPid, config, profileOverride, env } = options;
+/** Own the root daemon and serialize commands that don't need a browser tab. */
+export async function withSharedSessionOwner<T>(
+	options: {
+		readonly sessionName: string;
+		readonly ownerPid: number;
+		readonly config: BrowserConfig;
+		readonly profileOverride?: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+	},
+	run: (state: {
+		readonly path: string;
+		readonly record: SharedSessionRecord;
+		readonly expired: boolean;
+	}) => Promise<T>,
+): Promise<T> {
+	const { sessionName, ownerPid, config, profileOverride, cwd, env } = options;
 	const path = markerPath(getSharedProfilesRoot(env), sessionName);
-	await withProfileLock(`${path}.lock`, async () => {
+	return withProfileLock(`${path}.lock`, async () => {
 		const legacy = markerPath(
 			resolveSharedProfileDir(config, profileOverride, env).profileDir,
 			sessionName,
 		);
-		const prev = readSessionMarker(path) ?? readSessionMarker(legacy);
+		const { record: prev, expired } = await readLiveAttachmentRecord({
+			path,
+			legacy,
+			sessionName,
+			cwd,
+			env,
+		});
 		const owners = liveOwners(prev, ownerPid);
+		const record: SharedSessionRecord =
+			prev === undefined ? { daemonOnly: true, owners } : { ...prev, owners };
 		if (prev === undefined) {
-			writeSessionMarker(path, { daemonOnly: true, owners });
+			writeSessionMarker(path, record);
 		} else {
 			refreshOwnersMarkerIfNeeded(path, legacy, prev, owners);
 		}
+		return run({ path, record, expired });
 	});
 }
 

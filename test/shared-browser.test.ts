@@ -183,16 +183,17 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 		reply({ confirmation_required: true, confirmation_id: id, action });
 	};
 	if (args.includes("read")) {
+		state.readLocked = fs.existsSync(path.join(${JSON.stringify(dir)}, ".pi-tabs", session + ".json.lock"));
 		if (state.deny?.includes("read")) {
 			save();
 			console.log(JSON.stringify({ success: false, error: "Action 'read' denied by policy" }));
 			process.exit(1);
 		}
-		if (state.confirm === "read") {
+		if (state.confirm?.split(",").includes("read")) {
 			park("read", "fixture-approval");
 		}
 	}
-	if (args.includes("tab") && args.includes("new") && state.confirm === "tab_new") {
+	if (args.includes("tab") && args.includes("new") && state.confirm?.split(",").includes("tab_new")) {
 		park("tab_new", "fixture-tab-" + require("node:crypto").randomUUID());
 	}
 	if (args.includes("confirm") || args.includes("deny")) {
@@ -262,7 +263,7 @@ afterEach(async () => {
 });
 
 nodeDescribe("shared persistent browser orchestration", () => {
-	async function setupTabApproval() {
+	async function setupTabApproval(confirmActions = "tab_new") {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
 		tempDirs.push(cwd);
 		const cdp = await startMockCdpServer();
@@ -290,10 +291,19 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			assert.equal(typeof data.confirmation_id, "string");
 			return String(data.confirmation_id);
 		};
-		assert.equal(
-			(await run(["--confirm-actions", "tab_new", "read", "https://example.com/docs"])).isError,
-			false,
-		);
+		const initial = await run([
+			"--json",
+			"--confirm-actions",
+			confirmActions,
+			"read",
+			`http://127.0.0.1:${cdp.port}/initial`,
+		]);
+		assert.equal(initial.isError, false);
+		const initialData = expectRecord(parseJsonRecord(getFirstText(initial.content)).data);
+		if (initialData.confirmation_required === true) {
+			assert.equal(initialData.action, "read");
+			assert.equal((await run(["deny", String(initialData.confirmation_id)])).isError, false);
+		}
 		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
 	}
 
@@ -372,6 +382,42 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		assert.equal((await run(["close"])).isError, false);
 		assert.deepEqual(cdp.closedTargets, ["T2"]);
 	});
+
+	nodeIt(
+		"keeps a parked tab approval intact when a URL read would also require approval",
+		async () => {
+			const { cwd, cdp, log, sessionName, run, record, park } =
+				await setupTabApproval("tab_new,read");
+			const id = await park();
+			const url = `http://127.0.0.1:${cdp.port}/protected-read`;
+			for (const format of [["--json"], ["--json", "false"]]) {
+				const result = await run([...format, "read", url]);
+				assert.equal(result.isError, false);
+				const output = parseJsonRecord(getFirstText(result.content));
+				const data = format.length === 1 ? output.data : output;
+				assert.deepEqual(data, {
+					confirmation_required: true,
+					confirmation_id: id,
+					action: "tab_new",
+				});
+			}
+			assert.equal(readFileSync(log, "utf8").includes(url), false);
+			assert.equal(await park(), id);
+			const approved = await run(["--json", "confirm", id]);
+			assert.equal(approved.isError, false);
+			assert.equal(record().targetId, "T2");
+			assert.equal(record().pendingAttachment, undefined);
+
+			const read = await run(["--json", "read", url]);
+			assert.equal(read.isError, false);
+			const data = expectRecord(parseJsonRecord(getFirstText(read.content)).data);
+			assert.equal(data.action, "read");
+			assert.equal(data.confirmation_required, true);
+			const state = parseJsonRecord(readFileSync(join(cwd, `${sessionName}.fixture.json`), "utf8"));
+			assert.equal(state.readLocked, true);
+			assert.equal((await run(["deny", String(data.confirmation_id)])).isError, false);
+		},
+	);
 
 	nodeIt("enforces the root's action policy on a later URL read without reattaching", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-policy-read-"));
