@@ -13,17 +13,21 @@ export interface TabSyncUpdate {
 interface SessionOwners {
 	readonly pid?: number;
 	readonly owners: number[];
-	readonly pendingAttachment?: PendingAttachment;
+	readonly pendingApproval?: PendingApproval;
 }
 
-export interface AttachmentApproval {
+export interface Approval {
 	readonly id: string;
 	readonly action: string;
 }
 
-export interface PendingAttachment extends BrowserEndpoint, AttachmentApproval {
-	readonly daemonPid?: number;
+export interface ApprovalAttachment extends BrowserEndpoint {
 	readonly existingTarget?: string;
+}
+
+export interface PendingApproval extends Approval {
+	readonly daemonPid?: number;
+	readonly attachment?: ApprovalAttachment;
 }
 
 export interface AttachedSessionRecord extends SessionOwners {
@@ -68,31 +72,40 @@ export function markerPath(directory: string, sessionName: string): string {
 	return join(directory, ".pi-tabs", `${sessionName}.json`);
 }
 
-function parsePendingAttachment(raw: unknown): PendingAttachment | undefined {
+function parseApprovalAttachment(raw: unknown): ApprovalAttachment | undefined {
 	if (!isRecord(raw)) {
 		return undefined;
 	}
 	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
+	const existingTarget = nonEmptyString(raw.existingTarget);
+	return endpoint === undefined
+		? undefined
+		: { ...endpoint, ...(existingTarget !== undefined ? { existingTarget } : {}) };
+}
+
+function parsePendingApproval(raw: unknown): PendingApproval | undefined {
+	if (!isRecord(raw)) {
+		return undefined;
+	}
 	const id = nonEmptyString(raw.id);
 	const action = nonEmptyString(raw.action);
-	const existingTarget = nonEmptyString(raw.existingTarget);
-	return endpoint !== undefined && id !== undefined && action !== undefined
+	const attachment = parseApprovalAttachment(raw.attachment);
+	return id !== undefined && action !== undefined
 		? {
-				...endpoint,
 				id,
 				action,
 				...(typeof raw.daemonPid === "number" ? { daemonPid: raw.daemonPid } : {}),
-				...(existingTarget !== undefined ? { existingTarget } : {}),
+				...(attachment !== undefined ? { attachment } : {}),
 			}
 		: undefined;
 }
 
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
-	const pendingAttachment = parsePendingAttachment(record.pendingAttachment);
+	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
 		owners: parseNumberArray(record.owners),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
-		...(pendingAttachment !== undefined ? { pendingAttachment } : {}),
+		...(pendingApproval !== undefined ? { pendingApproval } : {}),
 	};
 }
 
@@ -148,16 +161,14 @@ export function readResponseData(response: unknown): Record<string, unknown> | u
 		: undefined;
 }
 
-export function readAttachmentApproval(
-	data: Record<string, unknown> | undefined,
-): AttachmentApproval | undefined {
-	if (data?.confirmation_required !== true) {
+export function readApproval(data: unknown): Approval | undefined {
+	if (!isRecord(data) || data.confirmation_required !== true) {
 		return undefined;
 	}
 	const id = nonEmptyString(data.confirmation_id);
 	const action = nonEmptyString(data.action);
 	if (id === undefined || action === undefined) {
-		throw new Error("Shared tab attachment returned a confirmation without an ID or action.");
+		throw new Error("Browser returned a confirmation without an ID or action.");
 	}
 	return { id, action };
 }

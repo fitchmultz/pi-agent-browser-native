@@ -33,7 +33,6 @@ import {
 	queryAttachedDaemonInfo,
 	readLiveAttachmentRecord,
 	recordAttachmentAttempt,
-	replayAttachmentApproval,
 } from "./shared-session.js";
 import {
 	applyTabSyncUpdates,
@@ -44,7 +43,7 @@ import {
 	isStaleCdpError,
 	markerPath,
 	parseJsonSafe,
-	readAttachmentApproval,
+	readApproval,
 	readResponseData,
 	readSessionMarker,
 	type SharedSessionRecord,
@@ -343,7 +342,7 @@ function liveOwners(record: SharedSessionRecord | undefined, ownerPid: number): 
 	return [...new Set([...(record?.owners ?? []).filter(isProcessAlive), ownerPid])];
 }
 
-/** Own the root daemon and serialize commands that don't need a browser tab. */
+/** Own the root daemon and serialize its commands and approval slot. */
 export async function withSharedSessionOwner<T>(
 	options: {
 		readonly sessionName: string;
@@ -352,6 +351,7 @@ export async function withSharedSessionOwner<T>(
 		readonly profileOverride?: string;
 		readonly cwd: string;
 		readonly env: NodeJS.ProcessEnv;
+		readonly signal?: AbortSignal;
 	},
 	run: (state: {
 		readonly path: string;
@@ -361,28 +361,32 @@ export async function withSharedSessionOwner<T>(
 ): Promise<T> {
 	const { sessionName, ownerPid, config, profileOverride, cwd, env } = options;
 	const path = markerPath(getSharedProfilesRoot(env), sessionName);
-	return withProfileLock(`${path}.lock`, async () => {
-		const legacy = markerPath(
-			resolveSharedProfileDir(config, profileOverride, env).profileDir,
-			sessionName,
-		);
-		const { record: prev, expired } = await readLiveAttachmentRecord({
-			path,
-			legacy,
-			sessionName,
-			cwd,
-			env,
-		});
-		const owners = liveOwners(prev, ownerPid);
-		const record: SharedSessionRecord =
-			prev === undefined ? { daemonOnly: true, owners } : { ...prev, owners };
-		if (prev === undefined) {
-			writeSessionMarker(path, record);
-		} else {
-			refreshOwnersMarkerIfNeeded(path, legacy, prev, owners);
-		}
-		return run({ path, record, expired });
-	});
+	return withProfileLock(
+		`${path}.lock`,
+		async () => {
+			const legacy = markerPath(
+				resolveSharedProfileDir(config, profileOverride, env).profileDir,
+				sessionName,
+			);
+			const { record: prev, expired } = await readLiveAttachmentRecord({
+				path,
+				legacy,
+				sessionName,
+				cwd,
+				env,
+			});
+			const owners = liveOwners(prev, ownerPid);
+			const record: SharedSessionRecord =
+				prev === undefined ? { daemonOnly: true, owners } : { ...prev, owners };
+			if (prev === undefined) {
+				writeSessionMarker(path, record);
+			} else {
+				refreshOwnersMarkerIfNeeded(path, legacy, prev, owners);
+			}
+			return run({ path, record, expired });
+		},
+		options.signal,
+	);
 }
 
 async function detachStaleAttachment(options: {
@@ -426,7 +430,7 @@ function decodeAttachmentAttempt(
 	sessionName: string,
 ): AttachmentAttempt {
 	const data = readResponseData(parseJsonSafe(result.stdout));
-	const approval = readAttachmentApproval(data);
+	const approval = readApproval(data);
 	if (approval !== undefined) {
 		return { approval, proc: result };
 	}
@@ -491,8 +495,8 @@ function reusableAttachment(
 		: undefined;
 }
 
-/** One daemon name per Pi root, including when its selected profile changes. */
-export async function ensureSessionAttachedToSharedHost(options: {
+/** Attach to the existing root daemon while holding its session lock. */
+export async function ensureSessionAttachedLocked(options: {
 	readonly sessionName: string;
 	readonly host: SharedHostInfo;
 	readonly cwd: string;
@@ -506,87 +510,74 @@ export async function ensureSessionAttachedToSharedHost(options: {
 	const { sessionName, host, cwd } = options;
 	const path = markerPath(getSharedProfilesRoot(env), sessionName);
 	const legacy = markerPath(host.profileDir, sessionName);
-	return withProfileLock(`${path}.lock`, async () => {
-		options.signal?.throwIfAborted();
-		const { record } = await readLiveAttachmentRecord({ path, legacy, sessionName, cwd, env });
-		const owners = liveOwners(record, options.ownerPid ?? process.pid);
-		if (record?.pendingAttachment !== undefined) {
-			refreshOwnersMarkerIfNeeded(path, legacy, record, owners);
-			return replayAttachmentApproval(record.pendingAttachment);
-		}
-		const prev = record?.port !== undefined ? record : undefined;
-		const sameHost = isSameHost(prev, host);
-		const liveness = await resolveAttachmentLiveness(prev, sessionName, cwd, env);
-		const forceReattach = options.forceReattach === true;
-		// Reconnect legacy daemons once so they pick up the positive idle timeout.
-		const reusable = reusableAttachment(prev, sameHost, liveness, forceReattach);
-		if (reusable !== undefined) {
-			refreshOwnersMarkerIfNeeded(path, legacy, reusable, owners);
-			return;
-		}
-		await detachStaleAttachment({
-			prev,
-			sameHost,
-			alive: liveness.alive,
-			forceReattach,
-			sessionName,
-			cwd,
-			env,
-		});
-		const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
-		const attempt = await attachSessionTab({
-			sessionName,
-			host,
-			cwd,
-			env,
-			background: options.background ?? true,
-			existingTarget,
-			signal: options.signal,
-		});
-		return recordAttachmentAttempt({
-			path,
-			legacy,
-			host,
-			owners,
-			prev: sameHost ? prev : undefined,
-			existingTarget,
-			attempt,
-			sessionName,
-			cwd,
-			env,
-		});
+	options.signal?.throwIfAborted();
+	const record = readSessionMarker(path) ?? readSessionMarker(legacy);
+	const owners = liveOwners(record, options.ownerPid ?? process.pid);
+	const prev = record?.port !== undefined ? record : undefined;
+	const sameHost = isSameHost(prev, host);
+	const liveness = await resolveAttachmentLiveness(prev, sessionName, cwd, env);
+	const forceReattach = options.forceReattach === true;
+	// Reconnect legacy daemons once so they pick up the positive idle timeout.
+	const reusable = reusableAttachment(prev, sameHost, liveness, forceReattach);
+	if (reusable !== undefined) {
+		refreshOwnersMarkerIfNeeded(path, legacy, reusable, owners);
+		return;
+	}
+	await detachStaleAttachment({
+		prev,
+		sameHost,
+		alive: liveness.alive,
+		forceReattach,
+		sessionName,
+		cwd,
+		env,
+	});
+	const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
+	const attempt = await attachSessionTab({
+		sessionName,
+		host,
+		cwd,
+		env,
+		background: options.background ?? true,
+		existingTarget,
+		signal: options.signal,
+	});
+	return recordAttachmentAttempt({
+		path,
+		legacy,
+		host,
+		owners,
+		prev: sameHost ? prev : undefined,
+		existingTarget,
+		attempt,
+		sessionName,
+		cwd,
+		env,
 	});
 }
 
-/** Synchronize `.pi-tabs/<session>.json` after `tab new`, `tab <ref>`, `tab close`, or `batch`. */
-export async function syncAttachedSessionTabs(options: {
-	readonly sessionName: string;
+/** Synchronize tab changes while holding the root session lock. */
+export function syncAttachedSessionTabs(options: {
+	readonly path: string;
 	readonly parsed: ParsedArgv;
 	readonly stdout: string;
 	readonly spillUpdates?: readonly TabSyncUpdate[];
-	readonly env?: NodeJS.ProcessEnv;
-}): Promise<void> {
+}): void {
 	const updates = extractTabSyncUpdates(options.parsed, options.stdout, options.spillUpdates);
 	if (updates.length === 0) {
 		return;
 	}
-	const env = options.env ?? process.env;
-	const path = markerPath(getSharedProfilesRoot(env), options.sessionName);
-	if (!existsSync(path)) {
+	const { path } = options;
+	const record = readSessionMarker(path);
+	if (record?.port === undefined) {
 		return;
 	}
-	await withProfileLock(`${path}.lock`, async () => {
-		const record = readSessionMarker(path);
-		if (record?.port === undefined) {
-			return;
-		}
-		const next = applyTabSyncUpdates(record, updates);
-		const { targetId: _prevTarget, ...rest } = record;
-		writeSessionMarker(path, {
-			...rest,
-			...(next.targetId !== undefined ? { targetId: next.targetId } : {}),
-			ownedTargetIds: next.ownedTargetIds,
-		});
+	const next = applyTabSyncUpdates(record, updates);
+	const { targetId: _prevTarget, ...rest } = record;
+	writeSessionMarker(path, {
+		...rest,
+		...(next.targetId !== undefined ? { targetId: next.targetId } : {}),
+		ownedTargetIds: next.ownedTargetIds,
 	});
 }
 

@@ -96,9 +96,10 @@ async function reclaimDirectory(lockPath: string): Promise<void> {
 	}
 }
 
-async function acquireLock(stage: string, lockPath: string): Promise<void> {
+async function acquireLock(stage: string, lockPath: string, signal?: AbortSignal): Promise<void> {
 	const deadline = Date.now() + DEFAULT_TIMEOUT_MS;
 	for (;;) {
+		signal?.throwIfAborted();
 		try {
 			renameSync(stage, lockPath);
 			return;
@@ -110,17 +111,23 @@ async function acquireLock(stage: string, lockPath: string): Promise<void> {
 				throw error;
 			}
 			await reclaimLock(lockPath);
+			signal?.throwIfAborted();
 			if (Date.now() >= deadline) {
 				throw new Error(`Timed out waiting for shared browser startup lock (${lockPath}).`, {
 					cause: error,
 				});
 			}
-			await sleep(LOCK_POLL_MS);
+			await sleep(LOCK_POLL_MS, undefined, { signal });
 		}
 	}
 }
 
-export async function withProfileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+export async function withProfileLock<T>(
+	lockPath: string,
+	fn: () => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	signal?.throwIfAborted();
 	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
 	selfCreationTime ??= await readProcessCreationTime(process.pid);
 	const stage = mkdtempSync(`${lockPath}.pending-`);
@@ -129,12 +136,13 @@ export async function withProfileLock<T>(lockPath: string, fn: () => Promise<T>)
 		writeFileSync(join(stage, entry), `${process.pid}\n${selfCreationTime ?? ""}\n`, {
 			mode: 0o600,
 		});
-		await acquireLock(stage, lockPath);
+		await acquireLock(stage, lockPath, signal);
 	} catch (error) {
 		rmSync(stage, { recursive: true, force: true });
 		throw error;
 	}
 	try {
+		signal?.throwIfAborted();
 		return await fn();
 	} finally {
 		unlinkSync(join(lockPath, entry));

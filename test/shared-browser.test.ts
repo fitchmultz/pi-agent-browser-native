@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 	utimesSync,
@@ -14,16 +15,20 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
+import { getSharedProfilesRoot } from "../extensions/agent-browser/lib/config.js";
+import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
 import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
-	ensureSessionAttachedToSharedHost,
+	ensureSessionAttachedLocked,
 	ensureSharedHost,
 	openSharedAuthWindow,
 } from "../extensions/agent-browser/lib/shared-browser.js";
+import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
 import {
 	closeServer,
 	createTestEventsPi,
@@ -40,6 +45,13 @@ import {
 const tempDirs: string[] = [];
 const servers: Server[] = [];
 const spawnedDaemons: ChildProcess[] = [];
+
+function ensureSessionAttachedToSharedHost(
+	options: Parameters<typeof ensureSessionAttachedLocked>[0],
+) {
+	const path = markerPath(getSharedProfilesRoot(options.env), options.sessionName);
+	return withProfileLock(`${path}.lock`, () => ensureSessionAttachedLocked(options));
+}
 
 function spawnFakeDaemonProcess(fakeBin: string): number {
 	const child = spawn(fakeBin, ["--fake-daemon"], { stdio: "ignore" });
@@ -177,24 +189,33 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 	const confirmation = args.indexOf("--confirm-actions");
 	if (confirmation !== -1) state.confirm = args[confirmation + 1];
 	const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
-	const park = (action, id) => {
-		state.pending = { action, id };
+	const park = (action, id, url) => {
+		state.pending = { action, id, url };
 		save();
 		reply({ confirmation_required: true, confirmation_id: id, action });
 	};
 	if (args.includes("read")) {
 		state.readLocked = fs.existsSync(path.join(${JSON.stringify(dir)}, ".pi-tabs", session + ".json.lock"));
+		const hold = process.env.FAKE_HOLD_READ;
+		if (hold && args.includes(hold)) {
+			const release = path.join(${JSON.stringify(dir)}, "read.release");
+			fs.writeFileSync(path.join(${JSON.stringify(dir)}, "read.started"), "");
+			while (!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
 		if (state.deny?.includes("read")) {
 			save();
 			console.log(JSON.stringify({ success: false, error: "Action 'read' denied by policy" }));
 			process.exit(1);
 		}
 		if (state.confirm?.split(",").includes("read")) {
-			park("read", "fixture-approval");
+			park("read", "fixture-read-" + require("node:crypto").randomUUID(), args[args.indexOf("read") + 1]);
 		}
 	}
 	if (args.includes("tab") && args.includes("new") && state.confirm?.split(",").includes("tab_new")) {
 		park("tab_new", "fixture-tab-" + require("node:crypto").randomUUID());
+	}
+	if (args.some((arg, i) => arg === "click" && args[i - 1] !== "--confirm-actions") && state.confirm?.split(",").includes("click")) {
+		park("click", "fixture-click-" + require("node:crypto").randomUUID());
 	}
 	if (args.includes("confirm") || args.includes("deny")) {
 		const pending = state.pending;
@@ -215,6 +236,9 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } }, process.env.FAKE_APPROVAL_OVERFLOW === "1");
 		}
 		save();
+		if (args.includes("confirm")) {
+			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { url: pending.url } } });
+		}
 		reply({ action: pending.action, ...(args.includes("deny") ? { denied: true } : {}) });
 	}
 	if (args.includes("--cdp")) state.attached = true;
@@ -280,7 +304,8 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		const rootId = "approval-root";
 		const ctx = await createTestToolContext(cwd, rootId);
 		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
-		const run = (args: string[]) => tool.execute("approval", { args }, undefined, undefined, ctx);
+		const run = (args: string[], signal?: AbortSignal) =>
+			tool.execute("approval", { args }, signal, undefined, ctx);
 		const sessionName = buildRootSessionName(rootId);
 		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
 		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
@@ -307,6 +332,96 @@ nodeDescribe("shared persistent browser orchestration", () => {
 		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
 	}
 
+	nodeIt("protects a parked read from another URL and from tab attachment", async () => {
+		const { cdp, cwd, log, run, record, sessionName } = await setupTabApproval("read");
+		const firstUrl = `http://127.0.0.1:${cdp.port}/first`;
+		const secondUrl = `http://127.0.0.1:${cdp.port}/second`;
+		const read = async (url: string) =>
+			expectRecord(
+				parseJsonRecord(getFirstText((await run(["--json", "read", url])).content)).data,
+			);
+		const first = await read(firstUrl);
+		assert.equal(first.action, "read");
+		assert.equal(first.confirmation_required, true);
+		assert.deepEqual(await read(secondUrl), first);
+		assert.deepEqual(parseJsonRecord(getFirstText((await run(["get", "title"])).content)), first);
+		assert.equal(readFileSync(log, "utf8").includes(secondUrl), false);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"--cdp"|"get","title"/u);
+		assert.equal((await run(["confirm", "wrong-read-id"])).isError, true);
+		assert.equal((await run(["deny", "wrong-read-id"])).isError, true);
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"wrong-read-id"/u);
+		const firstId = String(first.confirmation_id);
+		const resolution = await run(["--json", "confirm", firstId]);
+		assert.equal(resolution.isError, false);
+		const confirmed = expectRecord(parseJsonRecord(getFirstText(resolution.content)).data);
+		assert.deepEqual(confirmed.result, { id: firstId, success: true, data: { url: firstUrl } });
+
+		const second = await read(secondUrl);
+		assert.notEqual(second.confirmation_id, firstId);
+		assert.equal((await run(["deny", firstId])).isError, true);
+		const statePath = join(cwd, `${sessionName}.fixture.json`);
+		writeFileSync(statePath, JSON.stringify({ active: true, pid: 34567, confirm: "read" }));
+		const expired = await run(["deny", String(second.confirmation_id)]);
+		assert.equal(expired.isError, true);
+		assert.match(getFirstText(expired.content), /expired/u);
+		assert.doesNotMatch(
+			readFileSync(log, "utf8"),
+			new RegExp(`"deny","${String(second.confirmation_id)}"`, "u"),
+		);
+		assert.equal(record().targetId, undefined);
+		assert.notEqual((await read(secondUrl)).confirmation_id, second.confirmation_id);
+	});
+
+	nodeIt("cancels a queued URL read while the root lock is still held", async () => {
+		const { cwd, cdp, env, log, run } = await setupTabApproval();
+		const holdUrl = `http://127.0.0.1:${cdp.port}/hold`;
+		const queuedUrl = `http://127.0.0.1:${cdp.port}/queued`;
+		env.FAKE_HOLD_READ = holdUrl;
+		const held = run(["read", holdUrl]);
+		const controller = new AbortController();
+		let queued: ReturnType<typeof run> | undefined;
+		const deadline = AbortSignal.timeout(2_500);
+		const waitFor = async (ready: () => boolean) => {
+			while (!ready()) {
+				await sleep(10, undefined, { signal: deadline });
+			}
+		};
+		try {
+			await waitFor(() => existsSync(join(cwd, "read.started")));
+			queued = run(["read", queuedUrl], controller.signal);
+			await waitFor(() =>
+				readdirSync(join(cwd, ".pi-tabs")).some((entry) => entry.includes(".lock.pending-")),
+			);
+			controller.abort();
+			const cancelled = await Promise.race([queued, sleep(500, undefined, { signal: deadline })]);
+			assert.ok(cancelled, "the cancelled read must settle before the first read is released");
+			assert.equal(cancelled.details.aborted, true);
+			assert.doesNotMatch(readFileSync(log, "utf8"), /\/queued/u);
+		} finally {
+			writeFileSync(join(cwd, "read.release"), "");
+			await Promise.all([held, queued]);
+		}
+		assert.equal((await held).isError, false);
+		assert.equal((await run(["read", queuedUrl])).isError, false);
+	});
+
+	nodeIt("tracks approvals from ordinary shared commands without replacing their tab", async () => {
+		const { cdp, log, run, record } = await setupTabApproval("click");
+		const url = `http://127.0.0.1:${cdp.port}/next`;
+		const parked = await run(["--json", "false", "click", "--", "#control"]);
+		const approval = parseJsonRecord(getFirstText(parked.content));
+		assert.equal(approval.action, "click");
+		assert.equal(approval.confirmation_required, true);
+		assert.equal(record().targetId, "T2");
+		assert.deepEqual(parseJsonRecord(getFirstText((await run(["read", url])).content)), approval);
+		assert.equal((await run(["confirm", String(approval.confirmation_id)])).isError, false);
+		assert.equal((await run(["get", "title"])).isError, false);
+		assert.equal(record().targetId, "T2");
+		const calls = readFileSync(log, "utf8");
+		assert.equal(calls.match(/"--cdp"/gu)?.length, 1);
+		assert.match(calls, /"click","--json","--","#control"/u);
+	});
+
 	nodeIt("retries an outstanding attachment without replacing its approval", async () => {
 		const { cwd, log, sessionName, run, record, park } = await setupTabApproval();
 		const firstId = await park();
@@ -323,7 +438,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 
 		const denied = await run(["deny", firstId]);
 		assert.equal(denied.isError, false);
-		assert.equal(record().pendingAttachment, undefined);
+		assert.equal(record().pendingApproval, undefined);
 		assert.equal(record().port, undefined);
 
 		const staleId = await park();
@@ -355,7 +470,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			action: "tab_new",
 			denied: true,
 		});
-		assert.equal(record().pendingAttachment, undefined);
+		assert.equal(record().pendingApproval, undefined);
 
 		const currentId = await park();
 		env.FAKE_APPROVAL_OVERFLOW = "1";
@@ -406,7 +521,7 @@ nodeDescribe("shared persistent browser orchestration", () => {
 			const approved = await run(["--json", "confirm", id]);
 			assert.equal(approved.isError, false);
 			assert.equal(record().targetId, "T2");
-			assert.equal(record().pendingAttachment, undefined);
+			assert.equal(record().pendingApproval, undefined);
 
 			const read = await run(["--json", "read", url]);
 			assert.equal(read.isError, false);
@@ -486,8 +601,8 @@ nodeDescribe("shared persistent browser orchestration", () => {
 				const output = expectRecord(request.structuredContent, "read");
 				const data = expectRecord(output.data, "read approval");
 				assert.equal(data.confirmation_required, true);
-				assert.equal(data.confirmation_id, "fixture-approval");
-				const response = await run([resolution, data.confirmation_id]);
+				assert.match(String(data.confirmation_id), /^fixture-read-/u);
+				const response = await run([resolution, String(data.confirmation_id)]);
 				assert.equal(response.isError, false);
 				assert.match(JSON.stringify(response.structuredContent), /"action":"read"/u);
 			}

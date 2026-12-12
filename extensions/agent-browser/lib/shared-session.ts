@@ -3,11 +3,12 @@ import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { type RunProcessResult, runAgentBrowser } from "./process.js";
 import {
 	type AttachedSessionRecord,
-	type AttachmentApproval,
+	type Approval,
+	type ApprovalAttachment,
 	getOwnedTargets,
 	parseJsonSafe,
-	type PendingAttachment,
-	readAttachmentApproval,
+	type PendingApproval,
+	readApproval,
 	readResponseData,
 	readSessionMarker,
 	type SharedSessionRecord,
@@ -136,9 +137,9 @@ function resolveNextOwnedTargets(
 
 export type AttachmentAttempt =
 	| { readonly targetId: string }
-	| { readonly approval: AttachmentApproval; readonly proc: RunProcessResult };
+	| { readonly approval: Approval; readonly proc: RunProcessResult };
 
-export function replayAttachmentApproval(approval: AttachmentApproval): RunProcessResult {
+export function replayApproval(approval: Approval): RunProcessResult {
 	return {
 		stdout: JSON.stringify({
 			success: true,
@@ -152,23 +153,28 @@ export function replayAttachmentApproval(approval: AttachmentApproval): RunProce
 	};
 }
 
-function clearPendingAttachment(record: SharedSessionRecord): SharedSessionRecord {
-	const { pendingAttachment: _pending, ...base } = record;
+function clearPendingApproval(record: SharedSessionRecord): SharedSessionRecord {
+	const { pendingApproval: _pending, ...base } = record;
 	return base;
 }
 
-/** Called under the root lock; approvals cannot survive replacement of their daemon. */
-export async function readLiveAttachmentRecord(options: {
+interface RootCommandContext {
 	readonly path: string;
-	readonly legacy?: string;
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-}): Promise<{ readonly record: SharedSessionRecord | undefined; readonly expired: boolean }> {
+}
+
+/** Called under the root lock; approvals cannot survive replacement of their daemon. */
+export async function readLiveAttachmentRecord(
+	options: RootCommandContext & {
+		readonly legacy?: string;
+	},
+): Promise<{ readonly record: SharedSessionRecord | undefined; readonly expired: boolean }> {
 	const { path, legacy, sessionName, cwd, env } = options;
 	const stored =
 		readSessionMarker(path) ?? (legacy !== undefined ? readSessionMarker(legacy) : undefined);
-	const pending = stored?.pendingAttachment;
+	const pending = stored?.pendingApproval;
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
 	}
@@ -176,7 +182,7 @@ export async function readLiveAttachmentRecord(options: {
 	if (info.active && pending.daemonPid !== undefined && pending.daemonPid === info.pid) {
 		return { record: stored, expired: false };
 	}
-	const record = clearPendingAttachment(stored);
+	const record = clearPendingApproval(stored);
 	writeSessionMarker(path, record);
 	return { record, expired: true };
 }
@@ -190,16 +196,18 @@ export async function recordAttachmentAttempt(
 ): Promise<RunProcessResult | undefined> {
 	const { path, legacy, prev, owners, host, existingTarget, attempt } = options;
 	if ("approval" in attempt) {
-		const { pid } = await queryAttachedDaemonInfo(options.sessionName, options.cwd, options.env);
-		const pendingAttachment: PendingAttachment = {
-			...attempt.approval,
+		const attachment: ApprovalAttachment = {
 			port: host.port,
 			browserId: host.browserId,
-			...(pid !== undefined ? { daemonPid: pid } : {}),
 			...(existingTarget !== undefined ? { existingTarget } : {}),
 		};
-		const base: SharedSessionRecord = prev ?? { daemonOnly: true, owners };
-		writeSessionMarker(path, { ...base, owners, pendingAttachment });
+		const record: SharedSessionRecord = prev ?? { daemonOnly: true, owners };
+		await recordPendingApproval({
+			...options,
+			record: { ...record, owners },
+			approval: attempt.approval,
+			attachment,
+		});
 		if (legacy !== path) {
 			rmSync(legacy, { force: true });
 		}
@@ -213,14 +221,61 @@ export async function recordAttachmentAttempt(
 	return;
 }
 
+async function recordPendingApproval(
+	options: RootCommandContext & {
+		readonly record: SharedSessionRecord;
+		readonly approval: Approval;
+		readonly attachment?: ApprovalAttachment;
+	},
+): Promise<void> {
+	const { path, record, approval, attachment, sessionName, cwd, env } = options;
+	const { pid } = await queryAttachedDaemonInfo(sessionName, cwd, env);
+	writeSessionMarker(path, {
+		...record,
+		pendingApproval: {
+			...approval,
+			...(pid !== undefined ? { daemonPid: pid } : {}),
+			...(attachment !== undefined ? { attachment } : {}),
+		},
+	});
+}
+
+function approvalFromResult(response: unknown): Approval | undefined {
+	if (!Array.isArray(response)) {
+		return readApproval(readResponseData(response));
+	}
+	// A native batch returns each step, but only the last parked step remains in the slot.
+	for (const step of response.toReversed()) {
+		const approval =
+			isRecord(step) && step.success === true ? readApproval(step.result) : undefined;
+		if (approval !== undefined) {
+			return approval;
+		}
+	}
+	return undefined;
+}
+
+/** Record the daemon's single pending command before allowing another dispatch. */
+export async function recordCommandApproval(
+	options: RootCommandContext & {
+		readonly proc: RunProcessResult;
+	},
+): Promise<boolean> {
+	const { path, proc } = options;
+	const approval = proc.spill?.approval ?? approvalFromResult(parseJsonSafe(proc.stdout));
+	const record = approval === undefined ? undefined : readSessionMarker(path);
+	if (approval === undefined || record === undefined) {
+		return false;
+	}
+	await recordPendingApproval({ ...options, record, approval });
+	return true;
+}
+
 function readConfirmationData(
 	proc: RunProcessResult,
 	response: unknown,
 ): Record<string, unknown> | undefined {
-	if (proc.spill?.hasStructuredData === true && isRecord(proc.spill.structuredData)) {
-		return proc.spill.structuredData;
-	}
-	return readResponseData(response);
+	return proc.spill?.confirmation ?? readResponseData(response);
 }
 
 function isNoPendingConfirmation(response: unknown): boolean {
@@ -229,18 +284,27 @@ function isNoPendingConfirmation(response: unknown): boolean {
 	);
 }
 
-async function settleSharedAttachmentApproval(options: {
-	readonly path: string;
-	readonly record: SharedSessionRecord;
-	readonly pending: PendingAttachment;
-	readonly proc: RunProcessResult;
-	readonly sessionName: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-}): Promise<void> {
-	const { path, record, pending, proc, sessionName, cwd, env } = options;
+function readConfirmedReplay(
+	data: Record<string, unknown>,
+	pending: PendingApproval,
+): Record<string, unknown> | undefined {
+	const replay = data.result;
+	// Native confirm replays the original command ID, independent of the ID in its argv.
+	return data.confirmed === true && isRecord(replay) && replay.id === pending.id
+		? replay
+		: undefined;
+}
+
+async function settleSharedApproval(
+	options: RootCommandContext & {
+		readonly record: SharedSessionRecord;
+		readonly pending: PendingApproval;
+		readonly proc: RunProcessResult;
+	},
+): Promise<void> {
+	const { path, record, pending, proc } = options;
 	const response = parseJsonSafe(proc.stdout);
-	const base = clearPendingAttachment(record);
+	const base = clearPendingApproval(record);
 	if (isNoPendingConfirmation(response)) {
 		writeSessionMarker(path, base);
 		return;
@@ -253,55 +317,44 @@ async function settleSharedAttachmentApproval(options: {
 		writeSessionMarker(path, base);
 		return;
 	}
-	const replay = data.result;
-	// Native confirm replays the original command ID, independent of the ID in its argv.
-	if (data.confirmed !== true || !isRecord(replay) || replay.id !== pending.id) {
-		return;
+	const replay = readConfirmedReplay(data, pending);
+	if (replay !== undefined) {
+		await settleApprovedReplay({ ...options, record: base, replayData: readResponseData(replay) });
 	}
-	await applyApprovedAttachment({
-		path,
-		record: base,
-		pending,
-		tabData: readResponseData(replay),
-		sessionName,
-		cwd,
-		env,
-	});
 }
 
-async function applyApprovedAttachment(options: {
-	readonly path: string;
-	readonly record: SharedSessionRecord;
-	readonly pending: PendingAttachment;
-	readonly tabData: Record<string, unknown> | undefined;
-	readonly sessionName: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-}): Promise<void> {
-	const { path, record, pending, tabData, sessionName, cwd, env } = options;
-	const nextApproval = readAttachmentApproval(tabData);
-	if (nextApproval !== undefined) {
-		writeSessionMarker(path, { ...record, pendingAttachment: { ...pending, ...nextApproval } });
+async function settleApprovedReplay(
+	options: RootCommandContext & {
+		readonly record: SharedSessionRecord;
+		readonly pending: PendingApproval;
+		readonly replayData: Record<string, unknown> | undefined;
+	},
+): Promise<void> {
+	const { path, record, pending, replayData, sessionName, cwd, env } = options;
+	const next = readApproval(replayData);
+	if (next !== undefined) {
+		writeSessionMarker(path, { ...record, pendingApproval: { ...pending, ...next } });
 		return;
 	}
-	const targetId = tabData?.targetId;
-	if (typeof targetId !== "string" || targetId.length === 0) {
-		writeSessionMarker(path, record);
+	writeSessionMarker(path, record);
+	const { attachment } = pending;
+	const targetId = replayData?.targetId;
+	if (attachment === undefined || typeof targetId !== "string" || targetId.length === 0) {
 		return;
 	}
-	if ((await verifyBrowserEndpoint(pending)) !== "match") {
+	if ((await verifyBrowserEndpoint(attachment)) !== "match") {
 		throw new Error("Shared browser endpoint changed while tab attachment was awaiting approval.");
 	}
 	const prev = record.port !== undefined ? record : undefined;
 	await persistAttachedMarker({
 		path,
 		legacy: path,
-		host: pending,
+		host: attachment,
 		owners: record.owners,
 		targetId,
 		ownedTargetIds: resolveNextOwnedTargets(
-			isSameHost(prev, pending) ? prev : undefined,
-			pending.existingTarget,
+			isSameHost(prev, attachment) ? prev : undefined,
+			attachment.existingTarget,
 			targetId,
 		),
 		sessionName,
@@ -310,39 +363,27 @@ async function applyApprovedAttachment(options: {
 	});
 }
 
-/** Resolve a native approval under the root lock, correlating an internal tab attachment when present. */
-export async function runSharedAttachmentConfirmation<
-	T extends { readonly proc: RunProcessResult },
->(options: {
-	readonly path: string;
-	readonly record: SharedSessionRecord;
-	readonly expired: boolean;
-	readonly sessionName: string;
-	readonly confirmationId: string | undefined;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly run: (forceJson?: boolean) => Promise<T>;
-}): Promise<T> {
-	const { path, record, expired, sessionName, confirmationId, cwd, env, run } = options;
-	const pending = record.pendingAttachment;
+/** Resolve a native approval under the root lock, applying attachment ownership only when present. */
+export async function runSharedConfirmation<T extends { readonly proc: RunProcessResult }>(
+	options: RootCommandContext & {
+		readonly record: SharedSessionRecord;
+		readonly expired: boolean;
+		readonly confirmationId: string | undefined;
+		readonly run: () => Promise<T>;
+	},
+): Promise<T> {
+	const { record, expired, confirmationId, run } = options;
+	const pending = record.pendingApproval;
 	if (expired) {
-		throw new Error("The shared-tab approval expired. Retry the browser command.");
+		throw new Error("The shared browser approval expired. Retry the browser command.");
 	}
 	if (pending === undefined) {
-		return run();
+		throw new Error("No pending confirmation");
 	}
 	if (pending.id !== confirmationId) {
-		throw new Error(`Resolve the outstanding shared-tab approval using ID "${pending.id}".`);
+		throw new Error(`Resolve the outstanding browser approval using ID "${pending.id}".`);
 	}
-	const result = await run(true);
-	await settleSharedAttachmentApproval({
-		path,
-		record,
-		pending,
-		proc: result.proc,
-		sessionName,
-		cwd,
-		env,
-	});
+	const result = await run();
+	await settleSharedApproval({ ...options, pending, proc: result.proc });
 	return result;
 }
