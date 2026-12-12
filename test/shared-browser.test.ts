@@ -57,7 +57,8 @@ function ensureSessionAttachedToSharedHost(
 }
 
 function spawnFakeDaemonProcess(fakeBin: string): number {
-	const child = spawn(fakeBin, ["--fake-daemon"], { stdio: "ignore" });
+	// Immediate PID checks must see Node, not the transient /usr/bin/env shebang launcher.
+	const child = spawn(process.execPath, [fakeBin, "--fake-daemon"], { stdio: "ignore" });
 	spawnedDaemons.push(child);
 	assert.ok(child.pid !== undefined, "expected fake daemon child to have a pid");
 	return child.pid;
