@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.83 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: default ephemeral idle timeout via env, restore static imports, drop config cache (#508) ([bcda058](https://github.com/fitchmultz/pi-agent-browser-native/commit/bcda058424de4dacad3709ebf0834ab19e93d773))
+
+### What's Changed
+
+- refactor: default ephemeral idle timeout via env, restore static imports, drop config cache by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/508
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.82...v0.9.83
+
 ## 0.9.82 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
