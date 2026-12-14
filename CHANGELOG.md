@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.79 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Inline browser snapshots and Exa searches show each matching reference or source once. Explicit JSON, structured data and saved output stay complete (PIF-358).
+
+<!-- npm-release:unreleased:end -->
+
+- Avoid repeating browser snapshot refs and Exa citations in inline results (PIF-358) (#503) ([798e356](https://github.com/fitchmultz/pi-agent-browser-native/commit/798e3562ab6d4f79e675cf12abb768c0295bf19f))
+
+### What's Changed
+
+- Avoid repeating browser snapshot refs and Exa citations in inline results (PIF-358) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/503
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.78...v0.9.79
 
 ## 0.9.78 - 2026-12-12
 
