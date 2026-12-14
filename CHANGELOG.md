@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Inline browser snapshots and Exa searches show each matching reference or source once. Explicit JSON, structured data and saved output stay complete (PIF-358).
+
 ## 0.9.78 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->

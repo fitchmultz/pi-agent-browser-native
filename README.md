@@ -86,11 +86,15 @@ Shared commands use JSON internally to track approvals and reject `--json false`
 }
 ```
 
+In an inline snapshot, use the tree’s `[ref=eN]` markers. The `refs` map in the displayed text only lists entries the tree doesn’t already show in full. Explicit `--json`, saved output and Codemode’s structured data keep the complete map.
+
 For the full `agent-browser` CLI surface, run `agent_browser` with `args: ["--help"]` or `args: ["<command>", "--help"]`.
 
 ## Optional Web Search (`agent_browser_web_search`)
 
 When `EXA_API_KEY` (recommended) or `BRAVE_API_KEY` is available — via environment variables or package config — Pi automatically registers `agent_browser_web_search`.
+
+In Exa’s grounding list, `Result N` refers to the numbered result with the same title and URL. Sources stay in citation order. Truncated responses and saved output keep the full citations.
 
 | Mode (`searchType`) | Best for                                         | Typical latency | Approx. Exa cost |
 | ------------------- | ------------------------------------------------ | --------------- | ---------------- |

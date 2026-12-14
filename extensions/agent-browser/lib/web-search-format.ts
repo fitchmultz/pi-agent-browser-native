@@ -106,7 +106,21 @@ export function sanitizeResponse(response: WebSearchResponse): WebSearchResponse
 	};
 }
 
-export function formatWebSearchText(query: string, response: WebSearchResponse): string {
+function groundingLine(
+	source: WebSearchGrounding,
+	results: readonly WebSearchResultItem[],
+): string {
+	const index = results.findIndex((item) => item.title === source.title && item.url === source.url);
+	const full = hasText(source.title) ? `${source.title}: ${source.url}` : source.url;
+	const reference = `Result ${index + 1}`;
+	return `- ${index >= 0 && reference.length < full.length ? reference : full}`;
+}
+
+export function formatWebSearchText(
+	query: string,
+	response: WebSearchResponse,
+	mode: "full" | "inline" = "full",
+): string {
 	const safeQuery = sanitizeDisplayText(query, true);
 	const safe = sanitizeResponse(response);
 	const header =
@@ -125,7 +139,7 @@ export function formatWebSearchText(query: string, response: WebSearchResponse):
 			lines.push(
 				"",
 				"Grounding sources:",
-				...safe.grounding.map((g) => `- ${hasText(g.title) ? `${g.title}: ` : ""}${g.url}`),
+				...safe.grounding.map((g) => groundingLine(g, mode === "inline" ? safe.results : [])),
 			);
 		}
 	}

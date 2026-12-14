@@ -217,7 +217,11 @@ nodeDescribe("agent_browser_web_search tool", () => {
 								content: "Exa deep synthesizes multi-source answers directly [1].",
 								grounding: [
 									{
-										citations: [{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/" }],
+										citations: [
+											{ title: "Extra", url: "https://example.com/extra" },
+											{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/" },
+											{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/#section" },
+										],
 									},
 								],
 							},
@@ -268,7 +272,17 @@ nodeDescribe("agent_browser_web_search tool", () => {
 					text,
 					/Notices: \[RESTRICTIONS_RELAXED\] Exact-phrase restriction matched nothing/,
 				);
-				assert.match(text, /Grounding sources:/);
+				assert.ok(
+					text.includes(
+						"Grounding sources:\n- Extra: https://example.com/extra\n- Result 1\n- Exa Deep Guide: https://exa.ai/docs/deep/#section",
+					),
+				);
+				assert.ok(text.includes("1. Exa Deep Guide\n   URL: https://exa.ai/docs/deep/"));
+				assert.deepEqual(expectRecord(r1.structuredContent).grounding, [
+					{ title: "Extra", url: "https://example.com/extra" },
+					{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/" },
+					{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/#section" },
+				]);
 				assert.equal(r1.details.provider, "exa");
 				assert.equal(r1.details.searchType, "deep");
 				assert.equal(r1.details.resultCount, 1);
@@ -544,6 +558,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				assert.ok(!text.includes("PWN_TITLE"), "OSC title payload must be stripped");
 				assert.ok(!text.includes("\u202E"), "Bidi override must be stripped");
 				assert.ok(text.includes("Clean synthesis"));
+				assert.ok(text.includes("- Cite: https://example.com/safe"));
 
 				const stalledExa = createWebSearchTool({
 					exaEndpoint: `http://127.0.0.1:${stallPort}/search`,
@@ -607,7 +622,17 @@ nodeDescribe("agent_browser_web_search tool", () => {
 					highlights: ["A".repeat(1_000), "B".repeat(1_000)],
 				}));
 				res.writeHead(200, { "content-type": "application/json" });
-				res.end(JSON.stringify({ results }));
+				res.end(
+					JSON.stringify({
+						results,
+						output: {
+							content: "See the final result.",
+							grounding: [
+								{ citations: [{ title: "Result 100", url: "https://example.com/item-100" }] },
+							],
+						},
+					}),
+				);
 			});
 			const port = await listenOnLoopback(server);
 			const ctx = await createTestToolContext(process.cwd(), "ws-session-1");
@@ -654,6 +679,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 					`Text output exceeded Pi budget: ${Buffer.byteLength(text, "utf8")} bytes`,
 				);
 				assert.match(text, /Full search output saved to:/);
+				assert.ok(text.includes("- Result 100: https://example.com/item-100"));
 				spillPath = big.details.outputPath;
 				assert.ok(
 					spillPath !== undefined && existsSync(spillPath),
@@ -852,7 +878,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 							grounding: [
 								{
 									field: "synthesis",
-									citations: [{ url: "https://example.com/a", title: 'Doc "A"' }],
+									citations: [{ url: "https://example.com/a", title: 'Result "One"' }],
 								},
 							],
 						},
@@ -909,7 +935,8 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				);
 				assert.equal(sc.outputPath, spillPath);
 				const fullSaved = readFileSync(spillPath, "utf8");
-				assert.ok(fullSaved.includes('Result "One"'));
+				assert.ok(fullSaved.includes('- Result "One": https://example.com/a'));
+				assert.ok(fullSaved.includes('1. Result "One"'));
 			} finally {
 				if (spillPath !== undefined) {
 					rmSync(join(spillPath, ".."), { recursive: true, force: true });
