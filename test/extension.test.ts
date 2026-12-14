@@ -19,6 +19,8 @@ import {
 	fauxToolCall,
 	getCurrentSystemPrompt,
 	getCurrentTools,
+	InMemoryCredentialStore,
+	InMemoryModelsStore,
 } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
@@ -79,9 +81,9 @@ async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools
 		sessionManager: SessionManager.inMemory(cwd),
 		model: model.getModel(),
 		modelRuntime: await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
+			credentials: new InMemoryCredentialStore(),
 			modelsPath: null,
-			modelsStorePath: join(agentDir, "models-cache"),
+			modelsStore: new InMemoryModelsStore(),
 			refreshOnCreate: false,
 		}),
 		...(tools !== undefined ? { tools } : {}),
