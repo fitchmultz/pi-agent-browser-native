@@ -292,6 +292,45 @@ function formatCleanData(data: unknown): string {
 	return JSON.stringify(data, null, 2);
 }
 
+// Match a native tree line, not ref-like text inside a quoted label or a value.
+const SNAPSHOT_REF =
+	/^ *- ([\w-]+)(?: ("(?:[^"\\\n]|\\.)*"))? \[(?:[\w-]+(?:=[\w-]+)?, )*ref=(e\d+)\]/gmu;
+
+function matchesTreeRef(ref: unknown, line: RegExpMatchArray | undefined): boolean {
+	return (
+		line !== undefined &&
+		isRecord(ref) &&
+		Object.keys(ref).length === 2 &&
+		ref.role === line[1] &&
+		typeof ref.name === "string" &&
+		(ref.name === "" ? line[2] === undefined : JSON.stringify(ref.name) === line[2])
+	);
+}
+
+function inlineSnapshot(data: unknown, original: string): string {
+	if (!isRecord(data) || typeof data.snapshot !== "string" || !isRecord(data.refs)) {
+		return original;
+	}
+	const { refs, ...rest } = data;
+	const lines = new Map<string, RegExpMatchArray | undefined>();
+	for (const line of data.snapshot.matchAll(SNAPSHOT_REF)) {
+		const id = line[3];
+		if (id !== undefined) {
+			lines.set(id, lines.has(id) ? undefined : line);
+		}
+	}
+	const entries = Object.entries(refs);
+	const remaining = entries.filter(([id, ref]) => !matchesTreeRef(ref, lines.get(id)));
+	if (remaining.length === entries.length) {
+		return original;
+	}
+	return JSON.stringify(
+		remaining.length === 0 ? rest : { ...data, refs: Object.fromEntries(remaining) },
+		null,
+		2,
+	);
+}
+
 function writeSpillFile(content: string): string {
 	const dir = join(tmpdir(), "pi-agent-browser-output");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -723,6 +762,21 @@ function resolveEnvelopeStructured(
 	);
 }
 
+function isInlineSnapshot(
+	parsed: ParsedArgv,
+	envelope: ParsedEnvelope | undefined,
+	ok: boolean,
+	path: string | undefined,
+): boolean {
+	return (
+		parsed.command === "snapshot" &&
+		parsed.explicitJson !== true &&
+		path === undefined &&
+		ok &&
+		!hasText(envelope?.warning)
+	);
+}
+
 export function buildJsonEnvelopeResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
@@ -744,10 +798,11 @@ export function buildJsonEnvelopeResult(
 		firstScreenshot: screenshotPaths[0],
 	});
 	const effectivePath = resolvedStructured?.spillPath ?? savedPath;
+	const compactSnapshot = isInlineSnapshot(ctx.parsed, envelope, ok, effectivePath);
 	const text = formatFinalJsonEnvelopeText(
 		ctx.parsed.explicitJson,
 		ok,
-		visibleText,
+		compactSnapshot ? inlineSnapshot(redactedData, visibleText) : visibleText,
 		savedPath,
 		effectivePath,
 	);

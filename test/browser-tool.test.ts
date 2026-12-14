@@ -52,6 +52,10 @@ process.stdin.on("end", () => {
 		console.log("agent-browser 0.45.0-fake");
 		process.exit(0);
 	}
+	if (args.includes("snapshot")) {
+		console.log(JSON.stringify({ success: true, data: JSON.parse(stdin) }));
+		process.exit(0);
+	}
 	if (args.includes("read")) {
 		const data = { url: args[args.indexOf("read") + 1], source: "accept-markdown", content: "# Fixture page" };
 		console.log(args.includes("--json") ? JSON.stringify({ success: true, data, error: null }) : data.content);
@@ -156,6 +160,64 @@ afterEach(() => {
 });
 
 nodeDescribe("agent_browser tool execution", () => {
+	nodeIt(
+		"omits only exact snapshot duplicates from inline text, never from JSON or saved data",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-snapshot-"));
+			tempDirs.push(dir);
+			process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, join(dir, "calls.jsonl"));
+			process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+			const ctx = await createTestToolContext(dir);
+			const data = {
+				origin: "https://example.com",
+				snapshot: [
+					'  - checkbox "Done" [checked=false, ref=e1]',
+					'- button "Go" [ref=e2]',
+					'- link "Different" [ref=e3]',
+					'- button "Save" [ref=e4]',
+					'- link "Info" [ref=e5]',
+					'- button "More [ref=e6]" [ref=e7]',
+					'- button "OK" [ref=e8]',
+					'- button "Maybe" [ref=e8]',
+				].join("\n"),
+				refs: {
+					e1: { role: "checkbox", name: "Done" },
+					e2: { role: "button", name: "Go" },
+					e3: { role: "link", name: "Original" },
+					e4: { role: "link", name: "Save" },
+					e5: { role: "link", name: "Info", extra: true },
+					e6: { role: "button", name: "More" },
+					e8: { role: "button", name: "OK" },
+				},
+			};
+			const run = (args: string[], outputPath?: string) =>
+				tool.execute(
+					"snap",
+					{
+						args,
+						stdin: JSON.stringify(data),
+						...(outputPath === undefined ? {} : { outputPath }),
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+			const inline = await run(["snapshot", "-i"]);
+			const { e3, e4, e5, e6, e8 } = data.refs;
+			assert.deepEqual(parseJsonRecord(getFirstText(inline.content)), {
+				...data,
+				refs: { e3, e4, e5, e6, e8 },
+			});
+			assert.deepEqual(expectRecord(inline.structuredContent).data, data);
+			const explicit = await run(["snapshot", "--json"]);
+			assert.deepEqual(parseJsonRecord(getFirstText(explicit.content)).data, data);
+			const path = join(dir, "saved.json");
+			await run(["snapshot"], path);
+			assert.deepEqual(parseJsonRecord(readFileSync(path, "utf8")), data);
+		},
+	);
+
 	nodeIt(
 		"runs single spawn with zero hidden probes, strips lifecycle noise, and returns structuredContent",
 		async () => {
