@@ -13,6 +13,7 @@ export interface TabSyncUpdate {
 interface SessionOwners {
 	readonly pid?: number;
 	readonly owners: number[];
+	readonly attachingProfileDir?: string;
 	readonly pendingApproval?: PendingApproval;
 }
 
@@ -23,6 +24,8 @@ export interface Approval {
 
 export interface ApprovalAttachment extends BrowserEndpoint {
 	readonly existingTarget?: string;
+	readonly profileDir?: string;
+	readonly hostSession?: string;
 }
 
 export interface PendingApproval extends Approval {
@@ -33,6 +36,8 @@ export interface PendingApproval extends Approval {
 export interface AttachedSessionRecord extends SessionOwners {
 	readonly port: number;
 	readonly browserId?: string;
+	readonly profileDir?: string;
+	readonly hostSession?: string;
 	readonly targetId?: string;
 	readonly ownedTargetIds?: string[];
 }
@@ -77,10 +82,18 @@ function parseApprovalAttachment(raw: unknown): ApprovalAttachment | undefined {
 		return undefined;
 	}
 	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
+	if (endpoint === undefined) {
+		return undefined;
+	}
 	const existingTarget = nonEmptyString(raw.existingTarget);
-	return endpoint === undefined
-		? undefined
-		: { ...endpoint, ...(existingTarget !== undefined ? { existingTarget } : {}) };
+	const profileDir = nonEmptyString(raw.profileDir);
+	const hostSession = nonEmptyString(raw.hostSession);
+	return {
+		...endpoint,
+		...(existingTarget !== undefined ? { existingTarget } : {}),
+		...(profileDir !== undefined ? { profileDir } : {}),
+		...(hostSession !== undefined ? { hostSession } : {}),
+	};
 }
 
 function parsePendingApproval(raw: unknown): PendingApproval | undefined {
@@ -101,10 +114,12 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 }
 
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
+	const attachingProfileDir = nonEmptyString(record.attachingProfileDir);
 	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
 		owners: parseNumberArray(record.owners),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
+		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),
 	};
 }
@@ -120,10 +135,14 @@ function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
 	if (!isValidPort(record.port)) {
 		return undefined;
 	}
+	const profileDir = nonEmptyString(record.profileDir);
+	const hostSession = nonEmptyString(record.hostSession);
 	const ownedTargetIds = parseStringArray(record.ownedTargetIds);
 	return {
 		port: record.port,
 		...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
+		...(profileDir !== undefined ? { profileDir } : {}),
+		...(hostSession !== undefined ? { hostSession } : {}),
 		...owners,
 		...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
 		...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),

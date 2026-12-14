@@ -20,30 +20,6 @@ const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]
 // Chromium's shell launchers must exec the browser, not be recorded as the owner.
 const BROWSER_SCRIPT_INTERPRETERS = new Set(["env", "node"]);
 const execFileAsync = promisify(execFile);
-const DAEMON_CACHE_TTL_MS = 5_000;
-const MAX_DAEMON_CACHE_ENTRIES = 64;
-
-interface VerifiedDaemonCacheEntry {
-	readonly pid: number;
-	readonly creationTime?: string;
-	readonly expiresAt: number;
-}
-
-const verifiedDaemonCache = new Map<string, VerifiedDaemonCacheEntry>();
-
-export function clearProcessIdentityCache(): void {
-	verifiedDaemonCache.clear();
-}
-
-function cacheVerifiedDaemon(key: string, entry: VerifiedDaemonCacheEntry): void {
-	if (verifiedDaemonCache.size >= MAX_DAEMON_CACHE_ENTRIES && !verifiedDaemonCache.has(key)) {
-		const oldestKey = verifiedDaemonCache.keys().next().value;
-		if (oldestKey !== undefined) {
-			verifiedDaemonCache.delete(oldestKey);
-		}
-	}
-	verifiedDaemonCache.set(key, entry);
-}
 
 function errorCode(error: unknown): unknown {
 	return error instanceof Error && "code" in error ? error.code : undefined;
@@ -183,39 +159,23 @@ export function matchesWindowsDaemonExecutable(
 	);
 }
 
-function evictPidFromDaemonCache(pid: number): void {
-	for (const [key, entry] of verifiedDaemonCache) {
-		if (entry.pid === pid) {
-			verifiedDaemonCache.delete(key);
-		}
-	}
-}
-
 async function verifyDaemonProcess(
 	pid: number,
 	configuredBin: string,
 	platform: NodeJS.Platform,
-): Promise<{ readonly matched: boolean; readonly creationTime?: string }> {
+): Promise<boolean> {
 	if (platform === "win32") {
 		const winProc = await readWindowsProcess(pid);
-		return {
-			matched: matchesWindowsDaemonExecutable(winProc?.executablePath, configuredBin),
-			...(winProc?.creationTime !== undefined ? { creationTime: winProc.creationTime } : {}),
-		};
+		return matchesWindowsDaemonExecutable(winProc?.executablePath, configuredBin);
 	}
 	const info = await readProcessCmdline(pid, platform);
 	if (info === undefined) {
-		return { matched: false };
+		return false;
 	}
 	const configuredBase = basename(configuredBin).toLowerCase();
-	const matched =
-		info.argv !== undefined
-			? matchesDaemonArgv(info.argv, configuredBin, configuredBase)
-			: matchesDaemonRaw(info.raw ?? "", configuredBin, configuredBase);
-	return {
-		matched,
-		...(info.creationTime !== undefined ? { creationTime: info.creationTime } : {}),
-	};
+	return info.argv !== undefined
+		? matchesDaemonArgv(info.argv, configuredBin, configuredBase)
+		: matchesDaemonRaw(info.raw ?? "", configuredBin, configuredBase);
 }
 
 /**
@@ -228,7 +188,6 @@ export async function matchesAgentBrowserDaemonProcess(
 	platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
 	if (probeProcess(pid) !== "live") {
-		evictPidFromDaemonCache(pid);
 		return false;
 	}
 	const configuredBin =
@@ -236,22 +195,7 @@ export async function matchesAgentBrowserDaemonProcess(
 	if (configuredBin === undefined) {
 		return false;
 	}
-	const cacheKey = `${platform}\0${configuredBin}\0${pid}`;
-	const cached = verifiedDaemonCache.get(cacheKey);
-	if (cached !== undefined && Date.now() < cached.expiresAt) {
-		return true;
-	}
-	const verification = await verifyDaemonProcess(pid, configuredBin, platform);
-	if (verification.matched) {
-		cacheVerifiedDaemon(cacheKey, {
-			pid,
-			...(verification.creationTime !== undefined
-				? { creationTime: verification.creationTime }
-				: {}),
-			expiresAt: Date.now() + DAEMON_CACHE_TTL_MS,
-		});
-	}
-	return verification.matched;
+	return verifyDaemonProcess(pid, configuredBin, platform);
 }
 
 const PROFILE_FLAG = "--user-data-dir";

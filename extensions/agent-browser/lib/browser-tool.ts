@@ -329,11 +329,16 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 		return { proc, useJsonEnvelope: true };
 	};
 	const root = { sessionName, cwd: ctx.cwd, env: ctx.env };
+	const reserveProfileHost =
+		!ctx.parsed.readsExplicitUrl &&
+		ctx.parsed.command !== "confirm" &&
+		ctx.parsed.command !== "deny";
 	return sharedBrowser.withSharedSessionOwner(
 		{
 			...root,
 			ownerPid: ctx.ownerPid,
 			config: ctx.config,
+			reserveProfileHost,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		},

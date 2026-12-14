@@ -28,7 +28,6 @@ import {
 	setConfigKey,
 } from "../extensions/agent-browser/lib/config.js";
 import {
-	clearProcessIdentityCache,
 	matchesAgentBrowserDaemonProcess,
 	probeProcess,
 } from "../extensions/agent-browser/lib/process-identity.js";
@@ -36,6 +35,7 @@ import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSharedHost,
+	withSharedSessionOwner,
 } from "../extensions/agent-browser/lib/shared-browser.js";
 import { closeServer, listenOnLoopback, parseJsonRecord } from "./helpers.js";
 
@@ -44,7 +44,6 @@ const servers: Server[] = [];
 
 afterEach(async () => {
 	clearConfigCache();
-	clearProcessIdentityCache();
 	while (servers.length > 0) {
 		const server = servers.pop();
 		if (server !== undefined) {
@@ -192,7 +191,7 @@ setInterval(() => {}, 60_000);
 
 nodeDescribe("performance & resource utilization fixes", () => {
 	nodeIt(
-		"reaps dead-owner .pi-tabs markers, prunes extra about:blank tabs, sets lean headless flags, and stops shared Chrome at zero live owners",
+		"reaps dead-owner .pi-tabs markers without closing untracked about:blank tabs, sets lean headless flags, and stops shared Chrome at zero live owners",
 		{ skip: process.platform === "win32" },
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-perf-reap-"));
@@ -204,9 +203,8 @@ nodeDescribe("performance & resource utilization fixes", () => {
 					{ id: "T_DEAD_1", url: "https://stale.example/1" },
 					{ id: "T_DEAD_2", url: "https://stale.example/2" },
 					{ id: "T_LIVE_BLANK", url: "about:blank" },
-					{ id: "T_BLANK_SENTINEL", url: "about:blank" },
-					{ id: "T_BLANK_LEAK_1", url: "about:blank" },
-					{ id: "T_BLANK_LEAK_2", url: "about:blank" },
+					{ id: "T_UNTRACKED_BLANK_1", url: "about:blank" },
+					{ id: "T_UNTRACKED_BLANK_2", url: "about:blank" },
 				],
 				() => {
 					if (hostPid > 0) {
@@ -277,11 +275,13 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				assert.ok(cdp.closedTargets.includes("T_DEAD_2"));
 				assert.ok(!cdp.closedTargets.includes("T_LIVE_BLANK"), "live about:blank tab must stay");
 				assert.ok(
-					!cdp.closedTargets.includes("T_BLANK_SENTINEL"),
-					"1 sentinel about:blank tab must remain",
+					!cdp.closedTargets.includes("T_UNTRACKED_BLANK_1"),
+					"untracked about:blank tabs must never be closed by guesswork",
 				);
-				assert.ok(cdp.closedTargets.includes("T_BLANK_LEAK_1"));
-				assert.ok(cdp.closedTargets.includes("T_BLANK_LEAK_2"));
+				assert.ok(
+					!cdp.closedTargets.includes("T_UNTRACKED_BLANK_2"),
+					"untracked about:blank tabs must never be closed by guesswork",
+				);
 
 				// With a second live marker present, closing one session must NOT stop the host.
 				const secondLiveMarker = join(tabsDir, "pi-root-second-live.json");
@@ -290,6 +290,8 @@ nodeDescribe("performance & resource utilization fixes", () => {
 					JSON.stringify({
 						port: cdp.port,
 						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
 						owners: [process.pid],
 						targetId: "T_SECOND",
 						ownedTargetIds: ["T_SECOND"],
@@ -313,6 +315,8 @@ nodeDescribe("performance & resource utilization fixes", () => {
 					JSON.stringify({
 						port: cdp.port,
 						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
 						owners: [process.pid],
 						targetId: "T_HELD",
 						ownedTargetIds: ["T_HELD"],
@@ -330,12 +334,60 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				assert.equal(heldClose.hostStopped, undefined);
 				assert.equal(cdp.browserCloseCalls(), 0);
 
-				// Closing the final live session without any hold gracefully stops the headless host via Browser.close.
+				// A live daemonOnly URL-read marker must NOT pin the shared Chrome host,
+				// whereas an active attachingProfileDir reservation for the same profile DOES pin it.
+				const daemonOnlyMarker = join(tabsDir, "pi-root-url-reader.json");
+				writeFileSync(
+					daemonOnlyMarker,
+					JSON.stringify({ daemonOnly: true, owners: [process.pid] }),
+				);
 				writeFileSync(
 					liveMarker,
 					JSON.stringify({
 						port: cdp.port,
 						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
+						owners: [process.pid],
+						targetId: "T_LIVE_BLANK",
+						ownedTargetIds: ["T_LIVE_BLANK"],
+					}),
+				);
+				const reservedClose = await withSharedSessionOwner(
+					{
+						sessionName: "pi-root-attaching",
+						ownerPid: process.pid,
+						config,
+						reserveProfileHost: true,
+						cwd: dir,
+						env,
+					},
+					() =>
+						closeSharedAttachedSession({
+							sessionName: "pi-root-live-owner",
+							config,
+							cwd: dir,
+							ownerPid: process.pid,
+							env,
+						}),
+				);
+				assert.equal(reservedClose.closed, true);
+				assert.equal(
+					reservedClose.hostStopped,
+					undefined,
+					"in-flight attachment reservation must keep target profile host alive",
+				);
+				assert.equal(cdp.browserCloseCalls(), 0);
+
+				// Once the in-flight reservation clears, only the daemonOnly reader remains;
+				// closing the final real tab must stop the idle shared Chrome host.
+				writeFileSync(
+					liveMarker,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
 						owners: [process.pid],
 						targetId: "T_LIVE_BLANK",
 						ownedTargetIds: ["T_LIVE_BLANK"],
@@ -358,6 +410,100 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				if (hostPid > 0 && probeProcess(hostPid) === "live") {
 					process.kill(hostPid, "SIGTERM");
 				}
+			}
+		},
+	);
+
+	nodeIt(
+		"stops the overridden profile host that owned the released tab without stopping an idle default profile host",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-perf-profile-stop-"));
+			tempDirs.push(dir);
+			const defaultLog = join(dir, "default-chrome.jsonl");
+			const workLog = join(dir, "work-chrome.jsonl");
+			let defaultPid = 0;
+			let workPid = 0;
+			const killIfRunning = (pid: number) => {
+				if (pid > 0) {
+					try {
+						process.kill(pid, "SIGTERM");
+					} catch {
+						// Already exited.
+					}
+				}
+			};
+			const defaultCdp = await startCdpWithWsClose([], () => killIfRunning(defaultPid));
+			const workCdp = await startCdpWithWsClose(
+				[{ id: "T_WORK", url: "https://work.example" }],
+				() => killIfRunning(workPid),
+			);
+			mkdirSync(join(dir, "def-bin"), { recursive: true });
+			mkdirSync(join(dir, "work-bin"), { recursive: true });
+			const defaultBin = makeFakeDirectChrome(join(dir, "def-bin"), defaultLog, defaultCdp.port);
+			const workBin = makeFakeDirectChrome(join(dir, "work-bin"), workLog, workCdp.port);
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
+			};
+
+			const defaultConfig = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: defaultBin,
+			};
+			const workConfig = { mode: "shared" as const, idleTimeoutMs: 0, executablePath: workBin };
+			const defaultHost = await ensureSharedHost({ config: defaultConfig, cwd: dir, env });
+			const workHost = await ensureSharedHost({
+				config: workConfig,
+				profileOverride: "work",
+				cwd: dir,
+				env,
+			});
+			defaultPid = Number(parseJsonRecord(readFileSync(defaultLog, "utf8").trim()).pid);
+			workPid = Number(parseJsonRecord(readFileSync(workLog, "utf8").trim()).pid);
+			assert.ok(defaultPid > 0 && workPid > 0);
+			try {
+				const tabsDir = join(dir, ".pi-tabs");
+				mkdirSync(tabsDir, { recursive: true });
+				writeFileSync(
+					join(tabsDir, "pi-root-work-session.json"),
+					JSON.stringify({
+						port: workHost.port,
+						browserId: workHost.browserId,
+						profileDir: workHost.profileDir,
+						hostSession: workHost.hostSession,
+						owners: [process.pid],
+						targetId: "T_WORK",
+						ownedTargetIds: ["T_WORK"],
+					}),
+				);
+
+				// Shutdown passes defaultConfig with NO profileOverride; it must stop the "work" host only.
+				const closed = await closeSharedAttachedSession({
+					sessionName: "pi-root-work-session",
+					config: defaultConfig,
+					cwd: dir,
+					ownerPid: process.pid,
+					env,
+				});
+				assert.equal(closed.closed, true);
+				assert.equal(closed.hostStopped, true);
+				assert.equal(workCdp.browserCloseCalls(), 1, "overridden work host must stop");
+				assert.equal(probeProcess(workPid), "dead");
+				assert.equal(
+					defaultCdp.browserCloseCalls(),
+					0,
+					"unrelated idle default host must NOT be stopped",
+				);
+				assert.equal(probeProcess(defaultPid), "live");
+				assert.equal(existsSync(join(defaultHost.profileDir, ".pi-host.json")), true);
+			} finally {
+				killIfRunning(defaultPid);
+				killIfRunning(workPid);
 			}
 		},
 	);
@@ -484,12 +630,13 @@ console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error
 	});
 
 	nodeIt(
-		"caches verified daemon PID lookups without blocking on repeated ps calls and invalidates when dead",
+		"verifies daemon PIDs asynchronously without caching live PID reuse and skips ps for dead PIDs",
 		{ skip: process.platform === "win32" },
 		async (t) => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-ps-cache-"));
+			const dir = mkdtempSync(join(tmpdir(), "piab-ps-async-"));
 			tempDirs.push(dir);
 			const psCountFile = join(dir, "ps-count");
+			const psOutputFile = join(dir, "ps-output");
 			const fakeDaemon = join(dir, "agent-browser-fake");
 			writeFileSync(fakeDaemon, "#!/usr/bin/env node\nsetInterval(() => {}, 60_000);\n");
 			chmodSync(fakeDaemon, 0o755);
@@ -497,12 +644,13 @@ console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error
 			assert.ok(child.pid !== undefined);
 			const childPid = child.pid;
 
+			writeFileSync(psOutputFile, `Tue Jan  1 01:02:03 2030 ${process.execPath} ${fakeDaemon}\n`);
 			const mockPs = join(dir, "ps");
 			writeFileSync(
 				mockPs,
 				`#!/bin/sh
 printf x >> ${JSON.stringify(psCountFile)}
-printf 'Tue Jan  1 01:02:03 2030 %s %s\\n' ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeDaemon)}
+cat ${JSON.stringify(psOutputFile)}
 `,
 			);
 			chmodSync(mockPs, 0o755);
@@ -520,10 +668,24 @@ printf 'Tue Jan  1 01:02:03 2030 %s %s\\n' ${JSON.stringify(process.execPath)} $
 			});
 
 			const env = { ...process.env, PI_AGENT_BROWSER_BIN: fakeDaemon };
-			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), true);
-			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), true);
-			assert.equal(readFileSync(psCountFile, "utf8").length, 1, "second check must hit PID cache");
+			// Event loop ticks remain responsive while async ps runs.
+			let timerFired = false;
+			const tickPromise = (async () => {
+				await sleep(0);
+				timerFired = true;
+			})();
+			const firstMatch = await matchesAgentBrowserDaemonProcess(childPid, env, "darwin");
+			await tickPromise;
+			assert.equal(firstMatch, true);
+			assert.equal(timerFired, true);
+			assert.equal(readFileSync(psCountFile, "utf8").length, 1);
 
+			// If the PID is recycled by an unrelated process, a subsequent check MUST reject immediately.
+			writeFileSync(psOutputFile, "Tue Jan  1 01:02:04 2030 /usr/bin/unrelated-process --flag\n");
+			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), false);
+			assert.equal(readFileSync(psCountFile, "utf8").length, 2);
+
+			// Dead PID fails fast via probeProcess without spawning ps.
 			child.kill("SIGTERM");
 			for (let i = 0; i < 40 && probeProcess(childPid) !== "dead"; i++) {
 				await sleep(25);
@@ -531,7 +693,7 @@ printf 'Tue Jan  1 01:02:03 2030 %s %s\\n' ${JSON.stringify(process.execPath)} $
 			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), false);
 			assert.equal(
 				readFileSync(psCountFile, "utf8").length,
-				1,
+				2,
 				"dead PID must fail fast without spawning ps",
 			);
 		},
