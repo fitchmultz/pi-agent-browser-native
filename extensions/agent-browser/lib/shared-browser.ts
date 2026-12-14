@@ -27,7 +27,7 @@ import {
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
-import { listPageTargets, maybeStopUnusedSharedHost, reapDeadTabMarkers } from "./shared-reap.js";
+import { listPageTargets, maybeStopUnusedSharedHost } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
 	isSameHost,
@@ -175,7 +175,7 @@ export async function ensureSharedHost(options: {
 
 	const existing = await verifiedProfileEndpoint(profileDir);
 	if (existing !== undefined) {
-		await reapDeadTabMarkers({ cwd: options.cwd, env, callbacks: REAP_CALLBACKS });
+		await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
 		return { ...existing, profileDir, hostSession, profileLabel };
 	}
 
@@ -195,8 +195,23 @@ export async function ensureSharedHost(options: {
 		});
 		return { ...endpoint, profileDir, hostSession, profileLabel };
 	});
-	await reapDeadTabMarkers({ cwd: options.cwd, env, callbacks: REAP_CALLBACKS });
+	await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
 	return info;
+}
+
+async function reapDeadSessionsForEnsure(
+	profileDir: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<void> {
+	await maybeStopUnusedSharedHost({
+		releasedRecord: undefined,
+		excludeProfileDir: profileDir,
+		cwd,
+		env,
+		callbacks: REAP_CALLBACKS,
+		verifiedProfileEndpoint,
+	});
 }
 
 /**

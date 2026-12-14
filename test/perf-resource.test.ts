@@ -501,6 +501,39 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				);
 				assert.equal(probeProcess(defaultPid), "live");
 				assert.equal(existsSync(join(defaultHost.profileDir, ".pi-host.json")), true);
+
+				// When default profile's last owner crashes, ensuring "work" reaps default's dead marker
+				// and stops default's unused Chrome while keeping the newly ensured "work" host alive.
+				const deadDefaultMarker = join(tabsDir, "pi-root-default-crashed.json");
+				writeFileSync(
+					deadDefaultMarker,
+					JSON.stringify({
+						port: defaultHost.port,
+						browserId: defaultHost.browserId,
+						profileDir: defaultHost.profileDir,
+						hostSession: defaultHost.hostSession,
+						owners: [999_999_999],
+						targetId: "T_CRASHED",
+						ownedTargetIds: ["T_CRASHED"],
+					}),
+				);
+				const workHost2 = await ensureSharedHost({
+					config: workConfig,
+					profileOverride: "work",
+					cwd: dir,
+					env,
+				});
+				const workLaunches = readFileSync(workLog, "utf8").trim().split("\n");
+				workPid = Number(parseJsonRecord(workLaunches.at(-1) ?? "{}").pid);
+				assert.equal(existsSync(deadDefaultMarker), false, "crashed default marker must be reaped");
+				assert.equal(
+					defaultCdp.browserCloseCalls(),
+					1,
+					"unused crashed default host must stop during ensureSharedHost for another profile",
+				);
+				assert.equal(probeProcess(defaultPid), "dead");
+				assert.equal(probeProcess(workPid), "live", "ensured work host must remain running");
+				assert.equal(existsSync(join(workHost2.profileDir, ".pi-host.json")), true);
 			} finally {
 				killIfRunning(defaultPid);
 				killIfRunning(workPid);

@@ -390,12 +390,21 @@ async function tryStopCandidateHost(options: {
 export async function maybeStopUnusedSharedHost(options: {
 	readonly releasedRecord: AttachedSessionRecord | undefined;
 	readonly fallback?: { readonly profileDir: string; readonly hostSession: string };
+	readonly excludeProfileDir?: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
 	readonly verifiedProfileEndpoint: (profileDir: string) => Promise<BrowserEndpoint | undefined>;
 }): Promise<boolean> {
-	const { releasedRecord, fallback, cwd, env, callbacks, verifiedProfileEndpoint } = options;
+	const {
+		releasedRecord,
+		fallback,
+		excludeProfileDir,
+		cwd,
+		env,
+		callbacks,
+		verifiedProfileEndpoint,
+	} = options;
 	const reap = await reapDeadTabMarkers({ cwd, env, callbacks });
 	const releasedRecords = [
 		...(releasedRecord !== undefined ? [releasedRecord] : []),
@@ -404,7 +413,9 @@ export async function maybeStopUnusedSharedHost(options: {
 	if (releasedRecords.length === 0) {
 		return false;
 	}
-	const candidates = collectStopHostCandidates(releasedRecords, fallback);
+	const candidates = collectStopHostCandidates(releasedRecords, fallback).filter(
+		(candidate) => candidate.profileDir !== excludeProfileDir,
+	);
 	let stoppedAny = false;
 	for (const candidate of candidates) {
 		if (await tryStopCandidateHost({ candidate, reap, cwd, env, verifiedProfileEndpoint })) {
