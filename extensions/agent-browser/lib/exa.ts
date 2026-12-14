@@ -1,6 +1,8 @@
 import { Type } from "typebox";
 import { Check } from "typebox/value";
-import type { ExaSearchType } from "./config.js";
+import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS, type ExaSearchType } from "./config-keys.js";
+
+export { EXA_MAX_DOMAINS, EXA_MAX_RESULTS };
 
 export type FreshnessWindow = "pd" | "pw" | "pm" | "py";
 export type SafeSearchLevel = "off" | "moderate" | "strict";
@@ -55,8 +57,7 @@ const FRESHNESS_DAYS: Readonly<Record<FreshnessWindow, number>> = {
 	py: 365,
 };
 /** Documented Exa `/search` limits (`https://docs.exa.ai/reference/search`). */
-export const EXA_MAX_RESULTS = 100;
-export const EXA_MAX_DOMAINS = 1_200;
+/** Documented Exa `/search` maximums are canonical in `config-keys.ts` and re-exported above. */
 
 function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
 	if (typeof value !== "string") {

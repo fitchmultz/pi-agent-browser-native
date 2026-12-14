@@ -15,6 +15,8 @@ export const VALID_BROWSER_MODES: readonly BrowserMode[] = [
 export const VALID_PROFILE_POLICIES: readonly ProfilePolicy[] = ["always", "opt-in"];
 export const VALID_SEARCH_PROVIDERS: readonly WebSearchProvider[] = ["exa", "brave"];
 export const VALID_SEARCH_TYPES: readonly ExaSearchType[] = ["deep", "deep-lite", "auto", "lite"];
+export const EXA_MAX_RESULTS = 100;
+export const EXA_MAX_DOMAINS = 1_200;
 
 export type ConfigValueKind = "enum" | "boolean" | "nonNegativeInt" | "string" | "path" | "secret";
 

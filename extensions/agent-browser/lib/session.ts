@@ -161,14 +161,23 @@ function planConfiguredModeRoute(
 	return buildProfileOrEphemeralRoute(mode, rootName, config);
 }
 
+const EPHEMERAL_IDLE_TIMEOUT_MS = "300000";
+
 function buildDirectSessionRoute(
 	explicitSession: string | undefined,
 	fallbackName: string,
 	isFresh: boolean,
 	effectiveMode: BrowserMode | "bypass",
+	parsed: ParsedArgv,
 ): SessionRoute {
 	const sessionName = explicitSession ?? fallbackName;
-	const injectedFlags = explicitSession !== undefined ? [] : ["--session", sessionName];
+	const injectedFlags: string[] = [];
+	if (explicitSession === undefined) {
+		injectedFlags.push("--session", sessionName);
+		if (!parsed.explicitIdleTimeout && !parsed.explicitHeaded && !parsed.isClose) {
+			injectedFlags.push("--idle-timeout", EPHEMERAL_IDLE_TIMEOUT_MS);
+		}
+	}
 	return {
 		kind: "direct",
 		sessionName,
@@ -217,7 +226,7 @@ export function planSessionRoute(options: {
 
 	const explicitSession = nonEmpty(parsed.explicitSession);
 	if (freshSessionName !== undefined && explicitSession === undefined) {
-		return buildDirectSessionRoute(undefined, freshSessionName, true, "ephemeral");
+		return buildDirectSessionRoute(undefined, freshSessionName, true, "ephemeral", parsed);
 	}
 
 	// Explicit --session or any custom launch/attach flag bypasses wrapper defaults completely.
@@ -229,6 +238,7 @@ export function planSessionRoute(options: {
 			buildBypassSessionName(rootSessionId, parsed.bypassSignature),
 			false,
 			"bypass",
+			parsed,
 		);
 	}
 

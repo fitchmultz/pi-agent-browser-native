@@ -28,6 +28,13 @@ import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./pro
 import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
 import {
+	countLiveOwnersReadOnly,
+	hasHeadedOrDebugHold,
+	hasHostArtifacts,
+	listPageTargets,
+	reapDeadTabsAndPruneBlanks,
+} from "./shared-reap.js";
+import {
 	type AttachmentAttempt,
 	isSameHost,
 	readActiveDaemonPid,
@@ -82,10 +89,6 @@ async function verifiedProfileEndpoint(profileDir: string): Promise<BrowserEndpo
 		return undefined;
 	}
 	return (await verifyBrowserEndpoint(endpoint)) === "match" ? endpoint : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -178,11 +181,17 @@ export async function ensureSharedHost(options: {
 
 	const existing = await verifiedProfileEndpoint(profileDir);
 	if (existing !== undefined) {
+		await reapDeadTabsAndPruneBlanks({
+			cwd: options.cwd,
+			env,
+			endpoint: existing,
+			callbacks: REAP_CALLBACKS,
+		});
 		return { ...existing, profileDir, hostSession, profileLabel };
 	}
 
 	const lockPath = `${profileDir}.lock`;
-	return withProfileLock(lockPath, async () => {
+	const info = await withProfileLock(lockPath, async () => {
 		const rechecked = await verifiedProfileEndpoint(profileDir);
 		if (rechecked !== undefined) {
 			return { ...rechecked, profileDir, hostSession, profileLabel };
@@ -197,6 +206,13 @@ export async function ensureSharedHost(options: {
 		});
 		return { ...endpoint, profileDir, hostSession, profileLabel };
 	});
+	await reapDeadTabsAndPruneBlanks({
+		cwd: options.cwd,
+		env,
+		endpoint: { port: info.port, browserId: info.browserId },
+		callbacks: REAP_CALLBACKS,
+	});
+	return info;
 }
 
 /**
@@ -229,7 +245,12 @@ async function closeTargetViaCdp(
 	}
 }
 
-type CloseResult = { readonly closed: boolean; readonly stdout: string; readonly stderr: string };
+type CloseResult = {
+	readonly closed: boolean;
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly hostStopped?: boolean;
+};
 const CLOSED: CloseResult = { closed: true, stdout: "", stderr: "" };
 
 async function disconnectDaemon(
@@ -290,20 +311,72 @@ async function closeRecordedTarget(record: AttachedSessionRecord): Promise<Close
 	return CLOSED;
 }
 
+const REAP_CALLBACKS = {
+	closeRecordedTarget,
+	closeTargetViaCdp,
+	readActiveDaemonPid,
+	disconnectDaemon,
+};
+
 async function hasTarget(port: number, targetId: string): Promise<boolean> {
-	const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-		signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+	const pages = await listPageTargets(port);
+	return pages.some((target) => target.id === targetId);
+}
+
+const readAuthHold = (path: string) => readLiveProcessMarker(path, { pruneStale: false });
+
+async function stopUnusedHostLocked(options: {
+	readonly profileDir: string;
+	readonly hostSession: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<boolean> {
+	const { profileDir, hostSession, cwd, env } = options;
+	if (await hasHeadedOrDebugHold(profileDir, env, readAuthHold)) {
+		return false;
+	}
+	const liveEndpoint = await verifiedProfileEndpoint(profileDir);
+	if (countLiveOwnersReadOnly(env, liveEndpoint) > 0) {
+		return false;
+	}
+	if (liveEndpoint === undefined && !hasHostArtifacts(profileDir)) {
+		return false;
+	}
+	await stopSharedHostLocked({ profileDir, hostSession, cwd, env });
+	return true;
+}
+
+async function maybeStopUnusedSharedHost(options: {
+	readonly config: BrowserConfig;
+	readonly profileOverride?: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly closedSession: boolean;
+}): Promise<boolean> {
+	const { config, profileOverride, cwd, env, closedSession } = options;
+	const { profileDir, hostSession } = resolveSharedProfileDir(config, profileOverride, env);
+	const endpoint = await verifiedProfileEndpoint(profileDir);
+	const reap = await reapDeadTabsAndPruneBlanks({
+		cwd,
+		env,
+		...(endpoint !== undefined ? { endpoint } : {}),
+		callbacks: REAP_CALLBACKS,
 	});
-	if (!res.ok) {
-		throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);
+	const shouldStop =
+		(closedSession || reap.reapedCount > 0) &&
+		reap.liveOwnersForHost === 0 &&
+		reap.unreapedCount === 0 &&
+		(endpoint !== undefined || hasHostArtifacts(profileDir));
+	if (!shouldStop || (await hasHeadedOrDebugHold(profileDir, env, readAuthHold))) {
+		return false;
 	}
-	const targets: unknown = await res.json();
-	if (!Array.isArray(targets)) {
-		throw new Error("Invalid shared browser target list.");
+	try {
+		return await withProfileLock(`${profileDir}.lock`, () =>
+			stopUnusedHostLocked({ profileDir, hostSession, cwd, env }),
+		);
+	} catch {
+		return false;
 	}
-	return targets.some(
-		(target: unknown) => isRecord(target) && target.type === "page" && target.id === targetId,
-	);
 }
 
 function refreshOwnersMarkerIfNeeded(
@@ -570,6 +643,58 @@ export function syncAttachedSessionTabs(options: {
 	});
 }
 
+async function closeSessionRecordLocked(options: {
+	readonly location: string;
+	readonly sessionName: string;
+	readonly ownerPid: number | undefined;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<{ readonly result: CloseResult; readonly closedSession: boolean }> {
+	const { location, sessionName, ownerPid, cwd, env } = options;
+	const record = readSessionMarker(location);
+	if (!record) {
+		return { result: CLOSED, closedSession: false };
+	}
+	const owners = record.owners.filter((pid) => pid !== ownerPid && isProcessAlive(pid));
+	if (ownerPid !== undefined) {
+		writeSessionMarker(location, { ...record, owners });
+		if (owners.length > 0) {
+			return { result: CLOSED, closedSession: false };
+		}
+	}
+	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
+	if (!target.closed) {
+		return { result: target, closedSession: false };
+	}
+	const alive = (await readActiveDaemonPid(sessionName, cwd, env)) !== undefined;
+	const daemon = alive ? await disconnectDaemon(sessionName, cwd, env) : CLOSED;
+	if (daemon.closed) {
+		rmSync(location, { force: true });
+	}
+	return { result: daemon, closedSession: daemon.closed };
+}
+
+async function finishSharedClose(options: {
+	readonly result: CloseResult;
+	readonly closedSession: boolean;
+	readonly config: BrowserConfig | undefined;
+	readonly profileOverride: string | undefined;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<CloseResult> {
+	if (!options.result.closed || options.config === undefined) {
+		return options.result;
+	}
+	const hostStopped = await maybeStopUnusedSharedHost({
+		config: options.config,
+		...(options.profileOverride !== undefined ? { profileOverride: options.profileOverride } : {}),
+		cwd: options.cwd,
+		env: options.env,
+		closedSession: options.closedSession,
+	});
+	return hostStopped ? { ...options.result, hostStopped: true } : options.result;
+}
+
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
 export async function closeSharedAttachedSession(options: {
 	readonly sessionName: string;
@@ -591,36 +716,35 @@ export async function closeSharedAttachedSession(options: {
 		);
 	const hasLegacy = hasText(legacy) && existsSync(legacy);
 	if (!existsSync(path) && !hasLegacy && !existsSync(`${path}.lock`)) {
-		return CLOSED;
+		return finishSharedClose({
+			result: CLOSED,
+			closedSession: false,
+			config: options.config,
+			profileOverride: options.profileOverride,
+			cwd,
+			env,
+		});
 	}
-	return withSessionLock(
+	const { result, closedSession } = await withSessionLock(
 		`${path}.lock`,
-		async () => {
-			const location = !existsSync(path) && hasText(legacy) ? legacy : path;
-			const record = readSessionMarker(location);
-			if (!record) {
-				return CLOSED;
-			}
-			const owners = record.owners.filter((pid) => pid !== ownerPid && isProcessAlive(pid));
-			if (ownerPid !== undefined) {
-				writeSessionMarker(location, { ...record, owners });
-				if (owners.length > 0) {
-					return CLOSED;
-				}
-			}
-			const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
-			if (!target.closed) {
-				return target;
-			}
-			const alive = (await readActiveDaemonPid(sessionName, cwd, env)) !== undefined;
-			const daemon = alive ? await disconnectDaemon(sessionName, cwd, env) : CLOSED;
-			if (daemon.closed) {
-				rmSync(location, { force: true });
-			}
-			return daemon;
-		},
+		() =>
+			closeSessionRecordLocked({
+				location: !existsSync(path) && hasText(legacy) ? legacy : path,
+				sessionName,
+				ownerPid,
+				cwd,
+				env,
+			}),
 		options.signal,
 	);
+	return finishSharedClose({
+		result,
+		closedSession,
+		config: options.config,
+		profileOverride: options.profileOverride,
+		cwd,
+		env,
+	});
 }
 
 /**

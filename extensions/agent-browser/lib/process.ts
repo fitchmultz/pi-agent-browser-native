@@ -107,7 +107,7 @@ export interface RunProcessOptions {
 		stdout: string | FileOutput,
 		stderr: string | FileOutput,
 		exitCode: number,
-	) => SpillResult | undefined;
+	) => SpillResult | undefined | Promise<SpillResult | undefined>;
 	readonly timeoutMs?: number;
 	readonly signal?: AbortSignal;
 }
@@ -178,19 +178,19 @@ function formatOverflowError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function buildFinalResult(
+async function buildFinalResult(
 	stdout: OutputCapture,
 	stderr: OutputCapture,
 	options: RunProcessOptions,
 	exitCode: number,
 	flags: { readonly aborted: boolean; readonly timedOut: boolean; readonly spawnError?: string },
-): RunProcessResult {
+): Promise<RunProcessResult> {
 	const out = stdout.result();
 	const err = stderr.result();
 	const hasSpawnError = flags.spawnError !== undefined && flags.spawnError.length > 0;
 	const spill =
 		!hasSpawnError && (typeof out !== "string" || typeof err !== "string")
-			? options.renderOverflow?.(out, err, exitCode)
+			? await options.renderOverflow?.(out, err, exitCode)
 			: undefined;
 	return {
 		stdout: stdout.preview(out),
@@ -265,27 +265,29 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			}
 			const aborted = Boolean(options.signal?.aborted);
 			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
-			let result: RunProcessResult;
-			try {
-				result = buildFinalResult(stdout, stderr, options, exitCode, {
-					aborted,
-					timedOut,
-					...(spawnError !== undefined ? { spawnError } : {}),
-				});
-			} catch (error) {
-				result = {
-					stdout: "",
-					stderr: "",
-					exitCode: 1,
-					timedOut,
-					aborted,
-					spawnError: formatOverflowError(error),
-				};
-			} finally {
+			const settleResult = (result: RunProcessResult): void => {
 				stdout.close();
 				stderr.close();
-			}
-			resolvePromise(result);
+				resolvePromise(result);
+			};
+			buildFinalResult(stdout, stderr, options, exitCode, {
+				aborted,
+				timedOut,
+				...(spawnError !== undefined ? { spawnError } : {}),
+			})
+				.then((result) => {
+					settleResult(result);
+				})
+				.catch((error: unknown) => {
+					settleResult({
+						stdout: "",
+						stderr: "",
+						exitCode: 1,
+						timedOut,
+						aborted,
+						spawnError: formatOverflowError(error),
+					});
+				});
 		};
 
 		for (const [pipe, capture] of [

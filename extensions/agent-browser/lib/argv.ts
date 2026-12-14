@@ -257,6 +257,7 @@ export interface ParsedArgv {
 	readonly explicitSession: string | undefined;
 	readonly explicitJson: boolean | undefined;
 	readonly explicitHeaded: boolean;
+	readonly explicitIdleTimeout: boolean;
 	readonly explicitBackground: boolean | undefined;
 	readonly bypassesSharedHost: boolean;
 	readonly bypassSignature?: string;
@@ -312,6 +313,7 @@ interface ScanState {
 	explicitSession: string | undefined;
 	explicitJson: boolean | undefined;
 	explicitHeaded: boolean;
+	explicitIdleTimeout: boolean;
 	explicitBackground: boolean | undefined;
 	explicitAutoConnect: boolean;
 	explicitCloseAll: boolean;
@@ -331,6 +333,7 @@ function createScanState(): ScanState {
 		explicitSession: undefined,
 		explicitJson: undefined,
 		explicitHeaded: false,
+		explicitIdleTimeout: false,
 		explicitBackground: undefined,
 		explicitAutoConnect: false,
 		explicitCloseAll: false,
@@ -412,6 +415,9 @@ function patchValueOrBypassOption(
 ): Partial<ScanState> {
 	if (name === "session" && value !== undefined) {
 		return { explicitSession: value, bypassesFromOtherFlags: true };
+	}
+	if (name === "idle-timeout") {
+		return { explicitIdleTimeout: true };
 	}
 	if (name === "engine" && value !== undefined) {
 		return patchEngineOption(state, value);
@@ -596,6 +602,7 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		explicitSession: state.explicitSession,
 		explicitJson: state.explicitJson,
 		explicitHeaded: state.explicitHeaded,
+		explicitIdleTimeout: state.explicitIdleTimeout,
 		explicitBackground: state.explicitBackground,
 		bypassesSharedHost,
 		...(bypassSignature !== undefined ? { bypassSignature } : {}),

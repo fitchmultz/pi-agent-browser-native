@@ -9,7 +9,7 @@ import { createBrowserTool } from "./lib/browser-tool.js";
 import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
-import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
+import type { OpenSharedAuthResult } from "./lib/direct-browser.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -60,14 +60,19 @@ function buildAuthCommandResult(
 		headless,
 	};
 }
-function keepsRootAttachment(
+function keepsBypassSessions(
 	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
 ): boolean {
 	return (
-		event.reason === "reload" ||
-		(event.reason === "quit" &&
-			(event.disposition === "handoff" || event.disposition === "provisional"))
+		event.reason === "quit" &&
+		(event.disposition === "handoff" || event.disposition === "provisional")
 	);
+}
+
+function keepsRootAttachment(
+	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
+): boolean {
+	return event.reason === "reload" || keepsBypassSessions(event);
 }
 
 export interface AgentBrowserExtensionOptions {
@@ -86,7 +91,7 @@ export interface AgentBrowserExtensionAPI {
 }
 
 function formatBrowserAuthMessage(
-	result: Awaited<ReturnType<typeof openSharedAuthWindow>>,
+	result: OpenSharedAuthResult,
 	profile: string | undefined,
 ): string {
 	if (!result.headed) {
@@ -151,6 +156,7 @@ export default function agentBrowserExtension(
 				env,
 			});
 			try {
+				const { openSharedAuthWindow } = await import("./lib/shared-browser.js");
 				const result = await openSharedAuthWindow({
 					config: config.browser,
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
@@ -170,8 +176,9 @@ export default function agentBrowserExtension(
 	pi.on("session_shutdown", async (event, ctx) => {
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
 		const keepAttachments = keepsRootAttachment(event);
-		const bypassSessions = keepAttachments ? [] : [...runtime.bypassSessions];
-		if (!keepAttachments) {
+		const keepBypassSessions = keepsBypassSessions(event);
+		const bypassSessions = keepBypassSessions ? [] : [...runtime.bypassSessions];
+		if (!keepBypassSessions) {
 			runtime.bypassSessions.clear();
 		}
 		const sessions = [...runtime.freshSessions, ...bypassSessions];
@@ -191,10 +198,17 @@ export default function agentBrowserExtension(
 			return;
 		}
 		const ownerPid = resolveOwnerPid(ctx);
+		const config = loadConfig({
+			cwd: safeCwd,
+			isProjectTrusted: ctx.isProjectTrusted(),
+			env,
+		});
+		const { closeSharedAttachedSession } = await import("./lib/shared-browser.js");
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(
 				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),
 			),
+			config: config.browser,
 			cwd: safeCwd,
 			ownerPid,
 			env,
