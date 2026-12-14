@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.81 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Pi no longer offers web search in trusted projects that disable it, even when a global search key is configured (PIF-362).
+
+<!-- npm-release:unreleased:end -->
+
+- Honor trusted projects that disable web search even with a global key (PIF-362) (#506) ([d262fc6](https://github.com/fitchmultz/pi-agent-browser-native/commit/d262fc68f3872b990f9974de647641185e9b05cd))
+
+### What's Changed
+
+- Honor trusted projects that disable web search even with a global key (PIF-362) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/506
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.80...v0.9.81
 
 ## 0.9.80 - 2026-12-14
 
