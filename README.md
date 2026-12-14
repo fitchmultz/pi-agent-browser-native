@@ -92,7 +92,7 @@ For the full `agent-browser` CLI surface, run `agent_browser` with `args: ["--he
 
 ## Optional Web Search (`agent_browser_web_search`)
 
-When `EXA_API_KEY` (recommended) or `BRAVE_API_KEY` is available — via environment variables or package config — Pi automatically registers `agent_browser_web_search`.
+When `EXA_API_KEY` (recommended) or `BRAVE_API_KEY` is available via environment variables or package config, Pi registers `agent_browser_web_search` at session start. Set `webSearch.enabled` to `false` in a trusted project to hide the tool and block calls there, even with a global key. Run `/reload` to apply changes in an open session.
 
 Inline search results show a URL once when it doubles as the title. Identical snippets can point to the first matching result. In Exa’s grounding list, `Result N` refers to the numbered result with the same title and URL. Sources stay in citation order. Truncated responses and saved output use full citations and snippets instead of references.
 

@@ -7,7 +7,6 @@ import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { resetBraveRateLimiter } from "../extensions/agent-browser/lib/brave.js";
 import { buildExaPayload } from "../extensions/agent-browser/lib/exa.js";
 import {
@@ -18,7 +17,6 @@ import {
 } from "../extensions/agent-browser/lib/web-search-tool.js";
 import {
 	closeServer,
-	createTestExtensionHarness,
 	createTestToolContext,
 	expectRecord,
 	getFirstText,
@@ -449,52 +447,6 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				);
 			} finally {
 				await closeServer(server);
-			}
-		},
-	);
-
-	nodeIt(
-		"conditionally registers agent_browser_web_search without executing !command secrets at load time",
-		() => {
-			const withoutKey = createTestExtensionHarness();
-			agentBrowserExtension(withoutKey.pi, { env: isolatedEnv() });
-			assert.deepEqual(
-				withoutKey.tools.map((t) => t.name),
-				["agent_browser"],
-			);
-
-			const withKey = createTestExtensionHarness();
-			agentBrowserExtension(withKey.pi, { env: isolatedEnv({ EXA_API_KEY: "live-key" }) });
-			assert.deepEqual(
-				withKey.tools.map((t) => t.name),
-				["agent_browser", "agent_browser_web_search"],
-			);
-
-			const tempDir = mkdtempSync(join(tmpdir(), "piab-lazy-cmd-"));
-			const markerFile = join(tempDir, "ran.txt");
-			const cfgFile = join(tempDir, "config.json");
-			writeFileSync(
-				cfgFile,
-				JSON.stringify({
-					webSearch: { exaApiKey: `!touch ${JSON.stringify(markerFile)} && echo lazy-key` },
-				}),
-			);
-			try {
-				const withCommand = createTestExtensionHarness();
-				agentBrowserExtension(withCommand.pi, {
-					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgFile, PI_AGENT_BROWSER_CONFIG: "" },
-				});
-				assert.deepEqual(
-					withCommand.tools.map((t) => t.name),
-					["agent_browser", "agent_browser_web_search"],
-				);
-				assert.equal(
-					existsSync(markerFile),
-					false,
-					"!command secret must not run during extension load",
-				);
-			} finally {
-				rmSync(tempDir, { recursive: true, force: true });
 			}
 		},
 	);

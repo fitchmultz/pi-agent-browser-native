@@ -11,25 +11,174 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	getCurrentSystemPrompt,
+	getCurrentTools,
+} from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
+	ModelRuntime,
 	SessionManager,
+	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
-import { detectPreferredBrowserExecutable } from "../extensions/agent-browser/lib/config.js";
+import {
+	detectPreferredBrowserExecutable,
+	getProjectConfigPath,
+} from "../extensions/agent-browser/lib/config.js";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
 	TARGET_AGENT_BROWSER_VERSION,
 } from "../scripts/agent-browser-target.mjs";
 import { createTestExtensionHarness, getFirstText } from "./helpers.js";
 
+const searchName = "agent_browser_web_search";
+
+async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools?: string[]) {
+	const cwd = mkdtempSync(join(tmpdir(), "piab-search-session-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const searchRequests = t.mock.method(globalThis, "fetch", () =>
+		Promise.resolve(
+			Response.json({
+				results: [{ title: "Example result", url: "https://example.org" }],
+			}),
+		),
+	);
+	const projectConfig = getProjectConfigPath(cwd);
+	mkdirSync(dirname(projectConfig), { recursive: true });
+	const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
+	const agentDir = join(cwd, "agent");
+	const model = fauxProvider();
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		noContextFiles: true,
+		extensionFactories: [
+			(pi) => pi.registerProvider(model.provider),
+			(pi) =>
+				agentBrowserExtension(pi, {
+					env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "global.json"), ...env },
+					webSearch: { exaEndpoint: "https://search.invalid" },
+				}),
+		],
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		resourceLoader,
+		settingsManager,
+		sessionManager: SessionManager.inMemory(cwd),
+		model: model.getModel(),
+		modelRuntime: await ModelRuntime.create({
+			authPath: join(agentDir, "auth.json"),
+			modelsPath: null,
+			modelsStorePath: join(agentDir, "models-cache"),
+			refreshOnCreate: false,
+		}),
+		...(tools !== undefined ? { tools } : {}),
+	});
+	t.after(() => session.dispose());
+
+	async function checkSearch(available: boolean): Promise<void> {
+		const requestsBefore = searchRequests.mock.callCount();
+		assert.ok(session.getActiveToolNames().includes("agent_browser"));
+		assert.equal(session.getActiveToolNames().includes(searchName), available);
+		assert.equal(session.getCallableToolNames().includes(searchName), available);
+		const call = fauxToolCall(searchName, { query: "test" });
+		model.setResponses([
+			({ messages }) => {
+				assert.equal(
+					getCurrentTools(messages).some((tool) => tool.name === searchName),
+					available,
+				);
+				assert.equal(getCurrentSystemPrompt(messages).includes(searchName), available);
+				return fauxAssistantMessage(call);
+			},
+			fauxAssistantMessage("Done"),
+		]);
+		await session.prompt("Search");
+		const result = session.messages.findLast(
+			(message) => message.role === "toolResult" && message.toolCallId === call.id,
+		);
+		assert.ok(result?.role === "toolResult");
+		assert.equal(result.isError, !available);
+		assert.match(getFirstText(result.content), available ? /Example result/u : /not found/u);
+		assert.equal(searchRequests.mock.callCount() - requestsBefore, available ? 1 : 0);
+	}
+
+	return { session, settingsManager, projectConfig, checkSearch };
+}
+
+nodeDescribe("web search in Pi sessions", () => {
+	nodeIt("withdraws global search in a trusted project and restores it when enabled", async (t) => {
+		const { session, settingsManager, projectConfig, checkSearch } = await createSearchSession(t, {
+			EXA_API_KEY: "test",
+		});
+		writeFileSync(projectConfig, JSON.stringify({ webSearch: { enabled: false } }));
+		assert.ok(!session.getActiveToolNames().includes(searchName));
+		await session.bindExtensions({});
+		await checkSearch(false);
+
+		settingsManager.setProjectTrusted(false);
+		await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+		await checkSearch(true);
+		settingsManager.setProjectTrusted(true);
+		await session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+		session.setActiveToolsByName(["agent_browser", searchName]);
+		await checkSearch(false);
+		writeFileSync(projectConfig, JSON.stringify({ webSearch: { enabled: true } }));
+		await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+		await checkSearch(true);
+		await session.reload();
+		await checkSearch(true);
+		session.setActiveToolsByName(["agent_browser"]);
+		await session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+		await checkSearch(false);
+	});
+
+	nodeIt("respects explicit tool selection even when a project supplies a provider", async (t) => {
+		const { session, projectConfig, checkSearch } = await createSearchSession(t, {}, [
+			"agent_browser",
+		]);
+		writeFileSync(projectConfig, JSON.stringify({ webSearch: { exaApiKey: "test" } }));
+		await session.bindExtensions({});
+		await checkSearch(false);
+	});
+
+	nodeIt(
+		"registers search only once a provider is configured, without running its secret command",
+		async (t) => {
+			const { session, projectConfig, checkSearch } = await createSearchSession(t, {});
+			await session.bindExtensions({});
+			assert.equal(session.getToolDefinition(searchName), undefined);
+			await checkSearch(false);
+			const marker = join(dirname(projectConfig), "ran.txt");
+			writeFileSync(
+				projectConfig,
+				JSON.stringify({
+					webSearch: { exaApiKey: `!touch ${JSON.stringify(marker)} && echo lazy-key` },
+				}),
+			);
+			await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+			assert.ok(session.getActiveToolNames().includes(searchName));
+			assert.equal(existsSync(marker), false);
+		},
+	);
+});
+
 nodeDescribe("agentBrowserExtension registration", () => {
 	nodeIt(
 		"registers agent_browser tool and /browser-auth command with a tiny prompt footprint",
-		() => {
+		async (t) => {
 			const { pi, tools, commands, events } = createTestExtensionHarness();
 
 			agentBrowserExtension(pi, {
@@ -39,7 +188,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			});
 
 			assert.deepEqual(
-				tools.map((t) => t.name),
+				tools.map((tool) => tool.name),
 				["agent_browser"],
 			);
 			assert.deepEqual(commands, ["browser-auth"]);
@@ -50,18 +199,11 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.equal(browserTool.hasOutputSchema, true);
 
 			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
-			const fullHarness = createTestExtensionHarness();
-			agentBrowserExtension(fullHarness.pi, {
-				env: {
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
-					EXA_API_KEY: "test-exa-key",
-				},
-			});
-			assert.deepEqual(
-				fullHarness.tools.map((t) => t.name),
-				["agent_browser", "agent_browser_web_search"],
-			);
-			const combinedGuidanceBytes = fullHarness.tools.reduce(
+			const { session } = await createSearchSession(t, { EXA_API_KEY: "test" });
+			await session.bindExtensions({});
+			const search = session.getToolDefinition(searchName);
+			assert.ok(search);
+			const combinedGuidanceBytes = [browserTool, search].reduce(
 				(sum, tool) =>
 					sum +
 					Buffer.byteLength(tool.description, "utf8") +
