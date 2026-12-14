@@ -10,6 +10,7 @@ import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
 import type { OpenSharedAuthResult } from "./lib/direct-browser.js";
+import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -156,7 +157,6 @@ export default function agentBrowserExtension(
 				env,
 			});
 			try {
-				const { openSharedAuthWindow } = await import("./lib/shared-browser.js");
 				const result = await openSharedAuthWindow({
 					config: config.browser,
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
@@ -203,7 +203,6 @@ export default function agentBrowserExtension(
 			isProjectTrusted: ctx.isProjectTrusted(),
 			env,
 		});
-		const { closeSharedAttachedSession } = await import("./lib/shared-browser.js");
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(
 				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),

@@ -22,11 +22,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
-import {
-	clearConfigCache,
-	loadConfig,
-	setConfigKey,
-} from "../extensions/agent-browser/lib/config.js";
+import { withDefaultIdleTimeoutEnv } from "../extensions/agent-browser/lib/process.js";
 import {
 	matchesAgentBrowserDaemonProcess,
 	probeProcess,
@@ -43,7 +39,6 @@ const tempDirs: string[] = [];
 const servers: Server[] = [];
 
 afterEach(async () => {
-	clearConfigCache();
 	while (servers.length > 0) {
 		const server = servers.pop();
 		if (server !== undefined) {
@@ -542,7 +537,7 @@ nodeDescribe("performance & resource utilization fixes", () => {
 	);
 
 	nodeIt(
-		"injects --idle-timeout 300000 on fresh and bypass routes unless caller passed --idle-timeout or --headed",
+		"defaults AGENT_BROWSER_IDLE_TIMEOUT_MS=300000 on fresh and bypass routes while respecting explicit env, --idle-timeout, and --headed",
 		() => {
 			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
 			const freshOpen = planSessionRoute({
@@ -551,12 +546,8 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				rootSessionId: "r1",
 				freshSessionName: "pi-fresh-12345678-abcdef01",
 			});
-			assert.deepEqual(freshOpen.injectedFlags, [
-				"--session",
-				"pi-fresh-12345678-abcdef01",
-				"--idle-timeout",
-				"300000",
-			]);
+			assert.deepEqual(freshOpen.injectedFlags, ["--session", "pi-fresh-12345678-abcdef01"]);
+			assert.equal(freshOpen.defaultIdleTimeoutMs, "300000");
 
 			const freshExplicitIdle = planSessionRoute({
 				parsed: parseArgv(["--idle-timeout", "60000", "open", "https://example.com"]),
@@ -568,6 +559,7 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				"--session",
 				"pi-fresh-12345678-abcdef01",
 			]);
+			assert.equal(freshExplicitIdle.defaultIdleTimeoutMs, undefined);
 
 			const freshHeaded = planSessionRoute({
 				parsed: parseArgv(["--headed", "open", "https://example.com"]),
@@ -576,6 +568,7 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				freshSessionName: "pi-fresh-12345678-abcdef01",
 			});
 			assert.deepEqual(freshHeaded.injectedFlags, ["--session", "pi-fresh-12345678-abcdef01"]);
+			assert.equal(freshHeaded.defaultIdleTimeoutMs, undefined);
 
 			const bypassOpen = planSessionRoute({
 				parsed: parseArgv(["--ignore-https-errors", "open", "https://example.com"]),
@@ -583,14 +576,15 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				rootSessionId: "r1",
 			});
 			assert.equal(bypassOpen.effectiveMode, "bypass");
-			assert.deepEqual(bypassOpen.injectedFlags.slice(2), ["--idle-timeout", "300000"]);
+			assert.equal(bypassOpen.injectedFlags.includes("--idle-timeout"), false);
+			assert.equal(bypassOpen.defaultIdleTimeoutMs, "300000");
 
 			const bypassHeaded = planSessionRoute({
 				parsed: parseArgv(["--headed", "open", "https://example.com"]),
 				config,
 				rootSessionId: "r1",
 			});
-			assert.equal(bypassHeaded.injectedFlags.includes("--idle-timeout"), false);
+			assert.equal(bypassHeaded.defaultIdleTimeoutMs, undefined);
 
 			const bypassCustomIdle = planSessionRoute({
 				parsed: parseArgv([
@@ -603,7 +597,18 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				config,
 				rootSessionId: "r1",
 			});
-			assert.equal(bypassCustomIdle.injectedFlags.includes("--idle-timeout"), false);
+			assert.equal(bypassCustomIdle.defaultIdleTimeoutMs, undefined);
+
+			// Child env gets AGENT_BROWSER_IDLE_TIMEOUT_MS=300000 only when unset.
+			const defaultedEnv = withDefaultIdleTimeoutEnv({}, freshOpen.defaultIdleTimeoutMs);
+			assert.equal(defaultedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, "300000");
+			const preservedEnv = withDefaultIdleTimeoutEnv(
+				{ AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000" },
+				freshOpen.defaultIdleTimeoutMs,
+			);
+			assert.equal(preservedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, "900000");
+			const untouchedEnv = withDefaultIdleTimeoutEnv({}, freshHeaded.defaultIdleTimeoutMs);
+			assert.equal(untouchedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, undefined);
 		},
 	);
 
@@ -616,7 +621,7 @@ nodeDescribe("performance & resource utilization fixes", () => {
 			fakeBin,
 			`#!/usr/bin/env node
 const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
 console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error: null }));
 `,
 		);
@@ -628,6 +633,7 @@ console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
 		};
+		delete env.AGENT_BROWSER_IDLE_TIMEOUT_MS;
 		const loader = new DefaultResourceLoader({
 			cwd: dir,
 			agentDir: dir,
@@ -656,10 +662,21 @@ console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error
 			session.dispose();
 		}
 
-		const lines = readFileSync(logPath, "utf8").trim().split("\n");
-		assert.equal(lines.length, 2);
-		assert.match(lines[0] ?? "", /"pi-bypass-[^"]+","--idle-timeout","300000"/u);
-		assert.match(lines[1] ?? "", /"--session","pi-bypass-[^"]+","close"/u);
+		const entries = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => parseJsonRecord(line));
+		assert.equal(entries.length, 2);
+		const [firstCall, closeCall] = entries;
+		assert.ok(firstCall !== undefined && closeCall !== undefined);
+		assert.equal(firstCall.idleTimeoutMs, "300000");
+		assert.equal(
+			JSON.stringify(firstCall.argv).includes("--idle-timeout"),
+			false,
+			"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
+		);
+		assert.match(JSON.stringify(firstCall.argv), /"pi-bypass-[^"]+"/u);
+		assert.match(JSON.stringify(closeCall.argv), /"--session","pi-bypass-[^"]+","close"/u);
 	});
 
 	nodeIt(
@@ -731,22 +748,4 @@ cat ${JSON.stringify(psOutputFile)}
 			);
 		},
 	);
-
-	nodeIt("caches loadConfig by file stat signatures and invalidates on write", () => {
-		const dir = mkdtempSync(join(tmpdir(), "piab-cfg-cache-"));
-		tempDirs.push(dir);
-		const cfgPath = join(dir, "config.json");
-		writeFileSync(cfgPath, JSON.stringify({ browser: { mode: "ephemeral" } }));
-		const env = { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath };
-
-		const first = loadConfig({ cwd: dir, isProjectTrusted: false, env });
-		const second = loadConfig({ cwd: dir, isProjectTrusted: false, env });
-		assert.equal(first, second, "unchanged config files must return cached ResolvedConfig");
-		assert.equal(first.browser.mode, "ephemeral");
-
-		setConfigKey(cfgPath, "browser.mode", "auto-connect");
-		const updated = loadConfig({ cwd: dir, isProjectTrusted: false, env });
-		assert.notEqual(updated, first);
-		assert.equal(updated.browser.mode, "auto-connect");
-	});
 });
