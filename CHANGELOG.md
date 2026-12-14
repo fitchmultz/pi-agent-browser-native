@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.80 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Inline batch snapshots show each matching reference once per tree. Search results keep every source but avoid repeating identical snippets and URLs used as titles (PIF-360).
+
+<!-- npm-release:unreleased:end -->
+
+- Avoid repeating snapshot references in batches and identical search evidence (PIF-360) (#505) ([d834686](https://github.com/fitchmultz/pi-agent-browser-native/commit/d834686729c5fa8d4015af48655a5d73b3ba3bc7))
+
+### What's Changed
+
+- Avoid repeating snapshot references in batches and identical search evidence (PIF-360) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/505
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.79...v0.9.80
 
 ## 0.9.79 - 2026-12-14
 
