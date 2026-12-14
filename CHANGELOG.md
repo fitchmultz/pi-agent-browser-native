@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.82 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: reap dead shared tabs, stop zero-owner Chrome, shorten fresh/bypass TTL, async ps cache, and lazy imports (#507) ([f84bed9](https://github.com/fitchmultz/pi-agent-browser-native/commit/f84bed9f696b106bc44d1ecd655b0c4807cc4f21))
+
+### What's Changed
+
+- perf: reap dead shared tabs, stop zero-owner Chrome, shorten fresh/bypass TTL, async ps cache, and lazy imports by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/507
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.81...v0.9.82
+
 ## 0.9.81 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
