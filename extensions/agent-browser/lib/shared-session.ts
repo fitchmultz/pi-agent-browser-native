@@ -98,7 +98,10 @@ export function isSameHost(
 interface AttachmentMarkerOptions {
 	readonly path: string;
 	readonly legacy: string;
-	readonly host: BrowserEndpoint;
+	readonly host: BrowserEndpoint & {
+		readonly profileDir?: string;
+		readonly hostSession?: string;
+	};
 	readonly owners: number[];
 	readonly sessionName: string;
 	readonly cwd: string;
@@ -116,6 +119,8 @@ async function persistAttachedMarker(
 		...(pid !== undefined ? { pid } : {}),
 		port: options.host.port,
 		browserId: options.host.browserId,
+		...(options.host.profileDir !== undefined ? { profileDir: options.host.profileDir } : {}),
+		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
 		owners: options.owners,
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
@@ -202,6 +207,8 @@ export async function recordAttachmentAttempt(
 		const attachment: ApprovalAttachment = {
 			port: host.port,
 			browserId: host.browserId,
+			...(host.profileDir !== undefined ? { profileDir: host.profileDir } : {}),
+			...(host.hostSession !== undefined ? { hostSession: host.hostSession } : {}),
 			...(existingTarget !== undefined ? { existingTarget } : {}),
 		};
 		const record: SharedSessionRecord = prev ?? { daemonOnly: true, owners };

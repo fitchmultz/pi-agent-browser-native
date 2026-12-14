@@ -43,17 +43,8 @@ import {
 	resolveRootSessionId,
 	type SessionRoute,
 } from "./session.js";
-import {
-	closeSharedAttachedSession,
-	didUnexpectedlyLaunchLocalBrowser,
-	ensureSessionAttachedLocked,
-	ensureSharedHost,
-	isStaleCdpError,
-	syncAttachedSessionTabs,
-	withSharedSessionOwner,
-} from "./shared-browser.js";
-import { recordCommandApproval, replayApproval, runSharedConfirmation } from "./shared-session.js";
-import { renderOverflow } from "./spill.js";
+import type * as SharedBrowserModule from "./shared-browser.js";
+import { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError } from "./tab-sync.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
 
@@ -149,8 +140,23 @@ function buildSharedCloseStructured(
 	};
 }
 
+function formatSharedCloseRawText(
+	sessionName: string,
+	closed: Awaited<ReturnType<typeof SharedBrowserModule.closeSharedAttachedSession>>,
+): string {
+	if (!closed.closed) {
+		const failureRaw = pickNonEmpty(closed.stderr, closed.stdout);
+		return redactText((failureRaw.length > 0 ? failureRaw : "Failed to close session.").trim());
+	}
+	if (closed.hostStopped === true) {
+		return `Closed session tab, disconnected ${sessionName}, and stopped idle shared browser.`;
+	}
+	return `Closed session tab and disconnected ${sessionName} (shared persistent browser kept running).`;
+}
+
 async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<AgentBrowserDetails>> {
 	const sessionName = ctx.route.sessionName ?? "";
+	const { closeSharedAttachedSession } = await import("./shared-browser.js");
 	const closed = await closeSharedAttachedSession({
 		sessionName,
 		config: ctx.config,
@@ -159,10 +165,7 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		env: ctx.env,
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
-	const failureRaw = pickNonEmpty(closed.stderr, closed.stdout);
-	const rawText = closed.closed
-		? `Closed session tab and disconnected ${sessionName} (shared persistent browser kept running).`
-		: redactText((failureRaw.length > 0 ? failureRaw : "Failed to close session.").trim());
+	const rawText = formatSharedCloseRawText(sessionName, closed);
 	const { visibleText, savedPath } = applyOutputPathOrTruncate(rawText, ctx.outputPath, ctx.cwd);
 	const text = pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session.");
 	const exitCode = closed.closed ? 0 : 1;
@@ -184,8 +187,9 @@ function createOverflowRenderer(
 	useJsonEnvelope: boolean,
 ): NonNullable<Parameters<typeof runAgentBrowser>[0]["renderOverflow"]> {
 	const isImageCommand = ctx.parsed.command === "batch" || ctx.parsed.command === "screenshot";
-	return (out, err, code) =>
-		renderOverflow(out, err, code, {
+	return async (out, err, code) => {
+		const { renderOverflow } = await import("./spill.js");
+		return renderOverflow(out, err, code, {
 			json: useJsonEnvelope,
 			explicitJson: ctx.parsed.explicitJson === true,
 			cwd: ctx.cwd,
@@ -205,6 +209,7 @@ function createOverflowRenderer(
 				: {}),
 			...(hasText(ctx.params.outputPath) ? { outputPath: ctx.params.outputPath } : {}),
 		});
+	};
 }
 
 function shouldReattachSharedCall(proc: RunProcessResult): boolean {
@@ -223,6 +228,7 @@ function syncSharedTabsAfterRun(
 	ctx: CallContext,
 	path: string,
 	proc: RunProcessResult,
+	syncAttachedSessionTabs: typeof SharedBrowserModule.syncAttachedSessionTabs,
 ): string | undefined {
 	if (proc.aborted || proc.timedOut || hasText(proc.spawnError)) {
 		return undefined;
@@ -261,18 +267,19 @@ function approvalResult(proc: RunProcessResult): RoutedRunResult {
 
 async function runWithSharedTab(
 	req: SharedRunRequest,
+	sharedBrowser: typeof SharedBrowserModule,
 	run: () => Promise<RoutedRunResult & { readonly parked: boolean }>,
 ): Promise<RoutedRunResult> {
 	const { ctx, sessionName, childEnv } = req;
 	const attach = async (forceReattach: boolean) => {
-		const host = await ensureSharedHost({
+		const host = await sharedBrowser.ensureSharedHost({
 			config: ctx.config,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 			cwd: ctx.cwd,
 			env: ctx.env,
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
-		return ensureSessionAttachedLocked({
+		return sharedBrowser.ensureSessionAttachedLocked({
 			ownerPid: ctx.ownerPid,
 			sessionName,
 			host,
@@ -305,6 +312,10 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			"Shared browser commands require JSON to track approvals. Remove --json false, or specify --session to use native plain-text output in a separate session.",
 		);
 	}
+	const [sharedBrowser, sharedSession] = await Promise.all([
+		import("./shared-browser.js"),
+		import("./shared-session.js"),
+	]);
 	const run = async (): Promise<RoutedRunResult> => {
 		const proc = await runAgentBrowser({
 			args: runArgs,
@@ -318,17 +329,22 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 		return { proc, useJsonEnvelope: true };
 	};
 	const root = { sessionName, cwd: ctx.cwd, env: ctx.env };
-	return withSharedSessionOwner(
+	const reserveProfileHost =
+		!ctx.parsed.readsExplicitUrl &&
+		ctx.parsed.command !== "confirm" &&
+		ctx.parsed.command !== "deny";
+	return sharedBrowser.withSharedSessionOwner(
 		{
 			...root,
 			ownerPid: ctx.ownerPid,
 			config: ctx.config,
+			reserveProfileHost,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		},
 		async (state) => {
 			if (ctx.parsed.command === "confirm" || ctx.parsed.command === "deny") {
-				return runSharedConfirmation({
+				return sharedSession.runSharedConfirmation({
 					...state,
 					...root,
 					confirmationId: ctx.parsed.subcommand,
@@ -336,18 +352,27 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 				});
 			}
 			if (state.record.pendingApproval !== undefined) {
-				return approvalResult(replayApproval(state.record.pendingApproval));
+				return approvalResult(sharedSession.replayApproval(state.record.pendingApproval));
 			}
 			const { path } = state;
 			const dispatch = async () => {
 				const result = await run();
-				const parked = await recordCommandApproval({ ...root, path, proc: result.proc });
+				const parked = await sharedSession.recordCommandApproval({
+					...root,
+					path,
+					proc: result.proc,
+				});
 				return { ...result, parked };
 			};
 			const result = await (ctx.parsed.readsExplicitUrl
 				? dispatch()
-				: runWithSharedTab(req, dispatch));
-			const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
+				: runWithSharedTab(req, sharedBrowser, dispatch));
+			const warning = syncSharedTabsAfterRun(
+				ctx,
+				path,
+				result.proc,
+				sharedBrowser.syncAttachedSessionTabs,
+			);
 			return { ...result, ...(warning !== undefined ? { tabSyncWarning: warning } : {}) };
 		},
 	);

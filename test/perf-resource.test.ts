@@ -1,0 +1,752 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "../extensions/agent-browser/index.js";
+import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
+import {
+	clearConfigCache,
+	loadConfig,
+	setConfigKey,
+} from "../extensions/agent-browser/lib/config.js";
+import {
+	matchesAgentBrowserDaemonProcess,
+	probeProcess,
+} from "../extensions/agent-browser/lib/process-identity.js";
+import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
+import {
+	closeSharedAttachedSession,
+	ensureSharedHost,
+	withSharedSessionOwner,
+} from "../extensions/agent-browser/lib/shared-browser.js";
+import { closeServer, listenOnLoopback, parseJsonRecord } from "./helpers.js";
+
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+
+afterEach(async () => {
+	clearConfigCache();
+	while (servers.length > 0) {
+		const server = servers.pop();
+		if (server !== undefined) {
+			await closeServer(server);
+		}
+	}
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir !== undefined) {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+interface MockTarget {
+	readonly id: string;
+	readonly url?: string;
+}
+
+function decodeWsClientTextFrame(chunk: Buffer): string {
+	if (chunk.length < 2) {
+		return "";
+	}
+	const masked = (chunk[1] ?? 0) & 0x80;
+	let payloadLen = (chunk[1] ?? 0) & 0x7f;
+	let offset = 2;
+	if (payloadLen === 126) {
+		payloadLen = chunk.readUInt16BE(offset);
+		offset += 2;
+	}
+	if (masked === 0 || chunk.length < offset + 4 + payloadLen) {
+		return "";
+	}
+	const mask = chunk.subarray(offset, offset + 4);
+	const payload = Buffer.alloc(payloadLen);
+	for (let i = 0; i < payloadLen; i++) {
+		payload[i] = (chunk[offset + 4 + i] ?? 0) ^ (mask[i % 4] ?? 0);
+	}
+	return payload.toString("utf8");
+}
+
+async function startCdpWithWsClose(
+	initialTargets: readonly MockTarget[],
+	onBrowserClose?: () => void,
+): Promise<{
+	readonly port: number;
+	readonly closedTargets: string[];
+	readonly browserCloseCalls: () => number;
+	setTargets: (next: readonly MockTarget[]) => void;
+}> {
+	let targets = [...initialTargets];
+	const closedTargets: string[] = [];
+	let closeCalls = 0;
+
+	const server = createServer((req, res) => {
+		if (req.url === "/json/version") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					Browser: "Brave/Fixture",
+					webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}/devtools/browser/perf-fixture`,
+				}),
+			);
+			return;
+		}
+		if (req.url === "/json/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(targets.map((t) => ({ type: "page", ...t }))));
+			return;
+		}
+		if (req.method === "PUT" && req.url?.startsWith("/json/close/") === true) {
+			const id = decodeURIComponent(req.url.slice("/json/close/".length));
+			closedTargets.push(id);
+			targets = targets.filter((t) => t.id !== id);
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end("Target is closing");
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	server.on("upgrade", (req, socket) => {
+		const key = req.headers["sec-websocket-key"];
+		if (typeof key !== "string") {
+			socket.destroy();
+			return;
+		}
+		const accept = createHash("sha1")
+			.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+			.digest("base64");
+		socket.write(
+			[
+				"HTTP/1.1 101 Switching Protocols",
+				"Upgrade: websocket",
+				"Connection: Upgrade",
+				`Sec-WebSocket-Accept: ${accept}`,
+				"",
+				"",
+			].join("\r\n"),
+		);
+		socket.on("data", (chunk: Buffer) => {
+			if (decodeWsClientTextFrame(chunk).includes("Browser.close")) {
+				closeCalls += 1;
+				onBrowserClose?.();
+				socket.end();
+			}
+		});
+	});
+
+	const port = await listenOnLoopback(server);
+	servers.push(server);
+	return {
+		port,
+		closedTargets,
+		browserCloseCalls: () => closeCalls,
+		setTargets(next) {
+			targets = [...next];
+		},
+	};
+}
+
+function makeFakeDirectChrome(dir: string, logPath: string, port: number): string {
+	const bin = join(dir, "fake-direct-chrome");
+	writeFileSync(
+		bin,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
+const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
+if (args.includes("--remote-debugging-port=0") && dataDir) {
+	fs.mkdirSync(dataDir, { recursive: true });
+	fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${port}\\n/devtools/browser/perf-fixture\\n");
+}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+	);
+	chmodSync(bin, 0o755);
+	return bin;
+}
+
+nodeDescribe("performance & resource utilization fixes", () => {
+	nodeIt(
+		"reaps dead-owner .pi-tabs markers without closing untracked about:blank tabs, sets lean headless flags, and stops shared Chrome at zero live owners",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-perf-reap-"));
+			tempDirs.push(dir);
+			const launchLog = join(dir, "chrome-launches.jsonl");
+			let hostPid = 0;
+			const cdp = await startCdpWithWsClose(
+				[
+					{ id: "T_DEAD_1", url: "https://stale.example/1" },
+					{ id: "T_DEAD_2", url: "https://stale.example/2" },
+					{ id: "T_LIVE_BLANK", url: "about:blank" },
+					{ id: "T_UNTRACKED_BLANK_1", url: "about:blank" },
+					{ id: "T_UNTRACKED_BLANK_2", url: "about:blank" },
+				],
+				() => {
+					if (hostPid > 0) {
+						try {
+							process.kill(hostPid, "SIGTERM");
+						} catch {
+							// Already exited.
+						}
+					}
+				},
+			);
+			const chrome = makeFakeDirectChrome(dir, launchLog, cdp.port);
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
+			};
+			const config = { mode: "shared" as const, idleTimeoutMs: 0, executablePath: chrome };
+
+			// Plant one dead-owner marker and one live-owner marker before ensureSharedHost().
+			const tabsDir = join(dir, ".pi-tabs");
+			mkdirSync(tabsDir, { recursive: true });
+			const deadMarker = join(tabsDir, "pi-root-dead-owner.json");
+			const liveMarker = join(tabsDir, "pi-root-live-owner.json");
+			writeFileSync(
+				deadMarker,
+				JSON.stringify({
+					port: cdp.port,
+					browserId: "/devtools/browser/perf-fixture",
+					owners: [999_999_999],
+					targetId: "T_DEAD_1",
+					ownedTargetIds: ["T_DEAD_1", "T_DEAD_2"],
+				}),
+			);
+			writeFileSync(
+				liveMarker,
+				JSON.stringify({
+					port: cdp.port,
+					browserId: "/devtools/browser/perf-fixture",
+					owners: [process.pid],
+					targetId: "T_LIVE_BLANK",
+					ownedTargetIds: ["T_LIVE_BLANK"],
+				}),
+			);
+
+			const host = await ensureSharedHost({ config, cwd: dir, env });
+			const launch = parseJsonRecord(readFileSync(launchLog, "utf8").trim());
+			hostPid = typeof launch.pid === "number" ? launch.pid : 0;
+			assert.ok(hostPid > 0);
+			try {
+				const args = Array.isArray(launch.args) ? launch.args : [];
+				for (const flag of [
+					"--mute-audio",
+					"--disable-background-networking",
+					"--disable-component-update",
+					"--disable-default-apps",
+					"--disable-sync",
+					"--metrics-recording-only",
+				]) {
+					assert.ok(args.includes(flag), `expected direct headless host flag ${flag}`);
+				}
+
+				assert.equal(existsSync(deadMarker), false, "dead-owner marker must be reaped");
+				assert.equal(existsSync(liveMarker), true, "live-owner marker must stay");
+				assert.ok(cdp.closedTargets.includes("T_DEAD_1"));
+				assert.ok(cdp.closedTargets.includes("T_DEAD_2"));
+				assert.ok(!cdp.closedTargets.includes("T_LIVE_BLANK"), "live about:blank tab must stay");
+				assert.ok(
+					!cdp.closedTargets.includes("T_UNTRACKED_BLANK_1"),
+					"untracked about:blank tabs must never be closed by guesswork",
+				);
+				assert.ok(
+					!cdp.closedTargets.includes("T_UNTRACKED_BLANK_2"),
+					"untracked about:blank tabs must never be closed by guesswork",
+				);
+
+				// With a second live marker present, closing one session must NOT stop the host.
+				const secondLiveMarker = join(tabsDir, "pi-root-second-live.json");
+				writeFileSync(
+					secondLiveMarker,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
+						owners: [process.pid],
+						targetId: "T_SECOND",
+						ownedTargetIds: ["T_SECOND"],
+					}),
+				);
+				const partialClose = await closeSharedAttachedSession({
+					sessionName: "pi-root-second-live",
+					config,
+					cwd: dir,
+					ownerPid: process.pid,
+					env,
+				});
+				assert.equal(partialClose.closed, true);
+				assert.equal(partialClose.hostStopped, undefined);
+				assert.equal(cdp.browserCloseCalls(), 0);
+
+				// With a debug hold (PI_AGENT_BROWSER_KEEP_HOST=1), closing the last live session keeps the host.
+				const heldMarker = join(tabsDir, "pi-root-held.json");
+				writeFileSync(
+					heldMarker,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
+						owners: [process.pid],
+						targetId: "T_HELD",
+						ownedTargetIds: ["T_HELD"],
+					}),
+				);
+				rmSync(liveMarker, { force: true });
+				const heldClose = await closeSharedAttachedSession({
+					sessionName: "pi-root-held",
+					config,
+					cwd: dir,
+					ownerPid: process.pid,
+					env: { ...env, PI_AGENT_BROWSER_KEEP_HOST: "1" },
+				});
+				assert.equal(heldClose.closed, true);
+				assert.equal(heldClose.hostStopped, undefined);
+				assert.equal(cdp.browserCloseCalls(), 0);
+
+				// A live daemonOnly URL-read marker must NOT pin the shared Chrome host,
+				// whereas an active attachingProfileDir reservation for the same profile DOES pin it.
+				const daemonOnlyMarker = join(tabsDir, "pi-root-url-reader.json");
+				writeFileSync(
+					daemonOnlyMarker,
+					JSON.stringify({ daemonOnly: true, owners: [process.pid] }),
+				);
+				writeFileSync(
+					liveMarker,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
+						owners: [process.pid],
+						targetId: "T_LIVE_BLANK",
+						ownedTargetIds: ["T_LIVE_BLANK"],
+					}),
+				);
+				const reservedClose = await withSharedSessionOwner(
+					{
+						sessionName: "pi-root-attaching",
+						ownerPid: process.pid,
+						config,
+						reserveProfileHost: true,
+						cwd: dir,
+						env,
+					},
+					() =>
+						closeSharedAttachedSession({
+							sessionName: "pi-root-live-owner",
+							config,
+							cwd: dir,
+							ownerPid: process.pid,
+							env,
+						}),
+				);
+				assert.equal(reservedClose.closed, true);
+				assert.equal(
+					reservedClose.hostStopped,
+					undefined,
+					"in-flight attachment reservation must keep target profile host alive",
+				);
+				assert.equal(cdp.browserCloseCalls(), 0);
+
+				// Once the in-flight reservation clears, only the daemonOnly reader remains;
+				// closing the final real tab must stop the idle shared Chrome host.
+				writeFileSync(
+					liveMarker,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						profileDir: host.profileDir,
+						hostSession: host.hostSession,
+						owners: [process.pid],
+						targetId: "T_LIVE_BLANK",
+						ownedTargetIds: ["T_LIVE_BLANK"],
+					}),
+				);
+				const finalClose = await closeSharedAttachedSession({
+					sessionName: "pi-root-live-owner",
+					config,
+					cwd: dir,
+					ownerPid: process.pid,
+					env,
+				});
+				assert.equal(finalClose.closed, true);
+				assert.equal(finalClose.hostStopped, true);
+				assert.equal(cdp.browserCloseCalls(), 1);
+				assert.equal(existsSync(join(host.profileDir, ".pi-host.json")), false);
+				assert.equal(existsSync(join(host.profileDir, "DevToolsActivePort")), false);
+				assert.equal(probeProcess(hostPid), "dead");
+			} finally {
+				if (hostPid > 0 && probeProcess(hostPid) === "live") {
+					process.kill(hostPid, "SIGTERM");
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"stops the overridden profile host that owned the released tab without stopping an idle default profile host",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-perf-profile-stop-"));
+			tempDirs.push(dir);
+			const defaultLog = join(dir, "default-chrome.jsonl");
+			const workLog = join(dir, "work-chrome.jsonl");
+			let defaultPid = 0;
+			let workPid = 0;
+			const killIfRunning = (pid: number) => {
+				if (pid > 0) {
+					try {
+						process.kill(pid, "SIGTERM");
+					} catch {
+						// Already exited.
+					}
+				}
+			};
+			const defaultCdp = await startCdpWithWsClose([], () => killIfRunning(defaultPid));
+			const workCdp = await startCdpWithWsClose(
+				[{ id: "T_WORK", url: "https://work.example" }],
+				() => killIfRunning(workPid),
+			);
+			mkdirSync(join(dir, "def-bin"), { recursive: true });
+			mkdirSync(join(dir, "work-bin"), { recursive: true });
+			const defaultBin = makeFakeDirectChrome(join(dir, "def-bin"), defaultLog, defaultCdp.port);
+			const workBin = makeFakeDirectChrome(join(dir, "work-bin"), workLog, workCdp.port);
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
+			};
+
+			const defaultConfig = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: defaultBin,
+			};
+			const workConfig = { mode: "shared" as const, idleTimeoutMs: 0, executablePath: workBin };
+			const defaultHost = await ensureSharedHost({ config: defaultConfig, cwd: dir, env });
+			const workHost = await ensureSharedHost({
+				config: workConfig,
+				profileOverride: "work",
+				cwd: dir,
+				env,
+			});
+			defaultPid = Number(parseJsonRecord(readFileSync(defaultLog, "utf8").trim()).pid);
+			workPid = Number(parseJsonRecord(readFileSync(workLog, "utf8").trim()).pid);
+			assert.ok(defaultPid > 0 && workPid > 0);
+			try {
+				const tabsDir = join(dir, ".pi-tabs");
+				mkdirSync(tabsDir, { recursive: true });
+				writeFileSync(
+					join(tabsDir, "pi-root-work-session.json"),
+					JSON.stringify({
+						port: workHost.port,
+						browserId: workHost.browserId,
+						profileDir: workHost.profileDir,
+						hostSession: workHost.hostSession,
+						owners: [process.pid],
+						targetId: "T_WORK",
+						ownedTargetIds: ["T_WORK"],
+					}),
+				);
+
+				// Shutdown passes defaultConfig with NO profileOverride; it must stop the "work" host only.
+				const closed = await closeSharedAttachedSession({
+					sessionName: "pi-root-work-session",
+					config: defaultConfig,
+					cwd: dir,
+					ownerPid: process.pid,
+					env,
+				});
+				assert.equal(closed.closed, true);
+				assert.equal(closed.hostStopped, true);
+				assert.equal(workCdp.browserCloseCalls(), 1, "overridden work host must stop");
+				assert.equal(probeProcess(workPid), "dead");
+				assert.equal(
+					defaultCdp.browserCloseCalls(),
+					0,
+					"unrelated idle default host must NOT be stopped",
+				);
+				assert.equal(probeProcess(defaultPid), "live");
+				assert.equal(existsSync(join(defaultHost.profileDir, ".pi-host.json")), true);
+
+				// When default profile's last owner crashes, ensuring "work" reaps default's dead marker
+				// and stops default's unused Chrome while keeping the newly ensured "work" host alive.
+				const deadDefaultMarker = join(tabsDir, "pi-root-default-crashed.json");
+				writeFileSync(
+					deadDefaultMarker,
+					JSON.stringify({
+						port: defaultHost.port,
+						browserId: defaultHost.browserId,
+						profileDir: defaultHost.profileDir,
+						hostSession: defaultHost.hostSession,
+						owners: [999_999_999],
+						targetId: "T_CRASHED",
+						ownedTargetIds: ["T_CRASHED"],
+					}),
+				);
+				const workHost2 = await ensureSharedHost({
+					config: workConfig,
+					profileOverride: "work",
+					cwd: dir,
+					env,
+				});
+				const workLaunches = readFileSync(workLog, "utf8").trim().split("\n");
+				workPid = Number(parseJsonRecord(workLaunches.at(-1) ?? "{}").pid);
+				assert.equal(existsSync(deadDefaultMarker), false, "crashed default marker must be reaped");
+				assert.equal(
+					defaultCdp.browserCloseCalls(),
+					1,
+					"unused crashed default host must stop during ensureSharedHost for another profile",
+				);
+				assert.equal(probeProcess(defaultPid), "dead");
+				assert.equal(probeProcess(workPid), "live", "ensured work host must remain running");
+				assert.equal(existsSync(join(workHost2.profileDir, ".pi-host.json")), true);
+			} finally {
+				killIfRunning(defaultPid);
+				killIfRunning(workPid);
+			}
+		},
+	);
+
+	nodeIt(
+		"injects --idle-timeout 300000 on fresh and bypass routes unless caller passed --idle-timeout or --headed",
+		() => {
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const freshOpen = planSessionRoute({
+				parsed: parseArgv(["open", "https://example.com"]),
+				config,
+				rootSessionId: "r1",
+				freshSessionName: "pi-fresh-12345678-abcdef01",
+			});
+			assert.deepEqual(freshOpen.injectedFlags, [
+				"--session",
+				"pi-fresh-12345678-abcdef01",
+				"--idle-timeout",
+				"300000",
+			]);
+
+			const freshExplicitIdle = planSessionRoute({
+				parsed: parseArgv(["--idle-timeout", "60000", "open", "https://example.com"]),
+				config,
+				rootSessionId: "r1",
+				freshSessionName: "pi-fresh-12345678-abcdef01",
+			});
+			assert.deepEqual(freshExplicitIdle.injectedFlags, [
+				"--session",
+				"pi-fresh-12345678-abcdef01",
+			]);
+
+			const freshHeaded = planSessionRoute({
+				parsed: parseArgv(["--headed", "open", "https://example.com"]),
+				config,
+				rootSessionId: "r1",
+				freshSessionName: "pi-fresh-12345678-abcdef01",
+			});
+			assert.deepEqual(freshHeaded.injectedFlags, ["--session", "pi-fresh-12345678-abcdef01"]);
+
+			const bypassOpen = planSessionRoute({
+				parsed: parseArgv(["--ignore-https-errors", "open", "https://example.com"]),
+				config,
+				rootSessionId: "r1",
+			});
+			assert.equal(bypassOpen.effectiveMode, "bypass");
+			assert.deepEqual(bypassOpen.injectedFlags.slice(2), ["--idle-timeout", "300000"]);
+
+			const bypassHeaded = planSessionRoute({
+				parsed: parseArgv(["--headed", "open", "https://example.com"]),
+				config,
+				rootSessionId: "r1",
+			});
+			assert.equal(bypassHeaded.injectedFlags.includes("--idle-timeout"), false);
+
+			const bypassCustomIdle = planSessionRoute({
+				parsed: parseArgv([
+					"--ignore-https-errors",
+					"--idle-timeout",
+					"900000",
+					"open",
+					"https://example.com",
+				]),
+				config,
+				rootSessionId: "r1",
+			});
+			assert.equal(bypassCustomIdle.injectedFlags.includes("--idle-timeout"), false);
+		},
+	);
+
+	nodeIt("closes bypassSessions on reload instead of dropping and leaking them", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-reload-bypass-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		const fakeBin = join(dir, "fake-ab");
+		writeFileSync(
+			fakeBin,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error: null }));
+`,
+		);
+		chmodSync(fakeBin, 0o755);
+
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_AGENT_BROWSER_BIN: fakeBin,
+			PI_AGENT_BROWSER_MODE: "ephemeral",
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
+		};
+		const loader = new DefaultResourceLoader({
+			cwd: dir,
+			agentDir: dir,
+			noExtensions: true,
+			extensionFactories: [
+				(pi) => {
+					agentBrowserExtension(pi, { env });
+				},
+			],
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(dir),
+		});
+		try {
+			const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
+			assert.ok(active !== undefined);
+			await active.execute("bypass-call", {
+				args: ["--ignore-https-errors", "get", "title"],
+			});
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+		} finally {
+			session.dispose();
+		}
+
+		const lines = readFileSync(logPath, "utf8").trim().split("\n");
+		assert.equal(lines.length, 2);
+		assert.match(lines[0] ?? "", /"pi-bypass-[^"]+","--idle-timeout","300000"/u);
+		assert.match(lines[1] ?? "", /"--session","pi-bypass-[^"]+","close"/u);
+	});
+
+	nodeIt(
+		"verifies daemon PIDs asynchronously without caching live PID reuse and skips ps for dead PIDs",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-ps-async-"));
+			tempDirs.push(dir);
+			const psCountFile = join(dir, "ps-count");
+			const psOutputFile = join(dir, "ps-output");
+			const fakeDaemon = join(dir, "agent-browser-fake");
+			writeFileSync(fakeDaemon, "#!/usr/bin/env node\nsetInterval(() => {}, 60_000);\n");
+			chmodSync(fakeDaemon, 0o755);
+			const child = spawn(process.execPath, [fakeDaemon], { stdio: "ignore" });
+			assert.ok(child.pid !== undefined);
+			const childPid = child.pid;
+
+			writeFileSync(psOutputFile, `Tue Jan  1 01:02:03 2030 ${process.execPath} ${fakeDaemon}\n`);
+			const mockPs = join(dir, "ps");
+			writeFileSync(
+				mockPs,
+				`#!/bin/sh
+printf x >> ${JSON.stringify(psCountFile)}
+cat ${JSON.stringify(psOutputFile)}
+`,
+			);
+			chmodSync(mockPs, 0o755);
+			const originalPath = process.env.PATH;
+			process.env.PATH = `${dir}:${originalPath ?? ""}`;
+			t.after(() => {
+				if (originalPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = originalPath;
+				}
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+
+			const env = { ...process.env, PI_AGENT_BROWSER_BIN: fakeDaemon };
+			// Event loop ticks remain responsive while async ps runs.
+			let timerFired = false;
+			const tickPromise = (async () => {
+				await sleep(0);
+				timerFired = true;
+			})();
+			const firstMatch = await matchesAgentBrowserDaemonProcess(childPid, env, "darwin");
+			await tickPromise;
+			assert.equal(firstMatch, true);
+			assert.equal(timerFired, true);
+			assert.equal(readFileSync(psCountFile, "utf8").length, 1);
+
+			// If the PID is recycled by an unrelated process, a subsequent check MUST reject immediately.
+			writeFileSync(psOutputFile, "Tue Jan  1 01:02:04 2030 /usr/bin/unrelated-process --flag\n");
+			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), false);
+			assert.equal(readFileSync(psCountFile, "utf8").length, 2);
+
+			// Dead PID fails fast via probeProcess without spawning ps.
+			child.kill("SIGTERM");
+			for (let i = 0; i < 40 && probeProcess(childPid) !== "dead"; i++) {
+				await sleep(25);
+			}
+			assert.equal(await matchesAgentBrowserDaemonProcess(childPid, env, "darwin"), false);
+			assert.equal(
+				readFileSync(psCountFile, "utf8").length,
+				2,
+				"dead PID must fail fast without spawning ps",
+			);
+		},
+	);
+
+	nodeIt("caches loadConfig by file stat signatures and invalidates on write", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-cfg-cache-"));
+		tempDirs.push(dir);
+		const cfgPath = join(dir, "config.json");
+		writeFileSync(cfgPath, JSON.stringify({ browser: { mode: "ephemeral" } }));
+		const env = { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath };
+
+		const first = loadConfig({ cwd: dir, isProjectTrusted: false, env });
+		const second = loadConfig({ cwd: dir, isProjectTrusted: false, env });
+		assert.equal(first, second, "unchanged config files must return cached ResolvedConfig");
+		assert.equal(first.browser.mode, "ephemeral");
+
+		setConfigKey(cfgPath, "browser.mode", "auto-connect");
+		const updated = loadConfig({ cwd: dir, isProjectTrusted: false, env });
+		assert.notEqual(updated, first);
+		assert.equal(updated.browser.mode, "auto-connect");
+	});
+});

@@ -146,6 +146,10 @@ export function hostMarkerPath(profileDir: string): string {
 	return join(profileDir, ".pi-host.json");
 }
 
+export function headedHoldMarkerPath(profileDir: string): string {
+	return join(profileDir, ".pi-headed-hold.json");
+}
+
 function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {
 	if (
 		!isRecord(raw) ||
@@ -437,6 +441,12 @@ export async function startDirectHeadlessHost(options: {
 		"--disable-blink-features=AutomationControlled",
 		"--hide-scrollbars",
 		"--window-size=1280,720",
+		"--mute-audio",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--metrics-recording-only",
 		...buildDirectBrowserFlags(options.env, options.cwd),
 		"about:blank",
 	];
@@ -517,6 +527,7 @@ export async function stopSharedHostLocked(options: {
 			await sleepRef(250);
 		}
 	}
+	rmSync(headedHoldMarkerPath(options.profileDir), { force: true });
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
 }
 
@@ -644,6 +655,13 @@ async function launchFallbackAuthWindow(options: {
 		throw new Error(
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
+	}
+	if (options.headed) {
+		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify(endpoint), {
+			mode: 0o600,
+		});
+	} else {
+		rmSync(headedHoldMarkerPath(options.profileDir), { force: true });
 	}
 	return {
 		hostSession: options.hostSession,
