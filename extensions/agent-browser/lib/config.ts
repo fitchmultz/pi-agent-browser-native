@@ -15,7 +15,6 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
-import { buildConfigCacheKey, createConfigCache } from "./config-cache.js";
 import {
 	CONFIG_KEY_SPECS,
 	CONFIG_PRECEDENCE_LAYERS,
@@ -117,12 +116,6 @@ interface RawConfigLayer {
 const VALID_MODES = new Set<BrowserMode>(VALID_BROWSER_MODES);
 const VALID_PROVIDERS = new Set<WebSearchProvider>(VALID_SEARCH_PROVIDERS);
 const VALID_SEARCH_TYPE_SET = new Set<ExaSearchType>(VALID_SEARCH_TYPES);
-
-const resolvedConfigCache = createConfigCache<ResolvedConfig>();
-
-export function clearConfigCache(): void {
-	resolvedConfigCache.clear();
-}
 
 let commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
 
@@ -666,16 +659,7 @@ function resolveUncachedConfig(
 export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
 	const env = options.env ?? process.env;
 	const candidatePaths = collectConfigPaths(options, env);
-	const cacheKey = buildConfigCacheKey(candidatePaths, env.PI_AGENT_BROWSER_MODE);
-	const cached = cacheKey !== undefined ? resolvedConfigCache.get(cacheKey) : undefined;
-	if (cached !== undefined) {
-		return cached;
-	}
-	const resolved = resolveUncachedConfig(candidatePaths, env.PI_AGENT_BROWSER_MODE);
-	if (cacheKey !== undefined) {
-		resolvedConfigCache.set(cacheKey, resolved);
-	}
-	return resolved;
+	return resolveUncachedConfig(candidatePaths, env.PI_AGENT_BROWSER_MODE);
 }
 
 type SecretDescriptor =
@@ -864,7 +848,6 @@ export function setConfigKey(filePath: string, dottedKey: string, value: unknown
 		cursor[last] = value;
 	}
 	writeFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
-	clearConfigCache();
 }
 
 export function formatRedactedConfig(config: ResolvedConfig): Record<string, unknown> {

@@ -8,6 +8,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TUnsafe } from "typebox";
+import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS } from "./config-keys.js";
 import {
 	hasConfiguredSecretSource,
@@ -17,7 +18,7 @@ import {
 	type WebSearchConfig,
 	type WebSearchProvider,
 } from "./config.js";
-import type { WebSearchResponse } from "./exa.js";
+import { searchExa, type WebSearchResponse } from "./exa.js";
 import {
 	WEB_SEARCH_PROMPT_GUIDELINES,
 	WEB_SEARCH_PROMPT_SNIPPET,
@@ -332,12 +333,11 @@ interface ValidatedSearchInputs {
 	readonly normalizedSearchLang: string | undefined;
 }
 
-async function parseSearchInputs(
+function parseSearchInputs(
 	params: WebSearchParams,
-): Promise<
+):
 	| { readonly ok: true; readonly inputs: ValidatedSearchInputs }
-	| { readonly ok: false; readonly error: AgentToolResult<WebSearchDetails> }
-> {
+	| { readonly ok: false; readonly error: AgentToolResult<WebSearchDetails> } {
 	const query = params.query.trim();
 	if (query.length === 0) {
 		return { ok: false, error: searchErrorResult("Search query must not be empty.") };
@@ -354,7 +354,7 @@ async function parseSearchInputs(
 	}
 	const trimmedSearchLang = params.searchLang?.trim();
 	const normalizedSearchLang = hasText(trimmedSearchLang)
-		? (await import("./brave.js")).normalizeBraveSearchLang(trimmedSearchLang)
+		? normalizeBraveSearchLang(trimmedSearchLang)
 		: undefined;
 	if (hasText(trimmedSearchLang) && normalizedSearchLang === undefined) {
 		const safeLang = sanitizeDisplayText(trimmedSearchLang, true);
@@ -407,9 +407,8 @@ function buildSharedSearchFilters(ctx: DispatchSearchContext) {
 	};
 }
 
-async function dispatchExa(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
+function dispatchExa(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
 	const { params, options } = ctx;
-	const { searchExa } = await import("./exa.js");
 	return searchExa({
 		...buildSharedSearchFilters(ctx),
 		searchType: params.searchType ?? ctx.config.defaultSearchType,
@@ -422,9 +421,8 @@ async function dispatchExa(ctx: DispatchSearchContext): Promise<WebSearchRespons
 	});
 }
 
-async function dispatchBrave(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
+function dispatchBrave(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
 	const { params, options } = ctx;
-	const { searchBrave } = await import("./brave.js");
 	return searchBrave({
 		...buildSharedSearchFilters(ctx),
 		...(params.offset !== undefined ? { offset: params.offset } : {}),
@@ -546,7 +544,7 @@ async function resolveSearchDispatchContext(
 			),
 		};
 	}
-	const parsed = await parseSearchInputs(params);
+	const parsed = parseSearchInputs(params);
 	if (!parsed.ok) {
 		return parsed;
 	}

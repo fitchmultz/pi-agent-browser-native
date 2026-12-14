@@ -107,7 +107,7 @@ export interface RunProcessOptions {
 		stdout: string | FileOutput,
 		stderr: string | FileOutput,
 		exitCode: number,
-	) => SpillResult | undefined | Promise<SpillResult | undefined>;
+	) => SpillResult | undefined;
 	readonly timeoutMs?: number;
 	readonly signal?: AbortSignal;
 }
@@ -171,6 +171,20 @@ export function withBackgroundEnv(
 	return { ...base, AGENT_BROWSER_BACKGROUND: "1" };
 }
 
+/**
+ * Default `AGENT_BROWSER_IDLE_TIMEOUT_MS` for wrapper-managed ephemeral (`fresh` / `bypass`)
+ * routes while honoring any explicit `AGENT_BROWSER_IDLE_TIMEOUT_MS` already set in `env`.
+ */
+export function withDefaultIdleTimeoutEnv(
+	env: NodeJS.ProcessEnv,
+	defaultIdleTimeoutMs: string | undefined,
+): NodeJS.ProcessEnv {
+	if (defaultIdleTimeoutMs === undefined || env.AGENT_BROWSER_IDLE_TIMEOUT_MS !== undefined) {
+		return env;
+	}
+	return { ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: defaultIdleTimeoutMs };
+}
+
 function formatOverflowError(error: unknown): string {
 	if (error instanceof SyntaxError) {
 		return "Could not decode oversized browser output.";
@@ -178,19 +192,19 @@ function formatOverflowError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-async function buildFinalResult(
+function buildFinalResult(
 	stdout: OutputCapture,
 	stderr: OutputCapture,
 	options: RunProcessOptions,
 	exitCode: number,
 	flags: { readonly aborted: boolean; readonly timedOut: boolean; readonly spawnError?: string },
-): Promise<RunProcessResult> {
+): RunProcessResult {
 	const out = stdout.result();
 	const err = stderr.result();
 	const hasSpawnError = flags.spawnError !== undefined && flags.spawnError.length > 0;
 	const spill =
 		!hasSpawnError && (typeof out !== "string" || typeof err !== "string")
-			? await options.renderOverflow?.(out, err, exitCode)
+			? options.renderOverflow?.(out, err, exitCode)
 			: undefined;
 	return {
 		stdout: stdout.preview(out),
@@ -265,29 +279,27 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			}
 			const aborted = Boolean(options.signal?.aborted);
 			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
-			const settleResult = (result: RunProcessResult): void => {
+			let result: RunProcessResult;
+			try {
+				result = buildFinalResult(stdout, stderr, options, exitCode, {
+					aborted,
+					timedOut,
+					...(spawnError !== undefined ? { spawnError } : {}),
+				});
+			} catch (error) {
+				result = {
+					stdout: "",
+					stderr: "",
+					exitCode: 1,
+					timedOut,
+					aborted,
+					spawnError: formatOverflowError(error),
+				};
+			} finally {
 				stdout.close();
 				stderr.close();
-				resolvePromise(result);
-			};
-			buildFinalResult(stdout, stderr, options, exitCode, {
-				aborted,
-				timedOut,
-				...(spawnError !== undefined ? { spawnError } : {}),
-			})
-				.then((result) => {
-					settleResult(result);
-				})
-				.catch((error: unknown) => {
-					settleResult({
-						stdout: "",
-						stderr: "",
-						exitCode: 1,
-						timedOut,
-						aborted,
-						spawnError: formatOverflowError(error),
-					});
-				});
+			}
+			resolvePromise(result);
 		};
 
 		for (const [pipe, capture] of [

@@ -22,6 +22,7 @@ export interface SessionRoute {
 	readonly isFresh: boolean;
 	readonly effectiveMode: BrowserMode | "bypass";
 	readonly injectedFlags: readonly string[];
+	readonly defaultIdleTimeoutMs?: string;
 }
 
 function nonEmptyTrimmed(value: string | undefined): string | undefined {
@@ -172,10 +173,11 @@ function buildDirectSessionRoute(
 ): SessionRoute {
 	const sessionName = explicitSession ?? fallbackName;
 	const injectedFlags: string[] = [];
+	let defaultIdleTimeoutMs: string | undefined;
 	if (explicitSession === undefined) {
 		injectedFlags.push("--session", sessionName);
 		if (!parsed.explicitIdleTimeout && !parsed.explicitHeaded && !parsed.isClose) {
-			injectedFlags.push("--idle-timeout", EPHEMERAL_IDLE_TIMEOUT_MS);
+			defaultIdleTimeoutMs = EPHEMERAL_IDLE_TIMEOUT_MS;
 		}
 	}
 	return {
@@ -184,6 +186,7 @@ function buildDirectSessionRoute(
 		isFresh,
 		effectiveMode,
 		injectedFlags,
+		...(defaultIdleTimeoutMs !== undefined ? { defaultIdleTimeoutMs } : {}),
 	};
 }
 
