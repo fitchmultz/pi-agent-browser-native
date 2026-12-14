@@ -6,7 +6,7 @@ import type {
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "./lib/browser-tool.js";
-import { loadConfig, resolveWorkingDirectory, safeProcessCwd } from "./lib/config.js";
+import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
 import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
@@ -113,22 +113,30 @@ export default function agentBrowserExtension(
 
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
-	let webSearchRegistered = false;
-	const maybeRegisterWebSearch = (cwd: string, isProjectTrusted: boolean): void => {
-		if (webSearchRegistered) {
+	const searchOptions = { env, ...options.webSearch };
+	let searchVisible = false;
+	const syncWebSearch = (config: WebSearchConfig): void => {
+		const visible = hasConfiguredSearchProvider(config, searchOptions.env);
+		if (visible === searchVisible) {
 			return;
 		}
-		const config = loadConfig({ cwd, isProjectTrusted, env });
-		if (hasConfiguredSearchProvider(config.webSearch, env)) {
-			pi.registerTool(createWebSearchTool({ env, ...options.webSearch }));
-			webSearchRegistered = true;
-		}
+		// Pi withdraws a registered tool from both model and nested calls via hidden exposure.
+		pi.registerTool({
+			...createWebSearchTool(searchOptions),
+			exposure: visible ? "direct" : "hidden",
+		});
+		searchVisible = visible;
 	};
 
-	maybeRegisterWebSearch(safeProcessCwd() ?? "", false);
-
+	// Pi applies explicit and restored tool selections before session_start.
+	syncWebSearch(loadConfig({ env: searchOptions.env }).webSearch);
 	pi.on("session_start", (_event, ctx) => {
-		maybeRegisterWebSearch(ctx.cwd, ctx.isProjectTrusted());
+		const config = loadConfig({
+			cwd: ctx.cwd,
+			isProjectTrusted: ctx.isProjectTrusted(),
+			env: searchOptions.env,
+		});
+		syncWebSearch(config.webSearch);
 	});
 
 	pi.registerCommand("browser-auth", {

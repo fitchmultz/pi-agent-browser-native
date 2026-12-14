@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi no longer offers web search in trusted projects that disable it, even when a global search key is configured (PIF-362).
+
 ## 0.9.80 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
