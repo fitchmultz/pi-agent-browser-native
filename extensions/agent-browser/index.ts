@@ -6,7 +6,7 @@ import type {
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "./lib/browser-tool.js";
-import { loadConfig, resolveWorkingDirectory } from "./lib/config.js";
+import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib/config.js";
 import { runAgentBrowser } from "./lib/process.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
 import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
@@ -113,24 +113,30 @@ export default function agentBrowserExtension(
 
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
-	// Only the bound session knows which project's settings Pi trusts.
+	const searchOptions = { env, ...options.webSearch };
 	let searchVisible = false;
-	pi.on("session_start", (_event, ctx) => {
-		const { webSearch } = loadConfig({
-			cwd: ctx.cwd,
-			isProjectTrusted: ctx.isProjectTrusted(),
-			env,
-		});
-		const visible = hasConfiguredSearchProvider(webSearch, env);
+	const syncWebSearch = (config: WebSearchConfig): void => {
+		const visible = hasConfiguredSearchProvider(config, searchOptions.env);
 		if (visible === searchVisible) {
 			return;
 		}
 		// Pi withdraws a registered tool from both model and nested calls via hidden exposure.
 		pi.registerTool({
-			...createWebSearchTool({ env, ...options.webSearch }),
+			...createWebSearchTool(searchOptions),
 			exposure: visible ? "direct" : "hidden",
 		});
 		searchVisible = visible;
+	};
+
+	// Pi applies explicit and restored tool selections before session_start.
+	syncWebSearch(loadConfig({ env: searchOptions.env }).webSearch);
+	pi.on("session_start", (_event, ctx) => {
+		const config = loadConfig({
+			cwd: ctx.cwd,
+			isProjectTrusted: ctx.isProjectTrusted(),
+			env: searchOptions.env,
+		});
+		syncWebSearch(config.webSearch);
 	});
 
 	pi.registerCommand("browser-auth", {

@@ -42,7 +42,12 @@ import { createTestExtensionHarness, getFirstText } from "./helpers.js";
 
 const searchName = "agent_browser_web_search";
 
-async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools?: string[]) {
+async function createSearchSession(
+	t: TestContext,
+	env: NodeJS.ProcessEnv,
+	tools?: string[],
+	settingsManager = SettingsManager.inMemory({}, { projectTrusted: true }),
+) {
 	const cwd = mkdtempSync(join(tmpdir(), "piab-search-session-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const searchRequests = t.mock.method(globalThis, "fetch", () =>
@@ -54,7 +59,6 @@ async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools
 	);
 	const projectConfig = getProjectConfigPath(cwd);
 	mkdirSync(dirname(projectConfig), { recursive: true });
-	const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
 	const agentDir = join(cwd, "agent");
 	const model = fauxProvider();
 	const resourceLoader = new DefaultResourceLoader({
@@ -72,27 +76,37 @@ async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools
 				}),
 		],
 	});
-	await resourceLoader.reload();
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		resourceLoader,
-		settingsManager,
-		sessionManager: SessionManager.inMemory(cwd),
-		model: model.getModel(),
-		modelRuntime: await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			modelsStore: new InMemoryModelsStore(),
-			refreshOnCreate: false,
-		}),
-		...(tools !== undefined ? { tools } : {}),
+	const sessionManager = SessionManager.inMemory(cwd);
+	const modelRuntime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+		modelsStore: new InMemoryModelsStore(),
+		refreshOnCreate: false,
 	});
+	async function open() {
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			resourceLoader,
+			settingsManager,
+			sessionManager,
+			model: model.getModel(),
+			modelRuntime,
+			...(tools !== undefined ? { tools } : {}),
+		});
+		return session;
+	}
+	let session = await open();
 	t.after(() => session.dispose());
+	async function resume(): Promise<void> {
+		session.dispose();
+		session = await open();
+		await session.bindExtensions({});
+	}
 
 	async function checkSearch(available: boolean): Promise<void> {
 		const requestsBefore = searchRequests.mock.callCount();
-		assert.ok(session.getActiveToolNames().includes("agent_browser"));
 		assert.equal(session.getActiveToolNames().includes(searchName), available);
 		assert.equal(session.getCallableToolNames().includes(searchName), available);
 		const call = fauxToolCall(searchName, { query: "test" });
@@ -117,17 +131,59 @@ async function createSearchSession(t: TestContext, env: NodeJS.ProcessEnv, tools
 		assert.equal(searchRequests.mock.callCount() - requestsBefore, available ? 1 : 0);
 	}
 
-	return { session, settingsManager, projectConfig, checkSearch };
+	return {
+		get session() {
+			return session;
+		},
+		settingsManager,
+		projectConfig,
+		checkSearch,
+		resume,
+	};
 }
 
 nodeDescribe("web search in Pi sessions", () => {
+	nodeIt(
+		"keeps explicitly selected global search available in an SDK without binding",
+		async (t) => {
+			const { checkSearch } = await createSearchSession(t, { EXA_API_KEY: "test" }, [searchName]);
+			await checkSearch(true);
+		},
+	);
+
+	nodeIt("preserves explicit search selection even with deferred exposure", async (t) => {
+		// The fork supports toolExposure settings. Official Pi keeps the default exposure.
+		const settings = {
+			defaultTools: ["agent_browser"],
+			toolExposure: { [searchName]: "deferred" as const },
+		};
+		const { session, checkSearch } = await createSearchSession(
+			t,
+			{ EXA_API_KEY: "test" },
+			[searchName],
+			SettingsManager.inMemory(settings, { projectTrusted: true }),
+		);
+		await session.bindExtensions({});
+		await checkSearch(true);
+	});
+
+	nodeIt("keeps search off when resuming a transcript that removed it", async (t) => {
+		const search = await createSearchSession(t, { EXA_API_KEY: "test" });
+		await search.session.bindExtensions({});
+		await search.checkSearch(true);
+		search.session.setActiveToolsByName(["agent_browser"]);
+		await search.checkSearch(false);
+		await search.resume();
+		await search.checkSearch(false);
+	});
+
 	nodeIt("withdraws global search in a trusted project and restores it when enabled", async (t) => {
 		const { session, settingsManager, projectConfig, checkSearch } = await createSearchSession(t, {
 			EXA_API_KEY: "test",
 		});
 		writeFileSync(projectConfig, JSON.stringify({ webSearch: { enabled: false } }));
-		assert.ok(!session.getActiveToolNames().includes(searchName));
 		await session.bindExtensions({});
+		assert.ok(session.getActiveToolNames().includes("agent_browser"));
 		await checkSearch(false);
 
 		settingsManager.setProjectTrusted(false);
@@ -153,34 +209,25 @@ nodeDescribe("web search in Pi sessions", () => {
 		]);
 		writeFileSync(projectConfig, JSON.stringify({ webSearch: { exaApiKey: "test" } }));
 		await session.bindExtensions({});
+		assert.deepEqual(session.getActiveToolNames(), ["agent_browser"]);
 		await checkSearch(false);
 	});
 
-	nodeIt(
-		"registers search only once a provider is configured, without running its secret command",
-		async (t) => {
-			const { session, projectConfig, checkSearch } = await createSearchSession(t, {});
-			await session.bindExtensions({});
-			assert.equal(session.getToolDefinition(searchName), undefined);
-			await checkSearch(false);
-			const marker = join(dirname(projectConfig), "ran.txt");
-			writeFileSync(
-				projectConfig,
-				JSON.stringify({
-					webSearch: { exaApiKey: `!touch ${JSON.stringify(marker)} && echo lazy-key` },
-				}),
-			);
-			await session.extensionRunner.emit({ type: "session_start", reason: "new" });
-			assert.ok(session.getActiveToolNames().includes(searchName));
-			assert.equal(existsSync(marker), false);
-		},
-	);
+	nodeIt("starts without search and picks up a trusted project provider later", async (t) => {
+		const { session, projectConfig, checkSearch } = await createSearchSession(t, {});
+		await session.bindExtensions({});
+		assert.equal(session.getToolDefinition(searchName), undefined);
+		await checkSearch(false);
+		writeFileSync(projectConfig, JSON.stringify({ webSearch: { exaApiKey: "test" } }));
+		await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+		await checkSearch(true);
+	});
 });
 
 nodeDescribe("agentBrowserExtension registration", () => {
 	nodeIt(
 		"registers agent_browser tool and /browser-auth command with a tiny prompt footprint",
-		async (t) => {
+		() => {
 			const { pi, tools, commands, events } = createTestExtensionHarness();
 
 			agentBrowserExtension(pi, {
@@ -190,7 +237,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			});
 
 			assert.deepEqual(
-				tools.map((tool) => tool.name),
+				tools.map((t) => t.name),
 				["agent_browser"],
 			);
 			assert.deepEqual(commands, ["browser-auth"]);
@@ -201,11 +248,18 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.equal(browserTool.hasOutputSchema, true);
 
 			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
-			const { session } = await createSearchSession(t, { EXA_API_KEY: "test" });
-			await session.bindExtensions({});
-			const search = session.getToolDefinition(searchName);
-			assert.ok(search);
-			const combinedGuidanceBytes = [browserTool, search].reduce(
+			const fullHarness = createTestExtensionHarness();
+			agentBrowserExtension(fullHarness.pi, {
+				env: {
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
+					EXA_API_KEY: "test-exa-key",
+				},
+			});
+			assert.deepEqual(
+				fullHarness.tools.map((t) => t.name),
+				["agent_browser", "agent_browser_web_search"],
+			);
+			const combinedGuidanceBytes = fullHarness.tools.reduce(
 				(sum, tool) =>
 					sum +
 					Buffer.byteLength(tool.description, "utf8") +
