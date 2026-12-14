@@ -186,6 +186,65 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 });
 
 nodeDescribe("agent_browser_web_search tool", () => {
+	nodeIt("shows each fallback URL and identical snippet once without losing sources", async () => {
+		const snippet = "An identical excerpt from two distinct web pages.\nSecond line.";
+		const url = "https://example.com/original";
+		const results = [
+			{ url, highlights: [snippet] },
+			{ title: "Mirror", url: `${url}/mirror`, highlights: [snippet] },
+			{ title: "Edited", url: `${url}/edit`, highlights: [`${snippet}!`] },
+			{ title: "Another", url: `${url}/other`, highlights: [snippet] },
+		];
+		const server = createServer((_req, res) => {
+			res.end(JSON.stringify({ results }));
+		});
+		const port = await listenOnLoopback(server);
+		try {
+			const tool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-key" }),
+			});
+			const ctx = await createTestToolContext(process.cwd());
+			const response = await tool.execute(
+				"search",
+				{ query: "example", searchType: "auto" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const rendered = snippet.replace("\n", "\n   ");
+			assert.equal(
+				getFirstText(response.content),
+				[
+					"Exa web search (auto) for: example",
+					"",
+					"## Results",
+					`1. ${url}`,
+					`   ${rendered}`,
+					"2. Mirror",
+					`   URL: ${url}/mirror`,
+					"   [Same snippet as Result 1]",
+					"3. Edited",
+					`   URL: ${url}/edit`,
+					`   ${rendered}!`,
+					"4. Another",
+					`   URL: ${url}/other`,
+					"   [Same snippet as Result 1]",
+				].join("\n"),
+			);
+			assert.deepEqual(
+				expectRecord(response.structuredContent).results,
+				results.map((item) => ({
+					title: item.title ?? item.url,
+					url: item.url,
+					snippet: item.highlights[0],
+				})),
+			);
+		} finally {
+			await closeServer(server);
+		}
+	});
+
 	nodeIt(
 		"calls Exa deep by default, renders synthesis + grounding + notices, and does not throttle parallel calls",
 		async () => {
@@ -680,15 +739,15 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				);
 				assert.match(text, /Full search output saved to:/);
 				assert.ok(text.includes("- Result 100: https://example.com/item-100"));
+				assert.ok(!text.includes("[Same snippet as"));
 				spillPath = big.details.outputPath;
 				assert.ok(
 					spillPath !== undefined && existsSync(spillPath),
 					"full search output must be spilled to disk",
 				);
-				assert.ok(
-					readFileSync(spillPath, "utf8").includes("Result 100"),
-					"spilled file must contain all 100 results",
-				);
+				const saved = readFileSync(spillPath, "utf8");
+				assert.ok(saved.includes("100. Result 100\n   URL: https://example.com/item-100"));
+				assert.equal(saved.split("A".repeat(1_000)).length - 1, 100);
 				assert.ok(
 					Buffer.byteLength(JSON.stringify(big.structuredContent), "utf8") <= DEFAULT_MAX_BYTES,
 					"structuredContent must stay within DEFAULT_MAX_BYTES",
@@ -745,6 +804,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 					);
 					const structText = getFirstText(structOnlySpill.content);
 					assert.match(structText, /Full search output saved to:/);
+					assert.equal(structText.split('"'.repeat(950)).length - 1, 45);
 					const sc = expectRecord(structOnlySpill.structuredContent, "structuredContent");
 					assert.equal(sc.outputPath, structSpillPath);
 				} finally {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Inline batch snapshots show each matching reference once per tree. Search results keep every source but avoid repeating identical snippets and URLs used as titles (PIF-360).
+
 ## 0.9.79 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
