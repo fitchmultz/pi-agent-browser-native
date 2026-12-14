@@ -307,9 +307,9 @@ function matchesTreeRef(ref: unknown, line: RegExpMatchArray | undefined): boole
 	);
 }
 
-function inlineSnapshot(data: unknown, original: string): string {
+function inlineSnapshot(data: unknown): unknown {
 	if (!isRecord(data) || typeof data.snapshot !== "string" || !isRecord(data.refs)) {
-		return original;
+		return data;
 	}
 	const { refs, ...rest } = data;
 	const lines = new Map<string, RegExpMatchArray | undefined>();
@@ -322,13 +322,28 @@ function inlineSnapshot(data: unknown, original: string): string {
 	const entries = Object.entries(refs);
 	const remaining = entries.filter(([id, ref]) => !matchesTreeRef(ref, lines.get(id)));
 	if (remaining.length === entries.length) {
-		return original;
+		return data;
 	}
-	return JSON.stringify(
-		remaining.length === 0 ? rest : { ...data, refs: Object.fromEntries(remaining) },
-		null,
-		2,
-	);
+	return remaining.length === 0 ? rest : { ...data, refs: Object.fromEntries(remaining) };
+}
+
+function inlineBatchStep(step: unknown): unknown {
+	if (
+		!isRecord(step) ||
+		!Array.isArray(step.command) ||
+		step.command[0] !== "snapshot" ||
+		step.command.includes("--json") ||
+		nonEmptyString(step.warning) !== undefined
+	) {
+		return step;
+	}
+	return { ...step, result: inlineSnapshot(step.result) };
+}
+
+function inlineSnapshotText(command: string | undefined, data: unknown, original: string): string {
+	const compact =
+		command === "batch" && Array.isArray(data) ? data.map(inlineBatchStep) : inlineSnapshot(data);
+	return compact === data ? original : JSON.stringify(compact, null, 2);
 }
 
 function writeSpillFile(content: string): string {
@@ -762,14 +777,14 @@ function resolveEnvelopeStructured(
 	);
 }
 
-function isInlineSnapshot(
+function canCompactSnapshots(
 	parsed: ParsedArgv,
 	envelope: ParsedEnvelope | undefined,
 	ok: boolean,
 	path: string | undefined,
 ): boolean {
 	return (
-		parsed.command === "snapshot" &&
+		(parsed.command === "snapshot" || (parsed.command === "batch" && envelope?.isBatch === true)) &&
 		parsed.explicitJson !== true &&
 		path === undefined &&
 		ok &&
@@ -798,11 +813,11 @@ export function buildJsonEnvelopeResult(
 		firstScreenshot: screenshotPaths[0],
 	});
 	const effectivePath = resolvedStructured?.spillPath ?? savedPath;
-	const compactSnapshot = isInlineSnapshot(ctx.parsed, envelope, ok, effectivePath);
+	const compact = canCompactSnapshots(ctx.parsed, envelope, ok, effectivePath);
 	const text = formatFinalJsonEnvelopeText(
 		ctx.parsed.explicitJson,
 		ok,
-		compactSnapshot ? inlineSnapshot(redactedData, visibleText) : visibleText,
+		compact ? inlineSnapshotText(ctx.parsed.command, redactedData, visibleText) : visibleText,
 		savedPath,
 		effectivePath,
 	);

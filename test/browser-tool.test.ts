@@ -56,6 +56,10 @@ process.stdin.on("end", () => {
 		console.log(JSON.stringify({ success: true, data: JSON.parse(stdin) }));
 		process.exit(0);
 	}
+	if (args.includes("batch")) {
+		process.stdout.write(stdin);
+		return;
+	}
 	if (args.includes("read")) {
 		const data = { url: args[args.indexOf("read") + 1], source: "accept-markdown", content: "# Fixture page" };
 		console.log(args.includes("--json") ? JSON.stringify({ success: true, data, error: null }) : data.content);
@@ -160,6 +164,59 @@ afterEach(() => {
 });
 
 nodeDescribe("agent_browser tool execution", () => {
+	nodeIt("compacts only inline batch snapshot steps, within their own trees", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-batch-snapshot-"));
+		tempDirs.push(dir);
+		process.env.PI_AGENT_BROWSER_BIN = makeFakeBinary(dir, join(dir, "calls.jsonl"));
+		process.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() });
+		const ctx = await createTestToolContext(dir);
+		const snapshot = '- button "Go" [ref=e1]';
+		const e1 = { role: "button", name: "Go" };
+		const e2 = { role: "link", name: "More" };
+		const result = { snapshot, refs: { e1, e2 } };
+		const first = { command: ["snapshot", "-i"], result };
+		const second = {
+			command: ["snapshot"],
+			result: { ...result, snapshot: '- link "More" [ref=e2]' },
+		};
+		const other = [
+			{ command: ["eval", "data"], result },
+			{ command: ["snapshot", "--json"], result },
+			{ ...first, warning: "Partial snapshot" },
+		];
+		const steps = [first, second, ...other];
+		const run = (stdin: string, args = ["batch"], outputPath?: string) =>
+			tool.execute(
+				"batch",
+				{ args, stdin, ...(outputPath === undefined ? {} : { outputPath }) },
+				undefined,
+				undefined,
+				ctx,
+			);
+		const full = JSON.stringify(steps, null, 2);
+		const inline = await run(full);
+		assert.equal(
+			getFirstText(inline.content),
+			JSON.stringify(
+				[
+					{ ...first, result: { snapshot, refs: { e2 } } },
+					{ ...second, result: { snapshot: second.result.snapshot, refs: { e1 } } },
+					...other,
+				],
+				null,
+				2,
+			),
+		);
+		assert.deepEqual(expectRecord(inline.structuredContent).data, steps);
+		assert.equal(getFirstText((await run(full, ["batch", "--json"])).content), full);
+		const path = join(dir, "batch.json");
+		await run(full, ["batch"], path);
+		assert.equal(readFileSync(path, "utf8"), full);
+		const failed = JSON.stringify([first, { command: ["click"], error: "Failed" }], null, 2);
+		assert.ok(getFirstText((await run(failed)).content).endsWith(failed));
+	});
+
 	nodeIt(
 		"omits only exact snapshot duplicates from inline text, never from JSON or saved data",
 		async () => {

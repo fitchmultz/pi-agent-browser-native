@@ -461,7 +461,7 @@ function buildSearchSuccessResult(
 
 	const structuredResult = buildStructured(sanitized, spillPath, ensureSpillPath);
 	// Never point to a result that may be cut off, or change a saved output.
-	if (structuredResult.spillPath === undefined && sanitized.grounding !== undefined) {
+	if (structuredResult.spillPath === undefined) {
 		renderedText = formatWebSearchText(query, sanitized, "inline");
 	}
 	if (structuredResult.truncated && !truncated.truncated && hasText(structuredResult.spillPath)) {

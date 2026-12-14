@@ -149,19 +149,35 @@ export function formatWebSearchText(
 		return lines.join("\n");
 	}
 
-	lines.push("", "## Results");
-	safe.results.forEach((item, index) => {
+	lines.push("", "## Results", ...resultLines(safe.results, mode));
+	return lines.join("\n");
+}
+
+function resultLines(results: readonly WebSearchResultItem[], mode: "full" | "inline"): string[] {
+	const lines: string[] = [];
+	const firstSnippet = mode === "inline" ? new Map<string, number>() : undefined;
+	results.forEach((item, index) => {
 		lines.push(`${index + 1}. ${item.title}`);
-		lines.push(`   URL: ${item.url}`);
+		if (mode === "full" || item.title !== item.url) {
+			lines.push(`   URL: ${item.url}`);
+		}
 		if (hasText(item.publishedDate)) {
 			lines.push(`   Published: ${item.publishedDate}`);
 		}
 		if (item.snippet.length > 0) {
-			lines.push(`   ${item.snippet.replace(/\n+/gu, "\n   ")}`);
+			const snippet = item.snippet.replace(/\n+/gu, "\n   ");
+			const first = firstSnippet?.get(item.snippet);
+			if (first === undefined) {
+				firstSnippet?.set(item.snippet, index + 1);
+				lines.push(`   ${snippet}`);
+			} else {
+				const reference = `[Same snippet as Result ${first}]`;
+				lines.push(`   ${reference.length < snippet.length ? reference : snippet}`);
+			}
 		}
 	});
 
-	return lines.join("\n");
+	return lines;
 }
 
 export function writeSearchSpillFile(fullText: string): string {
