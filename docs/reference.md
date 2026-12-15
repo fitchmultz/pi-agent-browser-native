@@ -67,7 +67,7 @@ Inline search results show a URL once when it doubles as the title. Identical sn
 
 Exa's `searchType` options are `deep` (default, multi-step synthesis with citations), `deep-lite` (single-pass synthesis), `auto` (ranked URLs and highlights), and `lite` (cached lookups).
 
-Automatic selection checks `webSearch.preferredProvider` (default Exa) first, then the other provider if the preferred key is unavailable. An explicit `provider: "brave"` or `provider: "exa"` requires that provider's key. HTTP errors return status-based guidance without provider response bodies or a second request to another provider. Brave's 1.1-second rate limiter doesn't throttle Exa.
+Automatic selection first checks whether any provider-specific parameter requires Exa or Brave (for example, Brave-only `offset` routes to Brave even when Exa is preferred). For provider-neutral requests, it checks `webSearch.preferredProvider` (default Exa) first, then the other provider if the preferred key is unavailable. An explicit `provider: "brave"` or `provider: "exa"` requires that provider's key. HTTP errors return status-based guidance without provider response bodies or a second request to another provider. Brave's 1.1-second rate limiter doesn't throttle Exa.
 
 ## Configuration CLI
 

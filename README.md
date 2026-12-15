@@ -29,7 +29,7 @@ Each Pi session gets its own tab. Its subagents share that tab, and sessions usi
 
 ## Optional web search
 
-Set `EXA_API_KEY` or `BRAVE_API_KEY` and restart Pi to enable `agent_browser_web_search`. With both keys, Pi prefers Exa unless you change the preference or choose a provider for the request. It picks a provider before sending the query and doesn't switch providers after an error.
+Set `EXA_API_KEY` or `BRAVE_API_KEY` and restart Pi to enable `agent_browser_web_search`. For provider-neutral requests when both keys are set, Pi prefers Exa unless you change the preference or choose a provider; provider-specific parameters route directly to the matching provider. It picks a provider before sending the query and doesn't switch providers after an error.
 
 Search may incur charges. See [Exa pricing](https://exa.ai/pricing) and [Brave Search API plans](https://brave.com/search/api/).
 
