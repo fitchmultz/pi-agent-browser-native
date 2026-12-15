@@ -1,0 +1,87 @@
+# Browser and search reference
+
+## Browser selection and sign-in
+
+The default `browser.mode: "shared"` uses a persistent profile at `~/.pi/agent-browser/profile` and host name `pi-shared-browser`. The extension looks for Brave, Google Chrome or Chromium on macOS, Linux and Windows. It skips confined Linux Snap launchers that can't access hidden profile directories and falls back to Chromium installed by `agent-browser`. Override detection with `browser.executablePath`. Live desktop Brave and Chrome profile directories cannot be used in place.
+
+- With a local unconfined browser, `browser.idleTimeoutMs: 0` (default) and no authenticated proxy, `/browser-auth` opens an interactive window without remote debugging or automation flags. The headless host uses the same OS keychain and profile with `--disable-blink-features=AutomationControlled`. Cookies, local storage and IndexedDB can persist across restarts.
+- Otherwise both launches go through `agent-browser` using the Chrome DevTools Protocol (CDP) and a mock keychain. Google Sign-In and similar services may reject this mode.
+- For named profiles, pair `/browser-auth --profile work <url>` with tool parameter `profile: "work"` or set `browser.sharedProfile`. Avoid passing CLI `--profile` or `--session` in shared calls. Use `tab new` for another tab.
+
+## Session lifetime
+
+Each root session attaches with `--session pi-root-<20-hex> --cdp <port> --pin-tab --idle-timeout 1800000`. The extension checks the endpoint and tracks tab ownership and pending approvals. The attached daemon disconnects after 30 idle minutes; a subsequent call can reuse the recorded tab on a live host. Subagents share the root tab. Closing a session releases its ownership; unused tabs and an idle browser can be closed. The profile survives.
+
+- Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
+- Pass `sessionMode: "fresh"` on each `agent_browser` call that uses the isolated browser. The same Pi root session reuses that browser until you close it or Pi shuts down. After closing, the next fresh call starts a new browser.
+- Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
+
+## Using `agent_browser`
+
+Pass raw `agent-browser` CLI tokens in `args` (omit the `agent-browser` binary name). Multi-line JavaScript and `batch` JSON arrays go in `stdin`.
+
+`read <url>` fetches the URL without opening the shared browser. Omit the URL to read the current browser tab, including when using `--filter`.
+
+Shared commands use JSON internally to track approvals and reject `--json false`. For native plain text, including `--content-boundaries` and `--max-output`, specify an explicit `--session` to run outside the shared session.
+
+```json
+{ "args": ["open", "https://example.com"] }
+```
+
+```json
+{ "args": ["snapshot", "-i"] }
+```
+
+```json
+{
+	"args": ["batch", "--bail"],
+	"stdin": "[[\"open\",\"https://example.com\"],[\"snapshot\",\"-i\"],[\"click\",\"@e2\"]]"
+}
+```
+
+```json
+{
+	"args": ["eval", "--stdin"],
+	"stdin": "document.title"
+}
+```
+
+```json
+{
+	"args": ["screenshot", "--full"],
+	"outputPath": "/tmp/page-snapshot.json"
+}
+```
+
+In an inline snapshot, use the tree’s `[ref=eN]` markers. The `refs` map in the displayed text only lists entries the tree doesn’t already show in full. This applies separately to each snapshot in a successful batch. Explicit `--json`, saved output and Codemode’s structured data keep the complete map.
+
+For the full `agent-browser` CLI surface, run `agent_browser` with `args: ["--help"]` or `args: ["<command>", "--help"]`.
+
+Screenshots attach as images. The extension redacts sensitive tokens and cookies from model-visible output. Pi's `truncateHead` limits inline results to `DEFAULT_MAX_BYTES` or `DEFAULT_MAX_LINES`; larger results spill to disk. Use `outputPath` for an explicit destination. Codemode can consume `structuredContent`.
+
+## Web search
+
+When `EXA_API_KEY` (recommended) or `BRAVE_API_KEY` is available via environment variables or package config, Pi automatically registers `agent_browser_web_search`. Set `webSearch.enabled` to `false` in a trusted project to hide the tool and block calls there, even with a global key. Run `/reload` to apply changes in an open session.
+
+Inline search results show a URL once when it doubles as the title. Identical snippets can point to the first matching result. In Exa’s grounding list, `Result N` refers to the numbered result with the same title and URL. Sources stay in citation order. Truncated responses and saved output use full citations and snippets instead of references.
+
+Exa's `searchType` options are `deep` (default, multi-step synthesis with citations), `deep-lite` (single-pass synthesis), `auto` (ranked URLs and highlights), and `lite` (cached lookups).
+
+Automatic selection checks `webSearch.preferredProvider` (default Exa) first, then the other provider if the preferred key is unavailable. An explicit `provider: "brave"` or `provider: "exa"` requires that provider's key. HTTP errors return status-based guidance without provider response bodies or a second request to another provider. Brave's 1.1-second rate limiter doesn't throttle Exa.
+
+## Configuration CLI
+
+After `pi install npm:pi-agent-browser-native`, invoke the CLI with `npx --package pi-agent-browser-native pi-agent-browser …` (or install globally with `npm install -g pi-agent-browser-native` to put `pi-agent-browser` and `pi-agent-browser-doctor` on `PATH`):
+
+```bash
+npx --package pi-agent-browser-native pi-agent-browser status
+npx --package pi-agent-browser-native pi-agent-browser keys
+npx --package pi-agent-browser-native pi-agent-browser auth [url] [--profile <name>] [--headless]
+npx --package pi-agent-browser-native pi-agent-browser set browser.mode shared
+npx --package pi-agent-browser-native pi-agent-browser set browser.sharedProfile work
+npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'
+npx --package pi-agent-browser-native pi-agent-browser set webSearch.defaultSearchType deep
+npx --package pi-agent-browser-native pi-agent-browser unset browser.executablePath
+```
+
+Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` (in Pi sessions, loaded only when Pi trusts the project; standalone `pi-agent-browser` CLI reads `cwd` config directly) instead of the global `~/.pi/config/pi-agent-browser-native/config.json`. Run `pi-agent-browser keys` (or `--help`) to inspect every supported dotted key, default, allowed value, layer precedence, environment override vs fallback, and `$ENV` / `!command` secret syntax.
