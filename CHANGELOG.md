@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.84 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: rewrite README for clarity, add docs/reference.md, and map architecture in AGENTS.md (#509) ([e5734f9](https://github.com/fitchmultz/pi-agent-browser-native/commit/e5734f94a27afc4bacd6a0c43ef99be356d50fad))
+
+### What's Changed
+
+- docs: rewrite README for clarity, add docs/reference.md, and map architecture in AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/509
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.83...v0.9.84
+
 ## 0.9.83 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
