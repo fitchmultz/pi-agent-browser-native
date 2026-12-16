@@ -15,20 +15,20 @@ import { it as nodeIt } from "node:test";
 import {
 	readLiveProcessMarker,
 	runSharedAuthWindowLocked,
-} from "../extensions/agent-browser/lib/direct-browser.js";
+} from "../../extensions/agent-browser/lib/direct-browser.js";
 import {
 	inspectProfileBrowserProcess,
 	matchesProfileBrowserArgv,
 	matchesWindowsDaemonExecutable,
-} from "../extensions/agent-browser/lib/process-identity.js";
-import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
+} from "../../extensions/agent-browser/lib/process-identity.js";
+import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	ensureSharedHost,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
 	stopSharedHost,
-} from "../extensions/agent-browser/lib/shared-browser.js";
-import { createIsolatedTestEnv } from "./helpers.js";
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { createIsolatedTestEnv } from "../helpers.js";
 
 nodeIt(
 	"matches the full Linux Chromium profile even when part of its name looks like a switch",

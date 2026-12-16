@@ -3,9 +3,9 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
-import { resolveWatchdogTimeoutMs } from "../extensions/agent-browser/lib/process.js";
-import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { resolveWatchdogTimeoutMs } from "../../extensions/agent-browser/lib/process.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -13,7 +13,7 @@ import {
 	expectRecord,
 	getFirstText,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const tempDirs: string[] = [];
 

@@ -117,10 +117,9 @@ function buildProfileOrEphemeralRoute(
 ): SessionRoute {
 	const flags = ["--session", rootName];
 	const executablePath = nonEmpty(config.executablePath);
-	if (mode === "profile") {
-		const profileName = nonEmpty(config.defaultProfile?.name);
-		const profilePolicy = config.defaultProfile?.policy ?? "always";
-		if (profileName !== undefined && profilePolicy === "always") {
+	if (mode === "profile" && config.defaultProfile?.policy === "always") {
+		const profileName = nonEmpty(config.defaultProfile.name);
+		if (profileName !== undefined) {
 			flags.push("--profile", profileName, "--restore", rootName);
 		}
 	}

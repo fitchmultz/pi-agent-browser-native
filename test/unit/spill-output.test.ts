@@ -12,11 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
-import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
-import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
-import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
-import { redactChunks, redactText } from "../extensions/agent-browser/lib/redact.js";
-import { renderOverflow } from "../extensions/agent-browser/lib/spill.js";
+import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
+import { redactChunks, redactText } from "../../extensions/agent-browser/lib/redact.js";
+import { renderOverflow } from "../../extensions/agent-browser/lib/spill.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -24,7 +24,7 @@ import {
 	expectRecord,
 	getFirstText,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const tempDirs: string[] = [];
 

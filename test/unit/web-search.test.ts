@@ -7,15 +7,15 @@ import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import agentBrowserExtension from "../extensions/agent-browser/index.js";
-import { resetBraveRateLimiter } from "../extensions/agent-browser/lib/brave.js";
-import { buildExaPayload } from "../extensions/agent-browser/lib/exa.js";
+import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import { resetBraveRateLimiter } from "../../extensions/agent-browser/lib/brave.js";
+import { buildExaPayload } from "../../extensions/agent-browser/lib/exa.js";
 import {
 	createWebSearchTool,
 	dedupeResults,
 	normalizeResultUrl,
 	WebSearchParamsSchema,
-} from "../extensions/agent-browser/lib/web-search-tool.js";
+} from "../../extensions/agent-browser/lib/web-search-tool.js";
 import {
 	closeServer,
 	createTestExtensionHarness,
@@ -24,7 +24,7 @@ import {
 	getFirstText,
 	listenOnLoopback,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const ISOLATED_GLOBAL_CONFIG = join(tmpdir(), "piab-missing-web-search-test-config.json");
 

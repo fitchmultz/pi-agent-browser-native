@@ -1,12 +1,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { browserTiming } from "./browser-timing.js";
 
 export interface BrowserEndpoint {
 	readonly port: number;
 	readonly browserId: string;
 }
-
-export const CDP_PROBE_TIMEOUT_MS = 1_000;
 
 export function parseBrowserEndpoint(
 	port: unknown,
@@ -64,12 +63,11 @@ function readProbedBrowserId(info: unknown, port: number): string | undefined {
 
 export async function verifyBrowserEndpoint(
 	endpoint: BrowserEndpoint,
-	timeoutMs: number = CDP_PROBE_TIMEOUT_MS,
 ): Promise<"match" | "mismatch" | "inconclusive"> {
 	try {
 		const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, {
 			redirect: "error",
-			signal: AbortSignal.timeout(timeoutMs),
+			signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
 		});
 		if (!response.ok) {
 			await response.body?.cancel();

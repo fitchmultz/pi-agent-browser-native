@@ -3,12 +3,12 @@ import type { ParsedArgv } from "./argv.js";
 import {
 	type BrowserEndpoint,
 	browserWebSocketUrl,
-	CDP_PROBE_TIMEOUT_MS,
 	isCdpConnectionRefused,
 	parseBrowserEndpoint,
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
+import { browserTiming } from "./browser-timing.js";
 import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
@@ -95,7 +95,6 @@ export async function stopSharedHost(options: {
 	readonly profileOverride?: string;
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
-	readonly sigtermTimeoutMs?: number;
 }): Promise<void> {
 	const env = options.env ?? process.env;
 	const { profileDir, hostSession } = resolveSharedProfileDir(
@@ -110,9 +109,6 @@ export async function stopSharedHost(options: {
 			hostSession,
 			cwd: options.cwd,
 			env,
-			...(options.sigtermTimeoutMs !== undefined
-				? { sigtermTimeoutMs: options.sigtermTimeoutMs }
-				: {}),
 		});
 	});
 }
@@ -232,7 +228,7 @@ async function closeTargetViaCdp(
 			`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`,
 			{
 				method: "PUT",
-				signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+				signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
 			},
 		);
 		await response.body?.cancel();
@@ -274,10 +270,7 @@ async function disconnectDaemon(
 	};
 }
 
-async function closeRecordedTarget(
-	record: AttachedSessionRecord,
-	cdpProbeTimeoutMs?: number,
-): Promise<CloseResult> {
+async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
 	const ownedTargets = getOwnedTargets(record);
 	if (ownedTargets.length === 0) {
 		return CLOSED;
@@ -286,7 +279,7 @@ async function closeRecordedTarget(
 	if (endpoint === undefined) {
 		return CLOSED;
 	}
-	const verification = await verifyBrowserEndpoint(endpoint, cdpProbeTimeoutMs);
+	const verification = await verifyBrowserEndpoint(endpoint);
 	if (verification === "mismatch") {
 		return CLOSED;
 	}
@@ -426,10 +419,9 @@ async function detachStaleAttachment(options: {
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly cdpProbeTimeoutMs?: number;
 }): Promise<void> {
 	if (options.prev !== undefined && !options.sameHost) {
-		const closed = await closeRecordedTarget(options.prev, options.cdpProbeTimeoutMs);
+		const closed = await closeRecordedTarget(options.prev);
 		if (!closed.closed) {
 			throw new Error(closed.stderr);
 		}
@@ -535,7 +527,6 @@ export async function ensureSessionAttachedLocked(options: {
 	readonly background?: boolean;
 	readonly forceReattach?: boolean;
 	readonly signal?: AbortSignal;
-	readonly cdpProbeTimeoutMs?: number;
 }): Promise<RunProcessResult | undefined> {
 	const env = options.env ?? process.env;
 	const { sessionName, host, cwd } = options;
@@ -566,9 +557,6 @@ export async function ensureSessionAttachedLocked(options: {
 		sessionName,
 		cwd,
 		env,
-		...(options.cdpProbeTimeoutMs !== undefined
-			? { cdpProbeTimeoutMs: options.cdpProbeTimeoutMs }
-			: {}),
 	});
 	const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
 	const attempt = await attachSessionTab({
@@ -624,12 +612,11 @@ async function closeSessionRecordLocked(options: {
 	readonly ownerPid: number | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly cdpProbeTimeoutMs?: number;
 }): Promise<{
 	readonly result: CloseResult;
 	readonly releasedRecord?: AttachedSessionRecord;
 }> {
-	const { location, sessionName, ownerPid, cwd, env, cdpProbeTimeoutMs } = options;
+	const { location, sessionName, ownerPid, cwd, env } = options;
 	const record = readSessionMarker(location);
 	if (!record) {
 		return { result: CLOSED };
@@ -641,8 +628,7 @@ async function closeSessionRecordLocked(options: {
 			return { result: CLOSED };
 		}
 	}
-	const target =
-		record.port !== undefined ? await closeRecordedTarget(record, cdpProbeTimeoutMs) : CLOSED;
+	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
 	if (!target.closed) {
 		return { result: target };
 	}
@@ -683,7 +669,6 @@ export async function closeSharedAttachedSession(options: {
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
-	readonly cdpProbeTimeoutMs?: number;
 }): Promise<CloseResult> {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
@@ -705,9 +690,6 @@ export async function closeSharedAttachedSession(options: {
 				ownerPid,
 				cwd,
 				env,
-				...(options.cdpProbeTimeoutMs !== undefined
-					? { cdpProbeTimeoutMs: options.cdpProbeTimeoutMs }
-					: {}),
 			}),
 		options.signal,
 	);

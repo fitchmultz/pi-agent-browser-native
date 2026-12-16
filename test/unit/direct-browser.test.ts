@@ -17,20 +17,21 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { runCli } from "../extensions/agent-browser/cli.js";
+import { runCli } from "../../extensions/agent-browser/cli.js";
+import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import {
 	buildDirectBrowserFlags,
 	startDirectHeadlessHost,
-} from "../extensions/agent-browser/lib/direct-browser.js";
-import { readProcessCreationTime } from "../extensions/agent-browser/lib/process-identity.js";
+} from "../../extensions/agent-browser/lib/direct-browser.js";
+import { readProcessCreationTime } from "../../extensions/agent-browser/lib/process-identity.js";
 import {
 	ensureSharedHost,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
 	stopSharedHost,
-} from "../extensions/agent-browser/lib/shared-browser.js";
-import { resolveUpstreamLaunchFlags } from "../extensions/agent-browser/lib/upstream-launch-flags.js";
-import { closeServer, createIsolatedTestEnv, expectRecord, listenOnLoopback } from "./helpers.js";
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { resolveUpstreamLaunchFlags } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
+import { closeServer, createIsolatedTestEnv, expectRecord, listenOnLoopback } from "../helpers.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -316,10 +317,8 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 					}
 					return realKill(candidate, signal);
 				});
-				await assert.rejects(
-					stopSharedHost({ ...options, sigtermTimeoutMs: 120 }),
-					/Shared browser .* is still running/u,
-				);
+				t.mock.property(browserTiming, "sigtermGraceMs", 120);
+				await assert.rejects(stopSharedHost(options), /Shared browser .* is still running/u);
 				assert.equal(upgradeAttempts, 0);
 				assert.equal(termAttempts, 1);
 				assert.equal(readFileSync(marker, "utf8"), record);

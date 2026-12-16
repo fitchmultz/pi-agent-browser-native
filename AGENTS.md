@@ -25,7 +25,7 @@ Paths below are relative to `extensions/agent-browser/` unless noted.
 ## Invariants and gotchas
 
 - Keep sign-in and headless launches on compatible keychains. Never reuse a live desktop profile. Shared calls need JSON for approval tracking. A fresh session is reused within its root until closed.
-- Pi shutdown releases one owner's lease; explicit close targets the root tab. Don't close a host still in use. See `test/perf-resource.test.ts`.
+- Pi shutdown releases one owner's lease; explicit close targets the root tab. Don't close a host still in use. See `test/unit/perf-resource.test.ts`.
 - Respect Pi project trust and hidden search exposure. Don't resolve an unselected provider's secret command or retry an HTTP failure with a different provider.
 - Preserve README heading `## Install and start`: `pi-fitch-kit/setup-manifest.json` links to it. `scripts/verify-package.mjs` requires README and excludes `docs/`, `.github/` and `AGENTS.md` from npm. Use absolute URLs there.
 
@@ -33,4 +33,4 @@ Paths below are relative to `extensions/agent-browser/` unless noted.
 
 - Fast: `npm run format:check`, `npm run lint:agent`, `npm test`.
 - Required: `npm run verify` and `npm run check:compat` (includes packaged Pi smoke test).
-- For upstream behavior: `npm run test:real` uses the installed CLI and browser (`test/real-upstream.test.ts`).
+- Put `*.test.ts` files directly in `test/unit/` for host-independent tests, `test/host/` for each Pi host, or `test/real/` for `npm run test:real` with the installed CLI and browser.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In profile mode, `explicit-only` and unrecognized policies now require an explicit `--profile` instead of attaching the saved profile automatically. Omitting the policy still selects the default profile.
+
 ## 0.9.85 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->

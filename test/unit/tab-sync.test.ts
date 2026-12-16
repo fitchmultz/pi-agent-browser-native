@@ -3,17 +3,20 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
-import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
-import { applyTabSyncUpdates, getOwnedTargets } from "../extensions/agent-browser/lib/tab-sync.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import {
+	applyTabSyncUpdates,
+	getOwnedTargets,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
 	createTestToolContext,
 	getFirstText,
 	parseJsonRecord,
-} from "./helpers.js";
-import { createSharedFixtureTracker } from "./shared-fixtures.js";
+} from "../helpers.js";
+import { createSharedFixtureTracker } from "../shared-fixtures.js";
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());

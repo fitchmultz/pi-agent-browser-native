@@ -13,8 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { runCli } from "../extensions/agent-browser/cli.js";
-import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
+import { runCli } from "../../extensions/agent-browser/cli.js";
+import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
 	clearSecretCache,
 	CONFIG_KEY_SPECS,
@@ -25,10 +25,10 @@ import {
 	resolveSecretValue,
 	resolveSharedProfileDir,
 	setConfigKey,
-} from "../extensions/agent-browser/lib/config.js";
-import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
-import { resolveWindowsAgentBrowser } from "../scripts/windows-paths.mjs";
-import { createIsolatedTestEnv } from "./helpers.js";
+} from "../../extensions/agent-browser/lib/config.js";
+import { planSessionRoute } from "../../extensions/agent-browser/lib/session.js";
+import { resolveWindowsAgentBrowser } from "../../scripts/windows-paths.mjs";
+import { createIsolatedTestEnv } from "../helpers.js";
 
 const tempDirs: string[] = [];
 
@@ -170,9 +170,10 @@ nodeDescribe("config loading and precedence", () => {
 		assert.match(attempts, /^2\b/u);
 	});
 
-	nodeIt("ignores unrecognized profile policies when reading existing JSON config", () => {
+	nodeIt("only injects a default profile when the policy is omitted or always", () => {
 		const cfgPath = join(makeTempDir(), "config.json");
-		for (const policy of [null, "optin"]) {
+		const env = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
+		for (const policy of ["explicit-only", "optin", null, "opt-in", "always", undefined]) {
 			writeFileSync(
 				cfgPath,
 				JSON.stringify({
@@ -180,11 +181,23 @@ nodeDescribe("config loading and precedence", () => {
 					webSearch: { preferredProvider: "brave" },
 				}),
 			);
-			const { browser, webSearch } = loadConfig({
-				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
+			const { browser, webSearch } = loadConfig({ env });
+			const route = planSessionRoute({
+				parsed: parseArgv(["open", "https://example.com"]),
+				config: browser,
+				rootSessionId: "s1",
 			});
-			assert.deepEqual(browser.defaultProfile, { name: "work" });
+			const automatic = policy === undefined || policy === "always";
+			const message = `policy: ${String(policy)}`;
+			assert.equal(route.injectedFlags.includes("--profile"), automatic, message);
+			assert.equal(route.injectedFlags.includes("--restore"), automatic, message);
+			assert.deepEqual(browser.defaultProfile, {
+				name: "work",
+				policy: automatic ? "always" : "opt-in",
+			});
 			assert.equal(webSearch.preferredProvider, "brave");
+		}
+		for (const policy of [null, "optin", "explicit-only"]) {
 			assert.throws(
 				() => setConfigKey(cfgPath, "browser.defaultProfile.policy", policy),
 				/Invalid browser\.defaultProfile\.policy/u,
@@ -193,7 +206,7 @@ nodeDescribe("config loading and precedence", () => {
 	});
 
 	nodeIt(
-		"enforces opt-in profile policy, rejects invalid enum writes and CLI keys, and detects Termux browsers",
+		"rejects invalid config writes, lists CLI keys and their environment overrides, and detects Termux browsers",
 		async () => {
 			const dir = makeTempDir();
 			const cfgPath = join(dir, "config.json");
@@ -207,23 +220,7 @@ nodeDescribe("config loading and precedence", () => {
 				}),
 			);
 			const configEnv = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
-			const loaded = loadConfig({ env: configEnv });
-			assert.equal(loaded.browser.defaultProfile?.policy, "opt-in");
-			const route = planSessionRoute({
-				parsed: parseArgv(["open", "https://example.com"]),
-				config: loaded.browser,
-				rootSessionId: "s1",
-			});
-			assert.ok(
-				!route.injectedFlags.includes("--profile"),
-				`Opt-in must never auto-inject --profile: ${JSON.stringify(route.injectedFlags)}`,
-			);
-
 			assert.throws(() => setConfigKey(cfgPath, "browser.mode", "bogus"), /Invalid browser\.mode/u);
-			assert.throws(
-				() => setConfigKey(cfgPath, "browser.defaultProfile.policy", "explicit-only"),
-				/Invalid browser\.defaultProfile\.policy/u,
-			);
 			assert.throws(
 				() => setConfigKey(cfgPath, "webSearch.preferredProvider", "google"),
 				/Invalid webSearch\.preferredProvider/u,

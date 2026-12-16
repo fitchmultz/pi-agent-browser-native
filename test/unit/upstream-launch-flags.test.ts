@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { matchesAgentBrowserDaemonProcess } from "../extensions/agent-browser/lib/process-identity.js";
+import { matchesAgentBrowserDaemonProcess } from "../../extensions/agent-browser/lib/process-identity.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
 	resolveUpstreamLaunchFlags,
-} from "../extensions/agent-browser/lib/upstream-launch-flags.js";
+} from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
 
 const tempDirs: string[] = [];
 

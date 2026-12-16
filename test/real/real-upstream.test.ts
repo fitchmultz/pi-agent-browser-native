@@ -4,10 +4,10 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
-import { loadConfig } from "../extensions/agent-browser/lib/config.js";
-import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
-import { stopSharedHost } from "../extensions/agent-browser/lib/shared-browser.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { loadConfig } from "../../extensions/agent-browser/lib/config.js";
+import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
+import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
 	createTestEventsPi,
@@ -16,7 +16,7 @@ import {
 	getFirstText,
 	isRecord,
 	listenOnLoopback,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const ENABLED = process.env.PI_AGENT_BROWSER_REAL_UPSTREAM === "1";
 

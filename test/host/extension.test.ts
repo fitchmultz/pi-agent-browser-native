@@ -11,7 +11,16 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+	delimiter,
+	dirname,
+	isAbsolute,
+	join,
+	matchesGlob,
+	relative,
+	resolve,
+	sep,
+} from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import {
 	fauxAssistantMessage,
@@ -29,22 +38,22 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension from "../extensions/agent-browser/index.js";
+import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
 	getProjectConfigPath,
-} from "../extensions/agent-browser/lib/config.js";
+} from "../../extensions/agent-browser/lib/config.js";
 import {
 	MINIMUM_AGENT_BROWSER_VERSION,
 	TARGET_AGENT_BROWSER_VERSION,
-} from "../scripts/agent-browser-target.mjs";
-import { checkBrowserBinary, runDoctor } from "../scripts/doctor.mjs";
+} from "../../scripts/agent-browser-target.mjs";
+import { checkBrowserBinary, runDoctor } from "../../scripts/doctor.mjs";
 import {
 	createIsolatedTestEnv,
 	createTestExtensionHarness,
 	getFirstText,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const searchName = "agent_browser_web_search";
 
@@ -283,7 +292,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 	nodeIt(
 		"enforces zero runtime dependencies, external agent-browser boundary, platform/engine floors, and Oxlint/TypeScript file coverage",
 		() => {
-			const repoRoot = resolve(import.meta.dirname, "..");
+			const repoRoot = resolve(import.meta.dirname, "../..");
 			const rawManifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 			assert.ok(
 				typeof rawManifest === "object" && rawManifest !== null && !Array.isArray(rawManifest),
@@ -338,6 +347,12 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				)
 				.toSorted();
 			assert.ok(tracked.length > 0);
+			for (const path of tracked.filter((file) => file.endsWith(".test.ts"))) {
+				assert.ok(
+					matchesGlob(path, "test/{unit,host,real}/*.test.ts"),
+					`No CI test lane for ${path}`,
+				);
+			}
 
 			const linted = execFileSync(
 				join(repoRoot, "node_modules/.bin/oxlint"),

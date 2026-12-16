@@ -4,14 +4,15 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import agentBrowserExtension from "../extensions/agent-browser/index.js";
-import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
+import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSharedHost,
 	openSharedAuthWindow,
-} from "../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
@@ -20,18 +21,18 @@ import {
 	listenOnLoopback,
 	parseJsonRecord,
 	type ShutdownTestHandler,
-} from "./helpers.js";
+} from "../helpers.js";
 import {
 	createSharedFixtureTracker,
 	ensureSessionAttachedToSharedHost,
 	makeFakeAgentBrowser,
-} from "./shared-fixtures.js";
+} from "../shared-fixtures.js";
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared persistent browser lifecycle", () => {
-	nodeIt("retains shared tab ownership until endpoint cleanup can be verified", async () => {
+	nodeIt("retains shared tab ownership until endpoint cleanup can be verified", async (t) => {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-cleanup-"));
 		fixtures.tempDirs.push(cwd);
 		const cdp = await fixtures.startMockCdpServer();
@@ -43,7 +44,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			...rootEnv,
 		});
 		writeFileSync(join(cwd, `${sessionName}.pid`), rootEnv.FAKE_DAEMON_PID);
-		const options = { sessionName, cwd, env, cdpProbeTimeoutMs: 100 };
+		const options = { sessionName, cwd, env };
 		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
 		const record = {
 			port: cdp.port,
@@ -56,7 +57,9 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 		writeFileSync(marker, JSON.stringify(record));
 
 		cdp.versionStatus = "timeout";
+		const probe = t.mock.property(browserTiming, "cdpProbeMs", 100);
 		const timedOut = await closeSharedAttachedSession(options);
+		probe.mock.restore();
 		assert.equal(timedOut.closed, false);
 		assert.match(timedOut.stderr, /retry cleanup/u);
 		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), record);
