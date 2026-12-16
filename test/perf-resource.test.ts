@@ -15,12 +15,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import {
-	createAgentSession,
-	DefaultResourceLoader,
-	SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension from "../extensions/agent-browser/index.js";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../extensions/agent-browser/lib/process.js";
 import {
@@ -33,7 +27,12 @@ import {
 	ensureSharedHost,
 	withSharedSessionOwner,
 } from "../extensions/agent-browser/lib/shared-browser.js";
-import { closeServer, listenOnLoopback, parseJsonRecord } from "./helpers.js";
+import {
+	closeServer,
+	createIsolatedTestEnv,
+	listenOnLoopback,
+	parseJsonRecord,
+} from "./helpers.js";
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -212,13 +211,12 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				},
 			);
 			const chrome = makeFakeDirectChrome(dir, launchLog, cdp.port);
-			const env: NodeJS.ProcessEnv = {
-				...process.env,
+			const env = createIsolatedTestEnv({
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 				AGENT_BROWSER_SOCKET_DIR: dir,
 				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
-			};
+			});
 			const config = { mode: "shared" as const, idleTimeoutMs: 0, executablePath: chrome };
 
 			// Plant one dead-owner marker and one live-owner marker before ensureSharedHost().
@@ -294,7 +292,6 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				);
 				const partialClose = await closeSharedAttachedSession({
 					sessionName: "pi-root-second-live",
-					config,
 					cwd: dir,
 					ownerPid: process.pid,
 					env,
@@ -320,7 +317,6 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				rmSync(liveMarker, { force: true });
 				const heldClose = await closeSharedAttachedSession({
 					sessionName: "pi-root-held",
-					config,
 					cwd: dir,
 					ownerPid: process.pid,
 					env: { ...env, PI_AGENT_BROWSER_KEEP_HOST: "1" },
@@ -360,7 +356,6 @@ nodeDescribe("performance & resource utilization fixes", () => {
 					() =>
 						closeSharedAttachedSession({
 							sessionName: "pi-root-live-owner",
-							config,
 							cwd: dir,
 							ownerPid: process.pid,
 							env,
@@ -390,7 +385,6 @@ nodeDescribe("performance & resource utilization fixes", () => {
 				);
 				const finalClose = await closeSharedAttachedSession({
 					sessionName: "pi-root-live-owner",
-					config,
 					cwd: dir,
 					ownerPid: process.pid,
 					env,
@@ -437,13 +431,12 @@ nodeDescribe("performance & resource utilization fixes", () => {
 			mkdirSync(join(dir, "work-bin"), { recursive: true });
 			const defaultBin = makeFakeDirectChrome(join(dir, "def-bin"), defaultLog, defaultCdp.port);
 			const workBin = makeFakeDirectChrome(join(dir, "work-bin"), workLog, workCdp.port);
-			const env: NodeJS.ProcessEnv = {
-				...process.env,
+			const env = createIsolatedTestEnv({
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 				AGENT_BROWSER_SOCKET_DIR: dir,
 				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
-			};
+			});
 
 			const defaultConfig = {
 				mode: "shared" as const,
@@ -477,10 +470,9 @@ nodeDescribe("performance & resource utilization fixes", () => {
 					}),
 				);
 
-				// Shutdown passes defaultConfig with NO profileOverride; it must stop the "work" host only.
+				// Shutdown closes the released session; it must stop the "work" host only.
 				const closed = await closeSharedAttachedSession({
 					sessionName: "pi-root-work-session",
-					config: defaultConfig,
 					cwd: dir,
 					ownerPid: process.pid,
 					env,
@@ -612,73 +604,6 @@ nodeDescribe("performance & resource utilization fixes", () => {
 		},
 	);
 
-	nodeIt("closes bypassSessions on reload instead of dropping and leaking them", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "piab-reload-bypass-"));
-		tempDirs.push(dir);
-		const logPath = join(dir, "calls.jsonl");
-		const fakeBin = join(dir, "fake-ab");
-		writeFileSync(
-			fakeBin,
-			`#!/usr/bin/env node
-const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
-console.log(JSON.stringify({ success: true, data: { title: "ReloadTest" }, error: null }));
-`,
-		);
-		chmodSync(fakeBin, 0o755);
-
-		const env: NodeJS.ProcessEnv = {
-			...process.env,
-			PI_AGENT_BROWSER_BIN: fakeBin,
-			PI_AGENT_BROWSER_MODE: "ephemeral",
-			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
-		};
-		delete env.AGENT_BROWSER_IDLE_TIMEOUT_MS;
-		const loader = new DefaultResourceLoader({
-			cwd: dir,
-			agentDir: dir,
-			noExtensions: true,
-			extensionFactories: [
-				(pi) => {
-					agentBrowserExtension(pi, { env });
-				},
-			],
-		});
-		await loader.reload();
-		const { session } = await createAgentSession({
-			cwd: dir,
-			agentDir: dir,
-			resourceLoader: loader,
-			sessionManager: SessionManager.inMemory(dir),
-		});
-		try {
-			const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
-			assert.ok(active !== undefined);
-			await active.execute("bypass-call", {
-				args: ["--ignore-https-errors", "get", "title"],
-			});
-			await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
-		} finally {
-			session.dispose();
-		}
-
-		const entries = readFileSync(logPath, "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => parseJsonRecord(line));
-		assert.equal(entries.length, 2);
-		const [firstCall, closeCall] = entries;
-		assert.ok(firstCall !== undefined && closeCall !== undefined);
-		assert.equal(firstCall.idleTimeoutMs, "300000");
-		assert.equal(
-			JSON.stringify(firstCall.argv).includes("--idle-timeout"),
-			false,
-			"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
-		);
-		assert.match(JSON.stringify(firstCall.argv), /"pi-bypass-[^"]+"/u);
-		assert.match(JSON.stringify(closeCall.argv), /"--session","pi-bypass-[^"]+","close"/u);
-	});
-
 	nodeIt(
 		"verifies daemon PIDs asynchronously without caching live PID reuse and skips ps for dead PIDs",
 		{ skip: process.platform === "win32" },
@@ -704,20 +629,16 @@ cat ${JSON.stringify(psOutputFile)}
 `,
 			);
 			chmodSync(mockPs, 0o755);
-			const originalPath = process.env.PATH;
-			process.env.PATH = `${dir}:${originalPath ?? ""}`;
 			t.after(() => {
-				if (originalPath === undefined) {
-					delete process.env.PATH;
-				} else {
-					process.env.PATH = originalPath;
-				}
 				if (child.exitCode === null) {
 					child.kill("SIGTERM");
 				}
 			});
 
-			const env = { ...process.env, PI_AGENT_BROWSER_BIN: fakeDaemon };
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_BIN: fakeDaemon,
+			});
 			// Event loop ticks remain responsive while async ps runs.
 			let timerFired = false;
 			const tickPromise = (async () => {

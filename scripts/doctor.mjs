@@ -49,7 +49,7 @@ function cmpSemver(a, b) {
 }
 
 /** @param {string} version */
-function isSupportedNode(version) {
+export function isSupportedNode(version) {
 	const parsed = parseSemver(version);
 	if (!parsed) {
 		return false;
@@ -64,8 +64,19 @@ function isSupportedNode(version) {
 	return false;
 }
 
-/** @returns {string} */
-function resolveDoctorCwd() {
+/** @param {string} [preferred]
+ * @returns {string}
+ */
+function resolveDoctorCwd(preferred) {
+	if (preferred !== undefined) {
+		try {
+			if (statSync(preferred).isDirectory()) {
+				return preferred;
+			}
+		} catch {
+			// Fall back if the preferred working directory was deleted.
+		}
+	}
 	try {
 		const current = process.cwd();
 		if (statSync(current).isDirectory()) {
@@ -77,19 +88,22 @@ function resolveDoctorCwd() {
 	return existsSync(tmpdir()) ? tmpdir() : "/";
 }
 
-/** @param {string} targetPath */
-function resolveDoctorPath(targetPath) {
-	return isAbsolute(targetPath) ? resolve(targetPath) : resolve(resolveDoctorCwd(), targetPath);
+/** @param {string} targetPath
+ * @param {string} [cwd]
+ */
+function resolveDoctorPath(targetPath, cwd) {
+	return isAbsolute(targetPath) ? resolve(targetPath) : resolve(resolveDoctorCwd(cwd), targetPath);
 }
 
 /** @param {string} cmd
  * @param {readonly string[]} args
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [cwd]
  */
-function readVersionOutput(cmd, args, env) {
+function readVersionOutput(cmd, args, env, cwd) {
 	try {
 		return execFileSync(cmd, [...args], {
-			cwd: resolveDoctorCwd(),
+			cwd: resolveDoctorCwd(cwd),
 			encoding: "utf8",
 			timeout: 8_000,
 			windowsHide: true,
@@ -100,39 +114,68 @@ function readVersionOutput(cmd, args, env) {
 	}
 }
 
-function getAgentBrowserBinary() {
-	if (process.platform === "win32") {
-		return resolveWindowsAgentBrowser(process.env);
+/** @param {NodeJS.ProcessEnv} [env]
+ * @param {NodeJS.Platform} [platform]
+ */
+function getAgentBrowserBinary(env = process.env, platform = process.platform) {
+	if (platform === "win32") {
+		return resolveWindowsAgentBrowser(env);
 	}
-	const override = process.env.PI_AGENT_BROWSER_BIN?.trim();
+	const override = env.PI_AGENT_BROWSER_BIN?.trim();
 	return override !== undefined && override.length > 0 ? override : "agent-browser";
 }
 
-function checkAgentBrowser() {
-	const binary = getAgentBrowserBinary();
-	const abRaw = binary === undefined ? undefined : readVersionOutput(binary, ["--version"]);
+/** @param {string} binary
+ * @param {string | undefined} abRaw
+ * @param {(line: string) => void} log
+ */
+function reportAgentBrowserCheck(binary, abRaw, log) {
 	const hasRaw = abRaw !== undefined && abRaw.length > 0;
 	const abVer = hasRaw ? parseSemver(abRaw) : undefined;
 	const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
-	if (binary !== undefined && abVer && cmpSemver(abVer, abMin) >= 0) {
-		console.log(`✓ ${binary} version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
+	if (abVer && cmpSemver(abVer, abMin) >= 0) {
+		log(`✓ ${binary} version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
 		return true;
 	}
-	console.log(
-		`✗ ${binary ?? "agent-browser.exe"} ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+	log(
+		`✗ ${binary} ${hasRaw ? `is too old (${abRaw})` : "is not installed on PATH"} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
 	);
 	return false;
 }
 
-function buildAbsolutePathEnv() {
-	if (process.platform === "win32") {
-		const dirs = [...absolutePathDirectories(process.env)];
+/** @param {{
+ *   env?: NodeJS.ProcessEnv;
+ *   cwd?: string;
+ *   platform?: NodeJS.Platform;
+ *   log?: (line: string) => void;
+ * }} [options]
+ */
+export function checkAgentBrowser(options = {}) {
+	const env = options.env ?? process.env;
+	const log = options.log ?? ((line) => console.log(line));
+	const binary = getAgentBrowserBinary(env, options.platform);
+	if (binary === undefined) {
+		log(
+			`✗ agent-browser.exe is not installed on PATH (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+		);
+		return false;
+	}
+	const abRaw = readVersionOutput(binary, ["--version"], env, options.cwd);
+	return reportAgentBrowserCheck(binary, abRaw, log);
+}
+
+/** @param {NodeJS.ProcessEnv} [sourceEnv]
+ * @param {NodeJS.Platform} [platform]
+ */
+function buildAbsolutePathEnv(sourceEnv = process.env, platform = process.platform) {
+	if (platform === "win32") {
+		const dirs = [...absolutePathDirectories(sourceEnv)];
 		if (dirs.length === 0) {
 			return;
 		}
 		/** @type {NodeJS.ProcessEnv} */
 		const env = {};
-		for (const [key, value] of Object.entries(process.env)) {
+		for (const [key, value] of Object.entries(sourceEnv)) {
 			const upper = key.toUpperCase();
 			if (upper === "PATH" || upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
 				continue;
@@ -143,35 +186,47 @@ function buildAbsolutePathEnv() {
 		env.NoDefaultCurrentDirectoryInExePath = "1";
 		return env;
 	}
-	const dirs = (process.env.PATH ?? "")
+	const dirs = (sourceEnv.PATH ?? "")
 		.split(delimiter)
 		.filter((entry) => entry.length > 0 && isAbsolute(entry));
 	if (dirs.length === 0) {
 		return;
 	}
-	return { ...process.env, PATH: dirs.join(delimiter) };
+	return { ...sourceEnv, PATH: dirs.join(delimiter) };
 }
 
-function readPiVersion() {
-	const env = buildAbsolutePathEnv();
+/** @param {NodeJS.ProcessEnv} [sourceEnv]
+ * @param {string} [cwd]
+ * @param {NodeJS.Platform} [platform]
+ */
+function readPiVersion(sourceEnv = process.env, cwd, platform = process.platform) {
+	const env = buildAbsolutePathEnv(sourceEnv, platform);
 	if (env === undefined) {
 		return;
 	}
-	return process.platform === "win32"
-		? readVersionOutput(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"], env)
-		: readVersionOutput("pi", ["--version"], env);
+	return platform === "win32"
+		? readVersionOutput(sourceEnv.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"], env, cwd)
+		: readVersionOutput("pi", ["--version"], env, cwd);
 }
 
-function checkPi() {
-	const piRaw = readPiVersion();
+/** @param {{
+ *   env?: NodeJS.ProcessEnv;
+ *   cwd?: string;
+ *   platform?: NodeJS.Platform;
+ *   log?: (line: string) => void;
+ * }} [options]
+ */
+export function checkPi(options = {}) {
+	const log = options.log ?? ((line) => console.log(line));
+	const piRaw = readPiVersion(options.env, options.cwd, options.platform);
 	const hasRaw = piRaw !== undefined && piRaw.length > 0;
 	const piVer = hasRaw ? parseSemver(piRaw) : undefined;
 	const piMin = parseSemver(MINIMUM_PI_VERSION);
 	if (piVer && piMin && cmpSemver(piVer, piMin) >= 0) {
-		console.log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
+		log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
 		return true;
 	}
-	console.log(
+	log(
 		`✗ Pi ${hasRaw ? `version ${piRaw} is below` : "was not found on PATH; requires"} >= ${MINIMUM_PI_VERSION}`,
 	);
 	return false;
@@ -252,17 +307,20 @@ function readConfiguredExecutablePathFromFile(filePath) {
 	}
 }
 
-function readConfiguredBrowserExecutablePath() {
-	const globalOverride = process.env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
+/** @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [cwd]
+ */
+function readConfiguredBrowserExecutablePath(env = process.env, cwd) {
+	const globalOverride = env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
 	const globalPath =
 		globalOverride !== undefined && globalOverride.length > 0
-			? resolveDoctorPath(expandHome(globalOverride))
+			? resolveDoctorPath(expandHome(globalOverride), cwd)
 			: join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
 	let executablePath = readConfiguredExecutablePathFromFile(globalPath);
-	const explicitOverride = process.env.PI_AGENT_BROWSER_CONFIG?.trim();
+	const explicitOverride = env.PI_AGENT_BROWSER_CONFIG?.trim();
 	if (explicitOverride !== undefined && explicitOverride.length > 0) {
 		const fromOverride = readConfiguredExecutablePathFromFile(
-			resolveDoctorPath(expandHome(explicitOverride)),
+			resolveDoctorPath(expandHome(explicitOverride), cwd),
 		);
 		if (fromOverride !== undefined) {
 			executablePath = fromOverride;
@@ -280,37 +338,43 @@ function isUsableUnixBrowser(candidate) {
 	}
 }
 
-function collectUnixBrowserDirs() {
+/** @param {NodeJS.ProcessEnv} [env]
+ * @param {NodeJS.Platform} [platform]
+ */
+function collectUnixBrowserDirs(env = process.env, platform = process.platform) {
 	/** @type {Set<string>} */
 	const dirs = new Set();
-	if (process.env.PREFIX !== undefined && process.env.PREFIX.length > 0) {
-		dirs.add(join(process.env.PREFIX, "bin"));
+	if (env.PREFIX !== undefined && env.PREFIX.length > 0) {
+		dirs.add(join(env.PREFIX, "bin"));
 	}
-	if (process.env.PATH !== undefined && process.env.PATH.length > 0) {
-		for (const entry of process.env.PATH.split(delimiter)) {
+	if (env.PATH !== undefined && env.PATH.length > 0) {
+		for (const entry of env.PATH.split(delimiter)) {
 			if (entry.length > 0) {
 				dirs.add(entry);
 			}
 		}
 	}
-	if (process.platform === "linux") {
+	if (platform === "linux") {
 		dirs.add("/usr/bin");
 	}
 	return [...dirs];
 }
 
-function detectSharedBrowserBinary() {
-	if (process.platform === "win32") {
-		return detectWindowsBrowser(process.env);
+/** @param {NodeJS.ProcessEnv} [env]
+ * @param {NodeJS.Platform} [platform]
+ */
+function detectSharedBrowserBinary(env = process.env, platform = process.platform) {
+	if (platform === "win32") {
+		return detectWindowsBrowser(env);
 	}
-	if (process.platform === "darwin") {
+	if (platform === "darwin") {
 		return [
 			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 			"/Applications/Chromium.app/Contents/MacOS/Chromium",
 		].find((candidate) => existsSync(candidate));
 	}
-	const dirs = collectUnixBrowserDirs();
+	const dirs = collectUnixBrowserDirs(env, platform);
 	const names = [
 		"brave-browser",
 		"brave-browser-stable",
@@ -324,35 +388,86 @@ function detectSharedBrowserBinary() {
 		.find((candidate) => isUsableUnixBrowser(candidate));
 }
 
-function checkBrowserBinary() {
-	const configPath = readConfiguredBrowserExecutablePath();
+/** @param {{
+ *   env?: NodeJS.ProcessEnv;
+ *   cwd?: string;
+ *   platform?: NodeJS.Platform;
+ *   log?: (line: string) => void;
+ * }} [options]
+ */
+export function checkBrowserBinary(options = {}) {
+	const env = options.env ?? process.env;
+	const log = options.log ?? ((line) => console.log(line));
+	const configPath = readConfiguredBrowserExecutablePath(env, options.cwd);
 	if (configPath !== undefined) {
 		if (existsSync(configPath)) {
-			console.log(`✓ browser.executablePath set: ${configPath}`);
+			log(`✓ browser.executablePath set: ${configPath}`);
 			return true;
 		}
-		console.log(`✗ browser.executablePath not found: ${configPath}`);
+		log(`✗ browser.executablePath not found: ${configPath}`);
 		return false;
 	}
-	const configured = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
+	const configured = env.AGENT_BROWSER_EXECUTABLE_PATH;
 	if (configured !== undefined && configured.length > 0) {
-		console.log(`✓ AGENT_BROWSER_EXECUTABLE_PATH set: ${configured}`);
+		log(`✓ AGENT_BROWSER_EXECUTABLE_PATH set: ${configured}`);
 		return true;
 	}
-	const detected = detectSharedBrowserBinary();
+	const detected = detectSharedBrowserBinary(env, options.platform);
 	if (detected !== undefined) {
-		console.log(`✓ Detected browser for shared auth host: ${detected}`);
+		log(`✓ Detected browser for shared auth host: ${detected}`);
 		return true;
 	}
-	console.log(
+	log(
 		"• No unconfined Brave/Chrome/Chromium detected; shared host will use agent-browser's installed Chromium.",
 	);
 	return true;
 }
 
-function main() {
-	if (process.argv.includes("--help") || process.argv.includes("-h")) {
-		console.log(`pi-agent-browser-doctor
+/** @param {string} nodeVer
+ * @param {(line: string) => void} log
+ */
+function checkNodeVersion(nodeVer, log) {
+	if (isSupportedNode(nodeVer)) {
+		log(`✓ Node.js version is supported: ${nodeVer}`);
+		return true;
+	}
+	log(
+		`✗ Node running this doctor is unsupported: ${nodeVer} (requires >=24.22.3 <25 || >=26.13.1)`,
+	);
+	log("  Note: Pi may use a different runtime or Node executable.");
+	return false;
+}
+
+/** @param {{
+ *   env?: NodeJS.ProcessEnv;
+ *   cwd?: string;
+ *   platform?: NodeJS.Platform;
+ * }} options
+ * @param {(line: string) => void} log
+ */
+function buildDoctorCheckOptions(options, log) {
+	return {
+		...(options.env !== undefined ? { env: options.env } : {}),
+		...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+		...(options.platform !== undefined ? { platform: options.platform } : {}),
+		log,
+	};
+}
+
+/** @param {{
+ *   argv?: readonly string[];
+ *   env?: NodeJS.ProcessEnv;
+ *   cwd?: string;
+ *   platform?: NodeJS.Platform;
+ *   nodeVersion?: string;
+ *   log?: (line: string) => void;
+ * }} [options]
+ */
+export function runDoctor(options = {}) {
+	const argv = options.argv ?? process.argv.slice(2);
+	const log = options.log ?? ((line) => console.log(line));
+	if (argv.includes("--help") || argv.includes("-h")) {
+		log(`pi-agent-browser-doctor
 
 Usage: pi-agent-browser-doctor
 
@@ -362,38 +477,21 @@ AGENT_BROWSER_EXECUTABLE_PATH, or auto-detected Brave/Chrome/Chromium).`);
 		return 0;
 	}
 
-	let failures = 0;
-	const nodeVer = process.versions.node;
-	if (isSupportedNode(nodeVer)) {
-		console.log(`✓ Node.js version is supported: ${nodeVer}`);
-	} else {
-		console.log(
-			`✗ Node running this doctor is unsupported: ${nodeVer} (requires >=24.22.3 <25 || >=26.13.1)`,
-		);
-		console.log("  Note: Pi may use a different runtime or Node executable.");
-		failures += 1;
-	}
-
-	if (!checkAgentBrowser()) {
-		failures += 1;
-	}
-
-	if (!checkPi()) {
-		failures += 1;
-	}
-
-	if (!checkBrowserBinary()) {
-		failures += 1;
-	}
-
-	if (failures > 0) {
-		console.log("Doctor found setup failures.");
+	const checkOpts = buildDoctorCheckOptions(options, log);
+	const checks = [
+		checkNodeVersion(options.nodeVersion ?? process.versions.node, log),
+		checkAgentBrowser(checkOpts),
+		checkPi(checkOpts),
+		checkBrowserBinary(checkOpts),
+	];
+	if (checks.includes(false)) {
+		log("Doctor found setup failures.");
 		return 1;
 	}
-	console.log("Doctor checks passed.");
+	log("Doctor checks passed.");
 	return 0;
 }
 
 if (import.meta.main) {
-	process.exitCode = main();
+	process.exitCode = runDoctor();
 }

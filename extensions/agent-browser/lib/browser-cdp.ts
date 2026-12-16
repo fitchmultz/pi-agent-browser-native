@@ -64,11 +64,12 @@ function readProbedBrowserId(info: unknown, port: number): string | undefined {
 
 export async function verifyBrowserEndpoint(
 	endpoint: BrowserEndpoint,
+	timeoutMs: number = CDP_PROBE_TIMEOUT_MS,
 ): Promise<"match" | "mismatch" | "inconclusive"> {
 	try {
 		const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, {
 			redirect: "error",
-			signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+			signal: AbortSignal.timeout(timeoutMs),
 		});
 		if (!response.ok) {
 			await response.body?.cancel();

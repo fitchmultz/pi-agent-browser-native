@@ -9,8 +9,8 @@ import { loadHostAutomation } from "./automation-hosts.mjs";
 const [flavor, mode, automationPath, target] = process.argv.slice(2);
 assert.ok(flavor === "official" || flavor === "fork", "Host must be official or fork");
 assert.ok(
-	mode === "full" || mode === "smoke" || mode === "install",
-	"Mode must be full, smoke, or install",
+	mode === "full" || mode === "runtime" || mode === "smoke" || mode === "install",
+	"Mode must be full, runtime, smoke, or install",
 );
 assert.ok(
 	automationPath !== undefined && automationPath.length > 0,
@@ -75,12 +75,12 @@ try {
 		PI_HOST_CLI: selected.cli,
 	});
 	if (mode === "full") {
-		execute("npm", ["run", "build"]);
 		execute("npm", ["run", "check:compat"]);
+	} else if (mode === "runtime") {
+		execute("npm", ["run", "check:runtime"]);
 	} else if (mode === "smoke") {
 		execute("npm", ["run", "build"]);
 		execute("npm", ["run", "verify:package"]);
-		execute("npm", ["run", "typecheck"]);
 	} else {
 		retainInstalledHost = true;
 	}

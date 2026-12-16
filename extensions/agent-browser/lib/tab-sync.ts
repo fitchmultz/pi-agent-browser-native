@@ -167,11 +167,7 @@ export function writeSessionMarker(path: string, record: SharedSessionRecord): v
 }
 
 export function getOwnedTargets(record: AttachedSessionRecord): string[] {
-	if (record.ownedTargetIds !== undefined) {
-		return record.ownedTargetIds;
-	}
-	const targetId = nonEmptyString(record.targetId);
-	return targetId !== undefined ? [targetId] : [];
+	return record.ownedTargetIds ?? [];
 }
 
 export function readResponseData(response: unknown): Record<string, unknown> | undefined {

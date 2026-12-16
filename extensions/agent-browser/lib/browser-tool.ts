@@ -167,8 +167,6 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 	const sessionName = ctx.route.sessionName ?? "";
 	const closed = await closeSharedAttachedSession({
 		sessionName,
-		config: ctx.config,
-		...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
 		cwd: ctx.cwd,
 		env: ctx.env,
 		...(ctx.signal ? { signal: ctx.signal } : {}),

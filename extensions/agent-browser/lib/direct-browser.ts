@@ -192,13 +192,13 @@ export function readRecordedHostEndpoint(profileDir: string): BrowserEndpoint | 
 
 export async function readLiveProcessMarker(
 	path: string,
-	options?: { readonly pruneStale?: boolean },
+	options?: { readonly pruneStale?: boolean; readonly env?: NodeJS.ProcessEnv },
 ): Promise<LiveMarker | undefined> {
 	const record = readProcessMarker(path);
 	if (record === undefined) {
 		return undefined;
 	}
-	const ownership = await inspectProfileBrowserProcess(record, dirname(path));
+	const ownership = await inspectProfileBrowserProcess(record, dirname(path), options?.env);
 	switch (ownership.kind) {
 		case "match":
 			return { ...record, identity: "match", creationTime: ownership.creationTime };
@@ -219,8 +219,11 @@ function unverifiedMarkerError(path: string, pid: number): Error {
 	);
 }
 
-export async function readVerifiedProcessMarker(path: string): Promise<VerifiedMarker | undefined> {
-	const marker = await readLiveProcessMarker(path);
+export async function readVerifiedProcessMarker(
+	path: string,
+	env?: NodeJS.ProcessEnv,
+): Promise<VerifiedMarker | undefined> {
+	const marker = await readLiveProcessMarker(path, env !== undefined ? { env } : undefined);
 	if (marker?.identity === "unknown") {
 		throw unverifiedMarkerError(path, marker.pid);
 	}
@@ -477,8 +480,9 @@ async function terminateMarkedBrowser(
 	browser: VerifiedMarker,
 	graceMs: number,
 	stillRunning: string,
+	env?: NodeJS.ProcessEnv,
 ): Promise<void> {
-	const ownership = await inspectProfileBrowserProcess(browser, dirname(markerPath));
+	const ownership = await inspectProfileBrowserProcess(browser, dirname(markerPath), env);
 	if (ownership.kind === "unknown") {
 		throw unverifiedMarkerError(markerPath, browser.pid);
 	}
@@ -496,10 +500,11 @@ export async function stopSharedHostLocked(options: {
 	readonly hostSession: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly sigtermTimeoutMs?: number;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
 	const marker = readProcessMarker(markerPath);
-	const host = await readVerifiedProcessMarker(markerPath);
+	const host = await readVerifiedProcessMarker(markerPath, options.env);
 	if (host !== undefined) {
 		const closedViaCdp = host.endpoint !== undefined && (await closeHostViaCdp(host.endpoint));
 		if (
@@ -511,8 +516,9 @@ export async function stopSharedHostLocked(options: {
 			await terminateMarkedBrowser(
 				markerPath,
 				host,
-				3_000,
+				options.sigtermTimeoutMs ?? 3_000,
 				`Shared browser (PID ${host.pid}) is still running. Quit the browser using this profile, then retry.`,
+				options.env,
 			);
 		}
 	} else {
@@ -683,7 +689,7 @@ export async function runSharedAuthWindowLocked(options: {
 	readonly env: NodeJS.ProcessEnv;
 }): Promise<OpenSharedAuthResult> {
 	const authPath = authMarkerPath(options.profileDir);
-	const liveAuth = await readVerifiedProcessMarker(authPath);
+	const liveAuth = await readVerifiedProcessMarker(authPath, options.env);
 	const directBin = resolveDirectBrowserExecutable(options.config, options.env);
 	const useDirect = shouldUseDirectSharedBrowser(
 		directBin,
@@ -701,7 +707,7 @@ export async function runSharedAuthWindowLocked(options: {
 				requestedUrl: options.requestedUrl,
 				cwd: options.cwd,
 				env: options.env,
-				existingAuth: await readVerifiedProcessMarker(authPath),
+				existingAuth: await readVerifiedProcessMarker(authPath, options.env),
 			});
 		}
 		return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
@@ -709,12 +715,13 @@ export async function runSharedAuthWindowLocked(options: {
 
 	if (liveAuth !== undefined) {
 		// Preflight the host first, then recheck the auth process immediately before signaling.
-		await readVerifiedProcessMarker(hostMarkerPath(options.profileDir));
+		await readVerifiedProcessMarker(hostMarkerPath(options.profileDir), options.env);
 		await terminateMarkedBrowser(
 			authPath,
 			liveAuth,
 			PROCESS_EXIT_TIMEOUT_MS,
 			`Sign-in browser (PID ${liveAuth.pid}) is still running. Quit that browser window (Cmd+Q) first, then run /browser-auth --headless again.`,
+			options.env,
 		);
 	}
 	await stopSharedHostLocked(options);

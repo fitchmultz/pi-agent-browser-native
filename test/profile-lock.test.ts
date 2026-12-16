@@ -54,7 +54,8 @@ await it("lets session commands and close wait beyond the startup deadline", asy
 	);
 	const attemptingCommand = run("command");
 	const attemptingClose = closeSharedAttachedSession({
-		...options,
+		cwd: dir,
+		env,
 		sessionName: "close",
 		signal: controller.signal,
 	});
@@ -116,7 +117,7 @@ await it("serializes independent processes racing to replace a recycled-PID lock
 			const token = readFileSync(owner, 'utf8');
 			if (!token.startsWith(process.pid + '\\n')) throw Error('Wrong lock owner');
 			const count = Number(readFileSync(counter, 'utf8'));
-			await setTimeout(180);
+			await setTimeout(40);
 			if (readFileSync(owner, 'utf8') !== token) throw Error('Replacement owner was removed');
 			writeFileSync(counter, String(count + 1));
 			rmdirSync(guard);

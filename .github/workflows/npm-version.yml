@@ -6,8 +6,6 @@ on:
   workflow_run:
     workflows: [npm release]
     types: [completed]
-  schedule:
-    - cron: "17 12 * * *"
   workflow_dispatch:
     inputs:
       supersede-version:

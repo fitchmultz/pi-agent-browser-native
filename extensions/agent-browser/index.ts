@@ -198,16 +198,10 @@ export default function agentBrowserExtension(
 			return;
 		}
 		const ownerPid = resolveOwnerPid(ctx);
-		const config = loadConfig({
-			cwd: safeCwd,
-			isProjectTrusted: ctx.isProjectTrusted(),
-			env,
-		});
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(
 				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),
 			),
-			config: config.browser,
 			cwd: safeCwd,
 			ownerPid,
 			env,

@@ -65,14 +65,7 @@ function removeEmptyLock(lockPath: string): void {
 async function reclaimLock(lockPath: string): Promise<void> {
 	try {
 		const stat = lstatSync(lockPath);
-		if (stat.isFile()) {
-			// Legacy locks were PID text files, sometimes left empty by a crashed writer.
-			// unlink cannot remove a replacement lock directory.
-			const owner = readOwner(lockPath);
-			if (owner === undefined ? Date.now() - stat.mtimeMs > 2_000 : await isStale(owner)) {
-				unlinkSync(lockPath);
-			}
-		} else if (stat.isDirectory()) {
+		if (stat.isDirectory()) {
 			await reclaimDirectory(lockPath);
 		}
 	} catch (error) {

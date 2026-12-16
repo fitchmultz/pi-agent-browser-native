@@ -11,8 +11,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { runCli } from "../extensions/agent-browser/cli.js";
 import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
 import {
 	clearSecretCache,
@@ -27,6 +28,7 @@ import {
 } from "../extensions/agent-browser/lib/config.js";
 import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
 import { resolveWindowsAgentBrowser } from "../scripts/windows-paths.mjs";
+import { createIsolatedTestEnv } from "./helpers.js";
 
 const tempDirs: string[] = [];
 
@@ -191,8 +193,8 @@ nodeDescribe("config loading and precedence", () => {
 	});
 
 	nodeIt(
-		"migrates old profile policies on read, rejects invalid enum writes, and detects Termux browsers",
-		() => {
+		"enforces opt-in profile policy, rejects invalid enum writes and CLI keys, and detects Termux browsers",
+		async () => {
 			const dir = makeTempDir();
 			const cfgPath = join(dir, "config.json");
 			writeFileSync(
@@ -200,11 +202,11 @@ nodeDescribe("config loading and precedence", () => {
 				JSON.stringify({
 					browser: {
 						mode: "profile",
-						defaultProfile: { name: "work", policy: "explicit-only" },
+						defaultProfile: { name: "work", policy: "opt-in" },
 					},
 				}),
 			);
-			const configEnv = { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath };
+			const configEnv = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
 			const loaded = loadConfig({ env: configEnv });
 			assert.equal(loaded.browser.defaultProfile?.policy, "opt-in");
 			const route = planSessionRoute({
@@ -247,32 +249,29 @@ nodeDescribe("config loading and precedence", () => {
 					),
 				/Refusing to open live system browser profile directory/u,
 			);
-			const cliRes = spawnSync(
-				process.execPath,
-				[resolve("scripts/config-cli.mjs"), "set", "browser.mode", "bogus"],
-				{
-					encoding: "utf8",
-					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
-				},
-			);
-			assert.notEqual(cliRes.status, 0);
-			assert.match(cliRes.stderr, /Invalid browser\.mode/u);
 
-			const unknownCliRes = spawnSync(
-				process.execPath,
-				[resolve("scripts/config-cli.mjs"), "set", "browser.mod", "shared"],
-				{
-					encoding: "utf8",
-					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
-				},
-			);
-			assert.notEqual(unknownCliRes.status, 0);
-			assert.match(unknownCliRes.stderr, /Unknown config key "browser\.mod"/u);
+			const runCapturedCli = async (argv: readonly string[]) => {
+				const out: string[] = [];
+				const err: string[] = [];
+				const status = await runCli(argv, {
+					env: configEnv,
+					cwd: dir,
+					log: (line) => out.push(line),
+					error: (line) => err.push(line),
+				});
+				return { status, stdout: out.join("\n"), stderr: err.join("\n") };
+			};
 
-			const keysRes = spawnSync(process.execPath, [resolve("scripts/config-cli.mjs"), "keys"], {
-				encoding: "utf8",
-				env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
-			});
+			await assert.rejects(
+				runCapturedCli(["set", "browser.mode", "bogus"]),
+				/Invalid browser\.mode/u,
+			);
+			await assert.rejects(
+				runCapturedCli(["set", "browser.mod", "shared"]),
+				/Unknown config key "browser\.mod"/u,
+			);
+
+			const keysRes = await runCapturedCli(["keys"]);
 			assert.equal(keysRes.status, 0);
 			for (const spec of CONFIG_KEY_SPECS) {
 				assert.ok(
@@ -298,14 +297,7 @@ nodeDescribe("config loading and precedence", () => {
 				);
 			}
 
-			const keysJsonRes = spawnSync(
-				process.execPath,
-				[resolve("scripts/config-cli.mjs"), "keys", "--json"],
-				{
-					encoding: "utf8",
-					env: { ...process.env, PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath },
-				},
-			);
+			const keysJsonRes = await runCapturedCli(["keys", "--json"]);
 			assert.equal(keysJsonRes.status, 0);
 			const parsedKeys: unknown = JSON.parse(keysJsonRes.stdout);
 			assert.ok(
