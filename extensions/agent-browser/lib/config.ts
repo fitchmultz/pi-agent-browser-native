@@ -534,9 +534,6 @@ function parseDefaultProfilePolicy(value: unknown): "always" | "opt-in" | undefi
 	if (value === "always" || value === "opt-in") {
 		return value;
 	}
-	if (value === "explicit-only") {
-		return "opt-in";
-	}
 	return undefined;
 }
 

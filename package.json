@@ -24,7 +24,6 @@
 	},
 	"bin": {
 		"pi-agent-browser": "scripts/config-cli.mjs",
-		"pi-agent-browser-config": "scripts/config-cli.mjs",
 		"pi-agent-browser-doctor": "scripts/doctor.mjs"
 	},
 	"files": [
@@ -49,10 +48,14 @@
 		"format": "oxfmt --write .",
 		"format:check": "oxfmt --check .",
 		"test": "tsx --test \"test/**/*.test.ts\"",
+		"test:unit": "tsx --test test/argv.test.ts test/browser-tool.test.ts test/config.test.ts test/direct-browser.test.ts test/perf-resource.test.ts test/process-identity.test.ts test/process.test.ts test/profile-lock.test.ts test/shared-approvals.test.ts test/shared-browser.test.ts test/spill-output.test.ts test/tab-sync.test.ts test/upstream-launch-flags.test.ts test/web-search.test.ts",
+		"test:host": "tsx --test test/extension.test.ts",
 		"test:real": "PI_AGENT_BROWSER_REAL_UPSTREAM=1 tsx --test --test-force-exit test/real-upstream.test.ts",
 		"doctor": "node scripts/doctor.mjs",
 		"verify:package": "node scripts/verify-package.mjs --smoke-pi",
 		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm test",
+		"check:static": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm run test:unit && npm run verify:package",
+		"check:runtime": "node scripts/compat-host.mjs && npm run build && npm run typecheck && npm run test:host && npm run verify:package",
 		"check:compat": "node scripts/compat-host.mjs && npm run build && npm test && npm run typecheck && npm run verify:package",
 		"prepublishOnly": "npm run verify && npm run verify:package && npm pack --dry-run"
 	},

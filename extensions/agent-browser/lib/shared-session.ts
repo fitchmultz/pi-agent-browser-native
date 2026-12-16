@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
@@ -97,7 +97,6 @@ export function isSameHost(
 
 interface AttachmentMarkerOptions {
 	readonly path: string;
-	readonly legacy: string;
 	readonly host: BrowserEndpoint & {
 		readonly profileDir?: string;
 		readonly hostSession?: string;
@@ -126,9 +125,6 @@ async function persistAttachedMarker(
 		ownedTargetIds: options.ownedTargetIds,
 	};
 	writeSessionMarker(options.path, record);
-	if (options.legacy !== options.path) {
-		rmSync(options.legacy, { force: true });
-	}
 }
 
 function resolveNextOwnedTargets(
@@ -175,13 +171,10 @@ interface RootCommandContext {
 
 /** Called under the root lock; approvals cannot survive replacement of their daemon. */
 export async function readLiveAttachmentRecord(
-	options: RootCommandContext & {
-		readonly legacy?: string;
-	},
+	options: RootCommandContext,
 ): Promise<{ readonly record: SharedSessionRecord | undefined; readonly expired: boolean }> {
-	const { path, legacy, sessionName, cwd, env } = options;
-	const stored =
-		readSessionMarker(path) ?? (legacy !== undefined ? readSessionMarker(legacy) : undefined);
+	const { path, sessionName, cwd, env } = options;
+	const stored = readSessionMarker(path);
 	const pending = stored?.pendingApproval;
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
@@ -202,7 +195,7 @@ export async function recordAttachmentAttempt(
 		readonly attempt: AttachmentAttempt;
 	},
 ): Promise<RunProcessResult | undefined> {
-	const { path, legacy, prev, owners, host, existingTarget, attempt } = options;
+	const { prev, owners, host, existingTarget, attempt } = options;
 	if ("approval" in attempt) {
 		const attachment: ApprovalAttachment = {
 			port: host.port,
@@ -218,9 +211,6 @@ export async function recordAttachmentAttempt(
 			approval: attempt.approval,
 			attachment,
 		});
-		if (legacy !== path) {
-			rmSync(legacy, { force: true });
-		}
 		return attempt.proc;
 	}
 	await persistAttachedMarker({
@@ -358,7 +348,6 @@ async function settleApprovedReplay(
 	const prev = record.port !== undefined ? record : undefined;
 	await persistAttachedMarker({
 		path,
-		legacy: path,
 		host: attachment,
 		owners: record.owners,
 		targetId,

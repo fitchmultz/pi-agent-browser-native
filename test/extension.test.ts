@@ -38,7 +38,13 @@ import {
 	MINIMUM_AGENT_BROWSER_VERSION,
 	TARGET_AGENT_BROWSER_VERSION,
 } from "../scripts/agent-browser-target.mjs";
-import { createTestExtensionHarness, getFirstText } from "./helpers.js";
+import { checkBrowserBinary, runDoctor } from "../scripts/doctor.mjs";
+import {
+	createIsolatedTestEnv,
+	createTestExtensionHarness,
+	getFirstText,
+	parseJsonRecord,
+} from "./helpers.js";
 
 const searchName = "agent_browser_web_search";
 
@@ -365,72 +371,76 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		},
 	);
 
-	nodeIt("doctor checks the absolute Pi installation on PATH instead of a local launcher", () => {
-		const cwd = mkdtempSync(join(tmpdir(), "piab-doctor-path-"));
+	nodeIt("doctor checks Pi floor, agent-browser binary, and browser executable config", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-doctor-unit-"));
 		try {
-			const prefix = join(cwd, "installed");
+			const prefix = join(dir, "installed");
 			mkdirSync(prefix);
 			if (process.platform === "win32") {
-				writeFileSync(join(cwd, "pi.cmd"), "@echo 0.0.0\r\n");
+				writeFileSync(join(dir, "pi.cmd"), "@echo 0.0.0\r\n");
 				writeFileSync(join(prefix, "pi.cmd"), "@echo 1.9.0\r\n");
 			} else {
-				writeFileSync(join(cwd, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
+				writeFileSync(join(dir, "pi"), "#!/bin/sh\necho 0.0.0\n", { mode: 0o755 });
 				writeFileSync(join(prefix, "pi"), "#!/bin/sh\necho 1.9.0\n", { mode: 0o755 });
 			}
-			const { PATH: _ignoredPath, Path: _ignoredMixedPath, ...baseEnv } = process.env;
-			const result = spawnSync(process.execPath, [resolve("scripts/doctor.mjs")], {
-				cwd,
-				encoding: "utf8",
-				env:
-					process.platform === "win32"
-						? { ...process.env, PATH: [".", prefix].join(delimiter) }
-						: { ...baseEnv, Path: "", PATH: [".", prefix].join(delimiter) },
-			});
-			assert.match(result.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
-		} finally {
-			rmSync(cwd, { recursive: true, force: true });
-		}
-	});
+			const runCapturedDoctor = (
+				env: NodeJS.ProcessEnv,
+				argv: readonly string[] = [],
+				cwd = dir,
+			) => {
+				const lines: string[] = [];
+				const status = runDoctor({ argv, env, cwd, log: (line) => lines.push(line) });
+				return { status, stdout: lines.join("\n") };
+			};
 
-	nodeIt("runs pi-agent-browser-doctor when invoked through a POSIX npm bin symlink", () => {
-		const dir = mkdtempSync(join(tmpdir(), "piab-doctor-shim-"));
-		const shim = join(dir, "pi-agent-browser-doctor");
-		symlinkSync(resolve("scripts/doctor.mjs"), shim);
-		try {
-			const cleanEnv: NodeJS.ProcessEnv = {
-				...process.env,
+			const { PATH: _ignoredPath, Path: _ignoredMixedPath, ...baseEnv } = createIsolatedTestEnv();
+			const pathRes = runCapturedDoctor(
+				process.platform === "win32"
+					? { ...baseEnv, PATH: [".", prefix].join(delimiter) }
+					: { ...baseEnv, Path: "", PATH: [".", prefix].join(delimiter) },
+			);
+			assert.match(pathRes.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
+
+			const cleanEnv = createIsolatedTestEnv({
 				AGENT_BROWSER_EXECUTABLE_PATH: "",
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-global-config.json"),
 				PI_AGENT_BROWSER_CONFIG: "",
-			};
+			});
 			const expectedBrowser = detectPreferredBrowserExecutable(cleanEnv);
-			const res = spawnSync(shim, [], { encoding: "utf8", env: cleanEnv });
-			assert.match(res.stdout, /Node\.js version/);
+			const defaultLines: string[] = [];
+			assert.equal(
+				checkBrowserBinary({ env: cleanEnv, cwd: dir, log: (line) => defaultLines.push(line) }),
+				true,
+			);
+			const defaultOut = defaultLines.join("\n");
 			if (expectedBrowser !== undefined) {
 				assert.ok(
-					res.stdout.includes(`Detected browser for shared auth host: ${expectedBrowser}`),
-					`Expected doctor to detect ${expectedBrowser}, got:\n${res.stdout}`,
+					defaultOut.includes(`Detected browser for shared auth host: ${expectedBrowser}`),
+					`Expected doctor to detect ${expectedBrowser}, got:\n${defaultOut}`,
 				);
 			} else {
-				assert.match(res.stdout, /No unconfined Brave\/Chrome\/Chromium detected/u);
+				assert.match(defaultOut, /No unconfined Brave\/Chrome\/Chromium detected/u);
 			}
-			assert.match(res.stdout, /Doctor (checks passed|found setup failures)\./);
 
-			const overrideRes = spawnSync(shim, [], {
-				encoding: "utf8",
-				env: { ...cleanEnv, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
-			});
+			const overrideLines: string[] = [];
+			assert.equal(
+				checkBrowserBinary({
+					env: { ...cleanEnv, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
+					cwd: dir,
+					log: (line) => overrideLines.push(line),
+				}),
+				true,
+			);
 			assert.match(
-				overrideRes.stdout,
-				/AGENT_BROWSER_EXECUTABLE_PATH set: \/custom\/google-chrome/,
+				overrideLines.join("\n"),
+				/AGENT_BROWSER_EXECUTABLE_PATH set: \/custom\/google-chrome/u,
 			);
 
-			const helpRes = spawnSync(shim, ["--help"], { encoding: "utf8", env: cleanEnv });
+			const helpRes = runCapturedDoctor(cleanEnv, ["--help"]);
 			assert.equal(helpRes.status, 0);
-			assert.match(helpRes.stdout, /PI_AGENT_BROWSER_BIN/);
-			assert.match(helpRes.stdout, /browser\.executablePath/);
+			assert.match(helpRes.stdout, /PI_AGENT_BROWSER_BIN/u);
+			assert.match(helpRes.stdout, /browser\.executablePath/u);
 
-			// Doctor honors PI_AGENT_BROWSER_BIN and browser.executablePath from config.
 			const fakeBin = join(dir, "fake-ab");
 			writeFileSync(fakeBin, '#!/bin/sh\necho "agent-browser 0.45.0"\n');
 			chmodSync(fakeBin, 0o755);
@@ -438,50 +448,30 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			writeFileSync(fakeBrowser, "#!/bin/sh\n");
 			const cfgPath = join(dir, "cfg.json");
 			writeFileSync(cfgPath, JSON.stringify({ browser: { executablePath: fakeBrowser } }));
-			const customRes = spawnSync(shim, [], {
-				encoding: "utf8",
-				env: {
-					...cleanEnv,
-					PI_AGENT_BROWSER_BIN: fakeBin,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
-				},
-			});
-			assert.ok(customRes.stdout.includes(`${fakeBin} version 0.45.0`));
-			assert.ok(customRes.stdout.includes(`browser.executablePath set: ${fakeBrowser}`));
-
 			const fakePi = join(dir, "pi");
 			writeFileSync(fakePi, '#!/bin/sh\necho "$PI_TEST_VERSION"\n', { mode: 0o755 });
-			const doctorEnv = {
+			const doctorEnv: NodeJS.ProcessEnv = {
 				...cleanEnv,
 				PATH: `${dir}:${process.env.PATH ?? ""}`,
 				PI_AGENT_BROWSER_BIN: fakeBin,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
 			};
-			const oldPi = spawnSync(shim, [], {
-				encoding: "utf8",
-				env: { ...doctorEnv, PI_TEST_VERSION: "1.8.0" },
-			});
+
+			const oldPi = runCapturedDoctor({ ...doctorEnv, PI_TEST_VERSION: "1.8.0" });
 			assert.equal(oldPi.status, 1);
 			assert.match(oldPi.stdout, /Pi version 1\.8\.0 is below >= 1\.9\.0/u);
-			const minimumPi = spawnSync(shim, [], {
-				encoding: "utf8",
-				env: { ...doctorEnv, PI_TEST_VERSION: "1.9.0" },
-			});
+
+			const minimumPi = runCapturedDoctor({ ...doctorEnv, PI_TEST_VERSION: "1.9.0" });
 			assert.equal(minimumPi.status, 0);
+			assert.ok(minimumPi.stdout.includes(`${fakeBin} version 0.45.0`));
+			assert.ok(minimumPi.stdout.includes(`browser.executablePath set: ${fakeBrowser}`));
 			assert.match(minimumPi.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
 
 			writeFileSync(
 				cfgPath,
 				JSON.stringify({ browser: { executablePath: join(dir, "missing-browser") } }),
 			);
-			const missingBrowserRes = spawnSync(shim, [], {
-				encoding: "utf8",
-				env: {
-					...cleanEnv,
-					PI_AGENT_BROWSER_BIN: fakeBin,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
-				},
-			});
+			const missingBrowserRes = runCapturedDoctor({ ...doctorEnv, PI_TEST_VERSION: "1.9.0" });
 			assert.equal(missingBrowserRes.status, 1);
 			assert.match(missingBrowserRes.stdout, /browser\.executablePath not found/u);
 		} finally {
@@ -490,27 +480,47 @@ nodeDescribe("agentBrowserExtension registration", () => {
 	});
 
 	nodeIt(
-		"forwards options.env into agent_browser tool and session_shutdown fresh cleanup",
+		"runs pi-agent-browser-doctor when invoked through a POSIX npm bin symlink",
+		{ skip: process.platform === "win32" },
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-doctor-shim-"));
+			const shim = join(dir, "pi-agent-browser-doctor");
+			symlinkSync(resolve("scripts/doctor.mjs"), shim);
+			try {
+				const res = spawnSync(shim, ["--help"], {
+					encoding: "utf8",
+					env: createIsolatedTestEnv(),
+				});
+				assert.equal(res.status, 0);
+				assert.match(res.stdout, /pi-agent-browser-doctor/u);
+				assert.match(res.stdout, /PI_AGENT_BROWSER_BIN/u);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	nodeIt(
+		"forwards options.env into agent_browser tool and cleans fresh/bypass sessions on quit and reload",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
-			const logPath = join(dir, "calls.log");
+			const logPath = join(dir, "calls.jsonl");
 			const fakeBin = join(dir, "custom-ab");
 			writeFileSync(
 				fakeBin,
 				`#!/usr/bin/env node
 const fs = require("node:fs");
-fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
 console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, error: null }));
 `,
 			);
 			chmodSync(fakeBin, 0o755);
 			try {
-				const customEnv: NodeJS.ProcessEnv = {
-					...process.env,
+				const customEnv = createIsolatedTestEnv({
 					PI_AGENT_BROWSER_BIN: fakeBin,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
 					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
-				};
+				});
 				const loader = new DefaultResourceLoader({
 					cwd: dir,
 					agentDir: dir,
@@ -544,17 +554,45 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 						sessionMode: "fresh",
 					});
 					assert.equal(getFirstText(explicitRes.content), "FromCustomEnv");
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+
+					// A fresh bypass session opened after reload must also be closed on quit.
+					await active.execute("e4", {
+						args: ["--ignore-https-errors", "get", "title"],
+					});
 					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				} finally {
 					session.dispose();
 				}
-				const lines = readFileSync(logPath, "utf8").trim().split("\n");
-				assert.equal(lines.length, 5);
-				assert.match(lines[1] ?? "", /"pi-bypass-/u);
-				assert.match(lines[2] ?? "", /"caller-owned"/u);
-				const closes = lines.slice(3);
-				assert.ok(closes.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
-				assert.ok(closes.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
+				const entries = readFileSync(logPath, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => parseJsonRecord(line));
+				assert.equal(entries.length, 7);
+				const [freshCall, bypassCall, explicitCall, close1, close2, reloadBypassCall, quitClose] =
+					entries;
+				assert.ok(
+					freshCall !== undefined &&
+						bypassCall !== undefined &&
+						explicitCall !== undefined &&
+						close1 !== undefined &&
+						close2 !== undefined &&
+						reloadBypassCall !== undefined &&
+						quitClose !== undefined,
+				);
+				assert.equal(bypassCall.idleTimeoutMs, "300000");
+				assert.equal(
+					JSON.stringify(bypassCall.argv).includes("--idle-timeout"),
+					false,
+					"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
+				);
+				assert.match(JSON.stringify(bypassCall.argv), /"pi-bypass-/u);
+				assert.match(JSON.stringify(explicitCall.argv), /"caller-owned"/u);
+				const reloadCloses = [JSON.stringify(close1.argv), JSON.stringify(close2.argv)];
+				assert.ok(reloadCloses.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
+				assert.ok(reloadCloses.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
+				assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
+				assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}

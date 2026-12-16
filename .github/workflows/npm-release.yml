@@ -28,14 +28,32 @@ jobs:
       contents: write
     uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@main
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
 
-  candidate:
-    needs: [plan, prepare]
+  coverage:
+    needs: plan
     if: needs.plan.outputs.release == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main
+    with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      source-ref: ${{ needs.plan.outputs.source }}
+      release-source: ${{ needs.plan.outputs.release-source }}
+      official-version: ${{ needs.plan.outputs.official-version }}
+      fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      workflow-path: ".github/workflows/pi-compatibility.yml"
+      required-lanes: '[{"os":"ubuntu-26.04","host":"official","node":"24"},{"os":"ubuntu-26.04","host":"fork","node":"24"},{"os":"macos-latest","host":"official","node":"24"}]'
+
+  candidate:
+    needs: [plan, prepare, coverage]
+    if: needs.plan.outputs.release == 'true' && needs.coverage.outputs.covered != 'true'
     uses: ./.github/workflows/release-qualification.yml
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
@@ -43,13 +61,11 @@ jobs:
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
-    secrets:
-      ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
 
   qualification:
     name: Release qualification
-    needs: [plan, prepare, candidate]
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, prepare, coverage, candidate]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' && needs.prepare.result == 'success' && needs.coverage.result == 'success' && (needs.candidate.result == 'success' || (needs.candidate.result == 'skipped' && needs.coverage.outputs.covered == 'true')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,7 +108,7 @@ jobs:
 
   publish:
     needs: [plan, qualification]
-    if: needs.plan.outputs.release == 'true'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' && needs.qualification.result == 'success' }}
     permissions:
       actions: read
       contents: write
@@ -101,6 +117,7 @@ jobs:
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}

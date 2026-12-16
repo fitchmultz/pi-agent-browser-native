@@ -16,8 +16,31 @@ import {
 } from "./lib/config.js";
 import { inspectSharedHostStatus, openSharedAuthWindow } from "./lib/shared-browser.js";
 
-function printHelp(): void {
-	console.log(`pi-agent-browser (config & shared-auth CLI)
+export interface RunCliOptions {
+	readonly env?: NodeJS.ProcessEnv;
+	readonly cwd?: string;
+	readonly log?: (line: string) => void;
+	readonly error?: (line: string) => void;
+}
+
+interface CliRuntime {
+	readonly env: NodeJS.ProcessEnv;
+	readonly cwd: string | undefined;
+	readonly log: (line: string) => void;
+	readonly error: (line: string) => void;
+}
+
+function createCliRuntime(options: RunCliOptions): CliRuntime {
+	return {
+		env: options.env ?? process.env,
+		cwd: options.cwd ?? safeProcessCwd(),
+		log: options.log ?? ((line) => console.log(line)),
+		error: options.error ?? ((line) => console.error(line)),
+	};
+}
+
+function printHelp(log: (line: string) => void): void {
+	log(`pi-agent-browser (config & shared-auth CLI)
 
 Usage:
   pi-agent-browser auth [url] [--profile <name>] [--headless]
@@ -41,7 +64,7 @@ ${formatConfigKeysReference()}
 `);
 }
 
-function runKeysCommand(rest: readonly string[]): number {
+function runKeysCommand(rest: readonly string[], runtime: CliRuntime): number {
 	const { values } = parseArgs({
 		args: [...rest],
 		options: {
@@ -50,7 +73,7 @@ function runKeysCommand(rest: readonly string[]): number {
 		strict: true,
 	});
 	if (values.json) {
-		console.log(
+		runtime.log(
 			JSON.stringify(
 				{
 					precedence: CONFIG_PRECEDENCE_LAYERS,
@@ -63,7 +86,7 @@ function runKeysCommand(rest: readonly string[]): number {
 		);
 		return 0;
 	}
-	console.log(formatConfigKeysReference());
+	runtime.log(formatConfigKeysReference());
 	return 0;
 }
 
@@ -82,17 +105,19 @@ function formatCliAuthOutput(
 	return `Opened delegated sign-in browser via agent-browser (${res.hostSession}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)\n  Profile: ${res.profileDir}${urlLine}\n\nUse an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean real-keychain sign-in.\nRun \`pi-agent-browser auth${profileFlag} --headless\` when you want to switch it back to background mode.`;
 }
 
-function loadCliConfig(): {
+function loadCliConfig(runtime: CliRuntime): {
 	readonly config: ReturnType<typeof loadConfig>;
 	readonly liveCwd: string | undefined;
 } {
-	const liveCwd = safeProcessCwd();
+	const liveCwd = runtime.cwd;
 	const config =
-		liveCwd !== undefined ? loadConfig({ cwd: liveCwd, isProjectTrusted: true }) : loadConfig();
+		liveCwd !== undefined
+			? loadConfig({ cwd: liveCwd, isProjectTrusted: true, env: runtime.env })
+			: loadConfig({ env: runtime.env });
 	return { config, liveCwd };
 }
 
-async function runAuthCommand(rest: readonly string[]): Promise<number> {
+async function runAuthCommand(rest: readonly string[], runtime: CliRuntime): Promise<number> {
 	const { values, positionals } = parseArgs({
 		args: [...rest],
 		options: {
@@ -104,10 +129,10 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 		strict: true,
 	});
 	if (values.help) {
-		printHelp();
+		printHelp(runtime.log);
 		return 0;
 	}
-	const { config, liveCwd } = loadCliConfig();
+	const { config, liveCwd } = loadCliConfig(runtime);
 	const url = positionals[0];
 	const profile = values.profile;
 	const res = await openSharedAuthWindow({
@@ -116,8 +141,9 @@ async function runAuthCommand(rest: readonly string[]): Promise<number> {
 		...(url !== undefined && url.length > 0 ? { url } : {}),
 		headless: values.headless,
 		cwd: resolveWorkingDirectory(liveCwd),
+		env: runtime.env,
 	});
-	console.log(formatCliAuthOutput(res, profile));
+	runtime.log(formatCliAuthOutput(res, profile));
 	return 0;
 }
 
@@ -144,7 +170,7 @@ function formatSharedHostStatus(host: Awaited<ReturnType<typeof inspectSharedHos
 	return "stopped (starts on first call)";
 }
 
-async function runStatusCommand(rest: readonly string[]): Promise<number> {
+async function runStatusCommand(rest: readonly string[], runtime: CliRuntime): Promise<number> {
 	const { values } = parseArgs({
 		args: [...rest],
 		options: {
@@ -153,11 +179,13 @@ async function runStatusCommand(rest: readonly string[]): Promise<number> {
 		},
 		strict: true,
 	});
-	const { config } = loadCliConfig();
-	const host = await inspectSharedHostStatus(config.browser, values.profile);
-	const exaConfigured = Boolean(resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY"));
+	const { config } = loadCliConfig(runtime);
+	const host = await inspectSharedHostStatus(config.browser, values.profile, runtime.env);
+	const exaConfigured = Boolean(
+		resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY", runtime.env),
+	);
 	const braveConfigured = Boolean(
-		resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY"),
+		resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY", runtime.env),
 	);
 	const payload = {
 		...formatRedactedConfig(config),
@@ -165,26 +193,30 @@ async function runStatusCommand(rest: readonly string[]): Promise<number> {
 		credentials: { exa: exaConfigured, brave: braveConfigured },
 	};
 	if (values.json) {
-		console.log(JSON.stringify(payload, null, 2));
+		runtime.log(JSON.stringify(payload, null, 2));
 		return 0;
 	}
 	const hostStatus = formatSharedHostStatus(host);
-	console.log(`Browser mode:      ${config.browser.mode}`);
-	console.log(`Shared browser:    ${hostStatus}`);
-	console.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);
-	console.log(`Browser binary:    ${host.executablePath ?? "(agent-browser default)"}`);
-	console.log(
+	runtime.log(`Browser mode:      ${config.browser.mode}`);
+	runtime.log(`Shared browser:    ${hostStatus}`);
+	runtime.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);
+	runtime.log(`Browser binary:    ${host.executablePath ?? "(agent-browser default)"}`);
+	runtime.log(
 		`Web search:        ${config.webSearch.enabled ? `enabled (default: ${config.webSearch.preferredProvider}/${config.webSearch.defaultSearchType})` : "disabled"}`,
 	);
-	console.log(`Exa API key:       ${exaConfigured ? "configured" : "not set"}`);
-	console.log(`Brave API key:     ${braveConfigured ? "configured" : "not set"}`);
-	console.log(
+	runtime.log(`Exa API key:       ${exaConfigured ? "configured" : "not set"}`);
+	runtime.log(`Brave API key:     ${braveConfigured ? "configured" : "not set"}`);
+	runtime.log(
 		`Config sources:    ${config.sources.length > 0 ? config.sources.join(", ") : "(defaults)"}`,
 	);
 	return 0;
 }
 
-function runSetUnsetCommand(subcommand: "set" | "unset", rest: readonly string[]): number {
+function runSetUnsetCommand(
+	subcommand: "set" | "unset",
+	rest: readonly string[],
+	runtime: CliRuntime,
+): number {
 	const { values, positionals } = parseArgs({
 		args: [...rest],
 		options: {
@@ -195,57 +227,63 @@ function runSetUnsetCommand(subcommand: "set" | "unset", rest: readonly string[]
 	});
 	const key = positionals[0];
 	if (key === undefined || key.length === 0) {
-		console.error(
+		runtime.error(
 			`Usage: pi-agent-browser ${subcommand} <key>${subcommand === "set" ? " <value>" : ""} [--project]`,
 		);
 		return 2;
 	}
-	let targetPath = getGlobalConfigPath();
+	let targetPath = getGlobalConfigPath(runtime.env);
 	if (values.project) {
-		const liveCwd = safeProcessCwd();
+		const liveCwd = runtime.cwd;
 		if (liveCwd === undefined) {
-			console.error("Current working directory does not exist; cannot modify --project config.");
+			runtime.error("Current working directory does not exist; cannot modify --project config.");
 			return 1;
 		}
 		targetPath = getProjectConfigPath(liveCwd);
 	}
 	if (subcommand === "unset") {
 		setConfigKey(targetPath, key, undefined);
-		console.log(`Unset ${key} in ${targetPath}`);
+		runtime.log(`Unset ${key} in ${targetPath}`);
 		return 0;
 	}
 	const rawValue = positionals[1];
 	if (rawValue === undefined) {
-		console.error(`Usage: pi-agent-browser set <key> <value> [--project]`);
+		runtime.error(`Usage: pi-agent-browser set <key> <value> [--project]`);
 		return 2;
 	}
 	setConfigKey(targetPath, key, parseConfigCliValue(key, rawValue));
-	console.log(`Set ${key} in ${targetPath}`);
+	runtime.log(`Set ${key} in ${targetPath}`);
 	return 0;
 }
 
 const HELP_SUBCOMMANDS = new Set(["--help", "-h", "help"]);
 
-export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+function isHelpCommand(subcommand: string | undefined): boolean {
+	return subcommand === undefined || subcommand.length === 0 || HELP_SUBCOMMANDS.has(subcommand);
+}
+
+export async function runCli(
+	argv: readonly string[] = process.argv.slice(2),
+	options: RunCliOptions = {},
+): Promise<number> {
+	const runtime = createCliRuntime(options);
 	const [subcommand, ...rest] = argv;
-	if (subcommand === undefined || subcommand.length === 0 || HELP_SUBCOMMANDS.has(subcommand)) {
-		printHelp();
+	if (subcommand === undefined || isHelpCommand(subcommand)) {
+		printHelp(runtime.log);
 		return 0;
 	}
-
 	if (subcommand === "auth") {
-		return runAuthCommand(rest);
+		return runAuthCommand(rest, runtime);
 	}
 	if (subcommand === "status") {
-		return runStatusCommand(rest);
+		return runStatusCommand(rest, runtime);
 	}
 	if (subcommand === "keys") {
-		return runKeysCommand(rest);
+		return runKeysCommand(rest, runtime);
 	}
 	if (subcommand === "set" || subcommand === "unset") {
-		return runSetUnsetCommand(subcommand, rest);
+		return runSetUnsetCommand(subcommand, rest, runtime);
 	}
-
-	console.error(`Unknown subcommand "${subcommand}". Run with --help for usage.`);
+	runtime.error(`Unknown subcommand "${subcommand}". Run with --help for usage.`);
 	return 2;
 }

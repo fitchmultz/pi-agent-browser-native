@@ -49,7 +49,10 @@ function parseWindowsProcess(raw: unknown): WindowsProcess | undefined {
 	};
 }
 
-async function readWindowsProcess(pid: number): Promise<WindowsProcess | undefined> {
+async function readWindowsProcess(
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<WindowsProcess | undefined> {
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return undefined;
 	}
@@ -62,7 +65,7 @@ async function readWindowsProcess(pid: number): Promise<WindowsProcess | undefin
 				"-Command",
 				`[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' | Select-Object ExecutablePath, CreationDate, CommandLine | ConvertTo-Json -Compress`,
 			],
-			{ encoding: "utf8", timeout: 3_000, windowsHide: true },
+			{ encoding: "utf8", env, timeout: 3_000, windowsHide: true },
 		);
 		return parseWindowsProcess(JSON.parse(stdout));
 	} catch {
@@ -73,6 +76,7 @@ async function readWindowsProcess(pid: number): Promise<WindowsProcess | undefin
 async function readProcessCmdline(
 	pid: number,
 	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<(ProcessCmdline & { readonly creationTime?: string }) | undefined> {
 	if (platform === "linux" || platform === "android") {
 		try {
@@ -83,7 +87,7 @@ async function readProcessCmdline(
 		}
 	}
 	try {
-		return await readPs(pid, true);
+		return await readPs(pid, true, env);
 	} catch {
 		return undefined;
 	}
@@ -163,12 +167,13 @@ async function verifyDaemonProcess(
 	pid: number,
 	configuredBin: string,
 	platform: NodeJS.Platform,
+	env: NodeJS.ProcessEnv,
 ): Promise<boolean> {
 	if (platform === "win32") {
-		const winProc = await readWindowsProcess(pid);
+		const winProc = await readWindowsProcess(pid, env);
 		return matchesWindowsDaemonExecutable(winProc?.executablePath, configuredBin);
 	}
-	const info = await readProcessCmdline(pid, platform);
+	const info = await readProcessCmdline(pid, platform, env);
 	if (info === undefined) {
 		return false;
 	}
@@ -195,7 +200,7 @@ export async function matchesAgentBrowserDaemonProcess(
 	if (configuredBin === undefined) {
 		return false;
 	}
-	return verifyDaemonProcess(pid, configuredBin, platform);
+	return verifyDaemonProcess(pid, configuredBin, platform, env);
 }
 
 const PROFILE_FLAG = "--user-data-dir";
@@ -419,13 +424,14 @@ function linuxCreationTime(pid: number): string {
 async function readPs(
 	pid: number,
 	withCommand: boolean,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ creationTime: string; raw?: string }> {
 	const { stdout } = await execFileAsync(
 		"ps",
 		["-ww", "-p", String(pid), "-o", "lstart=", ...(withCommand ? ["-o", "args="] : [])],
 		{
 			encoding: "utf8",
-			env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+			env: { ...env, LC_ALL: "C", TZ: "UTC" },
 			timeout: 1_000,
 		},
 	);
@@ -440,15 +446,18 @@ async function readPs(
 	};
 }
 
-export async function readProcessCreationTime(pid: number): Promise<string | undefined> {
+export async function readProcessCreationTime(
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
 	try {
 		if (process.platform === "linux" || process.platform === "android") {
 			return linuxCreationTime(pid);
 		}
 		if (process.platform === "win32") {
-			return (await readWindowsProcess(pid))?.creationTime;
+			return (await readWindowsProcess(pid, env))?.creationTime;
 		}
-		return (await readPs(pid, false)).creationTime;
+		return (await readPs(pid, false, env)).creationTime;
 	} catch {
 		return undefined;
 	}
@@ -527,8 +536,9 @@ function isWindowsBrowserImage(image: string, configured: string | undefined): b
 async function observeWindowsBrowser(
 	record: BrowserProcessRecord,
 	profileDir: string,
+	env: NodeJS.ProcessEnv,
 ): Promise<ProfileObservation | undefined> {
-	const entry = await readWindowsProcess(record.pid);
+	const entry = await readWindowsProcess(record.pid, env);
 	if (
 		entry?.executablePath === undefined ||
 		entry.commandLine === undefined ||
@@ -544,9 +554,10 @@ async function observeWindowsBrowser(
 
 async function readUnixSnapshot(
 	pid: number,
+	env: NodeJS.ProcessEnv,
 ): Promise<(ProcessCmdline & { creationTime: string }) | undefined> {
 	if (process.platform !== "linux" && process.platform !== "android") {
-		return readPs(pid, true);
+		return readPs(pid, true, env);
 	}
 	const creationTime = linuxCreationTime(pid);
 	const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/u, "");
@@ -562,8 +573,9 @@ function hasDifferentCreationTime(record: ProcessIdentity, actual: string): bool
 async function observeUnixBrowser(
 	record: BrowserProcessRecord,
 	profileDir: string,
+	env: NodeJS.ProcessEnv,
 ): Promise<ProfileObservation | undefined> {
-	const snapshot = await readUnixSnapshot(record.pid);
+	const snapshot = await readUnixSnapshot(record.pid, env);
 	const owner = readSingletonOwner(profileDir, record.pid);
 	if (snapshot === undefined || owner === "unknown") {
 		return undefined;
@@ -585,11 +597,12 @@ async function observeUnixBrowser(
 async function observeBrowser(
 	record: BrowserProcessRecord,
 	profileDir: string,
+	env: NodeJS.ProcessEnv,
 ): Promise<ProfileObservation | undefined> {
 	try {
 		return process.platform === "win32"
-			? await observeWindowsBrowser(record, profileDir)
-			: await observeUnixBrowser(record, profileDir);
+			? await observeWindowsBrowser(record, profileDir, env)
+			: await observeUnixBrowser(record, profileDir, env);
 	} catch {
 		return undefined;
 	}
@@ -599,13 +612,14 @@ async function observeBrowser(
 export async function inspectProfileBrowserProcess(
 	record: BrowserProcessRecord,
 	profileDir: string,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<ProcessOwnership> {
 	const { pid } = record;
 	const liveness = probeProcess(pid);
 	if (liveness !== "live") {
 		return { kind: liveness };
 	}
-	const observed = await observeBrowser(record, profileDir);
+	const observed = await observeBrowser(record, profileDir, env);
 	const current = probeProcess(pid);
 	if (current !== "live") {
 		return { kind: current };

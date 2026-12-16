@@ -173,6 +173,15 @@ async function runPackagedPiSmoke(workDir, tarball) {
 				text.includes(versionOutput),
 				`Expected version output "${versionOutput}", got: ${text}`,
 			);
+			const cliHelp = execFileSync(
+				process.execPath,
+				[join(installedPkgDir, "scripts", "config-cli.mjs"), "--help"],
+				{ cwd: consumerDir, encoding: "utf8" },
+			);
+			assert.ok(
+				cliHelp.includes("pi-agent-browser (config & shared-auth CLI)"),
+				`Expected config-cli --help output, got: ${cliHelp}`,
+			);
 			console.log("✓ Packaged Pi smoke loaded and executed agent_browser cleanly.");
 		} finally {
 			session.dispose();

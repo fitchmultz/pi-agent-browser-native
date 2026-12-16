@@ -23,10 +23,6 @@ on:
         description: Maintained Pi fork commit selected for the candidate
         required: true
         type: string
-    secrets:
-      ZAI_API_KEY:
-        description: Unused; retained for caller workflow compatibility
-        required: false
 
 permissions:
   contents: read

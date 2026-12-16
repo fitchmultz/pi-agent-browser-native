@@ -177,6 +177,44 @@ export function parseJsonRecord(raw: string): Record<string, unknown> {
 	return expectRecord(parsed, "parsed JSON");
 }
 
+const SCRUBBED_TEST_ENV_KEYS = [
+	"PI_INTERCOM_ROOT_SESSION_ID",
+	"PI_INTERCOM_PARENT_SESSION_ID",
+	"PI_SUBAGENT_CHILD",
+	"PI_SUBAGENT_ROOT_SESSION_ID",
+	"PI_SESSION_ID",
+	"PI_AGENT_BROWSER_BIN",
+	"PI_AGENT_BROWSER_MODE",
+	"PI_AGENT_BROWSER_PROFILE_ROOT",
+	"PI_AGENT_BROWSER_GLOBAL_CONFIG",
+	"PI_AGENT_BROWSER_CONFIG",
+	"PI_AGENT_BROWSER_KEEP_HOST",
+	"AGENT_BROWSER_BACKGROUND",
+	"AGENT_BROWSER_EXECUTABLE_PATH",
+	"AGENT_BROWSER_SOCKET_DIR",
+	"AGENT_BROWSER_IDLE_TIMEOUT_MS",
+	"AGENT_BROWSER_ARGS",
+	"AGENT_BROWSER_PROXY",
+	"AGENT_BROWSER_PROXY_BYPASS",
+	"EXA_API_KEY",
+	"BRAVE_API_KEY",
+] as const;
+
+export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const key of SCRUBBED_TEST_ENV_KEYS) {
+		delete env[key];
+	}
+	for (const [key, value] of Object.entries(overrides)) {
+		if (value === undefined) {
+			delete env[key];
+		} else {
+			env[key] = value;
+		}
+	}
+	return env;
+}
+
 export function getFirstText(content: readonly (TextContent | ImageContent)[]): string {
 	const first = content[0];
 	return first?.type === "text" ? first.text : "";

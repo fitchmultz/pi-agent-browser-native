@@ -158,7 +158,7 @@ export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): str
 /**
  * Default `AGENT_BROWSER_BACKGROUND=1` for non-interactive automation calls so CDP-attached
  * headed browsers do not steal OS focus. Respects any explicit `AGENT_BROWSER_BACKGROUND` value
- * already present in `env` and stays a no-op on older `agent-browser` binaries that ignore it.
+ * already present in `env`.
  */
 export function withBackgroundEnv(
 	env: NodeJS.ProcessEnv | undefined,

@@ -13,10 +13,10 @@ on:
         description: Exact maintained fork commit; blank resolves main
         type: string
         default: ""
-      native-qualification:
-        description: Run this repository's pinned fleet entry instead of the routine package checks
-        type: boolean
-        default: false
+      fork-artifact:
+        description: Optional built fork artifact name from this workflow run
+        type: string
+        default: ""
   workflow_call:
     inputs:
       official-version:
@@ -25,6 +25,10 @@ on:
         default: ""
       fork-ref:
         description: Maintained fork commit resolved for this run; blank resolves main
+        type: string
+        default: ""
+      fork-artifact:
+        description: Optional built fork artifact name from this workflow run
         type: string
         default: ""
 
@@ -36,52 +40,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.classify.outputs.docs-only }}
+      tested-tree: ${{ steps.classify.outputs.tested-tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify pull request scope and record tested tree
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          docs_only=false
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            if [[ -n "$changed" ]] && ! grep -qvE '^(\.github/readme/|docs/|README\.md$|CHANGELOG\.md$|AGENTS\.md$|LICENSE$)' <<< "$changed"; then
+              docs_only=true
+            fi
+          fi
+          printf 'docs-only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
+          printf 'tested-tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
   resolve:
+    needs: scope
+    if: needs.scope.outputs.docs-only != 'true'
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
     with:
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
-  native-qualification:
-    needs: resolve
-    if: >-
-      !cancelled() && needs.resolve.result == 'success' &&
-      github.event_name == 'workflow_dispatch' && inputs.native-qualification
-    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
-    with:
-      source-ref: ${{ github.sha }}
-      official-version: ${{ needs.resolve.outputs.official-version }}
-      fork-ref: ${{ needs.resolve.outputs.fork-ref }}
-
   official:
-    needs: resolve
-    if: ${{ !cancelled() && !inputs.native-qualification }}
+    needs: [scope, resolve]
+    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
     name: Official Pi / Node 24
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - name: Require resolved latest hosts
-        env:
-          RESOLVE: ${{ needs.resolve.result }}
-        run: test "$RESOLVE" = success
+      - name: Skip host qualification on docs-only pull request
+        if: needs.scope.outputs.docs-only == 'true'
+        run: echo "Docs-only pull request; skipping official Pi qualification."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           path: extension
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           repository: fitchmultz/.github
           ref: ${{ needs.resolve.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24.22.3"
-          package-manager-cache: false
+          node-version: "24"
+          check-latest: true
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
       - name: Use the package npm version
+        if: needs.scope.outputs.docs-only != 'true'
         run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
       - name: Qualify latest official Pi
+        if: needs.scope.outputs.docs-only != 'true'
         working-directory: extension
         env:
           GH_TOKEN: ${{ github.token }}
@@ -89,10 +117,10 @@ jobs:
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/official-evidence
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/ci-host-compat.mjs official full "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
+          node scripts/ci-host-compat.mjs official runtime "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
           git diff --exit-code
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
+        if: always() && needs.scope.outputs.docs-only != 'true'
         with:
           name: official-host
           path: ${{ runner.temp }}/official-evidence
@@ -100,16 +128,12 @@ jobs:
           retention-days: 3
 
   fork-package:
-    needs: resolve
-    if: ${{ !cancelled() }}
+    needs: [scope, resolve]
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' && inputs.fork-artifact == '' && needs.resolve.result == 'success' }}
     name: Build resolved fork packages
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - name: Require resolved latest hosts
-        env:
-          RESOLVE: ${{ needs.resolve.result }}
-        run: test "$RESOLVE" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: extension
@@ -128,21 +152,16 @@ jobs:
           ref: ${{ needs.resolve.outputs.fork-ref }}
           path: pi-host
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: package-cache
-        with:
-          path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('pi-host/package-lock.json') }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        if: steps.package-cache.outputs.cache-hit != 'true'
+        id: node
         with:
-          node-version: "24.22.3"
-          package-manager-cache: false
+          node-version: "24"
+          check-latest: true
+          cache: npm
+          cache-dependency-path: pi-host/package-lock.json
       - name: Use the package npm version
-        if: steps.package-cache.outputs.cache-hit != 'true'
         run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
-      - name: Build the current fork packages
-        if: steps.package-cache.outputs.cache-hit != 'true'
+      - name: Resolve the native model-data input before selecting a host cache
         working-directory: pi-host
         env:
           PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
@@ -150,7 +169,21 @@ jobs:
           test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
           npm ci --ignore-scripts --no-audit --no-fund
           npm run hydrate:model-data
-          PI_OFFLINE=1 npm run build:offline
+          git diff --exit-code
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: package-cache
+        with:
+          path: ${{ runner.temp }}/fork-package
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('pi-host/package-lock.json', 'pi-host/packages/ai/src/providers/data/[!.]*.json') }}
+      - name: Build the current fork packages
+        if: steps.package-cache.outputs.cache-hit != 'true'
+        working-directory: pi-host
+        env:
+          PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          PI_OFFLINE: "1"
+          PI_TELEMETRY: "0"
+        run: |
+          npm run build:offline
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$PI_FORK_REF"
           git diff --exit-code
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -161,55 +194,60 @@ jobs:
           retention-days: 7
 
   fork:
-    needs: [resolve, fork-package]
-    if: ${{ !cancelled() && !inputs.native-qualification }}
+    needs: [scope, resolve, fork-package]
+    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && (needs.fork-package.result == 'success' || inputs.fork-artifact != ''))) }}
     name: Fork Pi / Node 24
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - name: Require resolved hosts and exact fork artifacts
-        env:
-          RESOLVE: ${{ needs.resolve.result }}
-          FORK_PACKAGE: ${{ needs.fork-package.result }}
-        run: |
-          test "$RESOLVE" = success
-          test "$FORK_PACKAGE" = success
+      - name: Skip host qualification on docs-only pull request
+        if: needs.scope.outputs.docs-only == 'true'
+        run: echo "Docs-only pull request; skipping fork Pi qualification."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           path: extension
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           repository: fitchmultz/.github
           ref: ${{ needs.resolve.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24.22.3"
-          package-manager-cache: false
+          node-version: "24"
+          check-latest: true
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
       - name: Use the package npm version
+        if: needs.scope.outputs.docs-only != 'true'
         run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
-          name: browser-fork-host-${{ needs.resolve.outputs.fork-ref }}
+          name: ${{ inputs.fork-artifact || format('browser-fork-host-{0}', needs.resolve.outputs.fork-ref) }}
           path: ${{ runner.temp }}/fork-package
       - name: Require the resolved fork receipt
+        if: needs.scope.outputs.docs-only != 'true'
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
         run: |
           node --input-type=module -e 'import assert from "node:assert/strict"; import { readFileSync } from "node:fs"; assert.equal(JSON.parse(readFileSync(process.argv[1], "utf8")).ref, process.env.FORK_REF)' "$RUNNER_TEMP/fork-package/receipt.json"
       - name: Qualify the installed fork graph
+        if: needs.scope.outputs.docs-only != 'true'
         working-directory: extension
         env:
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/fork-evidence
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/ci-host-compat.mjs fork full "$GITHUB_WORKSPACE/automation" "$RUNNER_TEMP/fork-package"
+          node scripts/ci-host-compat.mjs fork runtime "$GITHUB_WORKSPACE/automation" "$RUNNER_TEMP/fork-package"
           git diff --exit-code
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
+        if: always() && needs.scope.outputs.docs-only != 'true'
         with:
           name: fork-host
           path: ${{ runner.temp }}/fork-evidence
@@ -217,34 +255,40 @@ jobs:
           retention-days: 3
 
   macos:
-    needs: resolve
-    if: ${{ !cancelled() && !inputs.native-qualification }}
+    needs: [scope, resolve]
+    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
     name: macOS package smoke
-    runs-on: macos-latest
+    runs-on: ${{ needs.scope.outputs.docs-only == 'true' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 8
     steps:
-      - name: Require resolved latest hosts
-        env:
-          RESOLVE: ${{ needs.resolve.result }}
-        run: test "$RESOLVE" = success
+      - name: Skip macOS smoke on docs-only pull request
+        if: needs.scope.outputs.docs-only == 'true'
+        run: echo "Docs-only pull request; skipping macOS package smoke."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           path: extension
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.docs-only != 'true'
         with:
           repository: fitchmultz/.github
           ref: ${{ needs.resolve.outputs.automation-ref }}
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24.22.3"
-          package-manager-cache: false
+          node-version: "24"
+          check-latest: true
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
       - name: Use the package npm version
+        if: needs.scope.outputs.docs-only != 'true'
         run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
       - name: Load the packed package in latest Pi
+        if: needs.scope.outputs.docs-only != 'true'
         working-directory: extension
         env:
           GH_TOKEN: ${{ github.token }}
@@ -255,9 +299,48 @@ jobs:
           node scripts/ci-host-compat.mjs official smoke "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
           git diff --exit-code
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
+        if: always() && needs.scope.outputs.docs-only != 'true'
         with:
           name: macos-host
           path: ${{ runner.temp }}/macos-evidence
           if-no-files-found: error
           retention-days: 3
+
+  receipt:
+    name: Qualification receipt
+    needs: [scope, resolve, official, fork, macos]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' && needs.official.result == 'success' && needs.fork.result == 'success' && needs.macos.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record the qualified pull request tree and resolved hosts
+        env:
+          TESTED_SHA: ${{ github.sha }}
+          TESTED_TREE: ${{ needs.scope.outputs.tested-tree }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
+          FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          AUTOMATION_REF: ${{ needs.resolve.outputs.automation-ref }}
+        run: |
+          jq -n '{
+            testedSha: env.TESTED_SHA,
+            testedTree: env.TESTED_TREE,
+            prHead: env.PR_HEAD,
+            prBase: env.PR_BASE,
+            officialVersion: env.OFFICIAL_VERSION,
+            forkRef: env.FORK_REF,
+            automationRef: env.AUTOMATION_REF,
+            lanes: [
+              { os: "ubuntu-26.04", host: "official", node: "24" },
+              { os: "ubuntu-26.04", host: "fork", node: "24" },
+              { os: "macos-latest", host: "official", node: "24" }
+            ],
+            extra: {}
+          }' > qualification-receipt.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qualification-receipt
+          path: qualification-receipt.json
+          if-no-files-found: error
+          retention-days: 14
