@@ -307,10 +307,7 @@ export function applyTabSyncUpdates(
 	updates: readonly TabSyncUpdate[],
 ): { readonly targetId?: string; readonly ownedTargetIds: string[] } {
 	let targetId = current.targetId;
-	const initialOwned =
-		current.ownedTargetIds ??
-		(current.targetId !== undefined && current.targetId.length > 0 ? [current.targetId] : []);
-	const owned = new Set<string>(initialOwned);
+	const owned = new Set<string>(current.ownedTargetIds ?? []);
 	for (const update of updates) {
 		if (update.action === "new") {
 			targetId = update.targetId;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
+import { applyTabSyncUpdates, getOwnedTargets } from "../extensions/agent-browser/lib/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -18,6 +19,31 @@ const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared tab sync & rogue launch recovery", () => {
+	nodeIt(
+		"treats missing ownedTargetIds as zero owned targets instead of promoting targetId on tab sync",
+		() => {
+			assert.deepEqual(
+				getOwnedTargets({
+					port: 9222,
+					browserId: "/devtools/browser/fixture",
+					profileDir: "/tmp/profile",
+					hostSession: "pi-shared-browser",
+					owners: [process.pid],
+					targetId: "A",
+				}),
+				[],
+			);
+			assert.deepEqual(applyTabSyncUpdates({ targetId: "A" }, [{ action: "new", targetId: "B" }]), {
+				targetId: "B",
+				ownedTargetIds: ["B"],
+			});
+			assert.deepEqual(
+				applyTabSyncUpdates({ targetId: "A" }, [{ action: "switch", targetId: "B" }]),
+				{ targetId: "B", ownedTargetIds: [] },
+			);
+		},
+	);
+
 	nodeIt(
 		"syncs tab new/switch/close/batch, ignores recycled daemon PIDs, honors close outputPath/errors, and retries failed/spilled/batch rogue launches",
 		async () => {
