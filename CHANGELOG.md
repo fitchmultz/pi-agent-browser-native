@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.85 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: retire pre-0.9.84 shims, split static/runtime CI with coverage reuse, and isolate tests (#510) ([1ae9478](https://github.com/fitchmultz/pi-agent-browser-native/commit/1ae947886afbc865564b878aeca26a551605b1b2))
+
+### What's Changed
+
+- refactor: retire pre-0.9.84 shims, split static/runtime CI with coverage reuse, and isolate tests by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/510
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.84...v0.9.85
+
 ## 0.9.84 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
