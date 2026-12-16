@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.86 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+
 - In profile mode, `explicit-only` and unrecognized policies now require an explicit `--profile` instead of attaching the saved profile automatically. Omitting the policy still selects the default profile.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep saved browser profiles opt-in for legacy and unrecognized policies (#511) ([a35c02c](https://github.com/fitchmultz/pi-agent-browser-native/commit/a35c02c79816a90f91057d1e959e4a394d60d1eb))
+
+### What's Changed
+
+- Keep saved browser profiles opt-in for legacy and unrecognized policies by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/511
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.85...v0.9.86
 
 ## 0.9.85 - 2026-12-16
 
