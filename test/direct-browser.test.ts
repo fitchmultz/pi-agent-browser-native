@@ -343,10 +343,24 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			const profile = join(dir, "profile");
 			mkdirSync(profile);
 			const bin = join(dir, "fake-browser");
-			writeFileSync(bin, "#!/usr/bin/env node\nsetTimeout(() => {}, 30_000);\n", { mode: 0o755 });
-			const browser = spawn(bin, [], { stdio: "ignore" });
+			writeFileSync(
+				bin,
+				"#!/usr/bin/env node\nprocess.stdout.write('ready\\n');\nsetTimeout(() => {}, 30_000);\n",
+				{ mode: 0o755 },
+			);
+			const browser = spawn(bin, [], { stdio: ["ignore", "pipe", "ignore"] });
 			try {
 				assert.ok(browser.pid !== undefined);
+				await new Promise<void>((resolve, reject) => {
+					browser.once("error", reject);
+					browser.once("exit", (code, signal) =>
+						reject(new Error(`fake browser exited early (${String(code ?? signal)})`)),
+					);
+					browser.stdout.once("data", () => {
+						browser.stdout.destroy();
+						resolve();
+					});
+				});
 				symlinkSync(`${hostname()}-${browser.pid}`, join(profile, "SingletonLock"));
 				const marker = join(profile, ".pi-host.json");
 				writeFileSync(marker, JSON.stringify({ pid: browser.pid, executablePath: bin }));
