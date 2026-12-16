@@ -14,16 +14,16 @@ import { basename, dirname, join } from "node:path";
 import { it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
+import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	DEFAULT_TIMEOUT_MS,
 	MAX_DERIVED_EVAL_WATCHDOG_MS,
-} from "../extensions/agent-browser/lib/process.js";
+} from "../../extensions/agent-browser/lib/process.js";
 import {
 	closeSharedAttachedSession,
 	withSharedSessionOwner,
-} from "../extensions/agent-browser/lib/shared-browser.js";
-import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { markerPath } from "../../extensions/agent-browser/lib/tab-sync.js";
 
 const exec = promisify(execFile);
 

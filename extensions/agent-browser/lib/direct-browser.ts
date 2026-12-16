@@ -25,6 +25,7 @@ import {
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
+import { browserTiming } from "./browser-timing.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
@@ -500,7 +501,6 @@ export async function stopSharedHostLocked(options: {
 	readonly hostSession: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly sigtermTimeoutMs?: number;
 }): Promise<void> {
 	const markerPath = hostMarkerPath(options.profileDir);
 	const marker = readProcessMarker(markerPath);
@@ -516,7 +516,7 @@ export async function stopSharedHostLocked(options: {
 			await terminateMarkedBrowser(
 				markerPath,
 				host,
-				options.sigtermTimeoutMs ?? 3_000,
+				browserTiming.sigtermGraceMs,
 				`Shared browser (PID ${host.pid}) is still running. Quit the browser using this profile, then retry.`,
 				options.env,
 			);

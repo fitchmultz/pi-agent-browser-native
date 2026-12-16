@@ -13,11 +13,11 @@ import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createBrowserTool } from "../extensions/agent-browser/lib/browser-tool.js";
-import { buildRootSessionName } from "../extensions/agent-browser/lib/session.js";
-import { ensureSharedHost } from "../extensions/agent-browser/lib/shared-browser.js";
-import { readActiveDaemonPid } from "../extensions/agent-browser/lib/shared-session.js";
-import { resolveUpstreamNamespace } from "../extensions/agent-browser/lib/upstream-launch-flags.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import { ensureSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { readActiveDaemonPid } from "../../extensions/agent-browser/lib/shared-session.js";
+import { resolveUpstreamNamespace } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -25,12 +25,12 @@ import {
 	expectRecord,
 	getFirstText,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 import {
 	createSharedFixtureTracker,
 	ensureSessionAttachedToSharedHost,
 	makeFakeAgentBrowser,
-} from "./shared-fixtures.js";
+} from "../shared-fixtures.js";
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());

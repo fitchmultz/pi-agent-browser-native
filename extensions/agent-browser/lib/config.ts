@@ -64,7 +64,7 @@ const execAsync = promisify(exec);
 export interface BrowserProfileConfig {
 	readonly name?: string;
 	readonly path?: string;
-	readonly policy?: ProfilePolicy;
+	readonly policy: ProfilePolicy;
 }
 
 export interface BrowserConfig {
@@ -530,21 +530,14 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function parseDefaultProfilePolicy(value: unknown): "always" | "opt-in" | undefined {
-	if (value === "always" || value === "opt-in") {
-		return value;
-	}
-	return undefined;
-}
-
 function parseDefaultProfile(raw: Record<string, unknown>): BrowserProfileConfig {
 	const name = nonEmptyString(raw.name);
 	const path = nonEmptyString(raw.path);
-	const policy = parseDefaultProfilePolicy(raw.policy);
 	return {
 		...(name !== undefined ? { name } : {}),
 		...(path !== undefined ? { path } : {}),
-		...(policy !== undefined ? { policy } : {}),
+		// Only an omitted policy gets the default. Legacy "explicit-only" and typos stay opt-in.
+		policy: raw.policy === undefined || raw.policy === "always" ? "always" : "opt-in",
 	};
 }
 

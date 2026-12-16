@@ -1,11 +1,7 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
-import {
-	type BrowserEndpoint,
-	CDP_PROBE_TIMEOUT_MS,
-	parseBrowserEndpoint,
-	readBrowserEndpoint,
-} from "./browser-cdp.js";
+import { type BrowserEndpoint, parseBrowserEndpoint, readBrowserEndpoint } from "./browser-cdp.js";
+import { browserTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot } from "./config.js";
 import {
 	authMarkerPath,
@@ -37,7 +33,7 @@ function hasText(value: string | undefined): value is string {
 
 export async function listPageTargets(port: number): Promise<PageTargetInfo[]> {
 	const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-		signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+		signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
 	});
 	if (!res.ok) {
 		throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);

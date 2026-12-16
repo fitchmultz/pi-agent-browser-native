@@ -15,24 +15,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
-import { withDefaultIdleTimeoutEnv } from "../extensions/agent-browser/lib/process.js";
+import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
 import {
 	matchesAgentBrowserDaemonProcess,
 	probeProcess,
-} from "../extensions/agent-browser/lib/process-identity.js";
-import { planSessionRoute } from "../extensions/agent-browser/lib/session.js";
+} from "../../extensions/agent-browser/lib/process-identity.js";
+import { planSessionRoute } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSharedHost,
 	withSharedSessionOwner,
-} from "../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
 	listenOnLoopback,
 	parseJsonRecord,
-} from "./helpers.js";
+} from "../helpers.js";
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];

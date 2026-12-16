@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
-import { parseArgv } from "../extensions/agent-browser/lib/argv.js";
-import { buildRootSessionName, planSessionRoute } from "../extensions/agent-browser/lib/session.js";
+import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import {
+	buildRootSessionName,
+	planSessionRoute,
+} from "../../extensions/agent-browser/lib/session.js";
 import {
 	redactArgv,
 	redactText,
 	redactUrl,
 	redactValue,
-} from "../extensions/agent-browser/lib/redact.js";
-import { expectRecord } from "./helpers.js";
+} from "../../extensions/agent-browser/lib/redact.js";
+import { expectRecord } from "../helpers.js";
 
 nodeDescribe("parseArgv", () => {
 	nodeIt("accepts shell-like literal characters without rewriting", () => {

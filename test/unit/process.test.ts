@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { runAgentBrowser } from "../extensions/agent-browser/lib/process.js";
+import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
 
 await it("passes literal arguments and stdin directly to a native executable", async () => {
 	const args = ["", "a b", "a & b", 'a"b', "|", "%TEMP%"];
