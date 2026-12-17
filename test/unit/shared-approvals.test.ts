@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -243,8 +244,10 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		try {
 			await waitFor(() => existsSync(join(cwd, "read.started")));
 			queued = run(["read", queuedUrl], controller.signal);
-			await waitFor(() =>
+			await waitFor(() => getEventListeners(controller.signal, "abort").length > 0);
+			assert.equal(
 				readdirSync(join(cwd, ".pi-tabs")).some((entry) => entry.includes(".lock.pending-")),
+				false,
 			);
 			controller.abort();
 			const cancelled = await Promise.race([queued, sleep(500, undefined, { signal: deadline })]);

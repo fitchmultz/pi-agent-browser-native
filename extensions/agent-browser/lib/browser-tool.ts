@@ -280,16 +280,20 @@ function approvalResult(proc: RunProcessResult): RoutedRunResult {
 async function runWithSharedTab(
 	req: SharedRunRequest,
 	run: () => Promise<RoutedRunResult & { readonly parked: boolean }>,
+	precheckDaemonPid?: () => Promise<number | null>,
 ): Promise<RoutedRunResult> {
 	const { ctx, sessionName, childEnv } = req;
 	const attach = async (forceReattach: boolean) => {
-		const host = await ensureSharedHost({
-			config: ctx.config,
-			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
-			cwd: ctx.cwd,
-			env: ctx.env,
-			...(ctx.signal ? { signal: ctx.signal } : {}),
-		});
+		const [host, precheckedDaemonPid] = await Promise.all([
+			ensureSharedHost({
+				config: ctx.config,
+				...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+				cwd: ctx.cwd,
+				env: ctx.env,
+				...(ctx.signal ? { signal: ctx.signal } : {}),
+			}),
+			forceReattach ? undefined : precheckDaemonPid?.(),
+		]);
 		return ensureSessionAttachedLocked({
 			ownerPid: ctx.ownerPid,
 			sessionName,
@@ -298,6 +302,7 @@ async function runWithSharedTab(
 			env: childEnv,
 			background: req.background,
 			forceReattach,
+			...(precheckedDaemonPid !== undefined ? { precheckedDaemonPid } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
 	};
@@ -373,7 +378,7 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			};
 			const result = await (ctx.parsed.readsExplicitUrl
 				? dispatch()
-				: runWithSharedTab(req, dispatch));
+				: runWithSharedTab(req, dispatch, state.precheckDaemonPid));
 			const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
 			return { ...result, ...(warning !== undefined ? { tabSyncWarning: warning } : {}) };
 		},
