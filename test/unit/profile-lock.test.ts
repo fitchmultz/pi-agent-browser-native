@@ -26,7 +26,7 @@ import {
 	closeSharedAttachedSession,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
-import { markerPath } from "../../extensions/agent-browser/lib/tab-sync.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 
 const exec = promisify(execFile);
 
@@ -127,9 +127,9 @@ await it("lets session commands and close wait beyond the startup deadline", asy
 		config: { mode: "shared" as const, idleTimeoutMs: DEFAULT_TIMEOUT_MS },
 	};
 	const startup = join(dir, "profile.lock");
-	const command = `${markerPath(dir, "command")}.lock`;
-	const close = `${markerPath(dir, "close")}.lock`;
-	const timed = `${markerPath(dir, "timed")}.lock`;
+	const command = `${sessionPath("command", dir, env)}.lock`;
+	const close = `${sessionPath("close", dir, env)}.lock`;
+	const timed = `${sessionPath("timed", dir, env)}.lock`;
 	for (const path of [startup, command, close, timed]) {
 		mkdirSync(path, { recursive: true });
 		writeFileSync(join(path, "owner-held"), `${process.pid}\n`);

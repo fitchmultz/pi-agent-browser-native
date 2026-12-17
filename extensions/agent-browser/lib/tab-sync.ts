@@ -10,7 +10,26 @@ export interface TabSyncUpdate {
 	readonly targetId: string;
 }
 
+export interface ManagedLease {
+	readonly sessionId: string;
+	readonly pid: number;
+	readonly id: string;
+	readonly handoff?: boolean;
+}
+
+export interface SharedClaim {
+	readonly pid: number;
+	readonly sessionId: string;
+}
+
 interface SessionOwners {
+	readonly sessionName?: string;
+	readonly socketDir?: string;
+	readonly namespace?: string;
+	readonly managedRoot?: string;
+	readonly leases?: readonly ManagedLease[];
+	readonly sharedOwners?: readonly number[];
+	readonly sharedClaims?: readonly SharedClaim[];
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
@@ -113,11 +132,42 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 		: undefined;
 }
 
+function isManagedLease(value: unknown): value is ManagedLease {
+	return (
+		isRecord(value) &&
+		typeof value.pid === "number" &&
+		typeof value.id === "string" &&
+		typeof value.sessionId === "string" &&
+		(value.handoff === undefined || typeof value.handoff === "boolean")
+	);
+}
+
+function isSharedClaim(value: unknown): value is SharedClaim {
+	return isRecord(value) && typeof value.pid === "number" && typeof value.sessionId === "string";
+}
+
+function parseOwnership(record: Record<string, unknown>): SessionOwners {
+	return {
+		owners: parseNumberArray(record.owners),
+		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
+		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
+		...(Array.isArray(record.sharedClaims)
+			? { sharedClaims: record.sharedClaims.filter(isSharedClaim) }
+			: {}),
+		...(Array.isArray(record.sharedOwners)
+			? { sharedOwners: parseNumberArray(record.sharedOwners) }
+			: {}),
+	};
+}
+
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 	const attachingProfileDir = nonEmptyString(record.attachingProfileDir);
 	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
-		owners: parseNumberArray(record.owners),
+		...parseOwnership(record),
+		...(typeof record.sessionName === "string" ? { sessionName: record.sessionName } : {}),
+		...(typeof record.socketDir === "string" ? { socketDir: record.socketDir } : {}),
+		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
 		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),

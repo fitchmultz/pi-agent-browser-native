@@ -1,16 +1,20 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { resolveNativePath } from "./config.js";
+import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import type { RunProcessResult } from "./process.js";
-import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
+import { inspectDaemonProcess, probeProcess } from "./process-identity.js";
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 import {
 	type AttachedSessionRecord,
 	type Approval,
 	type ApprovalAttachment,
 	getOwnedTargets,
+	markerPath,
+	type ManagedLease,
+	type SharedClaim,
 	parseProcessJson,
 	type PendingApproval,
 	readApproval,
@@ -40,7 +44,16 @@ function daemonHome(env: NodeJS.ProcessEnv): string {
 }
 
 // Mirrors the local inventory in agent-browser 0.45.0 (connection.rs:get_socket_dir).
-function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
+export interface DaemonInventory {
+	readonly socketDir: string;
+	readonly namespace: string;
+}
+
+export function daemonInventory(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	namespace?: string,
+): DaemonInventory {
 	const home = daemonHome(env);
 	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
 	const runtime = env.XDG_RUNTIME_DIR ?? "";
@@ -51,14 +64,131 @@ function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
 			base = `${os.tmpdir()}${sep}agent-browser`;
 		}
 	}
-	const component = resolveUpstreamNamespace(env, cwd, home)
+	return {
+		socketDir: resolveNativePath(base, cwd),
+		namespace: namespace ?? resolveUpstreamNamespace(env, cwd, home),
+	};
+}
+
+export function inventoryEnv(
+	inventory: Partial<DaemonInventory>,
+	env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+	return {
+		...env,
+		...(inventory.socketDir !== undefined ? { AGENT_BROWSER_SOCKET_DIR: inventory.socketDir } : {}),
+		...(inventory.namespace !== undefined ? { AGENT_BROWSER_NAMESPACE: inventory.namespace } : {}),
+	};
+}
+
+export function inventoryDirectory(inventory: DaemonInventory): string {
+	const component = inventory.namespace
 		.replace(/([^\p{Alphabetic}\p{Number}])[^\p{Alphabetic}\p{Number}]*/gu, (_run, first: string) =>
 			first === "_" ? "_" : "-",
 		)
 		.replace(/^[-_]|[-_]$/gu, "");
 	const namespace = Array.from(component, (char) => char.toLowerCase()).join("");
-	const directory = namespace.length > 0 ? [base, "namespaces", namespace, "run"].join(sep) : base;
-	return resolveNativePath(directory, cwd);
+	return namespace.length > 0
+		? [inventory.socketDir, "namespaces", namespace, "run"].join(sep)
+		: inventory.socketDir;
+}
+
+export function scopedMarkerPath(
+	sessionName: string,
+	inventory: DaemonInventory,
+	env: NodeJS.ProcessEnv,
+): string {
+	const suffix = createHash("sha256")
+		.update(inventoryDirectory(inventory))
+		.digest("hex")
+		.slice(0, 16);
+	return markerPath(getSharedProfilesRoot(env), `${sessionName}.${suffix}`);
+}
+
+/** The lock and marker must be selected before observing any concurrently written state. */
+export function sessionPath(sessionName: string, cwd: string, env: NodeJS.ProcessEnv): string {
+	return scopedMarkerPath(sessionName, daemonInventory(cwd, env), env);
+}
+
+export function matchesLegacyInventory(
+	record: SharedSessionRecord,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): boolean {
+	const inventory = daemonInventory(cwd, env);
+	const defaults = daemonInventory(cwd, { ...env, AGENT_BROWSER_SOCKET_DIR: undefined }, "");
+	return (
+		inventory.socketDir === (record.socketDir ?? defaults.socketDir) &&
+		inventory.namespace === (record.namespace ?? "")
+	);
+}
+
+type Ownership = Pick<
+	SharedSessionRecord,
+	"owners" | "leases" | "sharedOwners" | "managedRoot" | "sharedClaims"
+>;
+
+export function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
+	return (record?.leases ?? []).filter((lease) => probeProcess(lease.pid) !== "dead");
+}
+
+export function liveSharedOwners(record: SharedSessionRecord | undefined): number[] {
+	const owners = record?.sharedOwners ?? record?.owners ?? [];
+	return owners.filter((pid) => probeProcess(pid) !== "dead");
+}
+
+/** Keep the union available to the shell watcher and older readers. */
+export function ownership(
+	sharedOwners: readonly number[],
+	leases: readonly ManagedLease[],
+	managedRoot: string | undefined,
+	sharedClaims?: readonly SharedClaim[],
+): Ownership {
+	return {
+		owners: [...new Set([...sharedOwners, ...leases.map((lease) => lease.pid)])],
+		sharedOwners,
+		...(sharedClaims !== undefined
+			? { sharedClaims: sharedClaims.filter((entry) => sharedOwners.includes(entry.pid)) }
+			: {}),
+		...(managedRoot !== undefined ? { leases, managedRoot } : {}),
+	};
+}
+
+export function claimSharedOwner(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+	sessionId?: string,
+): Ownership {
+	const sharedOwners = [...new Set([...liveSharedOwners(record), pid])];
+	const claims = record?.sharedClaims ?? [];
+	const active =
+		sessionId === undefined ||
+		claims.some((entry) => entry.pid === pid && entry.sessionId === sessionId)
+			? claims
+			: [...claims, { pid, sessionId }];
+	return ownership(sharedOwners, liveLeases(record), record?.managedRoot, active);
+}
+
+/** A PID may serve several logical Pi sessions. Only the last claim releases that PID.
+ * Records predating structured claims fall back to their existing PID ownership. */
+export function releaseSharedOwner(
+	location: string,
+	record: SharedSessionRecord,
+	ownerPid: number,
+	sessionId: string | undefined,
+): boolean {
+	const claims = record.sharedClaims?.filter(
+		(entry) => entry.pid !== ownerPid || (sessionId !== undefined && entry.sessionId !== sessionId),
+	);
+	const stillShared = claims?.some((entry) => entry.pid === ownerPid) === true;
+	const sharedOwners = liveSharedOwners(record).filter((pid) => pid !== ownerPid || stillShared);
+	const next = ownership(sharedOwners, liveLeases(record), record.managedRoot, claims);
+	writeSessionMarker(location, { ...record, ...next });
+	return next.owners.length === 0;
+}
+
+function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
+	return inventoryDirectory(daemonInventory(cwd, env));
 }
 
 export function readDaemonPidFile(
@@ -104,14 +234,59 @@ export function ensurePinnedTargetBinding(
 	}
 }
 
-/** Read the local PID sidecar without dispatching anything to the daemon. */
+export type DaemonStatus =
+	| { readonly status: "live" | "unknown"; readonly pid: number }
+	| { readonly status: "dead" };
+
+/** Check identity without dispatching anything to a potentially unrelated process. */
+export async function inspectActiveDaemonPid(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<DaemonStatus> {
+	const pid = readDaemonPidFile(sessionName, cwd, env);
+	if (pid === undefined) {
+		return { status: "dead" };
+	}
+	const status = await inspectDaemonProcess(pid, env);
+	return status === "dead" ? { status } : { status, pid };
+}
+
+export function closeSucceeded(proc: RunProcessResult): boolean {
+	if (
+		proc.aborted ||
+		proc.timedOut ||
+		(proc.spawnError ?? "").length > 0 ||
+		proc.exitCode !== 0 ||
+		proc.spill?.approval !== undefined
+	) {
+		return false;
+	}
+	return !hasPendingConfirmation(proc);
+}
+
+function hasPendingConfirmation(proc: RunProcessResult): boolean {
+	const response = parseProcessJson(proc);
+	if (response === undefined) {
+		return (
+			proc.stdout.trimStart().startsWith("Confirmation required:") ||
+			proc.stdout.includes("confirmation_required")
+		);
+	}
+	return (
+		isRecord(response) &&
+		(response.confirmation_required === true ||
+			(isRecord(response.data) && response.data.confirmation_required === true))
+	);
+}
+
 export async function readActiveDaemonPid(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 ): Promise<number | undefined> {
-	const pid = readDaemonPidFile(sessionName, cwd, env);
-	return pid !== undefined && (await matchesAgentBrowserDaemonProcess(pid, env)) ? pid : undefined;
+	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
+	return daemon.status === "live" ? daemon.pid : undefined;
 }
 
 export function isSameHost(
@@ -130,7 +305,7 @@ interface AttachmentMarkerOptions {
 		readonly profileDir?: string;
 		readonly hostSession?: string;
 	};
-	readonly owners: number[];
+	readonly ownership: Ownership;
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
@@ -144,12 +319,14 @@ async function persistAttachedMarker(
 ): Promise<void> {
 	const pid = await readActiveDaemonPid(options.sessionName, options.cwd, options.env);
 	const record: AttachedSessionRecord = {
+		...daemonInventory(options.cwd, options.env),
+		sessionName: options.sessionName,
 		...(pid !== undefined ? { pid } : {}),
 		port: options.host.port,
 		browserId: options.host.browserId,
 		...(options.host.profileDir !== undefined ? { profileDir: options.host.profileDir } : {}),
 		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
-		owners: options.owners,
+		...options.ownership,
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
 	};
@@ -199,22 +376,31 @@ interface RootCommandContext {
 }
 
 /** Called under the root lock; approvals cannot survive replacement of their daemon. */
-export async function readLiveAttachmentRecord(
-	options: RootCommandContext,
-): Promise<{ readonly record: SharedSessionRecord | undefined; readonly expired: boolean }> {
+export async function readLiveAttachmentRecord(options: RootCommandContext): Promise<{
+	readonly record: SharedSessionRecord | undefined;
+	readonly expired: boolean;
+	readonly expiredAttachment?: ApprovalAttachment;
+}> {
 	const { path, sessionName, cwd, env } = options;
 	const stored = readSessionMarker(path);
 	const pending = stored?.pendingApproval;
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
 	}
-	const pid = await readActiveDaemonPid(sessionName, cwd, env);
-	if (pid !== undefined && pid === pending.daemonPid) {
+	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
+	if (daemon.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	if (daemon.status === "live" && daemon.pid === pending.daemonPid) {
 		return { record: stored, expired: false };
 	}
 	const record = clearPendingApproval(stored);
 	writeSessionMarker(path, record);
-	return { record, expired: true };
+	return {
+		record,
+		expired: true,
+		...(pending.attachment !== undefined ? { expiredAttachment: pending.attachment } : {}),
+	};
 }
 
 export async function recordAttachmentAttempt(
@@ -224,7 +410,7 @@ export async function recordAttachmentAttempt(
 		readonly attempt: AttachmentAttempt;
 	},
 ): Promise<RunProcessResult | undefined> {
-	const { prev, owners, host, existingTarget, attempt } = options;
+	const { prev, ownership: ownerState, host, existingTarget, attempt } = options;
 	if ("approval" in attempt) {
 		const attachment: ApprovalAttachment = {
 			port: host.port,
@@ -233,10 +419,10 @@ export async function recordAttachmentAttempt(
 			...(host.hostSession !== undefined ? { hostSession: host.hostSession } : {}),
 			...(existingTarget !== undefined ? { existingTarget } : {}),
 		};
-		const record: SharedSessionRecord = prev ?? { daemonOnly: true, owners };
+		const record: SharedSessionRecord = prev ?? { daemonOnly: true, ...ownerState };
 		await recordPendingApproval({
 			...options,
-			record: { ...record, owners },
+			record: { ...record, ...ownerState },
 			approval: attempt.approval,
 			attachment,
 		});
@@ -261,6 +447,8 @@ async function recordPendingApproval(
 	const pid = await readActiveDaemonPid(sessionName, cwd, env);
 	writeSessionMarker(path, {
 		...record,
+		...daemonInventory(cwd, env),
+		sessionName,
 		pendingApproval: {
 			...approval,
 			...(pid !== undefined ? { daemonPid: pid } : {}),
@@ -378,7 +566,12 @@ async function settleApprovedReplay(
 	await persistAttachedMarker({
 		path,
 		host: attachment,
-		owners: record.owners,
+		ownership: ownership(
+			liveSharedOwners(record),
+			liveLeases(record),
+			record.managedRoot,
+			record.sharedClaims,
+		),
 		targetId,
 		ownedTargetIds: resolveNextOwnedTargets(
 			isSameHost(prev, attachment) ? prev : undefined,

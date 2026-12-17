@@ -3,10 +3,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
-import { getSharedProfilesRoot } from "../extensions/agent-browser/lib/config.js";
+
 import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
 import { ensureSessionAttachedLocked } from "../extensions/agent-browser/lib/shared-browser.js";
-import { markerPath } from "../extensions/agent-browser/lib/tab-sync.js";
+import { sessionPath } from "../extensions/agent-browser/lib/shared-session.js";
 import { closeServer, listenOnLoopback } from "./helpers.js";
 
 export interface MockCdpServer {
@@ -40,7 +40,7 @@ export interface SharedFixtureTracker {
 export function ensureSessionAttachedToSharedHost(
 	options: Parameters<typeof ensureSessionAttachedLocked>[0],
 ): ReturnType<typeof ensureSessionAttachedLocked> {
-	const path = markerPath(getSharedProfilesRoot(options.env), options.sessionName);
+	const path = sessionPath(options.sessionName, options.cwd, options.env ?? process.env);
 	return withProfileLock(`${path}.lock`, () => ensureSessionAttachedLocked(options));
 }
 
@@ -105,7 +105,7 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 		reply({ confirmation_required: true, confirmation_id: id, action });
 	};
 	if (args.includes("read")) {
-		state.readLocked = fs.existsSync(path.join(${JSON.stringify(dir)}, ".pi-tabs", session + ".json.lock"));
+		state.readLocked = fs.readdirSync(path.join(${JSON.stringify(dir)}, ".pi-tabs")).some(file=>file.startsWith(session+".") && file.endsWith(".json.lock"));
 		const hold = process.env.FAKE_HOLD_READ;
 		if (hold && args.includes(hold)) {
 			const release = path.join(${JSON.stringify(dir)}, "read.release");

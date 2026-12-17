@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -38,6 +39,22 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import {
+	closeSharedAttachedSession,
+	ensureSharedHost,
+	ensureSessionAttachedLocked,
+	withSharedSessionOwner,
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	readSessionMarker,
+	writeSessionMarker,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
+import {
+	createSharedFixtureTracker,
+	ensureSessionAttachedToSharedHost,
+} from "../shared-fixtures.js";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
@@ -56,6 +73,29 @@ import {
 } from "../helpers.js";
 
 const searchName = "agent_browser_web_search";
+
+async function createBrowserWorker(cwd: string, sessionId: string, env: NodeJS.ProcessEnv) {
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir: cwd,
+		noExtensions: true,
+		extensionFactories: [(pi) => agentBrowserExtension(pi, { env })],
+	});
+	await loader.reload();
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: cwd,
+		resourceLoader: loader,
+		sessionManager: SessionManager.inMemory(cwd, { id: sessionId }),
+	});
+	const call = async (id: string) => {
+		const tool = session.agent.state.tools.find((entry) => entry.name === "agent_browser");
+		assert.ok(tool);
+		const result = await tool.execute(id, { args: ["get", "title"] });
+		assert.notEqual(result.isError, true);
+	};
+	return { session, call };
+}
 
 async function createSearchSession(
 	t: TestContext,
@@ -515,16 +555,292 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		},
 	);
 
+	for (const childUsesBrowser of [false, true]) {
+		nodeIt(
+			childUsesBrowser
+				? "does not adopt a reloaded direct parent's lease on a same-PID child's browser call"
+				: "keeps a reloaded direct parent's daemon when a same-PID child quits without using the browser",
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-direct-handoff-"));
+				fixtures.tempDirs.push(cwd);
+				const root = "direct-parent",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), 0),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+				});
+				const path = sessionPath(sessionName, cwd, env);
+				const pidFile = join(cwd, sessionName + ".pid");
+				const parent = await createBrowserWorker(cwd, root, env);
+				try {
+					await parent.session.bindExtensions({});
+					await parent.call("parent-direct");
+					await parent.session.reload();
+					const handedOff = readSessionMarker(path);
+					assert.equal(handedOff?.leases?.[0]?.handoff, true);
+					assert.equal(handedOff.leases[0].sessionId, root);
+					const child = await createBrowserWorker(cwd, "same-pid-child", {
+						...env,
+						PI_SUBAGENT_CHILD: "1",
+						PI_SUBAGENT_ROOT_SESSION_ID: root,
+					});
+					try {
+						await child.session.bindExtensions({});
+						if (childUsesBrowser) {
+							await child.call("child-direct");
+							assert.equal(readSessionMarker(path)?.leases?.length, 2);
+						}
+						await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					} finally {
+						child.session.dispose();
+					}
+					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					assert.deepEqual(readSessionMarker(path), handedOff);
+					await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(path), false);
+				} finally {
+					parent.session.dispose();
+				}
+			},
+		);
+	}
+
+	nodeIt(
+		"keeps a reloaded parent's claim when a same-PID direct child quits before the parent runs again",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const fixtures = createSharedFixtureTracker();
+			t.after(fixtures.cleanup);
+			const cwd = mkdtempSync(join(tmpdir(), "piab-reload-child-"));
+			fixtures.tempDirs.push(cwd);
+			const cdp = await fixtures.startMockCdpServer();
+			const root = "reloaded-parent",
+				sessionName = buildRootSessionName(root);
+			const env = createIsolatedTestEnv({
+				...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+				HOME: cwd,
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+			});
+			const path = sessionPath(sessionName, cwd, env);
+			const pidFile = join(cwd, sessionName + ".pid");
+			const parent = await createBrowserWorker(cwd, root, env);
+			try {
+				await parent.session.bindExtensions({});
+				await parent.call("open-shared");
+				const attached = readSessionMarker(path);
+				assert.equal(attached?.port, cdp.port);
+				assert.deepEqual(attached.sharedClaims, [{ pid: process.pid, sessionId: root }]);
+				await parent.session.reload();
+				const child = await createBrowserWorker(cwd, "direct-child", {
+					...env,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_SUBAGENT_CHILD: "1",
+					PI_SUBAGENT_ROOT_SESSION_ID: root,
+				});
+				try {
+					await child.session.bindExtensions({});
+					await child.call("child-direct");
+					assert.equal(readSessionMarker(path)?.leases?.length, 1);
+					await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				} finally {
+					child.session.dispose();
+				}
+				assert.deepEqual(cdp.closedTargets, []);
+				assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+				assert.deepEqual(readSessionMarker(path), attached);
+				await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				assert.deepEqual(cdp.closedTargets, ["T2"]);
+				assert.equal(existsSync(path), false);
+				assert.equal(existsSync(pidFile), false);
+			} finally {
+				parent.session.dispose();
+			}
+		},
+	);
+
+	for (const sibling of [false, true]) {
+		nodeIt(
+			sibling
+				? "releases only the reloaded worker PID when another shared PID remains"
+				: "releases the original shared tab after reload and a direct-only replacement call",
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-reload-owner-"));
+				fixtures.tempDirs.push(cwd);
+				const cdp = await fixtures.startMockCdpServer();
+				const root = "reload-root",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "shared",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+					AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+				});
+				const marker = sessionPath(sessionName, cwd, env),
+					pidFile = join(cwd, sessionName + ".pid");
+				const { session, call } = await createBrowserWorker(cwd, root, env);
+				try {
+					await session.bindExtensions({});
+					await call("shared");
+					const before = readSessionMarker(marker);
+					assert.equal(before?.port, cdp.port);
+					assert.deepEqual(before.sharedOwners, [process.pid]);
+					if (sibling) {
+						const host = await ensureSharedHost({
+							cwd,
+							env,
+							config: { mode: "shared", idleTimeoutMs: 0 },
+						});
+						await ensureSessionAttachedToSharedHost({
+							cwd,
+							env,
+							host,
+							sessionName,
+							ownerPid: process.ppid,
+						});
+					}
+					const expected = sibling ? [process.pid, process.ppid] : [process.pid];
+					env.PI_AGENT_BROWSER_MODE = "ephemeral";
+					await session.reload();
+					assert.deepEqual(readSessionMarker(marker)?.sharedOwners, expected);
+					await call("direct");
+					const mixed = readSessionMarker(marker);
+					assert.deepEqual(mixed?.sharedOwners, expected);
+					assert.equal(mixed.leases?.length, 1);
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					if (sibling) {
+						const remaining = readSessionMarker(marker);
+						assert.deepEqual(remaining?.sharedOwners, [process.ppid]);
+						assert.deepEqual(remaining.owners, [process.ppid]);
+						assert.equal(remaining.leases, undefined);
+						assert.deepEqual(cdp.closedTargets, []);
+						assert.equal(existsSync(pidFile), true);
+						await closeSharedAttachedSession({ sessionName, cwd, env, ownerPid: process.ppid });
+					}
+					assert.deepEqual(cdp.closedTargets, ["T2"]);
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(marker), false);
+				} finally {
+					session.dispose();
+				}
+			},
+		);
+	}
+
+	for (const parentPid of [process.ppid, process.pid]) {
+		nodeIt(
+			`keeps a shared parent's tab, approval and daemon when a direct child quits in ${parentPid === process.pid ? "the same PID" : "a different PID"}`,
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-mixed-"));
+				fixtures.tempDirs.push(cwd);
+				const cdp = await fixtures.startMockCdpServer();
+				const root = "mixed-root",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+					AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+				});
+				const path = sessionPath(sessionName, cwd, env);
+				const host = await ensureSharedHost({
+					config: { mode: "shared", idleTimeoutMs: 0 },
+					cwd,
+					env,
+				});
+				const parent = { cwd, env, sessionName, ownerPid: parentPid };
+				await withSharedSessionOwner(
+					{ ...parent, sessionId: "parent", config: { mode: "shared", idleTimeoutMs: 0 } },
+					() => ensureSessionAttachedLocked({ ...parent, host }),
+				);
+				const attached = readSessionMarker(path);
+				assert.ok(attached?.port !== undefined);
+				const pendingApproval = {
+					id: "parked",
+					action: "click",
+					daemonPid: Number(env.FAKE_DAEMON_PID),
+				};
+				writeSessionMarker(path, { ...attached, pendingApproval });
+				const loader = new DefaultResourceLoader({
+					cwd,
+					agentDir: cwd,
+					noExtensions: true,
+					extensionFactories: [(pi) => agentBrowserExtension(pi, { env })],
+				});
+				await loader.reload();
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir: cwd,
+					resourceLoader: loader,
+					sessionManager: SessionManager.inMemory(cwd, { id: root }),
+				});
+				const pidFile = join(cwd, sessionName + ".pid");
+				try {
+					const tool = session.agent.state.tools.find((entry) => entry.name === "agent_browser");
+					assert.ok(tool);
+					const result = await tool.execute("direct", { args: ["get", "title"] });
+					assert.notEqual(result.isError, true);
+					const mixed = readSessionMarker(path);
+					assert.deepEqual(new Set(mixed?.owners), new Set([parentPid, process.pid]));
+					assert.deepEqual(mixed?.sharedOwners, [parentPid]);
+					assert.equal(mixed.leases?.length, 1);
+					assert.equal(readdirSync(join(cwd, ".pi-tabs")).length, 1);
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					assert.deepEqual(readSessionMarker(path), { ...attached, pendingApproval });
+					assert.deepEqual(cdp.closedTargets, []);
+					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					await closeSharedAttachedSession({
+						sessionName,
+						cwd,
+						env,
+						ownerPid: parentPid,
+						sessionId: "parent",
+					});
+					assert.deepEqual(cdp.closedTargets, ["T2"]);
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(path), false);
+				} finally {
+					session.dispose();
+				}
+			},
+		);
+	}
+
 	nodeIt(
 		"forwards options.env into agent_browser tool and cleans fresh/bypass sessions on quit and reload",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
 			const logPath = join(dir, "calls.jsonl");
 			const fakeBin = join(dir, "custom-ab");
+			const fixture = createSharedFixtureTracker();
 			writeFileSync(
 				fakeBin,
 				`#!/usr/bin/env node
 const fs = require("node:fs");
+if(process.argv.includes("--fake-daemon")){setInterval(()=>{},60000);return;}
+const name=process.argv[process.argv.indexOf("--session")+1];
+const pidFile=require("node:path").join(process.env.AGENT_BROWSER_SOCKET_DIR,name+".pid");
+if(process.argv.includes("close"))fs.rmSync(pidFile,{force:true});
+else fs.writeFileSync(pidFile,process.env.FAKE_DAEMON_PID);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
 console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, error: null }));
 `,
@@ -532,6 +848,9 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 			chmodSync(fakeBin, 0o755);
 			try {
 				const customEnv = createIsolatedTestEnv({
+					AGENT_BROWSER_SOCKET_DIR: dir,
+					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+					FAKE_DAEMON_PID: String(fixture.spawnFakeDaemonProcess(fakeBin)),
 					PI_AGENT_BROWSER_BIN: fakeBin,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
 					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
@@ -609,6 +928,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
 				assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
 			} finally {
+				await fixture.cleanup();
 				rmSync(dir, { recursive: true, force: true });
 			}
 		},

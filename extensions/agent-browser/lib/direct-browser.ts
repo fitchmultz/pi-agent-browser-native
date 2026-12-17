@@ -12,11 +12,13 @@
  * on signed macOS Chrome/Brave bundles. Positive `browser.idleTimeoutMs` or authenticated proxies
  * delegate headless host lifecycle to `agent-browser`.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as sleepRef } from "node:timers/promises";
 import { isWindowsExecutable } from "../../../scripts/windows-paths.mjs";
 import {
 	type BrowserEndpoint,
@@ -25,12 +27,20 @@ import {
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
-import { browserTiming } from "./browser-timing.js";
+import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
 	resolveWorkingDirectory,
 } from "./config.js";
+import { startHostWatch, stopHostWatch } from "./host-watch.js";
+import {
+	closeSucceeded,
+	inspectActiveDaemonPid,
+	readActiveDaemonPid,
+	daemonInventory,
+	inventoryEnv,
+} from "./shared-session.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
 import { inspectProfileBrowserProcess, probeProcess } from "./process-identity.js";
 import {
@@ -99,24 +109,6 @@ function sendSigtermSafely(pid: number): void {
 	}
 }
 
-function sleepRef(ms: number, signal?: AbortSignal): Promise<void> {
-	if (signal?.aborted === true) {
-		return Promise.resolve();
-	}
-	return new Promise((resolvePromise) => {
-		const onAbort = (): void => {
-			clearTimeout(timer);
-			resolvePromise();
-		};
-		// Keep timer ref'd so standalone CLI top-level `await` cannot exit 13 mid-poll.
-		const timer = setTimeout(() => {
-			signal?.removeEventListener("abort", onAbort);
-			resolvePromise();
-		}, ms);
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
 export function resolveDirectBrowserExecutable(
 	config: BrowserConfig,
 	env: NodeJS.ProcessEnv,
@@ -171,7 +163,7 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 	};
 }
 
-function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
+export function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
 	try {
 		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
 		if (record !== undefined) {
@@ -231,10 +223,7 @@ export async function readVerifiedProcessMarker(
 	return marker;
 }
 
-function writeProcessMarker(
-	path: string,
-	record: ProcessMarkerRecord & { readonly creationTime: string },
-): void {
+function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	writeFileSync(
 		temp,
@@ -301,77 +290,42 @@ async function closeHostViaCdp(endpoint: BrowserEndpoint): Promise<boolean> {
 	});
 }
 
+interface SpawnedBrowser {
+	readonly child: ChildProcess;
+	readonly pid: number;
+}
+
 async function spawnDetachedBrowser(
 	executablePath: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
-	options: { readonly verifyStayAliveMs?: number } = {},
-): Promise<number> {
-	return new Promise<number>((resolvePromise, rejectPromise) => {
-		const child = spawn(executablePath, [...args], {
-			cwd: resolveWorkingDirectory(),
-			env,
-			stdio: "ignore",
-			detached: true,
-		});
-		let settled = false;
-		let settleTimer: ReturnType<typeof setTimeout> | undefined;
-		const cleanup = (): void => {
-			if (settleTimer !== undefined) {
-				clearTimeout(settleTimer);
-				settleTimer = undefined;
-			}
-			child.removeListener("error", finishError);
-			child.removeListener("exit", onExit);
-		};
-		const finishError = (err: Error): void => {
-			if (!settled) {
-				settled = true;
-				cleanup();
-				rejectPromise(err);
-			}
-		};
-		const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-			if (!settled) {
-				const reason = signal !== null ? `signal ${signal}` : `code ${String(code)}`;
-				finishError(
-					new Error(`Browser executable (${executablePath}) exited immediately (${reason}).`),
-				);
-			}
-		};
-		child.once("error", finishError);
-		const verifyMs = options.verifyStayAliveMs ?? 0;
-		if (verifyMs > 0) {
-			child.once("exit", onExit);
-		}
-		child.once("spawn", () => {
-			if (settled) {
-				return;
-			}
-			const pid = child.pid;
-			if (pid === undefined) {
-				finishError(new Error(`Failed to obtain PID for browser executable: ${executablePath}`));
-				return;
-			}
-			child.unref();
-			if (verifyMs <= 0) {
-				settled = true;
-				cleanup();
-				resolvePromise(pid);
-				return;
-			}
-			settleTimer = setTimeout(() => {
-				if (child.exitCode !== null || child.signalCode !== null || probeProcess(pid) === "dead") {
-					onExit(child.exitCode, child.signalCode);
-				}
-				if (!settled) {
-					settled = true;
-					cleanup();
-					resolvePromise(pid);
-				}
-			}, verifyMs);
-		});
+): Promise<SpawnedBrowser> {
+	const child = spawn(executablePath, [...args], {
+		cwd: resolveWorkingDirectory(),
+		env,
+		stdio: "ignore",
+		detached: true,
 	});
+	await once(child, "spawn");
+	child.unref();
+	if (child.pid === undefined) {
+		throw new Error(`Failed to obtain PID for browser executable: ${executablePath}`);
+	}
+	return { child, pid: child.pid };
+}
+
+async function checkLauncher(
+	{ child, pid }: SpawnedBrowser,
+	executablePath: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	await sleepRef(POLL_MS, undefined, { signal });
+	signal?.throwIfAborted();
+	if (child.exitCode !== null || child.signalCode !== null || probeProcess(pid) === "dead") {
+		const reason =
+			child.signalCode === null ? `code ${String(child.exitCode)}` : `signal ${child.signalCode}`;
+		throw new Error(`Browser executable (${executablePath}) exited immediately (${reason}).`);
+	}
 }
 
 type LaunchedBrowser = VerifiedMarker & { readonly executablePath: string };
@@ -380,11 +334,22 @@ async function captureLaunchedProcess(
 	pid: number,
 	executablePath: string,
 	markerPath: string,
+	deadline: number,
+	signal?: AbortSignal,
 ): Promise<LaunchedBrowser> {
+	signal?.throwIfAborted();
 	const ownership = await inspectProfileBrowserProcess(
 		{ pid, executablePath },
 		dirname(markerPath),
 	);
+	signal?.throwIfAborted();
+	if (ownership.kind === "unknown" && probeProcess(pid) === "live") {
+		if (Date.now() >= deadline) {
+			throw unverifiedMarkerError(markerPath, pid);
+		}
+		await sleepRef(POLL_MS, undefined, { signal });
+		return captureLaunchedProcess(pid, executablePath, markerPath, deadline, signal);
+	}
 	if (ownership.kind !== "match") {
 		throw new Error(
 			`Browser executable (${executablePath}) did not leave a live, verified profile owner (PID ${pid}).`,
@@ -409,7 +374,7 @@ async function waitForDirectHostEndpoint(options: {
 			writeProcessMarker(markerPath, { ...options.browser, endpoint });
 			return endpoint;
 		}
-		if (ownership.kind === "unknown") {
+		if (ownership.kind === "unknown" && Date.now() >= options.deadline) {
 			throw unverifiedMarkerError(markerPath, options.browser.pid);
 		}
 	}
@@ -423,11 +388,54 @@ async function waitForDirectHostEndpoint(options: {
 			`Timed out waiting for shared persistent browser (${options.browser.executablePath}) DevToolsActivePort in ${options.profileDir}.`,
 		);
 	}
-	await sleepRef(POLL_MS, options.signal);
+	await sleepRef(POLL_MS, undefined, { signal: options.signal });
 	return waitForDirectHostEndpoint(options);
 }
 
+async function stopUnverifiedChild({ child, pid }: SpawnedBrowser): Promise<void> {
+	// The spawn handle proves ownership even before Chrome's SingletonLock can.
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return;
+	}
+	child.kill("SIGTERM");
+	if (!(await waitForProcessExit(pid, Date.now() + browserTiming.sigtermGraceMs))) {
+		throw new Error(`Shared browser (PID ${pid}) is still running.`);
+	}
+}
+
+async function cleanupFailedLaunch(
+	spawned: SpawnedBrowser,
+	path: string,
+	verified: boolean,
+): Promise<void> {
+	const { pid } = spawned;
+	if (!verified) {
+		await stopUnverifiedChild(spawned);
+	}
+	if (readProcessMarker(path)?.pid !== pid) {
+		return;
+	}
+	if (!verified) {
+		rmSync(path, { force: true });
+	} else {
+		const live = await readLiveProcessMarker(path);
+		if (live?.identity === "unknown") {
+			return;
+		}
+		if (live !== undefined) {
+			await terminateMarkedBrowser(
+				path,
+				live,
+				browserTiming.sigtermGraceMs,
+				`Shared browser (PID ${pid}) is still running.`,
+			);
+		}
+	}
+	await stopHostWatch(dirname(path), pid);
+}
+
 export async function startDirectHeadlessHost(options: {
+	readonly hostSession?: string;
 	readonly executablePath: string;
 	readonly profileDir: string;
 	readonly cwd: string;
@@ -454,24 +462,32 @@ export async function startDirectHeadlessHost(options: {
 		...buildDirectBrowserFlags(options.env, options.cwd),
 		"about:blank",
 	];
-	const pid = await spawnDetachedBrowser(options.executablePath, args, options.env, {
-		verifyStayAliveMs: POLL_MS,
-	});
 	const markerPath = hostMarkerPath(options.profileDir);
-	const browser = await captureLaunchedProcess(pid, options.executablePath, markerPath);
-	writeProcessMarker(markerPath, browser);
+	const deadline = Date.now() + DIRECT_HOST_READY_TIMEOUT_MS;
+	const spawned = await spawnDetachedBrowser(options.executablePath, args, options.env);
+	const { pid } = spawned;
+	let verified = false;
 	try {
+		writeProcessMarker(markerPath, { pid, executablePath: options.executablePath });
+		startHostWatch(options, pid);
+		await checkLauncher(spawned, options.executablePath, options.signal);
+		const browser = await captureLaunchedProcess(
+			pid,
+			options.executablePath,
+			markerPath,
+			deadline,
+			options.signal,
+		);
+		verified = true;
+		writeProcessMarker(markerPath, browser);
 		return await waitForDirectHostEndpoint({
 			browser,
 			profileDir: options.profileDir,
-			deadline: Date.now() + DIRECT_HOST_READY_TIMEOUT_MS,
+			deadline,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	} catch (error) {
-		const ownership = await inspectProfileBrowserProcess(browser, options.profileDir);
-		if (ownership.kind === "match") {
-			sendSigtermSafely(pid);
-		}
+		await cleanupFailedLaunch(spawned, markerPath, verified);
 		throw error;
 	}
 }
@@ -494,6 +510,49 @@ async function terminateMarkedBrowser(
 		}
 	}
 	rmSync(markerPath, { force: true });
+}
+
+function delegatedPath(profileDir: string): string {
+	return join(profileDir, ".pi-delegated.json");
+}
+
+function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const path = delegatedPath(profileDir);
+	if (!existsSync(path)) {
+		return env;
+	}
+	const data: unknown = JSON.parse(readFileSync(path, "utf8"));
+	return isRecord(data) && typeof data.socketDir === "string" && typeof data.namespace === "string"
+		? inventoryEnv({ socketDir: data.socketDir, namespace: data.namespace }, env)
+		: env;
+}
+
+async function closeDelegatedDaemon(options: {
+	readonly profileDir: string;
+	readonly hostSession: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const { profileDir, hostSession, cwd } = options;
+	const env = delegatedEnv(profileDir, options.env);
+	const daemon = await inspectActiveDaemonPid(hostSession, cwd, env);
+	if (daemon.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}.`);
+	}
+	if (daemon.status === "live") {
+		const result = await runAgentBrowser({
+			args: ["--json", "--session", hostSession, "close"],
+			cwd,
+			env,
+			timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
+		});
+		if (!closeSucceeded(result)) {
+			throw new Error(
+				result.spawnError ?? formatFailureDetail(result.stderr, result.stdout, result.exitCode),
+			);
+		}
+	}
+	rmSync(delegatedPath(profileDir), { force: true });
 }
 
 export async function stopSharedHostLocked(options: {
@@ -523,15 +582,13 @@ export async function stopSharedHostLocked(options: {
 		}
 	} else {
 		const endpoint = marker === undefined ? readBrowserEndpoint(options.profileDir) : undefined;
-		await runAgentBrowser({
-			args: ["--session", options.hostSession, "close"],
-			cwd: options.cwd,
-			env: options.env,
-			timeoutMs: 10_000,
-		});
+		await closeDelegatedDaemon(options);
 		if (endpoint !== undefined && (await closeHostViaCdp(endpoint))) {
 			await sleepRef(250);
 		}
+	}
+	if (marker !== undefined) {
+		await stopHostWatch(options.profileDir, marker.pid);
 	}
 	rmSync(headedHoldMarkerPath(options.profileDir), { force: true });
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
@@ -564,11 +621,15 @@ async function openDirectCleanAuthWindow(options: {
 			...(options.requestedUrl !== undefined ? { url: options.requestedUrl } : {}),
 		};
 	}
-	const pid = await spawnDetachedBrowser(options.directBin, authArgs, options.env, {
-		verifyStayAliveMs: POLL_MS,
-	});
+	const deadline = Date.now() + DIRECT_HOST_READY_TIMEOUT_MS;
+	const spawned = await spawnDetachedBrowser(options.directBin, authArgs, options.env);
+	await checkLauncher(spawned, options.directBin);
+	const { pid } = spawned;
 	const markerPath = authMarkerPath(options.profileDir);
-	writeProcessMarker(markerPath, await captureLaunchedProcess(pid, options.directBin, markerPath));
+	writeProcessMarker(
+		markerPath,
+		await captureLaunchedProcess(pid, options.directBin, markerPath, deadline),
+	);
 	return {
 		hostSession: options.hostSession,
 		profileDir: options.profileDir,
@@ -662,8 +723,11 @@ async function launchFallbackAuthWindow(options: {
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
 	}
+	const inventory = daemonInventory(options.cwd, authEnv);
+	writeFileSync(delegatedPath(options.profileDir), JSON.stringify(inventory), { mode: 0o600 });
 	if (options.headed) {
-		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify(endpoint), {
+		const pid = await readActiveDaemonPid(options.hostSession, options.cwd, authEnv);
+		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify({ ...endpoint, pid }), {
 			mode: 0o600,
 		});
 	} else {
@@ -753,16 +817,8 @@ export async function startAgentBrowserHostProcess(options: {
 	readonly signal?: AbortSignal;
 }): Promise<BrowserEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	const stalePortFile = join(profileDir, "DevToolsActivePort");
-	if (existsSync(stalePortFile)) {
-		rmSync(stalePortFile, { force: true });
-	}
-	await runAgentBrowser({
-		args: ["--session", hostSession, "close"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
+	await closeDelegatedDaemon(options);
+	rmSync(join(profileDir, "DevToolsActivePort"), { force: true });
 	const executablePath = resolveDirectBrowserExecutable(config, env);
 	const launchArgs = buildHostLaunchArgs({
 		hostSession,
@@ -792,5 +848,9 @@ export async function startAgentBrowserHostProcess(options: {
 			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 		);
 	}
+	writeFileSync(delegatedPath(profileDir), JSON.stringify(daemonInventory(cwd, env)), {
+		mode: 0o600,
+	});
+	rmSync(headedHoldMarkerPath(profileDir), { force: true });
 	return endpoint;
 }

@@ -16,8 +16,14 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
-import { ensureSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
-import { readActiveDaemonPid } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	ensureSharedHost,
+	closeSharedAttachedSession,
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import {
+	readActiveDaemonPid,
+	sessionPath,
+} from "../../extensions/agent-browser/lib/shared-session.js";
 import { resolveUpstreamNamespace } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
 import {
 	createIsolatedTestEnv,
@@ -125,7 +131,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		const run = (args: string[], signal?: AbortSignal) =>
 			tool.execute("approval", { args }, signal, undefined, ctx);
 		const sessionName = buildRootSessionName(rootId);
-		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
+		const marker = sessionPath(sessionName, cwd, env);
 		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
 		const park = async () => {
 			const parked = await run(["--json", "get", "title"]);
@@ -279,6 +285,31 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		assert.match(calls, /"click","--","#control"/u);
 	});
 
+	nodeIt("releases pending attachment hosts on shutdown and crash recovery", async () => {
+		for (const crash of [false, true]) {
+			const { cwd, env, sessionName, park, record, ctx } = await setupTabApproval();
+			await park();
+			const activePort = join(cwd, "profile", "DevToolsActivePort");
+			assert.ok(existsSync(activePort));
+			if (crash) {
+				writeFileSync(
+					sessionPath(sessionName, cwd, env),
+					JSON.stringify({ ...record(), owners: [] }),
+				);
+				await closeSharedAttachedSession({ sessionName: "other", cwd, env });
+			} else {
+				await closeSharedAttachedSession({
+					sessionName,
+					cwd,
+					env,
+					ownerPid: process.pid,
+					sessionId: ctx.sessionManager.getSessionId(),
+				});
+			}
+			assert.equal(existsSync(activePort), false);
+		}
+	});
+
 	nodeIt("retries an outstanding attachment without replacing its approval", async () => {
 		const { cwd, log, sessionName, run, record, park } = await setupTabApproval();
 		const firstId = await park();
@@ -293,8 +324,11 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		assert.doesNotMatch(firstCalls, /"get","title"|"wrong-id"/u);
 		assert.equal(record().port, undefined);
 
+		const activePort = join(cwd, "profile", "DevToolsActivePort");
+		assert.ok(existsSync(activePort));
 		const denied = await run(["deny", firstId]);
 		assert.equal(denied.isError, false);
+		assert.equal(existsSync(activePort), false);
 		assert.equal(record().pendingApproval, undefined);
 		assert.equal(record().port, undefined);
 
@@ -303,7 +337,9 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		// Simulate the root daemon being replaced while a marker survives on disk.
 		writeFileSync(statePath, JSON.stringify({ active: true, confirm: "tab_new" }));
 		rmSync(join(cwd, `${sessionName}.pid`));
+		assert.ok(existsSync(activePort));
 		assert.equal((await run(["confirm", staleId])).isError, true);
+		assert.equal(existsSync(activePort), false);
 		assert.doesNotMatch(readFileSync(log, "utf8"), new RegExp(`"confirm","${staleId}"`, "u"));
 		const currentId = await park();
 		assert.notEqual(currentId, staleId);

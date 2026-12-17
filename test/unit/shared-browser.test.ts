@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import {
+	initRuntime,
+	shutdownManaged,
+} from "../../extensions/agent-browser/lib/managed-sessions.js";
+import { readSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
@@ -12,11 +20,15 @@ import {
 	didUnexpectedlyLaunchLocalBrowser,
 	ensureSharedHost,
 	openSharedAuthWindow,
+	stopSharedHost,
+	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
 	createTestExtensionContext,
+	createTestEventsPi,
+	createTestToolContext,
 	createTestExtensionHarness,
 	listenOnLoopback,
 	parseJsonRecord,
@@ -32,6 +44,296 @@ const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared persistent browser lifecycle", () => {
+	nodeIt(
+		"keeps the direct lease through a later shared attachment and closes the tab only on final release",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-direct-first-"));
+			fixtures.tempDirs.push(cwd);
+			const cdp = await fixtures.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+				HOME: cwd,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-browser"),
+			});
+			const root = "direct-first",
+				sessionName = buildRootSessionName(root);
+			const runtime = initRuntime({ freshSessions: new Set() });
+			const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
+			const ctx = await createTestToolContext(cwd, root);
+			const result = await tool.execute(
+				"direct",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(result.isError, false);
+			const path = sessionPath(sessionName, cwd, env);
+			const managed = readSessionMarker(path);
+			assert.equal(managed?.leases?.length, 1);
+			const host = await ensureSharedHost({
+				config: { mode: "shared", idleTimeoutMs: 0 },
+				cwd,
+				env,
+			});
+			const parent = { sessionName, cwd, env, ownerPid: process.ppid };
+			await ensureSessionAttachedToSharedHost({ ...parent, host });
+			assert.deepEqual(readSessionMarker(path)?.leases, managed.leases);
+			await closeSharedAttachedSession(parent);
+			assert.deepEqual(readSessionMarker(path)?.owners, [process.pid]);
+			assert.deepEqual(cdp.closedTargets, []);
+			assert.deepEqual(
+				await shutdownManaged({
+					sessionId: ctx.sessionManager.getSessionId(),
+					root,
+					env,
+					cwd,
+					runtime,
+					ownerPid: process.pid,
+					event: { type: "session_shutdown", reason: "quit" },
+				}),
+				[],
+			);
+			const changed = { ...env, AGENT_BROWSER_SOCKET_DIR: join(cwd, "elsewhere") };
+			await closeSharedAttachedSession({ sessionName, cwd, env: changed, ownerPid: process.pid });
+			assert.deepEqual(cdp.closedTargets, ["T2"]);
+			assert.equal(existsSync(path), false);
+			assert.equal(existsSync(join(cwd, sessionName + ".pid")), false);
+		},
+	);
+	nodeIt(
+		"scopes default inventory markers by runtime directory even when the profile root is shared",
+		() => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-xdg-"));
+			fixtures.tempDirs.push(cwd);
+			const id = "root";
+			const paths = ["one", "two"].map((name) => {
+				const runtime = join(cwd, name);
+				const env = createIsolatedTestEnv({
+					HOME: cwd,
+					XDG_RUNTIME_DIR: runtime,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					AGENT_BROWSER_NAMESPACE: undefined,
+					AGENT_BROWSER_SOCKET_DIR: undefined,
+					AGENT_BROWSER_CONFIG: undefined,
+				});
+				const digest = createHash("sha256")
+					.update(join(runtime, "agent-browser"))
+					.digest("hex")
+					.slice(0, 16);
+				const path = sessionPath(id, cwd, env);
+				assert.equal(path, join(cwd, ".pi-tabs", `root.${digest}.json`));
+				return path;
+			});
+			assert.notEqual(paths[0], paths[1]);
+		},
+	);
+
+	nodeIt("only releases legacy unscoped markers in their original inventory", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-legacy-"));
+		fixtures.tempDirs.push(cwd);
+		const sessionName = "old-session";
+		const env = createIsolatedTestEnv({
+			HOME: cwd,
+			XDG_RUNTIME_DIR: cwd,
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			AGENT_BROWSER_NAMESPACE: undefined,
+			AGENT_BROWSER_CONFIG: undefined,
+		});
+		const custom = {
+			...env,
+			AGENT_BROWSER_NAMESPACE: "work",
+			AGENT_BROWSER_SOCKET_DIR: join(cwd, "custom"),
+		};
+		mkdirSync(join(cwd, ".pi-tabs"));
+		const file = join(cwd, ".pi-tabs", sessionName + ".json");
+		const close = (inventory: NodeJS.ProcessEnv) =>
+			closeSharedAttachedSession({ sessionName, cwd, env: inventory });
+		const base = { sessionName, daemonOnly: true, owners: [process.pid] };
+		writeFileSync(
+			file,
+			JSON.stringify({ ...base, socketDir: custom.AGENT_BROWSER_SOCKET_DIR, namespace: "work" }),
+		);
+		await close(env);
+		await close({ ...custom, AGENT_BROWSER_NAMESPACE: "other" });
+		await close({ ...custom, AGENT_BROWSER_SOCKET_DIR: cwd });
+		assert.ok(existsSync(file));
+		await close(custom);
+		assert.equal(existsSync(file), false);
+		writeFileSync(file, JSON.stringify(base));
+		await close(custom);
+		assert.ok(existsSync(file));
+		await close(env);
+		assert.equal(existsSync(file), false);
+	});
+	nodeIt(
+		"assigns separate locks before simultaneous first use of two socket directories",
+		async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-scope-"));
+			fixtures.tempDirs.push(cwd);
+			const sessionName = "same-root";
+			const env = createIsolatedTestEnv({ HOME: cwd, PI_AGENT_BROWSER_PROFILE_ROOT: cwd });
+			const scope = (name: string) => ({ ...env, AGENT_BROWSER_SOCKET_DIR: join(cwd, name) });
+			const [a, b] = [
+				sessionPath(sessionName, cwd, scope("a")),
+				sessionPath(sessionName, cwd, scope("b")),
+			];
+			assert.notEqual(a, b);
+			const base = join(cwd, ".pi-tabs", sessionName + ".json");
+			assert.notEqual(a, base);
+			assert.notEqual(b, base);
+			assert.notEqual(sessionPath(sessionName, cwd, env), base);
+			assert.notEqual(
+				sessionPath(sessionName, cwd, { ...env, AGENT_BROWSER_NAMESPACE: "work" }),
+				base,
+			);
+			const first = async (name: string) =>
+				withSharedSessionOwner(
+					{
+						sessionName,
+						cwd,
+						ownerPid: process.pid,
+						env: scope(name),
+						config: { mode: "shared", idleTimeoutMs: 0 },
+					},
+					async ({ path }) => path,
+				);
+			assert.deepEqual(await Promise.all([first("a"), first("b")]), [a, b]);
+			assert.equal(parseJsonRecord(readFileSync(a, "utf8")).socketDir, join(cwd, "a"));
+			assert.equal(parseJsonRecord(readFileSync(b, "utf8")).socketDir, join(cwd, "b"));
+		},
+	);
+	nodeIt(
+		"disconnects dead URL readers and attached sessions in the recorded inventory from another cwd",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-inventory-"));
+			fixtures.tempDirs.push(dir);
+			const log = join(dir, "calls"),
+				bin = join(dir, "agent-browser-inventory");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+if(process.argv.includes("--fake-daemon"))setInterval(()=>{},60000);
+else {
+ require("node:fs").appendFileSync(${JSON.stringify(log)},JSON.stringify({ns:process.env.AGENT_BROWSER_NAMESPACE,dir:process.env.AGENT_BROWSER_SOCKET_DIR})+"\\n");
+ console.log(JSON.stringify({success:true,data:{closed:true}}));
+}`,
+				{ mode: 0o755 },
+			);
+			const pid = fixtures.spawnFakeDaemonProcess(bin);
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: "sockets",
+				AGENT_BROWSER_NAMESPACE: "other",
+			});
+			const inventory = join(dir, "sockets", "namespaces", "other", "run");
+			mkdirSync(inventory, { recursive: true });
+			for (const sessionName of ["reader", "attached"]) {
+				writeFileSync(join(inventory, sessionName + ".pid"), String(pid));
+				await withSharedSessionOwner(
+					{
+						sessionName,
+						ownerPid: process.pid,
+						cwd: dir,
+						env,
+						config: { mode: "shared", idleTimeoutMs: 0 },
+					},
+					async ({ path, record }) => {
+						assert.equal(record.namespace, "other");
+						assert.equal(record.socketDir, join(dir, "sockets"));
+						writeFileSync(
+							path,
+							JSON.stringify({
+								...record,
+								owners: [],
+								...(sessionName === "attached" ? { port: 1234 } : {}),
+							}),
+						);
+					},
+				);
+			}
+			await closeSharedAttachedSession({
+				sessionName: "elsewhere",
+				cwd: inventory,
+				env: { ...env, AGENT_BROWSER_NAMESPACE: "current" },
+			});
+			const calls = readFileSync(log, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => parseJsonRecord(line));
+			assert.deepEqual(
+				calls,
+				Array.from({ length: 2 }, () => ({ ns: "other", dir: join(dir, "sockets") })),
+			);
+		},
+	);
+
+	nodeIt(
+		"retains unverified and approval-pending root and delegated daemons until a successful close",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-daemon-close-"));
+			fixtures.tempDirs.push(dir);
+			const log = join(dir, "calls"),
+				bin = join(dir, "agent-browser-close");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+if(process.argv.includes("--fake-daemon"))setInterval(()=>{},60000);
+else {
+ require("node:fs").appendFileSync(${JSON.stringify(log)},process.argv.join(" ")+"\\n");
+ console.log(JSON.stringify({success:true,data:process.env.CONFIRM?{confirmation_required:true,confirmation_id:"id",action:"close"}:{closed:true}}));
+}`,
+				{ mode: 0o755 },
+			);
+			const pid = fixtures.spawnFakeDaemonProcess(bin);
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				CONFIRM: "1",
+			});
+			const sessionName = "pi-root-retry",
+				marker = sessionPath(sessionName, dir, env);
+			mkdirSync(join(dir, ".pi-tabs"));
+			writeFileSync(marker, JSON.stringify({ sessionName, daemonOnly: true, owners: [] }));
+			writeFileSync(join(dir, sessionName + ".pid"), String(pid));
+			const options = { sessionName, cwd: dir, env };
+			if (process.platform === "darwin") {
+				const unknown = { ...options, env: { ...env, PATH: dir } };
+				const result = await closeSharedAttachedSession(unknown);
+				assert.equal(result.closed, false);
+				assert.match(result.stderr, /Cannot verify/u);
+				await closeSharedAttachedSession({ ...unknown, sessionName: "elsewhere" });
+				assert.ok(existsSync(marker));
+				assert.equal(existsSync(log), false);
+			}
+			assert.equal((await closeSharedAttachedSession(options)).closed, false);
+			assert.ok(existsSync(marker));
+			await closeSharedAttachedSession({ ...options, sessionName: "elsewhere" });
+			assert.ok(existsSync(marker));
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			mkdirSync(join(dir, "profile"));
+			const hold = join(dir, "profile", ".pi-headed-hold.json");
+			writeFileSync(hold, "");
+			writeFileSync(join(dir, "pi-shared-browser.pid"), String(pid));
+			await assert.rejects(stopSharedHost({ cwd: dir, env, config }), /confirmation_required/u);
+			assert.ok(existsSync(hold));
+			delete env.CONFIRM;
+			assert.equal((await closeSharedAttachedSession(options)).closed, true);
+			assert.equal(existsSync(marker), false);
+			await stopSharedHost({ cwd: dir, env, config });
+			assert.equal(existsSync(hold), false);
+			assert.match(readFileSync(log, "utf8"), /pi-shared-browser close/u);
+		},
+	);
 	nodeIt("retains shared tab ownership until endpoint cleanup can be verified", async (t) => {
 		const cwd = mkdtempSync(join(tmpdir(), "piab-cleanup-"));
 		fixtures.tempDirs.push(cwd);
@@ -45,7 +347,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 		});
 		writeFileSync(join(cwd, `${sessionName}.pid`), rootEnv.FAKE_DAEMON_PID);
 		const options = { sessionName, cwd, env };
-		const marker = join(cwd, ".pi-tabs", `${sessionName}.json`);
+		const marker = sessionPath(sessionName, cwd, env);
 		const record = {
 			port: cdp.port,
 			browserId: "/devtools/browser/fixture",
@@ -67,7 +369,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 		cdp.versionStatus = 503;
 		const released = await closeSharedAttachedSession({ ...options, ownerPid: process.pid });
 		assert.equal(released.closed, false);
-		const releasedRecord = { ...record, owners: [] };
+		const releasedRecord = { ...record, owners: [], sharedOwners: [] };
 		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
 
 		const replacementBrowserId = "/devtools/browser/replacement";
@@ -130,7 +432,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			});
 			const id = "working-session",
 				sessionName = buildRootSessionName(id);
-			const marker = join(cwd, ".pi-tabs", sessionName + ".json");
+			const marker = sessionPath(sessionName, cwd, env);
 			function worker(): ShutdownTestHandler {
 				const harness = createTestExtensionHarness();
 				agentBrowserExtension(harness.pi, { env });
@@ -244,7 +546,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			mkdirSync(join(profileRoot, ".pi-tabs"), { recursive: true });
 
 			writeFileSync(
-				join(profileRoot, ".pi-tabs", "pi-root-dead.json"),
+				sessionPath("pi-root-dead", dir, env),
 				JSON.stringify({
 					port,
 					browserId: host1.browserId,
@@ -284,7 +586,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 
 			// When CDP close fails on a live host, closeSharedAttachedSession reports closed:false and preserves marker.
 			cdp.failTarget = "T_FAIL";
-			const failMarkerPath = join(profileRoot, ".pi-tabs", "pi-root-fail.json");
+			const failMarkerPath = sessionPath("pi-root-fail", dir, env);
 			writeFileSync(
 				failMarkerPath,
 				JSON.stringify({
@@ -312,7 +614,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			cdp.failTarget = undefined;
 
 			// Closing a dead session while the host CDP port is down spawns ZERO subprocesses and cleans the stale marker.
-			const downMarkerPath = join(profileRoot, ".pi-tabs", "pi-root-down.json");
+			const downMarkerPath = sessionPath("pi-root-down", dir, env);
 			const unusedPortServer = createServer();
 			const deadPort = await listenOnLoopback(unusedPortServer);
 			await closeServer(unusedPortServer);

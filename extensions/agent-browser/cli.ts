@@ -14,6 +14,7 @@ import {
 	safeProcessCwd,
 	setConfigKey,
 } from "./lib/config.js";
+import { reapWatchedHost } from "./lib/shared-reap.js";
 import { inspectSharedHostStatus, openSharedAuthWindow } from "./lib/shared-browser.js";
 
 export interface RunCliOptions {
@@ -256,34 +257,46 @@ function runSetUnsetCommand(
 	return 0;
 }
 
-const HELP_SUBCOMMANDS = new Set(["--help", "-h", "help"]);
-
-function isHelpCommand(subcommand: string | undefined): boolean {
-	return subcommand === undefined || subcommand.length === 0 || HELP_SUBCOMMANDS.has(subcommand);
-}
-
 export async function runCli(
 	argv: readonly string[] = process.argv.slice(2),
 	options: RunCliOptions = {},
 ): Promise<number> {
 	const runtime = createCliRuntime(options);
 	const [subcommand, ...rest] = argv;
-	if (subcommand === undefined || isHelpCommand(subcommand)) {
-		printHelp(runtime.log);
-		return 0;
+	switch (subcommand) {
+		case undefined:
+		case "":
+		case "help":
+		case "--help":
+		case "-h":
+			printHelp(runtime.log);
+			return 0;
+		case "_reap-host":
+			return runReaper(rest, runtime);
+		case "auth":
+			return runAuthCommand(rest, runtime);
+		case "status":
+			return runStatusCommand(rest, runtime);
+		case "keys":
+			return runKeysCommand(rest, runtime);
+		case "set":
+		case "unset":
+			return runSetUnsetCommand(subcommand, rest, runtime);
+		default:
+			runtime.error(`Unknown subcommand "${subcommand}". Run with --help for usage.`);
+			return 2;
 	}
-	if (subcommand === "auth") {
-		return runAuthCommand(rest, runtime);
+}
+
+async function runReaper(rest: readonly string[], runtime: CliRuntime): Promise<number> {
+	const [profileDir, hostSession] = rest;
+	if (profileDir === undefined || hostSession === undefined) {
+		return 2;
 	}
-	if (subcommand === "status") {
-		return runStatusCommand(rest, runtime);
-	}
-	if (subcommand === "keys") {
-		return runKeysCommand(rest, runtime);
-	}
-	if (subcommand === "set" || subcommand === "unset") {
-		return runSetUnsetCommand(subcommand, rest, runtime);
-	}
-	runtime.error(`Unknown subcommand "${subcommand}". Run with --help for usage.`);
-	return 2;
+	const done = await reapWatchedHost(
+		{ profileDir, hostSession },
+		resolveWorkingDirectory(runtime.cwd),
+		runtime.env,
+	);
+	return done ? 0 : 1;
 }

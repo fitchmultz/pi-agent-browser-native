@@ -255,6 +255,8 @@ export interface ParsedArgv {
 	readonly isClose: boolean;
 	readonly isCloseAll: boolean;
 	readonly explicitSession: string | undefined;
+	readonly namespace?: string;
+	readonly configPath?: string;
 	readonly explicitJson: boolean | undefined;
 	readonly explicitHeaded: boolean;
 	readonly explicitIdleTimeout: boolean;
@@ -311,6 +313,8 @@ interface ScanState {
 	commandIndex: number;
 	isInspection: boolean;
 	explicitSession: string | undefined;
+	namespace?: string;
+	configPath?: string;
 	explicitJson: boolean | undefined;
 	explicitHeaded: boolean;
 	explicitIdleTimeout: boolean;
@@ -426,11 +430,22 @@ function patchValueOrBypassOption(
 	if (name === "state" && state.command === "wait") {
 		return {};
 	}
+	return patchBypass(state, name, value, enabled);
+}
+
+function patchBypass(
+	state: Readonly<ScanState>,
+	name: string,
+	value: string | undefined,
+	enabled: boolean,
+): Partial<ScanState> {
 	if (!SHARED_HOST_BYPASS_FLAGS.has(name)) {
 		return {};
 	}
 	return {
 		bypassesFromOtherFlags: true,
+		...(name === "namespace" && value !== undefined ? { namespace: value } : {}),
+		...(name === "config" && value !== undefined ? { configPath: value } : {}),
 		bypassEntries: appendBypassEntry(state, `${name}=${value ?? String(enabled)}`),
 	};
 }
@@ -600,6 +615,8 @@ export function parseArgv(args: readonly string[]): ParsedArgv {
 		isClose,
 		isCloseAll: isClose && state.explicitCloseAll,
 		explicitSession: state.explicitSession,
+		...(state.namespace !== undefined ? { namespace: state.namespace } : {}),
+		...(state.configPath !== undefined ? { configPath: state.configPath } : {}),
 		explicitJson: state.explicitJson,
 		explicitHeaded: state.explicitHeaded,
 		explicitIdleTimeout: state.explicitIdleTimeout,
