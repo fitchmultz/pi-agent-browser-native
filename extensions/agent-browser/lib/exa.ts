@@ -48,7 +48,7 @@ export interface ExaSearchRequest {
 	readonly endpoint?: string;
 }
 
-const DEFAULT_EXA_ENDPOINT = "https://api.exa.ai/search";
+export const DEFAULT_EXA_ENDPOINT = "https://api.exa.ai/search";
 const DEFAULT_HIGHLIGHT_CHARS = 2_000;
 const FRESHNESS_DAYS: Readonly<Record<FreshnessWindow, number>> = {
 	pd: 1,

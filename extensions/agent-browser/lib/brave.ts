@@ -23,7 +23,7 @@ export interface BraveSearchRequest {
 	readonly rateLimitMs?: number;
 }
 
-const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+export const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
 /**
  * Request timeout sized above Brave's published search latency

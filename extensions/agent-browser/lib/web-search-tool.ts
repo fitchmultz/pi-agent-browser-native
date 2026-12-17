@@ -8,7 +8,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TUnsafe } from "typebox";
-import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
+import { DEFAULT_BRAVE_ENDPOINT, normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS } from "./config-keys.js";
 import {
 	hasConfiguredSecretSource,
@@ -19,7 +19,7 @@ import {
 	type WebSearchConfig,
 	type WebSearchProvider,
 } from "./config.js";
-import { searchExa, type WebSearchResponse } from "./exa.js";
+import { DEFAULT_EXA_ENDPOINT, searchExa, type WebSearchResponse } from "./exa.js";
 import {
 	WEB_SEARCH_PROMPT_GUIDELINES,
 	WEB_SEARCH_PROMPT_SNIPPET,
@@ -39,8 +39,8 @@ export { dedupeResults, formatWebSearchText, normalizeResultUrl, sanitizeDisplay
 
 const DEFAULT_COUNT = 5;
 const DEFAULT_SEARCH_ENDPOINTS: Record<WebSearchProvider, string> = {
-	exa: "https://api.exa.ai/search",
-	brave: "https://api.search.brave.com/res/v1/web/search",
+	exa: DEFAULT_EXA_ENDPOINT,
+	brave: DEFAULT_BRAVE_ENDPOINT,
 };
 
 function stringEnum<const T extends readonly string[]>(
