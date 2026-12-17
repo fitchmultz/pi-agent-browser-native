@@ -1,21 +1,12 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import type { ParsedArgv } from "./argv.js";
-import {
-	type BrowserEndpoint,
-	browserWebSocketUrl,
-	isCdpConnectionRefused,
-	parseBrowserEndpoint,
-	readBrowserEndpoint,
-	verifyBrowserEndpoint,
-} from "./browser-cdp.js";
-import { browserTiming } from "./browser-timing.js";
-import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
+import { type BrowserEndpoint, browserWebSocketUrl, verifyBrowserEndpoint } from "./browser-cdp.js";
+import { type BrowserConfig, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
 	hostMarkerPath,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
-	readRecordedHostEndpoint,
 	readVerifiedProcessMarker,
 	resolveDirectBrowserExecutable,
 	runSharedAuthWindowLocked,
@@ -27,9 +18,24 @@ import {
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
-import { listPageTargets, maybeStopUnusedSharedHost } from "./shared-reap.js";
+import {
+	CLOSED,
+	type CloseResult,
+	closeRecordedTarget,
+	disconnectDaemon,
+	hasTarget,
+	hostReferences,
+	type HostReference,
+	listTabMarkerFiles,
+	maybeStopUnusedSharedHost,
+	verifiedProfileEndpoint,
+} from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
+	daemonInventory,
+	sessionPath,
+	inventoryEnv,
+	inspectActiveDaemonPid,
 	ensurePinnedTargetBinding,
 	isSameHost,
 	readActiveDaemonPid,
@@ -42,9 +48,7 @@ import {
 	type AttachedSessionRecord,
 	didUnexpectedlyLaunchLocalBrowser,
 	extractTabSyncUpdates,
-	getOwnedTargets,
 	isStaleCdpError,
-	markerPath,
 	parseJsonSafe,
 	readApproval,
 	readResponseData,
@@ -69,22 +73,6 @@ function hasText(value: string | undefined): value is string {
 function formatFailureDetail(stderr: string, stdout: string, exitCode: number): string {
 	const combined = (stderr.length > 0 ? stderr : stdout).trim();
 	return combined.length > 0 ? combined : `exit ${exitCode}`;
-}
-
-async function verifiedProfileEndpoint(profileDir: string): Promise<BrowserEndpoint | undefined> {
-	const endpoint = readBrowserEndpoint(profileDir);
-	if (endpoint === undefined) {
-		return undefined;
-	}
-	const recorded = readRecordedHostEndpoint(profileDir);
-	if (
-		recorded === null ||
-		(recorded !== undefined &&
-			(recorded.port !== endpoint.port || recorded.browserId !== endpoint.browserId))
-	) {
-		return undefined;
-	}
-	return (await verifyBrowserEndpoint(endpoint)) === "match" ? endpoint : undefined;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -142,6 +130,7 @@ async function startSharedHostProcess(options: {
 			env,
 		});
 		return startDirectHeadlessHost({
+			hostSession,
 			executablePath: directBin,
 			profileDir,
 			cwd,
@@ -207,125 +196,15 @@ async function reapDeadSessionsForEnsure(
 	env: NodeJS.ProcessEnv,
 ): Promise<void> {
 	await maybeStopUnusedSharedHost({
-		releasedRecord: undefined,
 		excludeProfileDir: profileDir,
 		cwd,
 		env,
-		callbacks: REAP_CALLBACKS,
-		verifiedProfileEndpoint,
 	});
-}
-
-/**
- * Close an orphaned page target directly through Chromium's loopback CDP HTTP endpoint
- * (`PUT /json/close/<targetId>`). Bypasses the host daemon's cached tab list and never
- * spawns a subprocess or throwaway browser when the shared host is already stopped.
- */
-async function closeTargetViaCdp(
-	port: number,
-	targetId: string,
-): Promise<"closed" | "not-found" | "host-down" | "failed"> {
-	try {
-		const response = await fetch(
-			`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`,
-			{
-				method: "PUT",
-				signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
-			},
-		);
-		await response.body?.cancel();
-		if (response.ok) {
-			return "closed";
-		}
-		if (response.status === 404 || !(await hasTarget(port, targetId))) {
-			return "not-found";
-		}
-		return "failed";
-	} catch (error) {
-		return isCdpConnectionRefused(error) ? "host-down" : "failed";
-	}
-}
-
-type CloseResult = {
-	readonly closed: boolean;
-	readonly stdout: string;
-	readonly stderr: string;
-	readonly hostStopped?: boolean;
-};
-const CLOSED: CloseResult = { closed: true, stdout: "", stderr: "" };
-
-async function disconnectDaemon(
-	sessionName: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<CloseResult> {
-	const result = await runAgentBrowser({
-		args: ["--session", sessionName, "--json", "close"],
-		cwd,
-		env,
-		timeoutMs: 10_000,
-	});
-	return {
-		closed: result.exitCode === 0,
-		stdout: result.stdout,
-		stderr: result.spawnError ?? result.stderr,
-	};
-}
-
-async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
-	const ownedTargets = getOwnedTargets(record);
-	if (ownedTargets.length === 0) {
-		return CLOSED;
-	}
-	const endpoint = parseBrowserEndpoint(record.port, record.browserId);
-	if (endpoint === undefined) {
-		return CLOSED;
-	}
-	const verification = await verifyBrowserEndpoint(endpoint);
-	if (verification === "mismatch") {
-		return CLOSED;
-	}
-	if (verification === "inconclusive") {
-		return {
-			closed: false,
-			stdout: "",
-			stderr: `Could not verify the shared browser on CDP port ${record.port}; retry cleanup.`,
-		};
-	}
-	const failed: string[] = [];
-	for (const targetId of ownedTargets) {
-		const status = await closeTargetViaCdp(record.port, targetId);
-		if (status === "host-down") {
-			return CLOSED;
-		}
-		if (status === "failed") {
-			failed.push(targetId);
-		}
-	}
-	if (failed.length > 0) {
-		return {
-			closed: false,
-			stdout: "",
-			stderr: `Failed to close tab ${failed.join(", ")} on shared CDP port ${record.port}.`,
-		};
-	}
-	return CLOSED;
-}
-
-const REAP_CALLBACKS = {
-	closeRecordedTarget,
-	readActiveDaemonPid,
-	disconnectDaemon,
-};
-
-async function hasTarget(port: number, targetId: string): Promise<boolean> {
-	const pages = await listPageTargets(port);
-	return pages.some((target) => target.id === targetId);
 }
 
 function refreshOwnersMarkerIfNeeded(
 	path: string,
-	prev: SharedSessionRecord,
+	prev: SharedSessionRecord | undefined,
 	next: SharedSessionRecord,
 ): void {
 	if (!existsSync(path) || JSON.stringify(next) !== JSON.stringify(prev)) {
@@ -350,6 +229,39 @@ function liveOwners(record: SharedSessionRecord | undefined, ownerPid: number): 
 	return [...new Set([...(record?.owners ?? []).filter(isProcessAlive), ownerPid])];
 }
 
+async function stopReleasedHosts(
+	released: readonly HostReference[],
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	lockedPath?: string,
+): Promise<boolean> {
+	return maybeStopUnusedSharedHost({
+		released,
+		...(lockedPath !== undefined ? { lockedPath } : {}),
+		cwd,
+		env,
+	});
+}
+
+function attachedTo(record: SharedSessionRecord | undefined, profileDir: string): boolean {
+	return record?.port !== undefined && record.profileDir === profileDir;
+}
+
+async function finishPendingAttachment(
+	path: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	pending: HostReference | undefined,
+): Promise<void> {
+	if (pending === undefined) {
+		return;
+	}
+	const current = readSessionMarker(path)?.pendingApproval?.attachment;
+	if (current?.port !== pending.port || current.browserId !== pending.browserId) {
+		await stopReleasedHosts([pending], cwd, env, path);
+	}
+}
+
 /** Own the root daemon and serialize its commands and approval slot. */
 export async function withSharedSessionOwner<T>(
 	options: {
@@ -370,30 +282,31 @@ export async function withSharedSessionOwner<T>(
 	}) => Promise<T>,
 ): Promise<T> {
 	const { sessionName, ownerPid, config, profileOverride, cwd, env } = options;
-	const path = markerPath(getSharedProfilesRoot(env), sessionName);
+	const path = sessionPath(sessionName, cwd, env);
 	return withSessionLock(
 		`${path}.lock`,
 		async () => {
 			const targetProfileDir = resolveSharedProfileDir(config, profileOverride, env).profileDir;
-			const { record: prev, expired } = await readLiveAttachmentRecord({
+			const {
+				record: prev,
+				expired,
+				expiredAttachment,
+			} = await readLiveAttachmentRecord({
 				path,
 				sessionName,
 				cwd,
 				env,
 			});
 			const owners = liveOwners(prev, ownerPid);
+			const provenance = { ...daemonInventory(cwd, env), sessionName, owners };
 			const baseRecord: SharedSessionRecord =
-				prev === undefined ? { daemonOnly: true, owners } : { ...prev, owners };
-			const attached = prev?.port !== undefined && prev.profileDir === targetProfileDir;
+				prev === undefined ? { daemonOnly: true, ...provenance } : { ...prev, ...provenance };
+			const attached = attachedTo(prev, targetProfileDir);
 			const needsHostReservation = options.reserveProfileHost === true && !attached;
 			const record: SharedSessionRecord = needsHostReservation
 				? { ...baseRecord, attachingProfileDir: targetProfileDir }
 				: baseRecord;
-			if (prev === undefined) {
-				writeSessionMarker(path, record);
-			} else {
-				refreshOwnersMarkerIfNeeded(path, prev, record);
-			}
+			refreshOwnersMarkerIfNeeded(path, prev, record);
 			try {
 				const state = { path, record, expired };
 				if (options.reserveProfileHost === true && attached) {
@@ -408,6 +321,12 @@ export async function withSharedSessionOwner<T>(
 				if (needsHostReservation) {
 					clearAttachingProfileDir(path, targetProfileDir);
 				}
+				await finishPendingAttachment(
+					path,
+					cwd,
+					env,
+					expiredAttachment ?? prev?.pendingApproval?.attachment,
+				);
 			}
 		},
 		options.signal,
@@ -570,9 +489,24 @@ async function attachmentDaemonPid(
 export async function ensureSessionAttachedLocked(
 	options: AttachmentOptions,
 ): Promise<RunProcessResult | undefined> {
+	const { host, sessionName, cwd } = options;
 	const env = options.env ?? process.env;
+	const path = sessionPath(sessionName, cwd, env);
+	try {
+		return await attachLocked(options, path, env);
+	} catch (error) {
+		clearAttachingProfileDir(path, host.profileDir);
+		await stopReleasedHosts([host], cwd, env, path);
+		throw error;
+	}
+}
+
+async function attachLocked(
+	options: AttachmentOptions,
+	path: string,
+	env: NodeJS.ProcessEnv,
+): Promise<RunProcessResult | undefined> {
 	const { sessionName, host, cwd } = options;
-	const path = markerPath(getSharedProfilesRoot(env), sessionName);
 	options.signal?.throwIfAborted();
 	const record = readSessionMarker(path);
 	const owners = liveOwners(record, options.ownerPid ?? process.pid);
@@ -600,6 +534,16 @@ export async function ensureSessionAttachedLocked(
 		cwd,
 		env,
 	});
+	if (prev !== undefined && !sameHost) {
+		writeSessionMarker(path, {
+			daemonOnly: true,
+			sessionName,
+			...daemonInventory(cwd, env),
+			owners,
+			attachingProfileDir: host.profileDir,
+		});
+		await stopReleasedHosts([prev], cwd, env, path);
+	}
 	const existingTarget = await resolveReusableTarget(prev, sameHost, host.port);
 	const attempt = await attachSessionTab({
 		sessionName,
@@ -656,7 +600,7 @@ async function closeSessionRecordLocked(options: {
 	readonly env: NodeJS.ProcessEnv;
 }): Promise<{
 	readonly result: CloseResult;
-	readonly releasedRecord?: AttachedSessionRecord;
+	readonly releasedRecord?: SharedSessionRecord;
 }> {
 	const { location, sessionName, ownerPid, cwd, env } = options;
 	const record = readSessionMarker(location);
@@ -674,34 +618,69 @@ async function closeSessionRecordLocked(options: {
 	if (!target.closed) {
 		return { result: target };
 	}
-	const alive = (await readActiveDaemonPid(sessionName, cwd, env)) !== undefined;
-	const daemon = alive ? await disconnectDaemon(sessionName, cwd, env) : CLOSED;
+	const daemonEnv = inventoryEnv(record, env);
+	const status = await inspectActiveDaemonPid(sessionName, cwd, daemonEnv);
+	if (status.status === "unknown") {
+		return {
+			result: {
+				closed: false,
+				stdout: "",
+				stderr: `Cannot verify browser daemon PID ${status.pid}; retry cleanup.`,
+			},
+		};
+	}
+	const daemon =
+		status.status === "live" ? await disconnectDaemon(sessionName, cwd, daemonEnv) : CLOSED;
 	if (daemon.closed) {
 		rmSync(location, { force: true });
 	}
 	return {
 		result: daemon,
-		...(daemon.closed && record.port !== undefined ? { releasedRecord: record } : {}),
+		...(daemon.closed ? { releasedRecord: record } : {}),
 	};
 }
 
-async function finishSharedClose(options: {
-	readonly result: CloseResult;
-	readonly releasedRecord: AttachedSessionRecord | undefined;
+async function releaseSessionPath(options: {
+	readonly path: string;
+	readonly sessionName: string;
+	readonly ownerPid: number | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal: AbortSignal | undefined;
 }): Promise<CloseResult> {
-	if (!options.result.closed) {
-		return options.result;
+	const { path, cwd, env } = options;
+	const { result, releasedRecord } = await withSessionLock(
+		`${path}.lock`,
+		() => closeSessionRecordLocked({ ...options, location: path }),
+		options.signal,
+	);
+	if (!result.closed || releasedRecord === undefined) {
+		return result;
 	}
-	const hostStopped = await maybeStopUnusedSharedHost({
-		releasedRecord: options.releasedRecord,
-		cwd: options.cwd,
-		env: options.env,
-		callbacks: REAP_CALLBACKS,
-		verifiedProfileEndpoint,
-	});
-	return hostStopped ? { ...options.result, hostStopped: true } : options.result;
+	const hostStopped = await stopReleasedHosts(hostReferences(releasedRecord), cwd, env);
+	return hostStopped ? { ...result, hostStopped: true } : result;
+}
+
+function releasePaths(
+	path: string,
+	sessionName: string,
+	ownerPid: number | undefined,
+	env: NodeJS.ProcessEnv,
+): Set<string> {
+	const paths = new Set<string>();
+	if (existsSync(path) || existsSync(`${path}.lock`)) {
+		paths.add(path);
+	}
+	if (ownerPid !== undefined) {
+		for (const location of listTabMarkerFiles(env)) {
+			const record = readSessionMarker(location);
+			if (record?.sessionName === sessionName && record.managedRoot === undefined) {
+				paths.add(location);
+			}
+		}
+	}
+
+	return paths;
 }
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
@@ -714,33 +693,26 @@ export async function closeSharedAttachedSession(options: {
 }): Promise<CloseResult> {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
-	const path = markerPath(getSharedProfilesRoot(env), sessionName);
-	if (!existsSync(path) && !existsSync(`${path}.lock`)) {
-		return finishSharedClose({
-			result: CLOSED,
-			releasedRecord: undefined,
+	const path = sessionPath(sessionName, cwd, env);
+	const paths = releasePaths(path, sessionName, ownerPid, env);
+	if (paths.size === 0 && ownerPid === undefined) {
+		await stopReleasedHosts([], cwd, env);
+	}
+	let result = CLOSED;
+	for (const location of paths) {
+		const closed = await releaseSessionPath({
+			path: location,
 			cwd,
 			env,
+			ownerPid,
+			sessionName,
+			signal: options.signal,
 		});
+		if (!closed.closed || (closed.hostStopped === true && result.closed)) {
+			result = closed;
+		}
 	}
-	const { result, releasedRecord } = await withSessionLock(
-		`${path}.lock`,
-		() =>
-			closeSessionRecordLocked({
-				location: path,
-				sessionName,
-				ownerPid,
-				cwd,
-				env,
-			}),
-		options.signal,
-	);
-	return finishSharedClose({
-		result,
-		releasedRecord,
-		cwd,
-		env,
-	});
+	return result;
 }
 
 /**

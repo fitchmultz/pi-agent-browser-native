@@ -3,6 +3,13 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import {
+	initRuntime,
+	shutdownManaged,
+} from "../../extensions/agent-browser/lib/managed-sessions.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { createSharedFixtureTracker } from "../shared-fixtures.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
 	buildJsonEnvelopeResult,
@@ -19,6 +26,8 @@ import {
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
+	createTestExtensionContext,
+	createTestExtensionHarness,
 	createTestToolContext,
 	expectRecord,
 	getFirstText,
@@ -26,6 +35,348 @@ import {
 } from "../helpers.js";
 
 const tempDirs: string[] = [];
+const fixtures = createSharedFixtureTracker();
+afterEach(() => fixtures.cleanup());
+
+async function managedFixture() {
+	const dir = mkdtempSync(join(tmpdir(), "piab-managed-"));
+	tempDirs.push(dir);
+	const log = join(dir, "calls");
+	const bin = join(dir, "agent-browser-fixture");
+	writeFileSync(
+		bin,
+		`#!/usr/bin/env node
+const fs=require("node:fs"),path=require("node:path");
+const args=process.argv.slice(2);
+if(args[0]==="--fake-daemon"){setInterval(()=>{},60000);return;}
+const log=${JSON.stringify(log)};
+const close=args.includes("close");
+const name=args[args.indexOf("--session")+1];
+const config=args.includes("--config")?JSON.parse(fs.readFileSync(args[args.indexOf("--config")+1])):{};
+const ns=args.includes("--namespace")?args[args.indexOf("--namespace")+1]:process.env.AGENT_BROWSER_NAMESPACE??config.namespace;
+const base=process.env.AGENT_BROWSER_SOCKET_DIR;
+const inventory=ns?path.join(base,"namespaces",ns,"run"):base;
+const pidFile=path.join(inventory,name+".pid");
+fs.mkdirSync(inventory,{recursive:true});
+if(!close || process.env.FAIL)fs.writeFileSync(pidFile,process.env.FAKE_DAEMON_PID);
+else fs.rmSync(pidFile,{force:true});
+fs.appendFileSync(log,JSON.stringify({name,close,namespace:process.env.AGENT_BROWSER_NAMESPACE,dir:process.env.AGENT_BROWSER_SOCKET_DIR})+"\\n");
+if(process.env.OVERLAP){
+ const end=Date.now()+1200;
+ while(fs.readFileSync(log,"utf8").trim().split("\\n").length<2){
+ if(Date.now()>end)process.exit(3);
+ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+ }
+}
+if(close && process.env.DELAY_CLOSE){
+ const started=process.env.DELAY_CLOSE;
+ fs.writeFileSync(started,"");
+ const end=Date.now()+900;
+ while(!fs.existsSync(started+".release") && Date.now()<end)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+}
+if(close && process.env.FAIL==="plain"){console.log(" Confirmation required: close");return;}
+if(close && process.env.FAIL==="exit")process.exit(1);
+if(close && process.env.FAIL==="hang")setInterval(()=>{},1000);
+console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confirm"?{confirmation_required:true,confirmation_id:"c",action:"close"}:{name}}));
+`,
+		{ mode: 0o755 },
+	);
+	const env = createIsolatedTestEnv({
+		HOME: dir,
+		PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-config"),
+		PI_AGENT_BROWSER_BIN: bin,
+		PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+		AGENT_BROWSER_SOCKET_DIR: "run",
+		FAKE_DAEMON_PID: String(fixtures.spawnFakeDaemonProcess(bin)),
+		PI_AGENT_BROWSER_MODE: "ephemeral",
+	});
+	const root = "managed-root";
+	const ctx = await createTestToolContext(dir, root);
+	function worker() {
+		const runtime = initRuntime({ freshSessions: new Set() });
+		const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
+		const run = (args: string[], fresh = false, signal?: AbortSignal) =>
+			tool.execute(
+				"managed",
+				{ args, timeoutMs: 1000, ...(fresh ? { sessionMode: "fresh" } : {}) },
+				signal,
+				undefined,
+				ctx,
+			);
+		const quit = (disposition: "handoff" | "provisional" | "release" | "reload" = "release") =>
+			shutdownManaged({
+				runtime,
+				cwd: dir,
+				env,
+				root,
+				ownerPid: process.pid,
+				event:
+					disposition === "reload"
+						? { type: "session_shutdown", reason: "reload" }
+						: { type: "session_shutdown", reason: "quit", disposition },
+			});
+		return { runtime, run, quit };
+	}
+	const calls = () =>
+		readFileSync(log, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => parseJsonRecord(line));
+	return { dir, root, worker, calls, env, bin };
+}
+
+nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" }, () => {
+	for (const [mode, reason] of [
+		["ephemeral", "reload"],
+		["profile", "handoff"],
+		["auto-connect", "provisional"],
+	] as const) {
+		nodeIt(
+			`retains the ${mode} root across a child exit and ${reason}, then closes on replacement quit`,
+			async () => {
+				const { worker, env, calls } = await managedFixture();
+				env.PI_AGENT_BROWSER_MODE = mode;
+				const parent = worker(),
+					child = worker();
+				await parent.run(["get", "title"]);
+				await child.run(["get", "title"]);
+				if (reason === "reload") {
+					await parent.quit(reason);
+					await child.quit();
+				} else {
+					await child.quit();
+					await parent.quit(reason);
+				}
+				assert.equal(calls().length, 2);
+				await worker().quit();
+				assert.equal(calls().length, 3);
+				assert.equal(calls()[2]?.close, true);
+				assert.equal(calls()[2]?.name, calls()[0]?.name);
+			},
+		);
+	}
+
+	nodeIt(
+		"retains unverifiable leases and discards dead fresh, bypass and root leases without dispatching close",
+		async () => {
+			const { worker, calls, dir, env } = await managedFixture();
+			const { run, runtime, quit } = worker();
+			await run(["get", "title"], true);
+			await run(["get", "title"]);
+			await run(["--headed", "get", "title"]);
+			const paths = [...runtime.managed.keys()];
+			assert.equal(paths.length, 3);
+			if (process.platform === "darwin") {
+				const previous = env.PATH;
+				env.PATH = dir;
+				assert.equal((await quit()).length, 3);
+				assert.equal(runtime.managed.size, 3);
+				assert.ok(paths.every((path) => existsSync(path)));
+				env.PATH = previous;
+			}
+			rmSync(join(dir, "run"), { recursive: true });
+			env.AGENT_BROWSER_CONFIRM_ACTIONS = "close";
+			assert.deepEqual(await quit(), []);
+			assert.equal(calls().length, 3);
+			assert.equal(runtime.managed.size, 0);
+			assert.ok(paths.every((path) => !existsSync(path)));
+		},
+	);
+
+	nodeIt("does not let an older close discard a concurrent reopen", async () => {
+		const { worker, env, dir, calls } = await managedFixture();
+		const { run, quit, runtime } = worker();
+		await run(["get", "title"], true);
+		const start = join(dir, "close-start");
+		env.DELAY_CLOSE = start;
+		const closing = run(["close"], true);
+		try {
+			for (let i = 0; i < 80 && !existsSync(start); i++) {
+				await sleep(10);
+			}
+			assert.ok(existsSync(start));
+			await run(["open", "about:blank"], true);
+		} finally {
+			writeFileSync(start + ".release", "");
+			await closing;
+		}
+		assert.equal((await closing).isError, false);
+		assert.equal(runtime.managed.size, 1);
+		assert.equal(runtime.freshSessions.size, 1);
+		assert.ok([...runtime.managed.keys()].every((path) => existsSync(path)));
+		delete env.DELAY_CLOSE;
+		await quit();
+		assert.deepEqual(
+			calls().map((call) => call.close),
+			[false, true, false, true],
+		);
+		assert.equal(new Set(calls().map((call) => call.name)).size, 1);
+	});
+
+	nodeIt(
+		"adopts failed reload cleanup for both bypass and fresh sessions in the replacement instance",
+		async () => {
+			const { worker, env, calls } = await managedFixture();
+			const old = worker();
+			await old.run(["--headed", "get", "title"]);
+			await old.run(["get", "title"], true);
+			const paths = [...old.runtime.managed.keys()];
+			env.FAIL = "exit";
+			assert.equal((await old.quit("reload")).length, 2);
+			assert.ok(paths.every((path) => existsSync(path)));
+			delete env.FAIL;
+			assert.deepEqual(await worker().quit(), []);
+			assert.equal(calls().filter((call) => call.close === true).length, 4);
+			assert.ok(paths.every((path) => !existsSync(path)));
+		},
+	);
+
+	nodeIt("retains a plain-text close confirmation until the daemon really closes", async () => {
+		const { worker, env, calls } = await managedFixture();
+		const { run, runtime, quit } = worker();
+		await run(["get", "title"], true);
+		env.FAIL = "plain";
+		const parked = await run(["--json", "false", "close"], true);
+		assert.match(getFirstText(parked.content), /Confirmation required:/u);
+		assert.equal(runtime.freshSessions.size, 1);
+		delete env.FAIL;
+		await quit();
+		assert.equal(calls().length, 3);
+	});
+
+	nodeIt(
+		"resolves --config namespace relative to the launching cwd and honors explicit overrides",
+		async () => {
+			const { worker, env, dir, calls } = await managedFixture();
+			writeFileSync(join(dir, "other.json"), JSON.stringify({ namespace: "configured" }));
+			const { run, quit } = worker();
+			const command = ["--config", "other.json", "get", "title"];
+			await run(command, true);
+			env.AGENT_BROWSER_NAMESPACE = "environment";
+			await run(command, true);
+			await run(["--namespace", "argument", ...command], true);
+			env.AGENT_BROWSER_NAMESPACE = "replacement";
+			await quit();
+			assert.deepEqual(
+				calls()
+					.filter((call) => call.close === true)
+					.map((call) => String(call.namespace))
+					.sort((a, b) => a.localeCompare(b)),
+				["argument", "configured", "environment"],
+			);
+		},
+	);
+	nodeIt(
+		"keeps fresh sessions isolated by namespace and shuts down direct modes in their original inventory",
+		async () => {
+			const { worker, env, calls, dir } = await managedFixture();
+			const { run, quit, runtime } = worker();
+			for (const namespace of ["first", "second", "first"]) {
+				await run(["--namespace", namespace, "open", "about:blank"], true);
+			}
+			const [a, b, c] = calls();
+			assert.ok(a && b && c);
+			assert.notEqual(a.name, b.name);
+			assert.equal(a.name, c.name);
+			for (const mode of ["ephemeral", "profile", "auto-connect"]) {
+				env.PI_AGENT_BROWSER_MODE = mode;
+				env.AGENT_BROWSER_NAMESPACE = mode;
+				assert.equal((await run(["get", "title"])).isError, false);
+			}
+			await run(["--session", "user", "get", "title"]);
+			env.AGENT_BROWSER_NAMESPACE = "other";
+			env.AGENT_BROWSER_SOCKET_DIR = "elsewhere";
+			assert.deepEqual(await quit(), []);
+			const closes = calls().filter((call) => call.close === true);
+			assert.deepEqual(
+				closes
+					.map((call) => String(call.namespace))
+					.sort((left, right) => left.localeCompare(right)),
+				["auto-connect", "ephemeral", "first", "profile", "second"],
+			);
+			assert.ok(closes.every((call) => call.dir === join(dir, "run") && call.name !== "user"));
+			assert.equal(runtime.managed.size, 0);
+		},
+	);
+
+	nodeIt(
+		"retains ownership on failed, interrupted, timed out, missing and approval-pending closes and retries shutdown",
+		async () => {
+			const { env, worker, bin } = await managedFixture();
+			const { run, quit, runtime } = worker();
+			await run(["open", "about:blank"], true);
+			const [name] = runtime.freshSessions;
+			for (const fail of ["exit", "abort", "missing", "hang", "confirm"]) {
+				env.FAIL = fail;
+				env.PI_AGENT_BROWSER_BIN = fail === "missing" ? bin + "-missing" : bin;
+				const result = await run(
+					["close"],
+					true,
+					fail === "abort" ? AbortSignal.abort() : undefined,
+				);
+				if (fail === "hang") {
+					assert.equal(result.details.timedOut, true);
+				}
+				if (fail === "abort") {
+					assert.equal(result.details.aborted, true);
+				}
+				assert.deepEqual([...runtime.freshSessions], [name]);
+			}
+			await run(["--headed", "close"]);
+			await run(["close"]);
+			assert.equal(runtime.managed.size, 3);
+			assert.equal((await quit()).length, 3);
+			assert.equal(runtime.managed.size, 3);
+			delete env.FAIL;
+			assert.deepEqual(await quit(), []);
+			assert.equal(runtime.managed.size, 0);
+		},
+	);
+
+	nodeIt(
+		"lets simultaneous bypass calls enter the CLI together and releases only the final instance",
+		async () => {
+			const { worker, calls, env } = await managedFixture();
+			const first = worker(),
+				second = worker();
+			const args = ["--namespace", "browser", "get", "title"];
+			env.OVERLAP = "1";
+			const results = await Promise.all([first.run(args), second.run(args)]);
+			assert.ok(results.every((result) => result.isError === false));
+			delete env.OVERLAP;
+			await first.quit();
+			assert.equal(calls().length, 2);
+			await second.quit();
+			assert.equal(calls().length, 3);
+			assert.equal(calls()[2]?.close, true);
+			assert.equal(calls()[2]?.namespace, "browser");
+		},
+	);
+
+	for (const disposition of ["handoff", "provisional"] as const) {
+		nodeIt(
+			`releases a ${disposition} bypass lease on replacement quit without another command`,
+			async () => {
+				const { worker, calls, env, dir, root } = await managedFixture();
+				const first = worker();
+				await first.run(["--headed", "get", "title"]);
+				await first.quit(disposition);
+				assert.equal(calls().length, 1);
+				const harness = createTestExtensionHarness();
+				agentBrowserExtension(harness.pi, { env });
+				const shutdown = harness.shutdownHandlers[0];
+				assert.ok(shutdown);
+				await shutdown(
+					{ type: "session_shutdown", reason: "quit" },
+					await createTestExtensionContext(dir, root),
+				);
+				assert.equal(calls().length, 2);
+				assert.equal(calls()[1]?.close, true);
+				assert.equal(calls()[1]?.name, calls()[0]?.name);
+			},
+		);
+	}
+});
 
 // Minimal valid 1x1 PNG bytes.
 const TINY_PNG = Buffer.from(

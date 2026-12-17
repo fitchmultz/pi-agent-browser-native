@@ -1,0 +1,157 @@
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
+import { isHostWatcher } from "./process-identity.js";
+
+const watchFile = (dir: string) => join(dir, ".pi-host-watch.pid");
+const label = (dir: string, pid: number) => `pi-agent-browser-watch:${pid}:${dir}`;
+
+// The shell is only a wakeup filter. The CLI re-reads and locks the records before cleanup.
+// JSON emitted by writeSessionMarker is compact and owners is always a numeric array.
+const WATCH = `
+host=$1 profile=$2 session=$3 interval=$4 grace=$5 tabs=$6 needle=$7 node=$8 cli=$9
+trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null; fi; exit 0' TERM
+set -f
+has_owner() {
+  found=0
+  set +f
+  for file in "$tabs"/*.json; do
+    set -f
+    [ -f "$file" ] || continue
+    line=
+    IFS= read -r line < "$file" || [ -n "$line" ] || continue
+    case "$line" in *"$needle"*) ;; *) continue ;; esac
+    found=1
+    owners=\${line#*'"owners":['}
+    owners=\${owners%%]*}
+    IFS=,
+    for pid in $owners; do
+      case "$pid" in ''|*[!0-9]*) continue ;; esac
+      if kill -0 "$pid" 2>/dev/null; then return 0; fi
+    done
+  done
+  return 1
+}
+while kill -0 "$host" 2>/dev/null; do
+  sleep "$interval" &
+  timer=$!
+  wait "$timer"
+  timer=
+  kill -0 "$host" 2>/dev/null || exit 0
+  grace=$((grace - 1))
+  if has_owner; then
+    grace=$5
+  elif [ "$found" = 1 ] || [ "$grace" -le 0 ]; then
+    if PI_AGENT_BROWSER_WATCH_PID=$$ "$node" "$cli" _reap-host "$profile" "$session"; then exit 0; fi
+    grace=$5
+  fi
+done
+`;
+
+function milliseconds(value: string | undefined, fallback: number): number {
+	const ms = Number(value);
+	return Number.isSafeInteger(ms) && ms > 0 ? ms : fallback;
+}
+
+function watchEnv(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const resolved = { ...env };
+	for (const key of ["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_SOCKET_DIR", "PI_AGENT_BROWSER_BIN"]) {
+		const value = env[key];
+		if (
+			value === undefined ||
+			value === "" ||
+			(key === "PI_AGENT_BROWSER_BIN" && !/[/\\]/u.test(value))
+		) {
+			continue;
+		}
+		resolved[key] = resolveNativePath(value, cwd);
+	}
+	return resolved;
+}
+
+export function startHostWatch(
+	options: {
+		readonly profileDir: string;
+		readonly hostSession?: string;
+		readonly env: NodeJS.ProcessEnv;
+		readonly cwd: string;
+	},
+	pid: number,
+): void {
+	const { profileDir, hostSession, env, cwd } = options;
+	if (hostSession === undefined) {
+		return;
+	}
+	if (
+		!["darwin", "linux", "android"].includes(process.platform) ||
+		env.PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG === "1" ||
+		env.PI_AGENT_BROWSER_KEEP_HOST === "1"
+	) {
+		return;
+	}
+	const root = fileURLToPath(new URL("../../../", import.meta.url));
+	const cli = join(root, "scripts", "config-cli.mjs");
+	if (!existsSync(cli) || !existsSync(join(root, "dist", "cli", "config.js"))) {
+		return;
+	}
+	const interval = milliseconds(env.PI_AGENT_BROWSER_HOST_WATCH_MS, 30000);
+	const grace = milliseconds(env.PI_AGENT_BROWSER_ORPHAN_GRACE_MS, 60000);
+	const profiles = getSharedProfilesRoot(env);
+	const child = spawn(
+		"/bin/sh",
+		[
+			"-c",
+			WATCH,
+			label(profileDir, pid),
+			String(pid),
+			profileDir,
+			hostSession,
+			String(interval / 1000),
+			String(Math.ceil(grace / interval)),
+			join(profiles, ".pi-tabs"),
+			JSON.stringify(profileDir),
+			process.execPath,
+			cli,
+		],
+		{
+			detached: true,
+			stdio: "ignore",
+			cwd: profileDir,
+			env: {
+				...watchEnv(cwd, env),
+				PI_AGENT_BROWSER_PROFILE_ROOT: profiles,
+				PI_AGENT_BROWSER_WATCH_HOST_PID: String(pid),
+			},
+		},
+	);
+	child.once("error", () => {
+		/* An unavailable shell must not prevent browser startup. */
+	});
+	child.unref();
+	if (child.pid !== undefined) {
+		writeFileSync(watchFile(profileDir), String(child.pid), { mode: 0o600 });
+	}
+}
+
+export function watcherPid(profileDir: string): number | undefined {
+	try {
+		const pid = Number(readFileSync(watchFile(profileDir), "utf8"));
+		return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function stopHostWatch(profileDir: string, hostPid: number): Promise<void> {
+	const pid = watcherPid(profileDir);
+	if (pid !== undefined && (await isHostWatcher(pid, label(profileDir, hostPid)))) {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			/* Already exited with the host. */
+		}
+	}
+	rmSync(watchFile(profileDir), { force: true });
+}

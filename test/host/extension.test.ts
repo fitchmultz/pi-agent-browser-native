@@ -38,6 +38,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { createSharedFixtureTracker } from "../shared-fixtures.js";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
@@ -521,10 +522,16 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
 			const logPath = join(dir, "calls.jsonl");
 			const fakeBin = join(dir, "custom-ab");
+			const fixture = createSharedFixtureTracker();
 			writeFileSync(
 				fakeBin,
 				`#!/usr/bin/env node
 const fs = require("node:fs");
+if(process.argv.includes("--fake-daemon")){setInterval(()=>{},60000);return;}
+const name=process.argv[process.argv.indexOf("--session")+1];
+const pidFile=require("node:path").join(process.env.AGENT_BROWSER_SOCKET_DIR,name+".pid");
+if(process.argv.includes("close"))fs.rmSync(pidFile,{force:true});
+else fs.writeFileSync(pidFile,process.env.FAKE_DAEMON_PID);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
 console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, error: null }));
 `,
@@ -532,6 +539,9 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 			chmodSync(fakeBin, 0o755);
 			try {
 				const customEnv = createIsolatedTestEnv({
+					AGENT_BROWSER_SOCKET_DIR: dir,
+					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+					FAKE_DAEMON_PID: String(fixture.spawnFakeDaemonProcess(fakeBin)),
 					PI_AGENT_BROWSER_BIN: fakeBin,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
 					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
@@ -609,6 +619,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
 				assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
 			} finally {
+				await fixture.cleanup();
 				rmSync(dir, { recursive: true, force: true });
 			}
 		},

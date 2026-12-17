@@ -1,0 +1,287 @@
+import type { SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { buildRootSessionName } from "./session.js";
+import { runAgentBrowser, type RunProcessResult } from "./process.js";
+import { probeProcess } from "./process-identity.js";
+import { withSessionLock } from "./profile-lock.js";
+import { listTabMarkerFiles } from "./shared-reap.js";
+import {
+	closeSucceeded,
+	scopedMarkerPath,
+	type DaemonInventory,
+	inventoryDirectory,
+	inventoryEnv,
+	inspectActiveDaemonPid,
+} from "./shared-session.js";
+import {
+	readSessionMarker,
+	writeSessionMarker,
+	type ManagedLease,
+	type SharedSessionRecord,
+} from "./tab-sync.js";
+
+interface ManagedSession extends DaemonInventory {
+	readonly sessionName: string;
+	readonly freshKey?: string;
+	readonly generation: number;
+	readonly bypass: boolean;
+}
+
+export interface BrowserToolRuntime {
+	readonly freshSessions: Set<string>;
+	readonly bypassSessions?: Set<string>;
+	readonly activeFreshSessions?: Map<string, string>;
+	readonly managed?: Map<string, ManagedSession>;
+	readonly instance?: string;
+}
+
+export function initRuntime(runtime: BrowserToolRuntime): Required<BrowserToolRuntime> {
+	return Object.assign(runtime, {
+		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
+		bypassSessions: runtime.bypassSessions ?? new Set<string>(),
+		managed: runtime.managed ?? new Map<string, ManagedSession>(),
+		instance: runtime.instance ?? randomUUID(),
+	});
+}
+
+type Runtime = Required<BrowserToolRuntime>;
+
+export function sessionKey(name: string, inventory: DaemonInventory): string {
+	return JSON.stringify([name, inventoryDirectory(inventory)]);
+}
+
+function forget(runtime: Runtime, key: string): void {
+	const session = runtime.managed.get(key);
+	if (session === undefined) {
+		return;
+	}
+	runtime.managed.delete(key);
+	const { sessionName, freshKey } = session;
+	if (freshKey !== undefined) {
+		runtime.freshSessions.delete(sessionName);
+		if (runtime.activeFreshSessions.get(freshKey) === sessionName) {
+			runtime.activeFreshSessions.delete(freshKey);
+		}
+	}
+	if (session.bypass) {
+		runtime.bypassSessions.delete(sessionName);
+	}
+}
+
+function writeLeases(
+	path: string,
+	record: SharedSessionRecord,
+	leases: readonly ManagedLease[],
+): void {
+	writeSessionMarker(path, {
+		...record,
+		owners: [...new Set(leases.map((lease) => lease.pid))],
+		leases,
+	});
+}
+
+function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
+	return (record?.leases ?? []).filter((lease) => probeProcess(lease.pid) !== "dead");
+}
+
+interface TrackingRequest {
+	readonly runtime: Runtime;
+	readonly inventory: DaemonInventory;
+	readonly sessionName: string;
+	readonly freshKey?: string;
+	readonly isClose: boolean;
+	readonly bypass: boolean;
+	readonly root: string;
+	readonly ownerPid: number;
+	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+let nextGeneration = 0;
+
+/** Publish a generation before waiting on the file lock: even a queued open supersedes a close. */
+function track(request: TrackingRequest, path: string): ManagedSession {
+	const { runtime, sessionName, inventory, freshKey, bypass } = request;
+	const session: ManagedSession = {
+		...inventory,
+		sessionName,
+		bypass,
+		generation: ++nextGeneration,
+		...(freshKey !== undefined ? { freshKey } : {}),
+	};
+	runtime.managed.set(path, session);
+	if (freshKey !== undefined) {
+		runtime.activeFreshSessions.set(freshKey, sessionName);
+		runtime.freshSessions.add(sessionName);
+	}
+	if (bypass) {
+		runtime.bypassSessions.add(sessionName);
+	}
+	return session;
+}
+
+/** A sibling with its own lease must not consume a same-PID worker's pending handoff. */
+function leaseOwner(
+	leases: readonly ManagedLease[],
+	instance: string,
+	pid: number,
+): (lease: ManagedLease) => boolean {
+	if (leases.some((lease) => lease.id === instance)) {
+		return (lease) => lease.id === instance;
+	}
+	return (lease) => lease.handoff === true && lease.pid === pid;
+}
+
+function registerLease(request: TrackingRequest, path: string): void {
+	const { runtime, ownerPid, sessionName, inventory, root } = request;
+	const leases = liveLeases(readSessionMarker(path));
+	const own = leaseOwner(leases, runtime.instance, ownerPid);
+	const others = leases.filter((lease) => !own(lease));
+	writeLeases(
+		path,
+		{
+			daemonOnly: true,
+			sessionName,
+			...inventory,
+			owners: [],
+			managedRoot: buildRootSessionName(root),
+		},
+		[...others, { id: runtime.instance, pid: ownerPid }],
+	);
+}
+
+function finishClose(runtime: Runtime, path: string, session: ManagedSession): void {
+	if (runtime.managed.get(path)?.generation !== session.generation) {
+		return;
+	}
+	const record = readSessionMarker(path);
+	const others = liveLeases(record).filter((lease) => lease.id !== runtime.instance);
+	if (record !== undefined && others.length > 0) {
+		writeLeases(path, record, others);
+	} else {
+		rmSync(path, { force: true });
+	}
+	forget(runtime, path);
+}
+
+export async function runManaged<T extends { readonly proc: RunProcessResult }>(
+	request: TrackingRequest,
+	run: () => Promise<T>,
+): Promise<T> {
+	const { runtime, inventory, sessionName, env } = request;
+	const path = scopedMarkerPath(`${sessionName}.managed`, inventory, env);
+	const session = track(request, path);
+	await withSessionLock(`${path}.lock`, async () => registerLease(request, path), request.signal);
+	const result = await run();
+	if (request.isClose && closeSucceeded(result.proc)) {
+		await withSessionLock(`${path}.lock`, async () => finishClose(runtime, path, session));
+	}
+	return result;
+}
+
+async function shutdownClose(name: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+	const status = await inspectActiveDaemonPid(name, cwd, env);
+	if (status.status === "dead") {
+		return;
+	}
+	if (status.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${status.pid}; retry cleanup.`);
+	}
+	const result = await runAgentBrowser({
+		args: ["--json", "--session", name, "close"],
+		env,
+		cwd,
+		timeoutMs: 5000,
+	});
+	if (!closeSucceeded(result)) {
+		throw new Error(`Could not close browser session ${name}; cleanup is still pending.`);
+	}
+}
+
+type ShutdownEvent = SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" };
+
+function isHandoff(event: ShutdownEvent): boolean {
+	return (
+		event.reason === "quit" &&
+		(event.disposition === "handoff" || event.disposition === "provisional")
+	);
+}
+
+export function keepsRootAttachment(event: ShutdownEvent): boolean {
+	return event.reason === "reload" || isHandoff(event);
+}
+
+interface Shutdown {
+	readonly runtime: Runtime;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly root: string;
+	readonly ownerPid: number;
+	readonly event: ShutdownEvent;
+}
+
+function keepSession(record: SharedSessionRecord, event: ShutdownEvent): boolean {
+	return record.sessionName === record.managedRoot
+		? keepsRootAttachment(event)
+		: isHandoff(event) && record.sessionName?.startsWith("pi-bypass-") === true;
+}
+
+async function releaseLocked(path: string, options: Shutdown): Promise<void> {
+	const { runtime, cwd, env, ownerPid, event } = options;
+	const record = readSessionMarker(path);
+	if (record?.sessionName === undefined) {
+		forget(runtime, path);
+		return;
+	}
+	const leases = liveLeases(record);
+	const own = leaseOwner(leases, runtime.instance, ownerPid);
+	const handoff = () =>
+		writeLeases(
+			path,
+			record,
+			leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
+		);
+	if (keepSession(record, event)) {
+		handoff();
+		return;
+	}
+	const others = leases.filter((entry) => !own(entry));
+	if (others.length > 0) {
+		writeLeases(path, record, others);
+	} else {
+		try {
+			await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env));
+		} catch (error) {
+			if (event.reason === "reload") {
+				handoff();
+			}
+			throw error;
+		}
+		rmSync(path, { force: true });
+	}
+	forget(runtime, path);
+}
+
+export async function shutdownManaged(options: Shutdown): Promise<string[]> {
+	const { runtime, env, root, ownerPid } = options;
+	const paths = new Set(runtime.managed.keys());
+	const managedRoot = buildRootSessionName(root);
+	for (const path of listTabMarkerFiles(env)) {
+		const record = readSessionMarker(path);
+		if (
+			record?.managedRoot === managedRoot &&
+			record.leases?.some((entry) => entry.pid === ownerPid && entry.handoff === true) === true
+		) {
+			paths.add(path);
+		}
+	}
+	const results = await Promise.allSettled(
+		[...paths].map((path) => withSessionLock(`${path}.lock`, () => releaseLocked(path, options))),
+	);
+	return results.flatMap((result) =>
+		result.status === "rejected"
+			? [result.reason instanceof Error ? result.reason.message : "Browser cleanup failed."]
+			: [],
+	);
+}

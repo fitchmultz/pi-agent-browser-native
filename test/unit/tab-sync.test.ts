@@ -16,6 +16,7 @@ import {
 	getFirstText,
 	parseJsonRecord,
 } from "../helpers.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import { createSharedFixtureTracker } from "../shared-fixtures.js";
 
 const fixtures = createSharedFixtureTracker();
@@ -163,7 +164,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
 			const ctx = await createTestToolContext(dir, "tab-sync-session");
 			const sessionName = buildRootSessionName("tab-sync-session");
-			const marker = join(profileRoot, ".pi-tabs", `${sessionName}.json`);
+			const marker = sessionPath(sessionName, dir, env);
 
 			// 1) Tab sync: attach creates T2 -> tab new adds T3 -> switch moves active to T_OTHER -> close removes T2 -> batch adds T4.
 			await tool.execute(

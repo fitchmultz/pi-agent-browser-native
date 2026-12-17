@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { dirname, join, sep } from "node:path";
 import type { Server } from "node:http";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
@@ -201,7 +203,7 @@ const SCRUBBED_TEST_ENV_KEYS = [
 ] as const;
 
 export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env };
+	const env: NodeJS.ProcessEnv = { ...process.env, PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "1" };
 	for (const key of SCRUBBED_TEST_ENV_KEYS) {
 		delete env[key];
 	}
@@ -211,6 +213,10 @@ export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS
 		} else {
 			env[key] = value;
 		}
+	}
+	const bin = env.PI_AGENT_BROWSER_BIN;
+	if (env.PI_AGENT_BROWSER_PROFILE_ROOT === undefined && bin?.startsWith(tmpdir() + sep) === true) {
+		env.PI_AGENT_BROWSER_PROFILE_ROOT = join(dirname(bin), "test-profiles");
 	}
 	return env;
 }

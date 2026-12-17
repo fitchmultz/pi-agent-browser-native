@@ -31,6 +31,14 @@ import {
 	detectPreferredBrowserExecutable,
 	resolveWorkingDirectory,
 } from "./config.js";
+import { startHostWatch, stopHostWatch } from "./host-watch.js";
+import {
+	closeSucceeded,
+	inspectActiveDaemonPid,
+	readActiveDaemonPid,
+	daemonInventory,
+	inventoryEnv,
+} from "./shared-session.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
 import { inspectProfileBrowserProcess, probeProcess } from "./process-identity.js";
 import {
@@ -171,7 +179,7 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 	};
 }
 
-function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
+export function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
 	try {
 		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
 		if (record !== undefined) {
@@ -231,10 +239,7 @@ export async function readVerifiedProcessMarker(
 	return marker;
 }
 
-function writeProcessMarker(
-	path: string,
-	record: ProcessMarkerRecord & { readonly creationTime: string },
-): void {
+function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	writeFileSync(
 		temp,
@@ -305,7 +310,7 @@ async function spawnDetachedBrowser(
 	executablePath: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
-	options: { readonly verifyStayAliveMs?: number } = {},
+	options: { readonly verifyStayAliveMs?: number; readonly onSpawn?: (pid: number) => void } = {},
 ): Promise<number> {
 	return new Promise<number>((resolvePromise, rejectPromise) => {
 		const child = spawn(executablePath, [...args], {
@@ -354,6 +359,13 @@ async function spawnDetachedBrowser(
 				return;
 			}
 			child.unref();
+			try {
+				options.onSpawn?.(pid);
+			} catch (error) {
+				child.kill("SIGTERM");
+				finishError(error instanceof Error ? error : new Error(String(error)));
+				return;
+			}
 			if (verifyMs <= 0) {
 				settled = true;
 				cleanup();
@@ -428,6 +440,7 @@ async function waitForDirectHostEndpoint(options: {
 }
 
 export async function startDirectHeadlessHost(options: {
+	readonly hostSession?: string;
 	readonly executablePath: string;
 	readonly profileDir: string;
 	readonly cwd: string;
@@ -454,13 +467,17 @@ export async function startDirectHeadlessHost(options: {
 		...buildDirectBrowserFlags(options.env, options.cwd),
 		"about:blank",
 	];
-	const pid = await spawnDetachedBrowser(options.executablePath, args, options.env, {
-		verifyStayAliveMs: POLL_MS,
-	});
 	const markerPath = hostMarkerPath(options.profileDir);
-	const browser = await captureLaunchedProcess(pid, options.executablePath, markerPath);
-	writeProcessMarker(markerPath, browser);
 	try {
+		const pid = await spawnDetachedBrowser(options.executablePath, args, options.env, {
+			verifyStayAliveMs: POLL_MS,
+			onSpawn(spawnedPid) {
+				writeProcessMarker(markerPath, { pid: spawnedPid, executablePath: options.executablePath });
+				startHostWatch(options, spawnedPid);
+			},
+		});
+		const browser = await captureLaunchedProcess(pid, options.executablePath, markerPath);
+		writeProcessMarker(markerPath, browser);
 		return await waitForDirectHostEndpoint({
 			browser,
 			profileDir: options.profileDir,
@@ -468,9 +485,18 @@ export async function startDirectHeadlessHost(options: {
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	} catch (error) {
-		const ownership = await inspectProfileBrowserProcess(browser, options.profileDir);
-		if (ownership.kind === "match") {
-			sendSigtermSafely(pid);
+		const record = readProcessMarker(markerPath);
+		const live = await readLiveProcessMarker(markerPath);
+		if (live?.identity === "match") {
+			await terminateMarkedBrowser(
+				markerPath,
+				live,
+				browserTiming.sigtermGraceMs,
+				`Shared browser (PID ${live.pid}) is still running.`,
+			);
+		}
+		if (record !== undefined && live?.identity !== "unknown") {
+			await stopHostWatch(options.profileDir, record.pid);
 		}
 		throw error;
 	}
@@ -494,6 +520,49 @@ async function terminateMarkedBrowser(
 		}
 	}
 	rmSync(markerPath, { force: true });
+}
+
+function delegatedPath(profileDir: string): string {
+	return join(profileDir, ".pi-delegated.json");
+}
+
+function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const path = delegatedPath(profileDir);
+	if (!existsSync(path)) {
+		return env;
+	}
+	const data: unknown = JSON.parse(readFileSync(path, "utf8"));
+	return isRecord(data) && typeof data.socketDir === "string" && typeof data.namespace === "string"
+		? inventoryEnv({ socketDir: data.socketDir, namespace: data.namespace }, env)
+		: env;
+}
+
+async function closeDelegatedDaemon(options: {
+	readonly profileDir: string;
+	readonly hostSession: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const { profileDir, hostSession, cwd } = options;
+	const env = delegatedEnv(profileDir, options.env);
+	const daemon = await inspectActiveDaemonPid(hostSession, cwd, env);
+	if (daemon.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}.`);
+	}
+	if (daemon.status === "live") {
+		const result = await runAgentBrowser({
+			args: ["--json", "--session", hostSession, "close"],
+			cwd,
+			env,
+			timeoutMs: 10000,
+		});
+		if (!closeSucceeded(result)) {
+			throw new Error(
+				result.spawnError ?? formatFailureDetail(result.stderr, result.stdout, result.exitCode),
+			);
+		}
+	}
+	rmSync(delegatedPath(profileDir), { force: true });
 }
 
 export async function stopSharedHostLocked(options: {
@@ -523,15 +592,13 @@ export async function stopSharedHostLocked(options: {
 		}
 	} else {
 		const endpoint = marker === undefined ? readBrowserEndpoint(options.profileDir) : undefined;
-		await runAgentBrowser({
-			args: ["--session", options.hostSession, "close"],
-			cwd: options.cwd,
-			env: options.env,
-			timeoutMs: 10_000,
-		});
+		await closeDelegatedDaemon(options);
 		if (endpoint !== undefined && (await closeHostViaCdp(endpoint))) {
 			await sleepRef(250);
 		}
+	}
+	if (marker !== undefined) {
+		await stopHostWatch(options.profileDir, marker.pid);
 	}
 	rmSync(headedHoldMarkerPath(options.profileDir), { force: true });
 	rmSync(join(options.profileDir, "DevToolsActivePort"), { force: true });
@@ -662,8 +729,11 @@ async function launchFallbackAuthWindow(options: {
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
 	}
+	const inventory = daemonInventory(options.cwd, authEnv);
+	writeFileSync(delegatedPath(options.profileDir), JSON.stringify(inventory), { mode: 0o600 });
 	if (options.headed) {
-		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify(endpoint), {
+		const pid = await readActiveDaemonPid(options.hostSession, options.cwd, authEnv);
+		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify({ ...endpoint, pid }), {
 			mode: 0o600,
 		});
 	} else {
@@ -753,16 +823,8 @@ export async function startAgentBrowserHostProcess(options: {
 	readonly signal?: AbortSignal;
 }): Promise<BrowserEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
-	const stalePortFile = join(profileDir, "DevToolsActivePort");
-	if (existsSync(stalePortFile)) {
-		rmSync(stalePortFile, { force: true });
-	}
-	await runAgentBrowser({
-		args: ["--session", hostSession, "close"],
-		cwd,
-		env,
-		timeoutMs: 5_000,
-	});
+	await closeDelegatedDaemon(options);
+	rmSync(join(profileDir, "DevToolsActivePort"), { force: true });
 	const executablePath = resolveDirectBrowserExecutable(config, env);
 	const launchArgs = buildHostLaunchArgs({
 		hostSession,
@@ -792,5 +854,9 @@ export async function startAgentBrowserHostProcess(options: {
 			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 		);
 	}
+	writeFileSync(delegatedPath(profileDir), JSON.stringify(daemonInventory(cwd, env)), {
+		mode: 0o600,
+	});
+	rmSync(headedHoldMarkerPath(profileDir), { force: true });
 	return endpoint;
 }

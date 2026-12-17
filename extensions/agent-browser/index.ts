@@ -7,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "./lib/browser-tool.js";
 import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib/config.js";
-import { runAgentBrowser } from "./lib/process.js";
+import { initRuntime, shutdownManaged, keepsRootAttachment } from "./lib/managed-sessions.js";
 import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
 import type { OpenSharedAuthResult } from "./lib/direct-browser.js";
 import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
@@ -61,20 +61,6 @@ function buildAuthCommandResult(
 		headless,
 	};
 }
-function keepsBypassSessions(
-	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
-): boolean {
-	return (
-		event.reason === "quit" &&
-		(event.disposition === "handoff" || event.disposition === "provisional")
-	);
-}
-
-function keepsRootAttachment(
-	event: SessionShutdownEvent & { disposition?: "handoff" | "provisional" | "release" },
-): boolean {
-	return event.reason === "reload" || keepsBypassSessions(event);
-}
 
 export interface AgentBrowserExtensionOptions {
 	readonly env?: NodeJS.ProcessEnv;
@@ -111,11 +97,7 @@ export default function agentBrowserExtension(
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
-	const runtime = {
-		freshSessions: new Set<string>(),
-		activeFreshSessions: new Map<string, string>(),
-		bypassSessions: new Set<string>(),
-	};
+	const runtime = initRuntime({ freshSessions: new Set<string>() });
 
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
@@ -176,32 +158,25 @@ export default function agentBrowserExtension(
 	pi.on("session_shutdown", async (event, ctx) => {
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
 		const keepAttachments = keepsRootAttachment(event);
-		const keepBypassSessions = keepsBypassSessions(event);
-		const bypassSessions = keepBypassSessions ? [] : [...runtime.bypassSessions];
-		if (!keepBypassSessions) {
-			runtime.bypassSessions.clear();
+
+		const ownerPid = resolveOwnerPid(ctx);
+		const root = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
+		const failures = await shutdownManaged({
+			runtime,
+			cwd: safeCwd,
+			env,
+			ownerPid,
+			root,
+			event,
+		});
+		for (const message of failures) {
+			ctx.ui.notify(message, "warning");
 		}
-		const sessions = [...runtime.freshSessions, ...bypassSessions];
-		runtime.freshSessions.clear();
-		runtime.activeFreshSessions.clear();
-		await Promise.all(
-			sessions.map((sessionName) =>
-				runAgentBrowser({
-					args: ["--session", sessionName, "close"],
-					cwd: safeCwd,
-					env,
-					timeoutMs: 5_000,
-				}).catch(() => undefined),
-			),
-		);
 		if (keepAttachments) {
 			return;
 		}
-		const ownerPid = resolveOwnerPid(ctx);
 		const result = await closeSharedAttachedSession({
-			sessionName: buildRootSessionName(
-				resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid),
-			),
+			sessionName: buildRootSessionName(root),
 			cwd: safeCwd,
 			ownerPid,
 			env,

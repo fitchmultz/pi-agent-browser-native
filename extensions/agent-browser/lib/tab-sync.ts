@@ -10,7 +10,18 @@ export interface TabSyncUpdate {
 	readonly targetId: string;
 }
 
+export interface ManagedLease {
+	readonly pid: number;
+	readonly id: string;
+	readonly handoff?: boolean;
+}
+
 interface SessionOwners {
+	readonly sessionName?: string;
+	readonly socketDir?: string;
+	readonly namespace?: string;
+	readonly managedRoot?: string;
+	readonly leases?: readonly ManagedLease[];
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
@@ -113,11 +124,25 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 		: undefined;
 }
 
+function isManagedLease(value: unknown): value is ManagedLease {
+	return (
+		isRecord(value) &&
+		typeof value.pid === "number" &&
+		typeof value.id === "string" &&
+		(value.handoff === undefined || typeof value.handoff === "boolean")
+	);
+}
+
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 	const attachingProfileDir = nonEmptyString(record.attachingProfileDir);
 	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
 		owners: parseNumberArray(record.owners),
+		...(typeof record.sessionName === "string" ? { sessionName: record.sessionName } : {}),
+		...(typeof record.socketDir === "string" ? { socketDir: record.socketDir } : {}),
+		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
+		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
+		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
 		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),

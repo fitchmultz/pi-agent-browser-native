@@ -21,6 +21,7 @@ import { runCli } from "../../extensions/agent-browser/cli.js";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import {
 	buildDirectBrowserFlags,
+	readLiveProcessMarker,
 	startDirectHeadlessHost,
 } from "../../extensions/agent-browser/lib/direct-browser.js";
 import { readProcessCreationTime } from "../../extensions/agent-browser/lib/process-identity.js";
@@ -648,12 +649,16 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.match(authOut.stdout, /Opened clean sign-in browser/u);
 				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
 				assert.equal(existsSync(`${profileDir}.lock`), false);
-				assert.equal(existsSync(agentLogPath), true);
+				assert.equal(existsSync(agentLogPath), false, "cold auth must not spawn a host daemon");
 
-				const headlessOut = await runCliSubprocess(["auth", "--headless"], env);
+				const headlessOut = await runCliSubprocess(["auth", "--headless"], {
+					...env,
+					PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "0",
+				});
 				assert.match(headlessOut.stdout, /Switched shared browser/u);
 				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+				assert.equal(existsSync(join(profileDir, ".pi-host-watch.pid")), false);
 				assert.equal(existsSync(`${profileDir}.lock`), false);
 
 				// Delegated CLI auth (positive idleTimeoutMs) states clearly that it is not no-CDP clean sign-in.
@@ -720,7 +725,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 
 				await stopSharedHost({ config, cwd: dir, env });
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
-				assert.equal(existsSync(agentLog), true);
+				assert.equal(existsSync(agentLog), false, "no delegated daemon to close");
 
 				// The unrelated live process must still be alive (never SIGTERMed).
 				assert.doesNotThrow(() => {
@@ -768,9 +773,13 @@ setInterval(() => {}, 60_000);
 				await sleep(25);
 			}
 			const spawnedPid = Number(readFileSync(pidFile, "utf8").trim());
+			const marker = await readLiveProcessMarker(join(profileDir, ".pi-host.json"));
 			assert.ok(spawnedPid > 0, `expected fake browser PID > 0, got ${spawnedPid}`);
 			ac.abort();
 			await assert.rejects(startPromise);
+			assert.equal(marker?.identity, "match");
+			assert.equal(marker.pid, spawnedPid);
+			assert.equal(marker.executablePath, fakeChrome);
 			let alive = true;
 			for (let i = 0; i < 40 && alive; i++) {
 				try {

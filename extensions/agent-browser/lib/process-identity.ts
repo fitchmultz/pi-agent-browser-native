@@ -93,6 +93,14 @@ async function readProcessCmdline(
 	}
 }
 
+export async function isHostWatcher(pid: number, label: string): Promise<boolean> {
+	if (probeProcess(pid) !== "live") {
+		return false;
+	}
+	const command = await readProcessCmdline(pid);
+	return command?.argv?.includes(label) ?? command?.raw?.includes(label) ?? false;
+}
+
 function isDaemonBinaryToken(
 	token: string,
 	configuredBin: string,
@@ -168,14 +176,16 @@ async function verifyDaemonProcess(
 	configuredBin: string,
 	platform: NodeJS.Platform,
 	env: NodeJS.ProcessEnv,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
 	if (platform === "win32") {
 		const winProc = await readWindowsProcess(pid, env);
-		return matchesWindowsDaemonExecutable(winProc?.executablePath, configuredBin);
+		return winProc?.executablePath === undefined
+			? undefined
+			: matchesWindowsDaemonExecutable(winProc.executablePath, configuredBin);
 	}
 	const info = await readProcessCmdline(pid, platform, env);
-	if (info === undefined) {
-		return false;
+	if (info === undefined || info.raw === "") {
+		return undefined;
 	}
 	const configuredBase = basename(configuredBin).toLowerCase();
 	return info.argv !== undefined
@@ -187,20 +197,33 @@ async function verifyDaemonProcess(
  * Verify a live PID belongs to an `agent-browser` daemon (and not an unrelated process that
  * recycled the PID after the daemon exited).
  */
+export async function inspectDaemonProcess(
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Promise<"live" | "dead" | "unknown"> {
+	const status = probeProcess(pid);
+	if (status !== "live") {
+		return status;
+	}
+	const configuredBin =
+		platform === "win32" ? resolveWindowsAgentBrowser(env) : getAgentBrowserBinary(env);
+	const matches =
+		configuredBin === undefined
+			? undefined
+			: await verifyDaemonProcess(pid, configuredBin, platform, env);
+	if (matches === undefined) {
+		return probeProcess(pid) === "dead" ? "dead" : "unknown";
+	}
+	return matches ? "live" : "dead";
+}
+
 export async function matchesAgentBrowserDaemonProcess(
 	pid: number,
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
-	if (probeProcess(pid) !== "live") {
-		return false;
-	}
-	const configuredBin =
-		platform === "win32" ? resolveWindowsAgentBrowser(env) : getAgentBrowserBinary(env);
-	if (configuredBin === undefined) {
-		return false;
-	}
-	return verifyDaemonProcess(pid, configuredBin, platform, env);
+	return (await inspectDaemonProcess(pid, env, platform)) === "live";
 }
 
 const PROFILE_FLAG = "--user-data-dir";
