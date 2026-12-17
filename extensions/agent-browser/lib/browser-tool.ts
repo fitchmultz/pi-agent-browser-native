@@ -17,6 +17,7 @@ import {
 	collectScreenshotPaths,
 	hasText,
 	MAX_BATCH_IMAGES,
+	parseProcessJson,
 	pickNonEmpty,
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
@@ -53,7 +54,11 @@ import {
 } from "./shared-browser.js";
 import { recordCommandApproval, replayApproval, runSharedConfirmation } from "./shared-session.js";
 import { renderOverflow } from "./spill.js";
-import { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError } from "./tab-sync.js";
+import {
+	extractParsedTabSyncUpdates,
+	isStaleCdpError,
+	reportsUnexpectedLaunch,
+} from "./tab-sync.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
 
@@ -224,7 +229,7 @@ function shouldReattachSharedCall(proc: RunProcessResult): boolean {
 		return true;
 	}
 	return (
-		proc.spill?.unexpectedLocalBrowser === true || didUnexpectedlyLaunchLocalBrowser(proc.stdout)
+		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc))
 	);
 }
 
@@ -237,12 +242,16 @@ function syncSharedTabsAfterRun(
 		return undefined;
 	}
 	try {
-		syncAttachedSessionTabs({
-			path,
-			parsed: ctx.parsed,
-			stdout: proc.stdout,
-			...(proc.spill?.tabUpdates !== undefined ? { spillUpdates: proc.spill.tabUpdates } : {}),
-		});
+		const updates =
+			proc.spill?.tabUpdates ?? extractParsedTabSyncUpdates(ctx.parsed, parseProcessJson(proc));
+		if (updates.length > 0) {
+			syncAttachedSessionTabs({
+				path,
+				parsed: ctx.parsed,
+				stdout: proc.stdout,
+				spillUpdates: updates,
+			});
+		}
 		return undefined;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -271,16 +280,20 @@ function approvalResult(proc: RunProcessResult): RoutedRunResult {
 async function runWithSharedTab(
 	req: SharedRunRequest,
 	run: () => Promise<RoutedRunResult & { readonly parked: boolean }>,
+	precheckDaemonPid?: () => Promise<number | null>,
 ): Promise<RoutedRunResult> {
 	const { ctx, sessionName, childEnv } = req;
 	const attach = async (forceReattach: boolean) => {
-		const host = await ensureSharedHost({
-			config: ctx.config,
-			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
-			cwd: ctx.cwd,
-			env: ctx.env,
-			...(ctx.signal ? { signal: ctx.signal } : {}),
-		});
+		const [host, precheckedDaemonPid] = await Promise.all([
+			ensureSharedHost({
+				config: ctx.config,
+				...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+				cwd: ctx.cwd,
+				env: ctx.env,
+				...(ctx.signal ? { signal: ctx.signal } : {}),
+			}),
+			forceReattach ? undefined : precheckDaemonPid?.(),
+		]);
 		return ensureSessionAttachedLocked({
 			ownerPid: ctx.ownerPid,
 			sessionName,
@@ -289,6 +302,7 @@ async function runWithSharedTab(
 			env: childEnv,
 			background: req.background,
 			forceReattach,
+			...(precheckedDaemonPid !== undefined ? { precheckedDaemonPid } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
 	};
@@ -364,7 +378,7 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			};
 			const result = await (ctx.parsed.readsExplicitUrl
 				? dispatch()
-				: runWithSharedTab(req, dispatch));
+				: runWithSharedTab(req, dispatch, state.precheckDaemonPid));
 			const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
 			return { ...result, ...(warning !== undefined ? { tabSyncWarning: warning } : {}) };
 		},

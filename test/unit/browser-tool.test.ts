@@ -3,9 +3,19 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import {
+	buildJsonEnvelopeResult,
+	parseProcessJson,
+} from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { resolveWatchdogTimeoutMs } from "../../extensions/agent-browser/lib/process.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	extractParsedTabSyncUpdates,
+	reportsUnexpectedLaunch,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -136,6 +146,58 @@ afterEach(() => {
 });
 
 nodeDescribe("agent_browser tool execution", () => {
+	nodeIt(
+		"parses each shared response once without stripping metadata from the cached value",
+		async (t) => {
+			const cwd = tmpdir();
+			const args = ["tab", "new"];
+			const parsed = parseArgv(args);
+			const context = {
+				cwd,
+				parsed,
+				redactedArgs: args,
+				timeoutMs: 1000,
+				route: {
+					kind: "shared",
+					sessionName: "test",
+					isFresh: false,
+					effectiveMode: "shared",
+					injectedFlags: [],
+				},
+			} as const;
+			const data = { targetId: "tab-2", lifecycle: { launched: true }, token: "secret" };
+			const stdout = JSON.stringify({ success: true, data });
+			const proc = { stdout, stderr: "", exitCode: 0, timedOut: false, aborted: false };
+			const parse = t.mock.method(JSON, "parse");
+			assert.equal(
+				await recordCommandApproval({
+					path: join(cwd, "unused"),
+					cwd,
+					env: {},
+					sessionName: "test",
+					proc,
+				}),
+				false,
+			);
+			const rendered = buildJsonEnvelopeResult(proc, context);
+			assert.doesNotMatch(getFirstText(rendered.content), /lifecycle|secret/u);
+			assert.equal(reportsUnexpectedLaunch(parseProcessJson(proc)), true);
+			assert.deepEqual(extractParsedTabSyncUpdates(parsed, parseProcessJson(proc)), [
+				{ action: "new", targetId: "tab-2" },
+			]);
+			assert.deepEqual(parseProcessJson(proc), { success: true, data });
+			assert.equal(parse.mock.callCount(), 1);
+
+			const malformed = { ...proc, stdout: '{"success":' };
+			assert.equal(parseProcessJson(malformed), undefined);
+			assert.equal(
+				getFirstText(buildJsonEnvelopeResult(malformed, context).content),
+				malformed.stdout,
+			);
+			assert.equal(parse.mock.callCount(), 2);
+		},
+	);
+
 	nodeIt(
 		"runs single spawn with zero hidden probes, strips lifecycle noise, and returns structuredContent",
 		async () => {

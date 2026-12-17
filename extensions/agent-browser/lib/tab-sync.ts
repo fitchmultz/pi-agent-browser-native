@@ -200,6 +200,27 @@ export function parseJsonSafe(stdout: string): unknown {
 	}
 }
 
+export interface JsonProcessOutput {
+	readonly stdout: string;
+	readonly stdoutSpilled?: boolean;
+}
+
+const processJson = new WeakMap<JsonProcessOutput, { readonly value: unknown }>();
+
+/** Shared consumers inspect the same immutable response; skip only when stdout itself overflowed. */
+export function parseProcessJson(proc: JsonProcessOutput): unknown {
+	if (proc.stdoutSpilled === true) {
+		return undefined;
+	}
+	const cached = processJson.get(proc);
+	if (cached !== undefined) {
+		return cached.value;
+	}
+	const value = parseJsonSafe(proc.stdout);
+	processJson.set(proc, { value });
+	return value;
+}
+
 /** Classify a parsed `tab` command into a marker sync action, or undefined for read-only/non-tab calls. */
 export function classifyTabAction(
 	command: string | undefined,
@@ -258,11 +279,14 @@ export function extractTabSyncUpdates(
 	if (parsed.command !== "tab" && parsed.command !== "batch") {
 		return [];
 	}
-	const json = parseJsonSafe(stdout);
+	return extractParsedTabSyncUpdates(parsed, parseJsonSafe(stdout));
+}
+
+export function extractParsedTabSyncUpdates(parsed: ParsedArgv, json: unknown): TabSyncUpdate[] {
 	if (parsed.command === "tab") {
 		return extractSingleTabUpdate(parsed, json);
 	}
-	if (!Array.isArray(json)) {
+	if (parsed.command !== "batch" || !Array.isArray(json)) {
 		return [];
 	}
 	return json
@@ -294,7 +318,10 @@ export function isStaleCdpError(output: string): boolean {
  * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
  */
 export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
-	const parsed = parseJsonSafe(stdout);
+	return reportsUnexpectedLaunch(parseJsonSafe(stdout));
+}
+
+export function reportsUnexpectedLaunch(parsed: unknown): boolean {
 	if (Array.isArray(parsed)) {
 		return parsed.some((step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result));
 	}

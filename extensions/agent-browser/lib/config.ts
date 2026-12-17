@@ -13,7 +13,6 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
 import {
 	CONFIG_KEY_SPECS,
@@ -36,6 +35,17 @@ import {
 	type ProfilePolicy,
 	type WebSearchProvider,
 } from "./config-keys.js";
+import {
+	resolveCommandSecret,
+	resolveCommandSecretAsync,
+	resolveSecretDescriptor,
+} from "./config-secrets.js";
+
+export {
+	clearSecretCache,
+	hasConfiguredSecretSource,
+	isUncachedCommandSecret,
+} from "./config-secrets.js";
 
 export {
 	CONFIG_KEY_SPECS,
@@ -59,7 +69,33 @@ export {
 	type WebSearchProvider,
 };
 
-const execAsync = promisify(exec);
+function runShellSecretCommand(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+): Promise<string> {
+	return new Promise<string>((resolvePromise, rejectPromise) => {
+		const child = exec(
+			command,
+			{
+				cwd: resolveWorkingDirectory(),
+				encoding: "utf8",
+				timeout: 10_000,
+				env,
+				signal,
+			},
+			(error, stdout) => {
+				if (error !== null) {
+					rejectPromise(new Error(error.message, { cause: error }));
+					return;
+				}
+				resolvePromise(stdout);
+			},
+		);
+		// Match synchronous stdio:"ignore" so helpers probing stdin receive immediate EOF instead of hanging.
+		child.stdin?.end();
+	});
+}
 
 export interface BrowserProfileConfig {
 	readonly name?: string;
@@ -116,17 +152,6 @@ interface RawConfigLayer {
 const VALID_MODES = new Set<BrowserMode>(VALID_BROWSER_MODES);
 const VALID_PROVIDERS = new Set<WebSearchProvider>(VALID_SEARCH_PROVIDERS);
 const VALID_SEARCH_TYPE_SET = new Set<ExaSearchType>(VALID_SEARCH_TYPES);
-
-let commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
-
-function getEnvSecretCache(env: NodeJS.ProcessEnv): Map<string, string> {
-	let cache = commandSecretCache.get(env);
-	if (cache === undefined) {
-		cache = new Map<string, string>();
-		commandSecretCache.set(env, cache);
-	}
-	return cache;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -652,58 +677,6 @@ export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
 	return resolveUncachedConfig(candidatePaths, env.PI_AGENT_BROWSER_MODE);
 }
 
-type SecretDescriptor =
-	| { readonly kind: "value"; readonly value: string | undefined }
-	| { readonly kind: "command"; readonly command: string };
-
-function parseEnvVarReference(configured: string): string | undefined {
-	if (configured.startsWith("${")) {
-		if (!configured.endsWith("}")) {
-			return undefined;
-		}
-		const envName = configured.slice(2, -1).trim();
-		return envName.length > 0 ? envName : undefined;
-	}
-	const envName = configured.slice(1).trim();
-	return envName.length > 0 ? envName : undefined;
-}
-
-function resolveEnvSecret(configured: string, env: NodeJS.ProcessEnv): SecretDescriptor {
-	const envName = parseEnvVarReference(configured);
-	const val = envName !== undefined ? env[envName]?.trim() : undefined;
-	return { kind: "value", value: hasText(val) ? val : undefined };
-}
-
-function resolveSecretDescriptor(
-	configured: string | undefined,
-	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv,
-): SecretDescriptor {
-	const trimmed = configured?.trim();
-	if (!hasText(trimmed)) {
-		const fallback = env[fallbackEnvName]?.trim();
-		return { kind: "value", value: hasText(fallback) ? fallback : undefined };
-	}
-	if (trimmed.startsWith("$")) {
-		return resolveEnvSecret(trimmed, env);
-	}
-	if (trimmed.startsWith("!")) {
-		const command = trimmed.slice(1).trim();
-		return command.length > 0 ? { kind: "command", command } : { kind: "value", value: undefined };
-	}
-	return { kind: "value", value: trimmed };
-}
-
-/** Check whether a configured secret or fallback env var is present without executing `!command`. */
-export function hasConfiguredSecretSource(
-	configured: string | undefined,
-	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
-	return descriptor.kind === "command" || hasText(descriptor.value);
-}
-
 /** Resolve Pi-style secret syntax: literal value, `$ENV_VAR`, `${ENV_VAR}`, or `!shell command`. */
 export function resolveSecretValue(
 	configured: string | undefined,
@@ -714,59 +687,15 @@ export function resolveSecretValue(
 	if (descriptor.kind === "value") {
 		return descriptor.value;
 	}
-	const cache = getEnvSecretCache(env);
-	const cached = cache.get(descriptor.command);
-	if (cached !== undefined) {
-		return cached;
-	}
-	try {
-		const out = execSync(descriptor.command, {
+	return resolveCommandSecret(descriptor.command, env, () =>
+		execSync(descriptor.command, {
 			cwd: resolveWorkingDirectory(),
 			encoding: "utf8",
 			timeout: 10_000,
 			env,
 			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		if (out.length > 0) {
-			cache.set(descriptor.command, out);
-			return out;
-		}
-		return undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-async function runSecretCommandAsync(
-	command: string,
-	env: NodeJS.ProcessEnv,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
-	const cache = getEnvSecretCache(env);
-	const cached = cache.get(command);
-	if (cached !== undefined) {
-		return cached;
-	}
-	try {
-		const { stdout } = await execAsync(command, {
-			cwd: resolveWorkingDirectory(),
-			encoding: "utf8",
-			timeout: 10_000,
-			env,
-			...(signal ? { signal } : {}),
-		});
-		const trimmed = stdout.trim();
-		if (trimmed.length > 0) {
-			cache.set(command, trimmed);
-			return trimmed;
-		}
-		return undefined;
-	} catch (error) {
-		if (signal?.aborted === true) {
-			throw new Error("Secret resolution aborted.", { cause: error });
-		}
-		return undefined;
-	}
+		}),
+	);
 }
 
 /** Async, signal-aware secret resolver so `!command` credentials never block the event loop or ignore aborts. */
@@ -776,18 +705,14 @@ export async function resolveSecretValueAsync(
 	env: NodeJS.ProcessEnv = process.env,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	if (signal?.aborted === true) {
-		throw new Error("Secret resolution aborted.");
-	}
+	signal?.throwIfAborted();
 	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
 	if (descriptor.kind === "value") {
 		return descriptor.value;
 	}
-	return runSecretCommandAsync(descriptor.command, env, signal);
-}
-
-export function clearSecretCache(): void {
-	commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
+	return resolveCommandSecretAsync(descriptor.command, env, signal, (sharedSignal) =>
+		runShellSecretCommand(descriptor.command, env, sharedSignal),
+	);
 }
 
 function readOrInitConfigRoot(filePath: string): Record<string, unknown> {

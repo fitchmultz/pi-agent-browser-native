@@ -14,6 +14,9 @@ import { resolvePathSafe } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
+import { parseProcessJson } from "./tab-sync.js";
+
+export { parseProcessJson };
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_BATCH_IMAGES = 4;
@@ -159,17 +162,8 @@ function parseObjectEnvelope(parsed: Record<string, unknown>): ParsedEnvelope | 
 	};
 }
 
-function parseUpstreamJson(stdout: string): ParsedEnvelope | undefined {
-	const trimmed = stdout.trim();
-	if (trimmed.length === 0) {
-		return undefined;
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(trimmed);
-	} catch {
-		return undefined;
-	}
+function parseUpstreamJson(proc: RunProcessResult): ParsedEnvelope | undefined {
+	const parsed = parseProcessJson(proc);
 	if (Array.isArray(parsed)) {
 		return parseBatchEnvelope(parsed);
 	}
@@ -796,7 +790,7 @@ export function buildJsonEnvelopeResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
 ): AgentToolResult<AgentBrowserDetails> {
-	const envelope = parseUpstreamJson(proc.stdout);
+	const envelope = parseUpstreamJson(proc);
 	const ok = proc.exitCode === 0 && (envelope ? envelope.ok : true);
 	const redactedData = envelope ? redactValue(envelope.data) : undefined;
 	const screenshotPaths = ok

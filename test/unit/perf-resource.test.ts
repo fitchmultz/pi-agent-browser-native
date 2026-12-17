@@ -24,15 +24,23 @@ import {
 import { planSessionRoute } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
+	ensureSessionAttachedLocked,
 	ensureSharedHost,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { reapDeadTabMarkers } from "../../extensions/agent-browser/lib/shared-reap.js";
+import {
+	markerPath,
+	readSessionMarker,
+	writeSessionMarker,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
 	listenOnLoopback,
 	parseJsonRecord,
 } from "../helpers.js";
+import { createSharedFixtureTracker } from "../shared-fixtures.js";
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -184,6 +192,158 @@ setInterval(() => {}, 60_000);
 }
 
 nodeDescribe("performance & resource utilization fixes", () => {
+	nodeIt(
+		"skips the internal tab version check by default and honors an explicit override",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-attach-env-"));
+			tempDirs.push(dir);
+			const cdp = await startCdpWithWsClose([]);
+			const bin = join(dir, "fake-agent-browser");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROWSER_NO_VERSION_CHECK ?? "unset"}}));
+`,
+				{ mode: 0o755 },
+			);
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const host = {
+				port: cdp.port,
+				browserId: "/devtools/browser/perf-fixture",
+				profileDir: join(dir, "profile"),
+				hostSession: "host",
+				profileLabel: "default",
+			};
+			for (const override of [undefined, "0"]) {
+				const env = createIsolatedTestEnv({
+					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+					AGENT_BROWSER_SOCKET_DIR: dir,
+					PI_AGENT_BROWSER_BIN: bin,
+					AGENT_BROWSER_NO_VERSION_CHECK: override,
+				});
+				const sessionName = `attach-${override ?? "default"}`;
+				const options = {
+					sessionName,
+					cwd: dir,
+					env,
+					ownerPid: process.pid,
+					config,
+					reserveProfileHost: true,
+				};
+				await withSharedSessionOwner(options, async ({ path, precheckDaemonPid }) => {
+					assert.equal(precheckDaemonPid, undefined);
+					await ensureSessionAttachedLocked({ ...options, host });
+					const marker = readSessionMarker(path);
+					assert.ok(marker?.port !== undefined);
+					assert.equal(marker.targetId, override ?? "1");
+					assert.equal(env.AGENT_BROWSER_NO_VERSION_CHECK, override);
+				});
+			}
+		},
+	);
+
+	nodeIt(
+		"checks an attached daemon alongside host verification and consumes the result only for that call",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-attach-check-"));
+			tempDirs.push(dir);
+			const tracker = createSharedFixtureTracker();
+			t.after(tracker.cleanup);
+			const cdp = await tracker.startMockCdpServer();
+			const log = join(dir, "calls");
+			const env = createIsolatedTestEnv({
+				...tracker.fakeRootEnv(dir, log, cdp.port),
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const sessionName = "pi-root-warm";
+			const options = {
+				sessionName,
+				cwd: dir,
+				env,
+				ownerPid: process.pid,
+				config,
+				reserveProfileHost: true,
+			};
+			const profileDir = join(dir, "profile");
+			const browserId = "/devtools/browser/fixture";
+			const pid = Number(env.FAKE_DAEMON_PID);
+			const pidFile = join(dir, `${sessionName}.pid`);
+			mkdirSync(profileDir);
+			mkdirSync(join(dir, ".pi-tabs"));
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdp.port}\n${browserId}\n`);
+			writeFileSync(pidFile, String(pid));
+			writeSessionMarker(markerPath(dir, sessionName), {
+				port: cdp.port,
+				browserId,
+				profileDir,
+				pid,
+				owners: [process.pid],
+			});
+			await withSharedSessionOwner(options, async ({ precheckDaemonPid }) => {
+				assert.ok(precheckDaemonPid);
+				const [host, precheckedDaemonPid] = await Promise.all([
+					ensureSharedHost(options),
+					precheckDaemonPid(),
+				]);
+				assert.equal(precheckedDaemonPid, pid);
+				await ensureSessionAttachedLocked({ ...options, host, precheckedDaemonPid });
+				assert.equal(existsSync(log), false);
+				// If the daemon PID file disappears while ensureSharedHost runs, precheckedDaemonPid must not skip reattach.
+				rmSync(pidFile);
+				await ensureSessionAttachedLocked({ ...options, host, precheckedDaemonPid });
+				assert.match(readFileSync(log, "utf8"), /--pin-tab/u);
+				rmSync(pidFile, { force: true });
+				rmSync(log);
+				const missing = await precheckDaemonPid();
+				assert.equal(missing, null);
+				await ensureSessionAttachedLocked({ ...options, host });
+				assert.match(readFileSync(log, "utf8"), /--pin-tab/u);
+				// The fixture restored its PID. A checked absence must not trigger another probe.
+				assert.equal(readFileSync(pidFile, "utf8"), String(pid));
+				rmSync(log);
+				await ensureSessionAttachedLocked({ ...options, host, precheckedDaemonPid: missing });
+				assert.match(readFileSync(log, "utf8"), /--pin-tab/u);
+			});
+		},
+	);
+
+	nodeIt("reaps independent dead markers concurrently and waits for every close", async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-reap-parallel-"));
+		tempDirs.push(dir);
+		mkdirSync(join(dir, ".pi-tabs"));
+		const paths = Array.from({ length: 4 }, (_, i) => markerPath(dir, `dead-${i}`));
+		for (const path of paths) {
+			writeSessionMarker(path, { port: 9222, owners: [], targetId: path });
+		}
+		const allStarted: PromiseWithResolvers<void> = Promise.withResolvers();
+		const started = new Set<string>();
+		const timeout = setTimeout(() => allStarted.reject(new Error("closes did not overlap")), 1_000);
+		t.after(() => clearTimeout(timeout));
+		const result = await reapDeadTabMarkers({
+			cwd: dir,
+			env: { PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+			callbacks: {
+				async closeRecordedTarget(record) {
+					assert.ok(record.targetId !== undefined);
+					assert.ok(existsSync(`${record.targetId}.lock`));
+					started.add(record.targetId);
+					if (started.size === paths.length) {
+						allStarted.resolve();
+					}
+					await allStarted.promise;
+					return { closed: true };
+				},
+				readActiveDaemonPid: async () => undefined,
+				disconnectDaemon: async () => assert.fail("no daemon to disconnect"),
+			},
+		});
+		assert.equal(result.reapedRecords.length, paths.length);
+		assert.ok(paths.every((path) => !existsSync(path)));
+	});
+
 	nodeIt(
 		"reaps dead-owner .pi-tabs markers without closing untracked about:blank tabs, sets lean headless flags, and stops shared Chrome at zero live owners",
 		{ skip: process.platform === "win32" },

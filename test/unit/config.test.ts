@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -12,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
-import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { afterEach, describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { runCli } from "../../extensions/agent-browser/cli.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
@@ -23,6 +25,7 @@ import {
 	isSnapWrappedExecutable,
 	loadConfig,
 	resolveSecretValue,
+	resolveSecretValueAsync,
 	resolveSharedProfileDir,
 	setConfigKey,
 } from "../../extensions/agent-browser/lib/config.js";
@@ -31,6 +34,26 @@ import { resolveWindowsAgentBrowser } from "../../scripts/windows-paths.mjs";
 import { createIsolatedTestEnv } from "../helpers.js";
 
 const tempDirs: string[] = [];
+
+function recordChildProcesses(t: TestContext): ChildProcess[] {
+	const children: ChildProcess[] = [];
+	const spawns = channel("child_process");
+	const record = (event: unknown): void => {
+		if (
+			typeof event === "object" &&
+			event !== null &&
+			"process" in event &&
+			event.process instanceof ChildProcess
+		) {
+			children.push(event.process);
+		}
+	};
+	spawns.subscribe(record);
+	t.after(() => {
+		spawns.unsubscribe(record);
+	});
+	return children;
+}
 
 function writePeFixture(path: string): void {
 	const header = Buffer.alloc(512);
@@ -168,6 +191,101 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), "recovered-key");
 		const attempts = spawnSync("wc", ["-l", countLog], { encoding: "utf8" }).stdout.trim();
 		assert.match(attempts, /^2\b/u);
+	});
+
+	nodeIt("rejects a pre-aborted cold command without spawning a child", async (t) => {
+		const children = recordChildProcesses(t);
+		const signal = AbortSignal.abort();
+		await assert.rejects(resolveSecretValueAsync("!printf ok", "KEY", {}, signal), {
+			name: "AbortError",
+		});
+		assert.equal(children.length, 0);
+	});
+
+	nodeIt(
+		"closes stdin on async !command lookups so stdin-probing helpers receive immediate EOF",
+		async () => {
+			const started = performance.now();
+			const value = await resolveSecretValueAsync(
+				"!read -r ignored || printf eof-secret",
+				"KEY",
+				{},
+			);
+			assert.equal(value, "eof-secret");
+			assert.ok(performance.now() - started < 2_000);
+		},
+	);
+
+	nodeIt("runs a cold command once for four callers sharing an environment", async () => {
+		const env = { LOG: join(makeTempDir(), "attempts") };
+		const resolve = () => resolveSecretValueAsync('!printf x >> "$LOG"; printf ok', "KEY", env);
+		assert.deepEqual(await Promise.all([resolve(), resolve(), resolve(), resolve()]), [
+			"ok",
+			"ok",
+			"ok",
+			"ok",
+		]);
+		assert.equal(readFileSync(env.LOG, "utf8"), "x");
+	});
+
+	nodeIt("isolates concurrent environments and retries empty command output", async () => {
+		const empty = { RESULT: " " };
+		const command = '!printf %s "$RESULT"';
+		const results = await Promise.all([
+			resolveSecretValueAsync(command, "KEY", empty),
+			resolveSecretValueAsync(command, "KEY", { RESULT: "other" }),
+		]);
+		assert.deepEqual(results, [undefined, "other"]);
+		empty.RESULT = "retry";
+		assert.equal(await resolveSecretValueAsync(command, "KEY", empty), "retry");
+	});
+
+	nodeIt("shares successful retries between async and synchronous resolvers", async () => {
+		const env = { RESULT: "" };
+		const command = '!test -n "$RESULT" && printf %s "$RESULT"';
+		assert.equal(await resolveSecretValueAsync(command, "KEY", env), undefined);
+		env.RESULT = "recovered";
+		assert.equal(await resolveSecretValueAsync(command, "KEY", env), "recovered");
+		env.RESULT = "changed";
+		assert.equal(resolveSecretValue(command, "KEY", env), "recovered");
+	});
+
+	nodeIt("keeps a shared command alive and caches its value when one waiter aborts", async () => {
+		const env = { LOG: join(makeTempDir(), "attempts") };
+		const command = '!printf x >> "$LOG"; printf ok';
+		const controller = new AbortController();
+		const first = resolveSecretValueAsync(command, "KEY", env, controller.signal);
+		const second = resolveSecretValueAsync(command, "KEY", env);
+		controller.abort();
+		await assert.rejects(first, /Secret resolution aborted/u);
+		assert.equal(await second, "ok");
+		assert.equal(await resolveSecretValueAsync(command, "KEY", env), "ok");
+		assert.equal(readFileSync(env.LOG, "utf8"), "x");
+	});
+
+	nodeIt("terminates the child on the last abort and permits an immediate retry", async (t) => {
+		const children = recordChildProcesses(t);
+		const env = { WAIT: "yes" };
+		const command = '!if [ "$WAIT" = yes ]; then exec sleep 5; else printf retry; fi';
+		const first = new AbortController();
+		const second = new AbortController();
+		const a = resolveSecretValueAsync(command, "KEY", env, first.signal);
+		const b = resolveSecretValueAsync(command, "KEY", env, second.signal);
+		assert.equal(children.length, 1);
+		const [child] = children;
+		assert.ok(child);
+		const exited = new Promise<NodeJS.Signals | null>((resolve) => {
+			child.once("exit", (_code, signal) => resolve(signal));
+		});
+		first.abort();
+		assert.equal(child.killed, false);
+		second.abort();
+		env.WAIT = "no";
+		const retry = resolveSecretValueAsync(command, "KEY", env);
+		await assert.rejects(a, /Secret resolution aborted/u);
+		await assert.rejects(b, /Secret resolution aborted/u);
+		assert.equal(await retry, "retry");
+		assert.equal(await exited, "SIGTERM");
 	});
 
 	nodeIt("only injects a default profile when the policy is omitted or always", () => {

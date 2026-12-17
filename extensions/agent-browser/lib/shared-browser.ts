@@ -30,8 +30,10 @@ import { withProfileLock, withSessionLock } from "./profile-lock.js";
 import { listPageTargets, maybeStopUnusedSharedHost } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
+	ensurePinnedTargetBinding,
 	isSameHost,
 	readActiveDaemonPid,
+	readDaemonPidFile,
 	readLiveAttachmentRecord,
 	recordAttachmentAttempt,
 } from "./shared-session.js";
@@ -364,6 +366,7 @@ export async function withSharedSessionOwner<T>(
 		readonly path: string;
 		readonly record: SharedSessionRecord;
 		readonly expired: boolean;
+		readonly precheckDaemonPid?: () => Promise<number | null>;
 	}) => Promise<T>,
 ): Promise<T> {
 	const { sessionName, ownerPid, config, profileOverride, cwd, env } = options;
@@ -381,9 +384,8 @@ export async function withSharedSessionOwner<T>(
 			const owners = liveOwners(prev, ownerPid);
 			const baseRecord: SharedSessionRecord =
 				prev === undefined ? { daemonOnly: true, owners } : { ...prev, owners };
-			const needsHostReservation =
-				options.reserveProfileHost === true &&
-				(prev?.port === undefined || prev.profileDir !== targetProfileDir);
+			const attached = prev?.port !== undefined && prev.profileDir === targetProfileDir;
+			const needsHostReservation = options.reserveProfileHost === true && !attached;
 			const record: SharedSessionRecord = needsHostReservation
 				? { ...baseRecord, attachingProfileDir: targetProfileDir }
 				: baseRecord;
@@ -393,7 +395,15 @@ export async function withSharedSessionOwner<T>(
 				refreshOwnersMarkerIfNeeded(path, prev, record);
 			}
 			try {
-				return await run({ path, record, expired });
+				const state = { path, record, expired };
+				if (options.reserveProfileHost === true && attached) {
+					return await run({
+						...state,
+						precheckDaemonPid: async () =>
+							(await readActiveDaemonPid(sessionName, cwd, env)) ?? null,
+					});
+				}
+				return await run(state);
 			} finally {
 				if (needsHostReservation) {
 					clearAttachingProfileDir(path, targetProfileDir);
@@ -476,6 +486,9 @@ async function attachSessionTab(options: {
 	if ((await verifyBrowserEndpoint(host)) !== "match") {
 		throw new Error(`Shared browser endpoint changed on CDP port ${host.port}; retry the call.`);
 	}
+	if (existingTarget !== undefined) {
+		ensurePinnedTargetBinding(sessionName, existingTarget, cwd, env);
+	}
 	const result = await runAgentBrowser({
 		args: [
 			"--session",
@@ -490,7 +503,10 @@ async function attachSessionTab(options: {
 			...(existingTarget !== undefined ? [existingTarget] : ["new", "about:blank"]),
 		],
 		cwd,
-		env: withBackgroundEnv(env, background),
+		env: {
+			...withBackgroundEnv(env, background),
+			AGENT_BROWSER_NO_VERSION_CHECK: env.AGENT_BROWSER_NO_VERSION_CHECK ?? "1",
+		},
 		timeoutMs: 15_000,
 		...(options.signal ? { signal: options.signal } : {}),
 	});
@@ -517,8 +533,7 @@ function reusableAttachment(
 		: undefined;
 }
 
-/** Attach to the existing root daemon while holding its session lock. */
-export async function ensureSessionAttachedLocked(options: {
+interface AttachmentOptions {
 	readonly sessionName: string;
 	readonly host: SharedHostInfo;
 	readonly cwd: string;
@@ -526,8 +541,35 @@ export async function ensureSessionAttachedLocked(options: {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly background?: boolean;
 	readonly forceReattach?: boolean;
+	/** Checked alongside host verification under this root lock. null means no live daemon. */
+	readonly precheckedDaemonPid?: number | null;
 	readonly signal?: AbortSignal;
-}): Promise<RunProcessResult | undefined> {
+}
+
+async function attachmentDaemonPid(
+	options: AttachmentOptions,
+	env: NodeJS.ProcessEnv,
+): Promise<number | undefined> {
+	if (options.forceReattach === true || options.precheckedDaemonPid === undefined) {
+		return readActiveDaemonPid(options.sessionName, options.cwd, env);
+	}
+	if (options.precheckedDaemonPid === null) {
+		return undefined;
+	}
+	// Re-verify the PID sidecar and liveness after host ensure/reap in case the daemon exited meanwhile.
+	const currentPid = readDaemonPidFile(options.sessionName, options.cwd, env);
+	if (currentPid === options.precheckedDaemonPid && isProcessAlive(currentPid)) {
+		return currentPid;
+	}
+	return currentPid === undefined
+		? undefined
+		: readActiveDaemonPid(options.sessionName, options.cwd, env);
+}
+
+/** Attach to the existing root daemon while holding its session lock. */
+export async function ensureSessionAttachedLocked(
+	options: AttachmentOptions,
+): Promise<RunProcessResult | undefined> {
 	const env = options.env ?? process.env;
 	const { sessionName, host, cwd } = options;
 	const path = markerPath(getSharedProfilesRoot(env), sessionName);
@@ -536,8 +578,8 @@ export async function ensureSessionAttachedLocked(options: {
 	const owners = liveOwners(record, options.ownerPid ?? process.pid);
 	const prev = record?.port !== undefined ? record : undefined;
 	const sameHost = isSameHost(prev, host);
-	const pid = await readActiveDaemonPid(sessionName, cwd, env);
 	const forceReattach = options.forceReattach === true;
+	const pid = await attachmentDaemonPid(options, env);
 	const reusable = reusableAttachment(prev, sameHost, pid, forceReattach);
 	if (reusable !== undefined) {
 		const { attachingProfileDir: _reserved, ...cleanReusable } = reusable;
