@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.89 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - `agent_browser` recognizes agent-browser 0.45.1 observation, scrolling, session-limit and WebDriver options without mistaking their values for commands. WebDriver capabilities are redacted in echoed arguments.
+
+<!-- npm-release:unreleased:end -->
+
+- Support agent-browser 0.45.1 flags and adopt strict Oxlint and Oxfmt v6 (#514) ([a800e8b](https://github.com/fitchmultz/pi-agent-browser-native/commit/a800e8be42f300fa29229a6301edca30a8620f74))
+
+### What's Changed
+
+- Recognize agent-browser 0.45.1 options and adopt strict Oxlint and Oxfmt v6 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/514
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.88...v0.9.89
 
 ## 0.9.88 - 2026-12-17
 
