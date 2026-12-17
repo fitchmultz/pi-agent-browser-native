@@ -1,9 +1,12 @@
 import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
-import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks } from "./redact.js";
+import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
 
 export type Span = { start: number; end: number };
 export const SPILL_BLOCK_BYTES = 32 * 1024;
+const SMALL_STRING_BYTES = 4096;
+const MAX_INDEX_MEMBERS = 64;
+const MAX_INDEXED_OBJECTS = 64;
 
 function hasText(value: string | undefined): value is string {
 	return value !== undefined && value.length > 0;
@@ -65,7 +68,7 @@ export function readSmallStringArray(
 		return undefined;
 	}
 	try {
-		const parsed: unknown = JSON.parse([...doc.chunks(span)].join(""));
+		const parsed: unknown = JSON.parse(doc.readBlock(span));
 		if (!Array.isArray(parsed) || parsed.length === 0) {
 			return undefined;
 		}
@@ -142,17 +145,79 @@ export function readRedactedCommandSummary(
 /** Indexed reads let us select envelope fields without loading their values, regardless of field order. */
 export class JsonDocument {
 	private readonly block = Buffer.allocUnsafe(SPILL_BLOCK_BYTES);
-	private offset = -SPILL_BLOCK_BYTES;
+	private readonly indexes = new Map<number, Map<string, Span> | null>();
+	private offset = 0;
+	private loadedBytes = 0;
 	constructor(readonly file: FileOutput) {}
+	private load(start: number, minBytes = 1): void {
+		this.offset = start;
+		this.loadedBytes = 0;
+		while (this.loadedBytes < minBytes) {
+			const n = readSync(
+				this.file.fd,
+				this.block,
+				this.loadedBytes,
+				SPILL_BLOCK_BYTES - this.loadedBytes,
+				start + this.loadedBytes,
+			);
+			if (n === 0) {
+				throw new Error("Unexpected end of output file");
+			}
+			this.loadedBytes += n;
+		}
+	}
 	byte(i: number): number {
 		if (i >= this.file.bytes) {
 			return -1;
 		}
-		if (i < this.offset || i >= this.offset + SPILL_BLOCK_BYTES) {
-			this.offset = i;
-			readSync(this.file.fd, this.block, 0, SPILL_BLOCK_BYTES, i);
+		if (i < this.offset || i >= this.offset + this.loadedBytes) {
+			this.load(i);
 		}
 		return this.block[i - this.offset] ?? -1;
+	}
+	private residentStart({ start, end }: Span): number {
+		if (start < this.offset || end > this.offset + this.loadedBytes) {
+			this.load(start, end - start);
+		}
+		return start - this.offset;
+	}
+	readBlock(span: Span): string {
+		const start = this.residentStart(span);
+		const text = this.block.toString("utf8", start, span.end - this.offset);
+		return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+	}
+	/** Callers bound the span before requesting a materialized string. */
+	readString(span: Span): string {
+		if (span.end - span.start > SMALL_STRING_BYTES || this.byte(span.start) !== 34) {
+			return [...this.chunks(span, true)].join("");
+		}
+		const start = this.residentStart(span);
+		const end = span.end - this.offset;
+		if (this.isPlainAscii(start + 1, end - 1)) {
+			return this.block.toString("latin1", start + 1, end - 1);
+		}
+		const raw = this.block.toString("utf8", start, end);
+		// The streaming decoder consumes an initial BOM *inside* the quotes.
+		if (raw.charCodeAt(1) !== 0xfeff && !raw.includes("\uFFFD")) {
+			try {
+				const decoded: unknown = JSON.parse(raw);
+				if (typeof decoded === "string") {
+					return decoded;
+				}
+			} catch {
+				// Let the streaming decoder report invalid escapes and control bytes.
+			}
+		}
+		return [...this.chunks(span, true)].join("");
+	}
+	private isPlainAscii(start: number, end: number): boolean {
+		for (let i = start; i < end; i++) {
+			const b = this.block[i] ?? 0;
+			if (b < 32 || b > 126 || b === 92 || b === 34) {
+				return false;
+			}
+		}
+		return true;
 	}
 	space(start: number): number {
 		let i = start;
@@ -164,12 +229,19 @@ export class JsonDocument {
 	private skipQuoted(start: number): { readonly end: number; readonly closed: boolean } {
 		let i = start;
 		while (i < this.file.bytes) {
-			const b = this.byte(i++);
-			if (b === 92) {
-				i++;
-			} else if (b === 34) {
-				return { end: i, closed: true };
+			if (i < this.offset || i >= this.offset + this.loadedBytes) {
+				this.load(i);
 			}
+			let pos = i - this.offset;
+			while (pos < this.loadedBytes) {
+				const b = this.block[pos++];
+				if (b === 92) {
+					pos++;
+				} else if (b === 34) {
+					return { end: this.offset + pos, closed: true };
+				}
+			}
+			i = this.offset + pos;
 		}
 		return { end: i, closed: false };
 	}
@@ -221,12 +293,15 @@ export class JsonDocument {
 	*chunks(span: Span, stringValue = false): Generator<string> {
 		const start = stringValue ? span.start + 1 : span.start;
 		const end = stringValue ? span.end - 1 : span.end;
+		if (start >= end) {
+			return;
+		}
 		const decoder = new TextDecoder();
+		const buffer = Buffer.allocUnsafe(Math.min(SPILL_BLOCK_BYTES, end - start));
 		let carry = "";
 		let surrogate = "";
 		for (let i = start; i < end;) {
-			const n = Math.min(SPILL_BLOCK_BYTES, end - i);
-			const buffer = Buffer.allocUnsafe(n);
+			const n = Math.min(buffer.length, end - i);
 			const count = readSync(this.file.fd, buffer, 0, n, i);
 			if (count === 0) {
 				throw new Error("Unexpected end of output file");
@@ -256,8 +331,7 @@ export class JsonDocument {
 		if (this.byte(colonIndex) !== 58) {
 			throw new SyntaxError("Expected JSON field value");
 		}
-		const key =
-			keySpan.end - keySpan.start < 256 ? [...this.chunks(keySpan, true)].join("") : undefined;
+		const key = keySpan.end - keySpan.start < 256 ? this.readString(keySpan) : undefined;
 		return {
 			keySpan,
 			...(key !== undefined ? { key } : {}),
@@ -285,12 +359,46 @@ export class JsonDocument {
 			i = this.space(i + 1);
 		}
 	}
-	field(span: Span, name: string): Span | undefined {
-		if (this.byte(span.start) === 123) {
-			for (const member of this.members(span)) {
-				if (member.key === name) {
-					return member.value;
+	private indexFields(span: Span, name: string): Map<string, Span> | null {
+		const fields = new Map<string, Span>();
+		let count = 0;
+		try {
+			for (const { key, value } of this.members(span)) {
+				if (++count > MAX_INDEX_MEMBERS) {
+					return null;
 				}
+				if (key !== undefined && !fields.has(key)) {
+					fields.set(key, value);
+				}
+			}
+		} catch (error) {
+			// A lookup used to stop at the first match, even before a malformed tail.
+			if (!(error instanceof SyntaxError) || !fields.has(name)) {
+				throw error;
+			}
+			return null;
+		}
+		return fields;
+	}
+	field(span: Span, name: string): Span | undefined {
+		let fields = this.indexes.get(span.start);
+		if (fields === undefined) {
+			if (this.byte(span.start) !== 123) {
+				return undefined;
+			}
+			fields = this.indexFields(span, name);
+			// A long batch can contain arbitrarily many small step objects.
+			if (this.indexes.size >= MAX_INDEXED_OBJECTS) {
+				this.indexes.clear();
+			}
+			this.indexes.set(span.start, fields);
+		}
+		if (fields !== null) {
+			return fields.get(name);
+		}
+		for (const member of this.members(span)) {
+			if (member.key === name) {
+				return member.value;
 			}
 		}
 		return undefined;
@@ -299,6 +407,10 @@ export class JsonDocument {
 		span: Span,
 		maxChars = 64,
 	): { readonly prefix: string; readonly isComplete: boolean } {
+		if (span.end - span.start <= SMALL_STRING_BYTES) {
+			const text = this.readString(span);
+			return { prefix: text.slice(0, maxChars), isComplete: text.length <= maxChars };
+		}
 		let buf = "";
 		for (const chunk of this.chunks(span, true)) {
 			buf += chunk;
@@ -371,16 +483,39 @@ export class JsonDocument {
 			}
 			first = false;
 			if (keySpan) {
-				yield* this.chunks(keySpan);
+				if (keySpan.end - keySpan.start <= SPILL_BLOCK_BYTES) {
+					yield this.readBlock(keySpan);
+				} else {
+					yield* this.chunks(keySpan);
+				}
 				yield ":";
 			}
 			yield* this.jsonMemberValue(key, value, cookieArray, cookie);
 		}
 		yield type === 123 ? "}" : "]";
 	}
+	private jsonSmallString(span: Span): string {
+		const decoded = this.readString(span);
+		// The streaming redactor leaves an empty header's trailing whitespace intact.
+		const redacted = /:\s+$/u.test(decoded)
+			? [...redactChunks([decoded])].join("")
+			: redactText(decoded);
+		if (redacted === decoded) {
+			const raw = this.readBlock(span);
+			// JSON.stringify normalizes Unicode and slash escapes, and never restores a stripped BOM.
+			if (raw.charCodeAt(1) !== 0xfeff && !raw.includes("\\u") && !raw.includes("\\/")) {
+				return raw;
+			}
+		}
+		return JSON.stringify(redacted);
+	}
 	*json(span: Span, cookieArray = false, cookie = false): Generator<string> {
 		const type = this.byte(span.start);
 		if (type === 34) {
+			if (span.end - span.start <= SMALL_STRING_BYTES) {
+				yield this.jsonSmallString(span);
+				return;
+			}
 			yield '"';
 			for (const text of redactChunks(this.chunks(span, true))) {
 				yield JSON.stringify(text).slice(1, -1);
@@ -388,6 +523,8 @@ export class JsonDocument {
 			yield '"';
 		} else if (type === 123 || type === 91) {
 			yield* this.jsonContainer(span, type, cookieArray, cookie);
+		} else if (span.end - span.start <= SPILL_BLOCK_BYTES) {
+			yield this.readBlock(span);
 		} else {
 			yield* this.chunks(span);
 		}

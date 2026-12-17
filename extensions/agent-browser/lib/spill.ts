@@ -96,7 +96,7 @@ function resolveScreenshotFromSpan(
 	// Only a real filesystem path can refer to a screenshot; do not materialize arbitrary data.
 	const name =
 		path && doc.byte(path.start) === 34 && path.end - path.start <= BLOCK
-			? [...doc.chunks(path, true)].join("")
+			? doc.readString(path)
 			: undefined;
 	return options.screenshot(name, batch);
 }
@@ -167,7 +167,7 @@ function readSmallJsonString(
 	if (!isNonEmptyJsonString(doc, span) || span.end - span.start > maxBytes) {
 		return undefined;
 	}
-	return [...doc.chunks(span, true)].join("");
+	return doc.readString(span);
 }
 
 function readSmallCommandTokens(doc: Document, step: Span): string[] | undefined {

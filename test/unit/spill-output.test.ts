@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -14,8 +16,13 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import {
+	JsonDocument,
+	SPILL_BLOCK_BYTES,
+} from "../../extensions/agent-browser/lib/json-document.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
 import { redactChunks, redactText } from "../../extensions/agent-browser/lib/redact.js";
+import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import { renderOverflow } from "../../extensions/agent-browser/lib/spill.js";
 import {
 	createIsolatedTestEnv,
@@ -144,6 +151,135 @@ afterEach(() => {
 			rmSync(d, { recursive: true, force: true });
 		}
 	}
+});
+
+function withDocument(input: string | Buffer, check: (doc: JsonDocument) => void): void {
+	const dir = mkdtempSync(join(tmpdir(), "piab-json-"));
+	tempDirs.push(dir);
+	const file = join(dir, "response.json");
+	writeFileSync(file, input);
+	const fd = openSync(file, "r");
+	try {
+		check(new JsonDocument({ fd, bytes: Buffer.byteLength(input), lines: 1 }));
+	} finally {
+		closeSync(fd);
+	}
+}
+
+nodeDescribe("spill JSON windows and envelope metadata", () => {
+	nodeIt("decodes and redacts small values split at the 32 KiB boundary", () => {
+		for (const [raw, split, expected] of [
+			['"Save changes"', 5, "Save changes"],
+			['"\\uD83D\\uDE00"', 4, "😀"],
+			['"😀日本語"', 3, "😀日本語"],
+			['"Bearer split-secret-credential"', 5, "Bearer [REDACTED]"],
+			['"Bea\\u0072er split-secret-credential"', 8, "Bearer [REDACTED]"],
+			['"Cookie:   "', 6, "Cookie:   "],
+			['"a\\/b\\n"', 2, "a/b\n"],
+			['"\uFEFFtitle"', 2, "title"],
+			['"\\uFEFFtitle"', 2, "\uFEFFtitle"],
+			['"\\uD800"', 3, "\uD800"],
+		] as const) {
+			const start = SPILL_BLOCK_BYTES - split;
+			const prefix = '{"name":'.padEnd(start);
+			withDocument(`${prefix}${raw},"count":42,"ok":true,"empty":null}`, (doc) => {
+				const root = doc.span(0);
+				const value = doc.field(root, "name");
+				assert.equal(value?.start, start);
+				assert.equal(
+					[...doc.json(root)].join(""),
+					JSON.stringify({ name: expected, count: 42, ok: true, empty: null }),
+				);
+			});
+		}
+	});
+
+	nodeIt("keeps streaming replacement bytes and invalid escape errors", () => {
+		const input = Buffer.concat([Buffer.from('["'), Buffer.from([0xf0, 0x9f]), Buffer.from('"]')]);
+		withDocument(input, (doc) => {
+			assert.equal([...doc.json(doc.span(0))].join(""), '["\uFFFD"]');
+		});
+		for (const invalid of ['["\\q"]', '["line\nbreak"]', '["unterminated]']) {
+			withDocument(invalid, (doc) => {
+				assert.throws(() => [...doc.json(doc.span(0))], SyntaxError);
+			});
+		}
+	});
+
+	nodeIt("indexes once and keeps the first match, including escaped duplicate keys", (t) => {
+		const input =
+			'{"success":true,"data":{"title":"first"},"d\\u0061ta":{"title":"last"},"success":false}';
+		withDocument(input, (doc) => {
+			const root = doc.span(0);
+			const members = t.mock.method(doc, "members");
+			assert.equal(doc.field(root, "warning"), undefined);
+			assert.equal(doc.field(root, "data")?.start, input.indexOf('{"title"'));
+			assert.equal(doc.field(root, "success")?.start, input.indexOf("true"));
+			assert.equal(members.mock.callCount(), 1);
+
+			const spill = renderOverflow(doc.file, "", 0, {
+				cwd: tmpdir(),
+				json: true,
+				explicitJson: false,
+				maxScreenshots: 0,
+			});
+			assert.equal(spill?.ok, true);
+			assert.equal(spill.head, "first");
+			assert.deepEqual(spill.structuredData, { title: "first" });
+		});
+		withDocument('{"title":"first" "bad":true}', (doc) => {
+			const root = doc.span(0);
+			assert.ok(doc.field(root, "title"));
+			assert.throws(() => doc.field(root, "missing"), SyntaxError);
+		});
+	});
+
+	nodeIt("streams wide ref maps while preserving late fields and redacting nested values", () => {
+		const refs = Array.from({ length: 200 }, (_, i) => [
+			`e${i}`,
+			{
+				role: "button",
+				token: `private-${i}`,
+				lifecycle: { launched: false },
+			},
+		]);
+		withDocument(JSON.stringify(Object.fromEntries(refs)), (doc) => {
+			const root = doc.span(0);
+			assert.equal(doc.field(root, "missing"), undefined);
+			for (const key of ["e0", "e64", "e199"]) {
+				const ref = doc.field(root, key);
+				assert.ok(ref);
+				assert.equal([...doc.json(ref)].join(""), '{"role":"button","token":"[REDACTED]"}');
+			}
+			assert.equal(
+				[...doc.json(root)].join(""),
+				JSON.stringify(
+					Object.fromEntries(refs.map(([key]) => [key, { role: "button", token: "[REDACTED]" }])),
+				),
+			);
+		});
+	});
+
+	nodeIt("does not parse a truncated shared response in search of an approval", async (t) => {
+		const stdout = '{"success":true,"data":{"snapshot":"'.padEnd(4096, "x");
+		const parse = t.mock.method(JSON, "parse");
+		const parked = await recordCommandApproval({
+			path: join(tmpdir(), "unused"),
+			sessionName: "spill",
+			cwd: tmpdir(),
+			env: {},
+			proc: {
+				exitCode: 0,
+				timedOut: false,
+				aborted: false,
+				stdout,
+				stderr: "",
+				spill: { ok: true, bytes: 300000, lines: 1, head: "snapshot" },
+			},
+		});
+		assert.equal(parked, false);
+		assert.equal(parse.mock.callCount(), 0);
+	});
 });
 
 nodeDescribe("agent_browser output formatting, redaction & spill contracts", () => {

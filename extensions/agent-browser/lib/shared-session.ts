@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
+import { parseProcessJson } from "./browser-output.js";
 import { resolveNativePath } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
@@ -11,7 +12,6 @@ import {
 	type Approval,
 	type ApprovalAttachment,
 	getOwnedTargets,
-	parseJsonSafe,
 	type PendingApproval,
 	readApproval,
 	readResponseData,
@@ -262,7 +262,7 @@ export async function recordCommandApproval(
 	},
 ): Promise<boolean> {
 	const { path, proc } = options;
-	const approval = proc.spill?.approval ?? approvalFromResult(parseJsonSafe(proc.stdout));
+	const approval = proc.spill?.approval ?? approvalFromResult(parseProcessJson(proc));
 	const record = approval === undefined ? undefined : readSessionMarker(path);
 	if (approval === undefined || record === undefined) {
 		return false;
@@ -303,7 +303,7 @@ async function settleSharedApproval(
 	},
 ): Promise<void> {
 	const { path, record, pending, proc } = options;
-	const response = parseJsonSafe(proc.stdout);
+	const response = parseProcessJson(proc);
 	const base = clearPendingApproval(record);
 	if (isNoPendingConfirmation(response)) {
 		writeSessionMarker(path, base);
