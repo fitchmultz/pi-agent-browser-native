@@ -15,6 +15,7 @@ import {
 	dedupeResults,
 	normalizeResultUrl,
 	WebSearchParamsSchema,
+	type WebSearchToolOptions,
 } from "../../extensions/agent-browser/lib/web-search-tool.js";
 import {
 	closeServer,
@@ -186,6 +187,110 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 });
 
 nodeDescribe("agent_browser_web_search tool", () => {
+	nodeIt(
+		"preconnects only the selected cold HTTPS search before its command completes",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-preconnect-"));
+			t.after(() => rmSync(dir, { recursive: true, force: true }));
+			const config = join(dir, "config.json");
+			const log = join(dir, "commands");
+			const env = isolatedEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: config, LOG: log });
+			writeFileSync(
+				config,
+				JSON.stringify({
+					webSearch: {
+						exaApiKey: '!printf E >> "$LOG"; printf ok',
+						braveApiKey: '!printf B >> "$LOG"; printf ok',
+					},
+				}),
+			);
+			const ctx = await createTestToolContext(dir);
+			const requests = t.mock.method(globalThis, "fetch", async () =>
+				Response.json({ results: [], web: { results: [] } }),
+			);
+			const connections: string[] = [];
+			const dispatcher: {
+				preconnected?: object | undefined;
+				preconnect: (url: URL) => Promise<never>;
+			} = {
+				preconnect(url: URL) {
+					connections.push(url.href);
+					if (connections.length === 1) {
+						throw new Error("Preconnect unavailable");
+					}
+					return Promise.reject(new Error("Preconnect failed"));
+				},
+			};
+			const install = (symbol: symbol, value: object): void => {
+				const previous = Object.getOwnPropertyDescriptor(globalThis, symbol);
+				Reflect.set(globalThis, symbol, value);
+				t.after(() => {
+					if (previous) {
+						Object.defineProperty(globalThis, symbol, previous);
+					} else {
+						Reflect.deleteProperty(globalThis, symbol);
+					}
+				});
+			};
+			const current = Symbol.for("undici.globalDispatcher.2");
+			install(current, dispatcher);
+			install(Symbol.for("undici.globalDispatcher.1"), {
+				preconnect: () => connections.push("legacy"),
+			});
+			const run = async (options: WebSearchToolOptions): Promise<void> => {
+				const tool = createWebSearchTool(options);
+				const result = await tool.execute("search", { query: "x" }, undefined, undefined, ctx);
+				assert.equal(result.isError, false);
+			};
+
+			const options = { env, braveRateLimitMs: 0, braveEndpoint: "https://brave.test/search" };
+			const search = createWebSearchTool(options);
+			const invalid = await search.execute(
+				"invalid",
+				{ query: "x", provider: "brave", searchType: "deep" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(invalid.isError, true);
+			await search.execute("aborted", { query: "x" }, AbortSignal.abort(), undefined, ctx);
+			assert.equal(requests.mock.callCount(), 0);
+			assert.equal(existsSync(log), false);
+			assert.equal(connections.length, 0);
+
+			const cold = search.execute("cold", { query: "x" }, undefined, undefined, ctx);
+			const started = [...connections];
+			assert.equal((await cold).isError, false);
+			assert.deepEqual(started, ["https://api.exa.ai/search"]);
+			assert.equal(readFileSync(log, "utf8"), "E");
+			await search.execute("warm", { query: "x" }, undefined, undefined, ctx);
+			assert.equal(connections.length, 1);
+			const brave = await search.execute(
+				"brave",
+				{ query: "x", offset: 0 },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(brave.isError, false);
+			assert.equal(readFileSync(log, "utf8"), "EB");
+			assert.deepEqual(connections, ["https://api.exa.ai/search", "https://brave.test/search"]);
+
+			await run({ env: { ...env }, exaEndpoint: "http://example.test" });
+			const injected = { env: { ...env }, fetch: requests };
+			await run(injected);
+			dispatcher.preconnected = {};
+			await run({ env: { ...env } });
+			dispatcher.preconnected = undefined;
+			await run({ env: isolatedEnv({ EXA_API_KEY: "literal" }) });
+			assert.equal(connections.length, 2);
+
+			Reflect.set(globalThis, current, {});
+			await run({ env: { ...env } });
+			assert.equal(connections.at(-1), "legacy");
+		},
+	);
+
 	nodeIt("shows each fallback URL and identical snippet once without losing sources", async () => {
 		const snippet = "An identical excerpt from two distinct web pages.\nSecond line.";
 		const url = "https://example.com/original";

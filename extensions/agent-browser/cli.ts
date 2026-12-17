@@ -9,7 +9,7 @@ import {
 	getProjectConfigPath,
 	loadConfig,
 	parseConfigCliValue,
-	resolveSecretValue,
+	resolveSecretValueAsync,
 	resolveWorkingDirectory,
 	safeProcessCwd,
 	setConfigKey,
@@ -181,12 +181,12 @@ async function runStatusCommand(rest: readonly string[], runtime: CliRuntime): P
 	});
 	const { config } = loadCliConfig(runtime);
 	const host = await inspectSharedHostStatus(config.browser, values.profile, runtime.env);
-	const exaConfigured = Boolean(
-		resolveSecretValue(config.webSearch.exaApiKey, "EXA_API_KEY", runtime.env),
-	);
-	const braveConfigured = Boolean(
-		resolveSecretValue(config.webSearch.braveApiKey, "BRAVE_API_KEY", runtime.env),
-	);
+	const [exaKey, braveKey] = await Promise.all([
+		resolveSecretValueAsync(config.webSearch.exaApiKey, "EXA_API_KEY", runtime.env),
+		resolveSecretValueAsync(config.webSearch.braveApiKey, "BRAVE_API_KEY", runtime.env),
+	]);
+	const exaConfigured = Boolean(exaKey);
+	const braveConfigured = Boolean(braveKey);
 	const payload = {
 		...formatRedactedConfig(config),
 		sharedBrowser: host,
