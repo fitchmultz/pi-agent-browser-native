@@ -17,6 +17,7 @@ import {
 	collectScreenshotPaths,
 	hasText,
 	MAX_BATCH_IMAGES,
+	parseProcessJson,
 	pickNonEmpty,
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
@@ -53,7 +54,11 @@ import {
 } from "./shared-browser.js";
 import { recordCommandApproval, replayApproval, runSharedConfirmation } from "./shared-session.js";
 import { renderOverflow } from "./spill.js";
-import { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError } from "./tab-sync.js";
+import {
+	extractParsedTabSyncUpdates,
+	isStaleCdpError,
+	reportsUnexpectedLaunch,
+} from "./tab-sync.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
 
@@ -224,7 +229,7 @@ function shouldReattachSharedCall(proc: RunProcessResult): boolean {
 		return true;
 	}
 	return (
-		proc.spill?.unexpectedLocalBrowser === true || didUnexpectedlyLaunchLocalBrowser(proc.stdout)
+		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc))
 	);
 }
 
@@ -237,12 +242,16 @@ function syncSharedTabsAfterRun(
 		return undefined;
 	}
 	try {
-		syncAttachedSessionTabs({
-			path,
-			parsed: ctx.parsed,
-			stdout: proc.stdout,
-			...(proc.spill?.tabUpdates !== undefined ? { spillUpdates: proc.spill.tabUpdates } : {}),
-		});
+		const updates =
+			proc.spill?.tabUpdates ?? extractParsedTabSyncUpdates(ctx.parsed, parseProcessJson(proc));
+		if (updates.length > 0) {
+			syncAttachedSessionTabs({
+				path,
+				parsed: ctx.parsed,
+				stdout: proc.stdout,
+				spillUpdates: updates,
+			});
+		}
 		return undefined;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

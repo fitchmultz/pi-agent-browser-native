@@ -258,11 +258,14 @@ export function extractTabSyncUpdates(
 	if (parsed.command !== "tab" && parsed.command !== "batch") {
 		return [];
 	}
-	const json = parseJsonSafe(stdout);
+	return extractParsedTabSyncUpdates(parsed, parseJsonSafe(stdout));
+}
+
+export function extractParsedTabSyncUpdates(parsed: ParsedArgv, json: unknown): TabSyncUpdate[] {
 	if (parsed.command === "tab") {
 		return extractSingleTabUpdate(parsed, json);
 	}
-	if (!Array.isArray(json)) {
+	if (parsed.command !== "batch" || !Array.isArray(json)) {
 		return [];
 	}
 	return json
@@ -294,7 +297,10 @@ export function isStaleCdpError(output: string): boolean {
  * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
  */
 export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
-	const parsed = parseJsonSafe(stdout);
+	return reportsUnexpectedLaunch(parseJsonSafe(stdout));
+}
+
+export function reportsUnexpectedLaunch(parsed: unknown): boolean {
 	if (Array.isArray(parsed)) {
 		return parsed.some((step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result));
 	}
