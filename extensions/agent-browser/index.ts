@@ -161,9 +161,7 @@ export default function agentBrowserExtension(
 
 		const ownerPid = resolveOwnerPid(ctx);
 		const root = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
-		const managedOnly = new Set(
-			[...runtime.managed.keys()].filter((path) => !runtime.sharedPaths.has(path)),
-		);
+
 		const failures = await shutdownManaged({
 			runtime,
 			cwd: safeCwd,
@@ -175,12 +173,10 @@ export default function agentBrowserExtension(
 		for (const message of failures) {
 			ctx.ui.notify(message, "warning");
 		}
-		if (keepAttachments) {
-			return;
-		}
+
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(root),
-			managedOnly,
+			release: { instance: runtime.instance, retainOwner: keepAttachments },
 			cwd: safeCwd,
 			ownerPid,
 			env,

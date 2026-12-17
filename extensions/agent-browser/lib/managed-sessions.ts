@@ -36,7 +36,6 @@ export interface BrowserToolRuntime {
 	readonly bypassSessions?: Set<string>;
 	readonly activeFreshSessions?: Map<string, string>;
 	readonly managed?: Map<string, ManagedSession>;
-	readonly sharedPaths?: Set<string>;
 	readonly instance?: string;
 }
 
@@ -45,7 +44,6 @@ export function initRuntime(runtime: BrowserToolRuntime): Required<BrowserToolRu
 		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
 		bypassSessions: runtime.bypassSessions ?? new Set<string>(),
 		managed: runtime.managed ?? new Map<string, ManagedSession>(),
-		sharedPaths: runtime.sharedPaths ?? new Set<string>(),
 		instance: runtime.instance ?? randomUUID(),
 	});
 }
@@ -81,7 +79,12 @@ function withLeases(
 	const { leases: _previous, sharedOwners: _shared, managedRoot, ...base } = record;
 	return {
 		...base,
-		...ownership(liveSharedOwners(record), leases, leases.length > 0 ? managedRoot : undefined),
+		...ownership(
+			liveSharedOwners(record),
+			leases,
+			leases.length > 0 ? managedRoot : undefined,
+			record.sharedInstances,
+		),
 	};
 }
 

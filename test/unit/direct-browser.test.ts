@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import {
+	appendFileSync,
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -24,7 +25,11 @@ import {
 	readLiveProcessMarker,
 	startDirectHeadlessHost,
 } from "../../extensions/agent-browser/lib/direct-browser.js";
-import { readProcessCreationTime } from "../../extensions/agent-browser/lib/process-identity.js";
+import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
+import {
+	probeProcess,
+	readProcessCreationTime,
+} from "../../extensions/agent-browser/lib/process-identity.js";
 import {
 	ensureSharedHost,
 	inspectSharedHostStatus,
@@ -223,6 +228,119 @@ nodeIt(
 		);
 		mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
 		assert.ok(!buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
+	},
+);
+
+nodeIt(
+	"waits for Chrome identity to settle both before capture and after DevToolsActivePort appears",
+	{ skip: process.platform === "win32" },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-late-lock-"));
+		tempDirs.push(dir);
+		const profileDir = join(dir, "profile"),
+			log = join(dir, "chrome.log");
+		mkdirSync(profileDir);
+		const lock = join(profileDir, "SingletonLock"),
+			marker = join(profileDir, ".pi-host.json");
+		const cdp = await startMockCdpServer();
+		const executablePath = makeFakeBrowser(dir, log, cdp.port, 10_000);
+		if (process.platform === "linux") {
+			// libuv overwrites /proc/<pid>/cmdline with a single title, like Chrome before SingletonLock.
+			appendFileSync(
+				executablePath,
+				'process.title = "chrome --user-data-dir=" + dataDir + " --headless=new";\n',
+			);
+		}
+		const delayLock = () => {
+			rmSync(lock, { force: true });
+			// On platforms without /proc, an unreadable lock produces the same unknown observation.
+			if (process.platform !== "linux") {
+				writeFileSync(lock, "not a symlink yet");
+			}
+		};
+		const env = makeIsolatedTestEnv(dir, { PI_AGENT_BROWSER_PROFILE_ROOT: dir });
+		delayLock();
+		const started = startDirectHeadlessHost({ cwd: dir, profileDir, executablePath, env });
+		const settled = Promise.allSettled([started]);
+		try {
+			const [launch] = await waitForLaunchEntries(log, 1);
+			assert.ok(launch);
+			await sleep(250);
+			assert.equal((await readLiveProcessMarker(marker))?.identity, "unknown");
+			rmSync(lock, { force: true });
+			symlinkSync(`${hostname()}-${launch.pid}`, lock);
+			for (let i = 0; i < 100 && !readFileSync(marker, "utf8").includes("creationTime"); i++) {
+				await sleep(20);
+			}
+			assert.match(readFileSync(marker, "utf8"), /creationTime/u);
+			delayLock();
+			writeFileSync(
+				join(profileDir, "DevToolsActivePort"),
+				`${cdp.port}\n/devtools/browser/fixture\n`,
+			);
+			await sleep(250);
+			assert.equal((await readLiveProcessMarker(marker))?.identity, "unknown");
+			rmSync(lock, { force: true });
+			symlinkSync(`${hostname()}-${launch.pid}`, lock);
+			assert.equal((await started).port, cdp.port);
+			assert.equal((await readLiveProcessMarker(marker))?.identity, "match");
+			await stopSharedHost({
+				cwd: dir,
+				config: { mode: "shared", idleTimeoutMs: 0, executablePath },
+				env,
+			});
+			assert.equal(probeProcess(launch.pid), "dead");
+		} finally {
+			killLoggedPids(log);
+			await settled;
+		}
+	},
+);
+
+nodeIt(
+	"aborting an unverified launch terminates only its child and retires its watcher",
+	{ skip: process.platform === "win32" },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-unknown-launch-"));
+		tempDirs.push(dir);
+		const profileDir = join(dir, "profile"),
+			log = join(dir, "chrome.log");
+		mkdirSync(profileDir);
+		writeFileSync(join(profileDir, "SingletonLock"), "not a symlink");
+		const executablePath = makeFakeBrowser(dir, log, 0);
+		const env = makeIsolatedTestEnv(dir, { PI_AGENT_BROWSER_PROFILE_ROOT: dir });
+		const controller = new AbortController();
+		const marker = join(profileDir, ".pi-host.json");
+		const started = startDirectHeadlessHost({
+			cwd: dir,
+			profileDir,
+			hostSession: "unverified",
+			executablePath,
+			env,
+			signal: controller.signal,
+		});
+		const settled = Promise.allSettled([started]);
+		try {
+			const [launch] = await waitForLaunchEntries(log, 1);
+			assert.ok(launch);
+			await sleep(240);
+			const watcher = watcherPid(profileDir);
+			assert.ok(watcher !== undefined);
+			assert.equal((await readLiveProcessMarker(marker))?.identity, "unknown");
+			controller.abort();
+			await assert.rejects(started, { name: "AbortError" });
+			assert.equal(probeProcess(launch.pid), "dead");
+			assert.equal(existsSync(marker), false);
+			assert.equal(watcherPid(profileDir), undefined);
+			for (let i = 0; i < 40 && probeProcess(watcher) !== "dead"; i++) {
+				await sleep(20);
+			}
+			assert.equal(probeProcess(watcher), "dead");
+		} finally {
+			controller.abort();
+			killLoggedPids(log);
+			await settled;
+		}
 	},
 );
 

@@ -43,6 +43,8 @@ import { buildRootSessionName } from "../../extensions/agent-browser/lib/session
 import {
 	closeSharedAttachedSession,
 	ensureSharedHost,
+	ensureSessionAttachedLocked,
+	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
@@ -530,6 +532,97 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		},
 	);
 
+	for (const sibling of [false, true]) {
+		nodeIt(
+			sibling
+				? "releases only the reloaded worker PID when another shared PID remains"
+				: "releases the original shared tab after reload and a direct-only replacement call",
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-reload-owner-"));
+				fixtures.tempDirs.push(cwd);
+				const cdp = await fixtures.startMockCdpServer();
+				const root = "reload-root",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "shared",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+					AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+				});
+				const marker = sessionPath(sessionName, cwd, env),
+					pidFile = join(cwd, sessionName + ".pid");
+				const loader = new DefaultResourceLoader({
+					cwd,
+					agentDir: cwd,
+					noExtensions: true,
+					extensionFactories: [(pi) => agentBrowserExtension(pi, { env })],
+				});
+				await loader.reload();
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir: cwd,
+					resourceLoader: loader,
+					sessionManager: SessionManager.inMemory(cwd, { id: root }),
+				});
+				const call = async (id: string) => {
+					const tool = session.agent.state.tools.find((entry) => entry.name === "agent_browser");
+					assert.ok(tool);
+					const result = await tool.execute(id, { args: ["get", "title"] });
+					assert.notEqual(result.isError, true);
+				};
+				try {
+					await session.bindExtensions({});
+					await call("shared");
+					const before = readSessionMarker(marker);
+					assert.equal(before?.port, cdp.port);
+					assert.deepEqual(before.sharedOwners, [process.pid]);
+					if (sibling) {
+						const host = await ensureSharedHost({
+							cwd,
+							env,
+							config: { mode: "shared", idleTimeoutMs: 0 },
+						});
+						await ensureSessionAttachedToSharedHost({
+							cwd,
+							env,
+							host,
+							sessionName,
+							ownerPid: process.ppid,
+						});
+					}
+					const expected = sibling ? [process.pid, process.ppid] : [process.pid];
+					env.PI_AGENT_BROWSER_MODE = "ephemeral";
+					await session.reload();
+					assert.deepEqual(readSessionMarker(marker)?.sharedOwners, expected);
+					await call("direct");
+					const mixed = readSessionMarker(marker);
+					assert.deepEqual(mixed?.sharedOwners, expected);
+					assert.equal(mixed.leases?.length, 1);
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					if (sibling) {
+						const remaining = readSessionMarker(marker);
+						assert.deepEqual(remaining?.sharedOwners, [process.ppid]);
+						assert.deepEqual(remaining.owners, [process.ppid]);
+						assert.equal(remaining.leases, undefined);
+						assert.deepEqual(cdp.closedTargets, []);
+						assert.equal(existsSync(pidFile), true);
+						await closeSharedAttachedSession({ sessionName, cwd, env, ownerPid: process.ppid });
+					}
+					assert.deepEqual(cdp.closedTargets, ["T2"]);
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(marker), false);
+				} finally {
+					session.dispose();
+				}
+			},
+		);
+	}
+
 	for (const parentPid of [process.ppid, process.pid]) {
 		nodeIt(
 			`keeps a shared parent's tab, approval and daemon when a direct child quits in ${parentPid === process.pid ? "the same PID" : "a different PID"}`,
@@ -556,13 +649,11 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					cwd,
 					env,
 				});
-				await ensureSessionAttachedToSharedHost({
-					host,
-					cwd,
-					env,
-					sessionName,
-					ownerPid: parentPid,
-				});
+				const parent = { cwd, env, sessionName, ownerPid: parentPid };
+				await withSharedSessionOwner(
+					{ ...parent, instance: "parent", config: { mode: "shared", idleTimeoutMs: 0 } },
+					() => ensureSessionAttachedLocked({ ...parent, host }),
+				);
 				const attached = readSessionMarker(path);
 				assert.ok(attached?.port !== undefined);
 				const pendingApproval = {

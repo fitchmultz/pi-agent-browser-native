@@ -60,7 +60,6 @@ import {
 } from "./managed-sessions.js";
 import {
 	daemonInventory,
-	scopedMarkerPath,
 	type DaemonInventory,
 	recordCommandApproval,
 	replayApproval,
@@ -142,6 +141,7 @@ interface CallContext extends BrowserOutputContext {
 	readonly config: BrowserConfig;
 	readonly env: NodeJS.ProcessEnv;
 	readonly ownerPid: number;
+	readonly instance: string;
 	readonly rootSessionId: string;
 	readonly managedFreshSession: string | undefined;
 	readonly inventory: DaemonInventory;
@@ -360,6 +360,7 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 		{
 			...root,
 			ownerPid: ctx.ownerPid,
+			instance: ctx.instance,
 			config: ctx.config,
 			reserveProfileHost,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
@@ -416,6 +417,7 @@ function resolveManagedFreshSession(
 }
 
 function buildCallContext(options: {
+	readonly instance: string;
 	readonly cwd: string;
 	readonly params: AgentBrowserParams;
 	readonly ctx: ExtensionToolContext;
@@ -462,6 +464,7 @@ function buildCallContext(options: {
 		env,
 		cwd,
 		ownerPid,
+		instance: options.instance,
 		rootSessionId,
 		managedFreshSession,
 		inventory,
@@ -557,9 +560,6 @@ function dispatchManaged(
 	if (parsed.explicitSession !== undefined || sessionName === undefined) {
 		return run();
 	}
-	if (route.kind === "shared") {
-		runtime.sharedPaths.add(scopedMarkerPath(sessionName, inventory, env));
-	}
 	if (route.kind !== "direct" && managedFreshSession === undefined) {
 		return run();
 	}
@@ -614,7 +614,15 @@ export function createBrowserTool(
 				};
 			}
 
-			const callCtx = buildCallContext({ cwd, params, ctx, activeFreshSessions, env, signal });
+			const callCtx = buildCallContext({
+				cwd,
+				params,
+				ctx,
+				activeFreshSessions,
+				env,
+				signal,
+				instance: managed.instance,
+			});
 
 			const useJsonEnvelope =
 				!callCtx.parsed.isInspection &&

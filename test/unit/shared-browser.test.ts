@@ -368,7 +368,7 @@ else {
 		cdp.versionStatus = 503;
 		const released = await closeSharedAttachedSession({ ...options, ownerPid: process.pid });
 		assert.equal(released.closed, false);
-		const releasedRecord = { ...record, owners: [] };
+		const releasedRecord = { ...record, owners: [], sharedOwners: [] };
 		assert.deepEqual(parseJsonRecord(readFileSync(marker, "utf8")), releasedRecord);
 
 		const replacementBrowserId = "/devtools/browser/replacement";

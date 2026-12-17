@@ -35,9 +35,9 @@ import {
 	daemonInventory,
 	sessionPath,
 	claimSharedOwner,
-	ownership,
+	releaseSharedOwner,
+	type SharedRelease,
 	liveSharedOwners,
-	liveLeases,
 	matchesLegacyInventory,
 	inventoryEnv,
 	inspectActiveDaemonPid,
@@ -267,6 +267,7 @@ async function finishPendingAttachment(
 /** Own the root daemon and serialize its commands and approval slot. */
 export async function withSharedSessionOwner<T>(
 	options: {
+		readonly instance?: string;
 		readonly sessionName: string;
 		readonly ownerPid: number;
 		readonly config: BrowserConfig;
@@ -302,7 +303,7 @@ export async function withSharedSessionOwner<T>(
 			const provenance = {
 				...daemonInventory(cwd, env),
 				sessionName,
-				...claimSharedOwner(prev, ownerPid),
+				...claimSharedOwner(prev, ownerPid, options.instance),
 			};
 			const baseRecord: SharedSessionRecord =
 				prev === undefined ? { daemonOnly: true, ...provenance } : { ...prev, ...provenance };
@@ -597,18 +598,6 @@ export function syncAttachedSessionTabs(options: {
 	});
 }
 
-function releaseSharedOwner(
-	location: string,
-	record: SharedSessionRecord,
-	ownerPid: number,
-	managedOnly: boolean,
-): boolean {
-	const shared = liveSharedOwners(record).filter((pid) => managedOnly || pid !== ownerPid);
-	const next = ownership(shared, liveLeases(record), record.managedRoot);
-	writeSessionMarker(location, { ...record, ...next });
-	return next.owners.length === 0;
-}
-
 function readClosingRecord(
 	location: string,
 	sessionName: string,
@@ -623,7 +612,7 @@ function readClosingRecord(
 }
 
 async function closeSessionRecordLocked(options: {
-	readonly managedOnly: boolean;
+	readonly release: SharedRelease;
 	readonly location: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -638,10 +627,7 @@ async function closeSessionRecordLocked(options: {
 	if (record === undefined) {
 		return { result: CLOSED };
 	}
-	if (
-		ownerPid !== undefined &&
-		!releaseSharedOwner(location, record, ownerPid, options.managedOnly)
-	) {
+	if (ownerPid !== undefined && !releaseSharedOwner(location, record, ownerPid, options.release)) {
 		return { result: CLOSED };
 	}
 	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
@@ -671,7 +657,7 @@ async function closeSessionRecordLocked(options: {
 }
 
 async function releaseSessionPath(options: {
-	readonly managedOnly: boolean;
+	readonly release: SharedRelease;
 	readonly path: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -729,7 +715,7 @@ function releasePaths(
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
 export async function closeSharedAttachedSession(options: {
-	readonly managedOnly?: ReadonlySet<string>;
+	readonly release?: SharedRelease;
 	readonly sessionName: string;
 	readonly ownerPid?: number;
 	readonly cwd: string;
@@ -747,7 +733,7 @@ export async function closeSharedAttachedSession(options: {
 	for (const location of paths) {
 		const closed = await releaseSessionPath({
 			path: location,
-			managedOnly: options.managedOnly?.has(location) === true,
+			release: options.release ?? {},
 			cwd,
 			env,
 			ownerPid,
