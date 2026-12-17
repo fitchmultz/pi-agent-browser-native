@@ -22,6 +22,7 @@ interface SessionOwners {
 	readonly namespace?: string;
 	readonly managedRoot?: string;
 	readonly leases?: readonly ManagedLease[];
+	readonly sharedOwners?: number[];
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
@@ -143,6 +144,9 @@ function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
 		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
 		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
+		...(Array.isArray(record.sharedOwners)
+			? { sharedOwners: parseNumberArray(record.sharedOwners) }
+			: {}),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
 		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),

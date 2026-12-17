@@ -25,7 +25,7 @@ import {
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
-import { browserTiming } from "./browser-timing.js";
+import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
@@ -554,7 +554,7 @@ async function closeDelegatedDaemon(options: {
 			args: ["--json", "--session", hostSession, "close"],
 			cwd,
 			env,
-			timeoutMs: 10000,
+			timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
 		});
 		if (!closeSucceeded(result)) {
 			throw new Error(

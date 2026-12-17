@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -38,7 +39,20 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { createSharedFixtureTracker } from "../shared-fixtures.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import {
+	closeSharedAttachedSession,
+	ensureSharedHost,
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	readSessionMarker,
+	writeSessionMarker,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
+import {
+	createSharedFixtureTracker,
+	ensureSessionAttachedToSharedHost,
+} from "../shared-fixtures.js";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
@@ -515,6 +529,86 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			}
 		},
 	);
+
+	for (const parentPid of [process.ppid, process.pid]) {
+		nodeIt(
+			`keeps a shared parent's tab, approval and daemon when a direct child quits in ${parentPid === process.pid ? "the same PID" : "a different PID"}`,
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-mixed-"));
+				fixtures.tempDirs.push(cwd);
+				const cdp = await fixtures.startMockCdpServer();
+				const root = "mixed-root",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+					AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+				});
+				const path = sessionPath(sessionName, cwd, env);
+				const host = await ensureSharedHost({
+					config: { mode: "shared", idleTimeoutMs: 0 },
+					cwd,
+					env,
+				});
+				await ensureSessionAttachedToSharedHost({
+					host,
+					cwd,
+					env,
+					sessionName,
+					ownerPid: parentPid,
+				});
+				const attached = readSessionMarker(path);
+				assert.ok(attached?.port !== undefined);
+				const pendingApproval = {
+					id: "parked",
+					action: "click",
+					daemonPid: Number(env.FAKE_DAEMON_PID),
+				};
+				writeSessionMarker(path, { ...attached, pendingApproval });
+				const loader = new DefaultResourceLoader({
+					cwd,
+					agentDir: cwd,
+					noExtensions: true,
+					extensionFactories: [(pi) => agentBrowserExtension(pi, { env })],
+				});
+				await loader.reload();
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir: cwd,
+					resourceLoader: loader,
+					sessionManager: SessionManager.inMemory(cwd, { id: root }),
+				});
+				const pidFile = join(cwd, sessionName + ".pid");
+				try {
+					const tool = session.agent.state.tools.find((entry) => entry.name === "agent_browser");
+					assert.ok(tool);
+					const result = await tool.execute("direct", { args: ["get", "title"] });
+					assert.notEqual(result.isError, true);
+					const mixed = readSessionMarker(path);
+					assert.deepEqual(new Set(mixed?.owners), new Set([parentPid, process.pid]));
+					assert.deepEqual(mixed?.sharedOwners, [parentPid]);
+					assert.equal(mixed.leases?.length, 1);
+					assert.equal(readdirSync(join(cwd, ".pi-tabs")).length, 1);
+					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					assert.deepEqual(readSessionMarker(path), { ...attached, pendingApproval });
+					assert.deepEqual(cdp.closedTargets, []);
+					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					await closeSharedAttachedSession({ sessionName, cwd, env, ownerPid: parentPid });
+					assert.deepEqual(cdp.closedTargets, ["T2"]);
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(path), false);
+				} finally {
+					session.dispose();
+				}
+			},
+		);
+	}
 
 	nodeIt(
 		"forwards options.env into agent_browser tool and cleans fresh/bypass sessions on quit and reload",

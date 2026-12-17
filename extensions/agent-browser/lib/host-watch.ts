@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { browserTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import { isHostWatcher } from "./process-identity.js";
 
@@ -50,11 +51,6 @@ while kill -0 "$host" 2>/dev/null; do
 done
 `;
 
-function milliseconds(value: string | undefined, fallback: number): number {
-	const ms = Number(value);
-	return Number.isSafeInteger(ms) && ms > 0 ? ms : fallback;
-}
-
 function watchEnv(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const resolved = { ...env };
 	for (const key of ["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_SOCKET_DIR", "PI_AGENT_BROWSER_BIN"]) {
@@ -71,33 +67,48 @@ function watchEnv(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return resolved;
 }
 
+function watchCli(): string | undefined {
+	const root = fileURLToPath(new URL("../../../", import.meta.url));
+	const cli = join(root, "scripts", "config-cli.mjs");
+	return existsSync(cli) && existsSync(join(root, "dist", "cli", "config.js")) ? cli : undefined;
+}
+
 export function startHostWatch(
 	options: {
 		readonly profileDir: string;
 		readonly hostSession?: string;
+		readonly enabled?: boolean;
+		readonly intervalMs?: number;
+		readonly graceMs?: number;
 		readonly env: NodeJS.ProcessEnv;
 		readonly cwd: string;
 	},
 	pid: number,
 ): void {
-	const { profileDir, hostSession, env, cwd } = options;
+	const {
+		profileDir,
+		hostSession,
+		env,
+		cwd,
+		enabled = browserTiming.hostWatchEnabled,
+		intervalMs: interval = browserTiming.hostWatchIntervalMs,
+		graceMs: grace = browserTiming.hostWatchGraceMs,
+	} = options;
 	if (hostSession === undefined) {
 		return;
 	}
 	if (
 		!["darwin", "linux", "android"].includes(process.platform) ||
-		env.PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG === "1" ||
+		!enabled ||
 		env.PI_AGENT_BROWSER_KEEP_HOST === "1"
 	) {
 		return;
 	}
-	const root = fileURLToPath(new URL("../../../", import.meta.url));
-	const cli = join(root, "scripts", "config-cli.mjs");
-	if (!existsSync(cli) || !existsSync(join(root, "dist", "cli", "config.js"))) {
+	const cli = watchCli();
+	if (cli === undefined) {
 		return;
 	}
-	const interval = milliseconds(env.PI_AGENT_BROWSER_HOST_WATCH_MS, 30000);
-	const grace = milliseconds(env.PI_AGENT_BROWSER_ORPHAN_GRACE_MS, 60000);
+
 	const profiles = getSharedProfilesRoot(env);
 	const child = spawn(
 		"/bin/sh",

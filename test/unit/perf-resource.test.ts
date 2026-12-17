@@ -16,8 +16,9 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
-import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
 import {
@@ -245,7 +246,6 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 				AGENT_BROWSER_SOCKET_DIR: dir,
 				PI_AGENT_BROWSER_BIN: agent,
 				AGENT_BROWSER_CONFIRM_ACTIONS: "close",
-				PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "0",
 			});
 			try {
 				await ensureSharedHost({ config, cwd: dir, env });
@@ -300,9 +300,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 					AGENT_BROWSER_CONFIG: "agent.json",
 					AGENT_BROWSER_SOCKET_DIR: "run",
 					PI_AGENT_BROWSER_BIN: "bin/missing",
-					PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "0",
-					PI_AGENT_BROWSER_HOST_WATCH_MS: "100",
-					PI_AGENT_BROWSER_ORPHAN_GRACE_MS: "200",
+
 					NODE_OPTIONS: `--require=${preload}`,
 				});
 				const owner = spawn(
@@ -314,6 +312,8 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 						"-e",
 						`
  import {ensureSharedHost,withSharedSessionOwner} from "./extensions/agent-browser/lib/shared-browser.ts";
+ import {browserTiming} from "./extensions/agent-browser/lib/browser-timing.ts";
+ Object.assign(browserTiming,{hostWatchIntervalMs:100,hostWatchGraceMs:200});
  import {writeFileSync} from "node:fs";
  const options={config:{mode:"shared",idleTimeoutMs:0,executablePath:${JSON.stringify(bin)}},cwd:${JSON.stringify(dir)},env:process.env};
  await withSharedSessionOwner({...options,sessionName:"watch",ownerPid:process.pid,reserveProfileHost:true},async({path})=>{
@@ -479,6 +479,11 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 });
 
 nodeDescribe("performance & resource utilization fixes", () => {
+	beforeEach((t) => {
+		if ("mock" in t) {
+			t.mock.property(browserTiming, "hostWatchEnabled", false);
+		}
+	});
 	nodeIt(
 		"skips the internal tab version check by default and honors an explicit override",
 		{ skip: process.platform === "win32" },

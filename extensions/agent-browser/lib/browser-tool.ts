@@ -60,6 +60,7 @@ import {
 } from "./managed-sessions.js";
 import {
 	daemonInventory,
+	scopedMarkerPath,
 	type DaemonInventory,
 	recordCommandApproval,
 	replayApproval,
@@ -553,11 +554,13 @@ function dispatchManaged(
 	const { parsed, route, managedFreshSession, inventory, ownerPid, env } = ctx;
 	const run = () => runRoutedBrowserProcess(ctx, useJsonEnvelope);
 	const sessionName = managedFreshSession ?? route.sessionName;
-	if (
-		parsed.explicitSession !== undefined ||
-		sessionName === undefined ||
-		(route.kind !== "direct" && managedFreshSession === undefined)
-	) {
+	if (parsed.explicitSession !== undefined || sessionName === undefined) {
+		return run();
+	}
+	if (route.kind === "shared") {
+		runtime.sharedPaths.add(scopedMarkerPath(sessionName, inventory, env));
+	}
+	if (route.kind !== "direct" && managedFreshSession === undefined) {
 		return run();
 	}
 	return runManaged(

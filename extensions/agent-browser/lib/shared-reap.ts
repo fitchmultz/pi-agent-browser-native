@@ -7,7 +7,7 @@ import {
 	verifyBrowserEndpoint,
 	isCdpConnectionRefused,
 } from "./browser-cdp.js";
-import { browserTiming } from "./browser-timing.js";
+import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { getSharedProfilesRoot } from "./config.js";
 import {
 	authMarkerPath,
@@ -97,7 +97,7 @@ export async function disconnectDaemon(
 		args: ["--session", sessionName, "--json", "close"],
 		cwd,
 		env,
-		timeoutMs: 10_000,
+		timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
 	});
 	return {
 		closed: closeSucceeded(result),

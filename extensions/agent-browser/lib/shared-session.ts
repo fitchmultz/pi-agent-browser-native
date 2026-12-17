@@ -5,7 +5,7 @@ import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import type { RunProcessResult } from "./process.js";
-import { inspectDaemonProcess } from "./process-identity.js";
+import { inspectDaemonProcess, probeProcess } from "./process-identity.js";
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 import {
 	type AttachedSessionRecord,
@@ -13,6 +13,7 @@ import {
 	type ApprovalAttachment,
 	getOwnedTargets,
 	markerPath,
+	type ManagedLease,
 	parseProcessJson,
 	type PendingApproval,
 	readApproval,
@@ -105,11 +106,53 @@ export function scopedMarkerPath(
 
 /** The lock and marker must be selected before observing any concurrently written state. */
 export function sessionPath(sessionName: string, cwd: string, env: NodeJS.ProcessEnv): string {
+	return scopedMarkerPath(sessionName, daemonInventory(cwd, env), env);
+}
+
+export function matchesLegacyInventory(
+	record: SharedSessionRecord,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): boolean {
 	const inventory = daemonInventory(cwd, env);
 	const defaults = daemonInventory(cwd, { ...env, AGENT_BROWSER_SOCKET_DIR: undefined }, "");
-	return inventory.namespace.length === 0 && inventory.socketDir === defaults.socketDir
-		? markerPath(getSharedProfilesRoot(env), sessionName)
-		: scopedMarkerPath(sessionName, inventory, env);
+	return (
+		inventory.socketDir === (record.socketDir ?? defaults.socketDir) &&
+		inventory.namespace === (record.namespace ?? "")
+	);
+}
+
+type Ownership = Pick<SharedSessionRecord, "owners" | "leases" | "sharedOwners" | "managedRoot">;
+
+export function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
+	return (record?.leases ?? []).filter((lease) => probeProcess(lease.pid) !== "dead");
+}
+
+export function liveSharedOwners(record: SharedSessionRecord | undefined): number[] {
+	const owners = record?.sharedOwners ?? record?.owners ?? [];
+	return owners.filter((pid) => probeProcess(pid) !== "dead");
+}
+
+/** Keep the union available to the shell watcher and older readers. */
+export function ownership(
+	sharedOwners: number[],
+	leases: readonly ManagedLease[],
+	managedRoot: string | undefined,
+): Ownership {
+	if (managedRoot === undefined) {
+		return { owners: sharedOwners };
+	}
+	return {
+		owners: [...new Set([...sharedOwners, ...leases.map((lease) => lease.pid)])],
+		sharedOwners,
+		leases,
+		managedRoot,
+	};
+}
+
+export function claimSharedOwner(record: SharedSessionRecord | undefined, pid: number): Ownership {
+	const sharedOwners = [...new Set([...liveSharedOwners(record), pid])];
+	return ownership(sharedOwners, liveLeases(record), record?.managedRoot);
 }
 
 function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
@@ -230,7 +273,7 @@ interface AttachmentMarkerOptions {
 		readonly profileDir?: string;
 		readonly hostSession?: string;
 	};
-	readonly owners: number[];
+	readonly ownership: Ownership;
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
@@ -251,7 +294,7 @@ async function persistAttachedMarker(
 		browserId: options.host.browserId,
 		...(options.host.profileDir !== undefined ? { profileDir: options.host.profileDir } : {}),
 		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
-		owners: options.owners,
+		...options.ownership,
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
 	};
@@ -335,7 +378,7 @@ export async function recordAttachmentAttempt(
 		readonly attempt: AttachmentAttempt;
 	},
 ): Promise<RunProcessResult | undefined> {
-	const { prev, owners, host, existingTarget, attempt } = options;
+	const { prev, ownership: ownerState, host, existingTarget, attempt } = options;
 	if ("approval" in attempt) {
 		const attachment: ApprovalAttachment = {
 			port: host.port,
@@ -344,10 +387,10 @@ export async function recordAttachmentAttempt(
 			...(host.hostSession !== undefined ? { hostSession: host.hostSession } : {}),
 			...(existingTarget !== undefined ? { existingTarget } : {}),
 		};
-		const record: SharedSessionRecord = prev ?? { daemonOnly: true, owners };
+		const record: SharedSessionRecord = prev ?? { daemonOnly: true, ...ownerState };
 		await recordPendingApproval({
 			...options,
-			record: { ...record, owners },
+			record: { ...record, ...ownerState },
 			approval: attempt.approval,
 			attachment,
 		});
@@ -491,7 +534,7 @@ async function settleApprovedReplay(
 	await persistAttachedMarker({
 		path,
 		host: attachment,
-		owners: record.owners,
+		ownership: ownership(liveSharedOwners(record), liveLeases(record), record.managedRoot),
 		targetId,
 		ownedTargetIds: resolveNextOwnedTargets(
 			isSameHost(prev, attachment) ? prev : undefined,

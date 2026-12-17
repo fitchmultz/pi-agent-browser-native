@@ -1,14 +1,17 @@
 import type { SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
+import { SHUTDOWN_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { buildRootSessionName } from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
-import { probeProcess } from "./process-identity.js";
 import { withSessionLock } from "./profile-lock.js";
 import { listTabMarkerFiles } from "./shared-reap.js";
 import {
 	closeSucceeded,
 	scopedMarkerPath,
+	liveLeases,
+	liveSharedOwners,
+	ownership,
 	type DaemonInventory,
 	inventoryDirectory,
 	inventoryEnv,
@@ -33,6 +36,7 @@ export interface BrowserToolRuntime {
 	readonly bypassSessions?: Set<string>;
 	readonly activeFreshSessions?: Map<string, string>;
 	readonly managed?: Map<string, ManagedSession>;
+	readonly sharedPaths?: Set<string>;
 	readonly instance?: string;
 }
 
@@ -41,6 +45,7 @@ export function initRuntime(runtime: BrowserToolRuntime): Required<BrowserToolRu
 		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
 		bypassSessions: runtime.bypassSessions ?? new Set<string>(),
 		managed: runtime.managed ?? new Map<string, ManagedSession>(),
+		sharedPaths: runtime.sharedPaths ?? new Set<string>(),
 		instance: runtime.instance ?? randomUUID(),
 	});
 }
@@ -69,20 +74,24 @@ function forget(runtime: Runtime, key: string): void {
 	}
 }
 
-function writeLeases(
-	path: string,
+function withLeases(
 	record: SharedSessionRecord,
 	leases: readonly ManagedLease[],
-): void {
-	writeSessionMarker(path, {
-		...record,
-		owners: [...new Set(leases.map((lease) => lease.pid))],
-		leases,
-	});
+): SharedSessionRecord {
+	const { leases: _previous, sharedOwners: _shared, managedRoot, ...base } = record;
+	return {
+		...base,
+		...ownership(liveSharedOwners(record), leases, leases.length > 0 ? managedRoot : undefined),
+	};
 }
 
-function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
-	return (record?.leases ?? []).filter((lease) => probeProcess(lease.pid) !== "dead");
+function hasSharedState(record: SharedSessionRecord): boolean {
+	return (
+		record.port !== undefined ||
+		record.pendingApproval !== undefined ||
+		record.attachingProfileDir !== undefined ||
+		liveSharedOwners(record).length > 0
+	);
 }
 
 interface TrackingRequest {
@@ -135,19 +144,19 @@ function leaseOwner(
 
 function registerLease(request: TrackingRequest, path: string): void {
 	const { runtime, ownerPid, sessionName, inventory, root } = request;
-	const leases = liveLeases(readSessionMarker(path));
+	const current = readSessionMarker(path);
+	const leases = liveLeases(current);
 	const own = leaseOwner(leases, runtime.instance, ownerPid);
 	const others = leases.filter((lease) => !own(lease));
-	writeLeases(
+	const record: SharedSessionRecord = {
+		...(current ?? { daemonOnly: true, owners: [] }),
+		sessionName,
+		...inventory,
+		managedRoot: buildRootSessionName(root),
+	};
+	writeSessionMarker(
 		path,
-		{
-			daemonOnly: true,
-			sessionName,
-			...inventory,
-			owners: [],
-			managedRoot: buildRootSessionName(root),
-		},
-		[...others, { id: runtime.instance, pid: ownerPid }],
+		withLeases(record, [...others, { id: runtime.instance, pid: ownerPid }]),
 	);
 }
 
@@ -157,8 +166,8 @@ function finishClose(runtime: Runtime, path: string, session: ManagedSession): v
 	}
 	const record = readSessionMarker(path);
 	const others = liveLeases(record).filter((lease) => lease.id !== runtime.instance);
-	if (record !== undefined && others.length > 0) {
-		writeLeases(path, record, others);
+	if (record !== undefined && (others.length > 0 || hasSharedState(record))) {
+		writeSessionMarker(path, withLeases(record, others));
 	} else {
 		rmSync(path, { force: true });
 	}
@@ -170,7 +179,7 @@ export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	run: () => Promise<T>,
 ): Promise<T> {
 	const { runtime, inventory, sessionName, env } = request;
-	const path = scopedMarkerPath(`${sessionName}.managed`, inventory, env);
+	const path = scopedMarkerPath(sessionName, inventory, env);
 	const session = track(request, path);
 	await withSessionLock(`${path}.lock`, async () => registerLease(request, path), request.signal);
 	const result = await run();
@@ -192,7 +201,7 @@ async function shutdownClose(name: string, cwd: string, env: NodeJS.ProcessEnv):
 		args: ["--json", "--session", name, "close"],
 		env,
 		cwd,
-		timeoutMs: 5000,
+		timeoutMs: SHUTDOWN_CLOSE_TIMEOUT_MS,
 	});
 	if (!closeSucceeded(result)) {
 		throw new Error(`Could not close browser session ${name}; cleanup is still pending.`);
@@ -237,18 +246,20 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 	const leases = liveLeases(record);
 	const own = leaseOwner(leases, runtime.instance, ownerPid);
 	const handoff = () =>
-		writeLeases(
+		writeSessionMarker(
 			path,
-			record,
-			leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
+			withLeases(
+				record,
+				leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
+			),
 		);
 	if (keepSession(record, event)) {
 		handoff();
 		return;
 	}
 	const others = leases.filter((entry) => !own(entry));
-	if (others.length > 0) {
-		writeLeases(path, record, others);
+	if (others.length > 0 || hasSharedState(record)) {
+		writeSessionMarker(path, withLeases(record, others));
 	} else {
 		try {
 			await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env));

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import type { ParsedArgv } from "./argv.js";
 import { type BrowserEndpoint, browserWebSocketUrl, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { type BrowserConfig, resolveSharedProfileDir } from "./config.js";
+import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
 	hostMarkerPath,
@@ -34,6 +34,11 @@ import {
 	type AttachmentAttempt,
 	daemonInventory,
 	sessionPath,
+	claimSharedOwner,
+	ownership,
+	liveSharedOwners,
+	liveLeases,
+	matchesLegacyInventory,
 	inventoryEnv,
 	inspectActiveDaemonPid,
 	ensurePinnedTargetBinding,
@@ -50,6 +55,7 @@ import {
 	extractTabSyncUpdates,
 	isStaleCdpError,
 	parseJsonSafe,
+	markerPath,
 	readApproval,
 	readResponseData,
 	readSessionMarker,
@@ -225,10 +231,6 @@ function clearAttachingProfileDir(path: string, profileDir: string): void {
 	}
 }
 
-function liveOwners(record: SharedSessionRecord | undefined, ownerPid: number): number[] {
-	return [...new Set([...(record?.owners ?? []).filter(isProcessAlive), ownerPid])];
-}
-
 async function stopReleasedHosts(
 	released: readonly HostReference[],
 	cwd: string,
@@ -297,8 +299,11 @@ export async function withSharedSessionOwner<T>(
 				cwd,
 				env,
 			});
-			const owners = liveOwners(prev, ownerPid);
-			const provenance = { ...daemonInventory(cwd, env), sessionName, owners };
+			const provenance = {
+				...daemonInventory(cwd, env),
+				sessionName,
+				...claimSharedOwner(prev, ownerPid),
+			};
 			const baseRecord: SharedSessionRecord =
 				prev === undefined ? { daemonOnly: true, ...provenance } : { ...prev, ...provenance };
 			const attached = attachedTo(prev, targetProfileDir);
@@ -509,7 +514,7 @@ async function attachLocked(
 	const { sessionName, host, cwd } = options;
 	options.signal?.throwIfAborted();
 	const record = readSessionMarker(path);
-	const owners = liveOwners(record, options.ownerPid ?? process.pid);
+	const ownerState = claimSharedOwner(record, options.ownerPid ?? process.pid);
 	const prev = record?.port !== undefined ? record : undefined;
 	const sameHost = isSameHost(prev, host);
 	const forceReattach = options.forceReattach === true;
@@ -521,7 +526,7 @@ async function attachLocked(
 			...cleanReusable,
 			profileDir: host.profileDir,
 			hostSession: host.hostSession,
-			owners,
+			...ownerState,
 		});
 		return;
 	}
@@ -539,7 +544,7 @@ async function attachLocked(
 			daemonOnly: true,
 			sessionName,
 			...daemonInventory(cwd, env),
-			owners,
+			...ownerState,
 			attachingProfileDir: host.profileDir,
 		});
 		await stopReleasedHosts([prev], cwd, env, path);
@@ -557,7 +562,7 @@ async function attachLocked(
 	return recordAttachmentAttempt({
 		path,
 		host,
-		owners,
+		ownership: ownerState,
 		prev: sameHost ? prev : undefined,
 		existingTarget,
 		attempt,
@@ -592,7 +597,33 @@ export function syncAttachedSessionTabs(options: {
 	});
 }
 
+function releaseSharedOwner(
+	location: string,
+	record: SharedSessionRecord,
+	ownerPid: number,
+	managedOnly: boolean,
+): boolean {
+	const shared = liveSharedOwners(record).filter((pid) => managedOnly || pid !== ownerPid);
+	const next = ownership(shared, liveLeases(record), record.managedRoot);
+	writeSessionMarker(location, { ...record, ...next });
+	return next.owners.length === 0;
+}
+
+function readClosingRecord(
+	location: string,
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): SharedSessionRecord | undefined {
+	const record = readSessionMarker(location);
+	if (record === undefined || location !== markerPath(getSharedProfilesRoot(env), sessionName)) {
+		return record;
+	}
+	return matchesLegacyInventory(record, cwd, env) ? record : undefined;
+}
+
 async function closeSessionRecordLocked(options: {
+	readonly managedOnly: boolean;
 	readonly location: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -603,16 +634,15 @@ async function closeSessionRecordLocked(options: {
 	readonly releasedRecord?: SharedSessionRecord;
 }> {
 	const { location, sessionName, ownerPid, cwd, env } = options;
-	const record = readSessionMarker(location);
-	if (!record) {
+	const record = readClosingRecord(location, sessionName, cwd, env);
+	if (record === undefined) {
 		return { result: CLOSED };
 	}
-	const owners = record.owners.filter((pid) => pid !== ownerPid && isProcessAlive(pid));
-	if (ownerPid !== undefined) {
-		writeSessionMarker(location, { ...record, owners });
-		if (owners.length > 0) {
-			return { result: CLOSED };
-		}
+	if (
+		ownerPid !== undefined &&
+		!releaseSharedOwner(location, record, ownerPid, options.managedOnly)
+	) {
+		return { result: CLOSED };
 	}
 	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
 	if (!target.closed) {
@@ -641,6 +671,7 @@ async function closeSessionRecordLocked(options: {
 }
 
 async function releaseSessionPath(options: {
+	readonly managedOnly: boolean;
 	readonly path: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -657,24 +688,37 @@ async function releaseSessionPath(options: {
 	if (!result.closed || releasedRecord === undefined) {
 		return result;
 	}
-	const hostStopped = await stopReleasedHosts(hostReferences(releasedRecord), cwd, env);
+	const hostStopped = await stopReleasedHosts(
+		hostReferences(releasedRecord),
+		cwd,
+		env,
+		markerPath(getSharedProfilesRoot(env), options.sessionName),
+	);
 	return hostStopped ? { ...result, hostStopped: true } : result;
 }
 
 function releasePaths(
+	cwd: string,
 	path: string,
 	sessionName: string,
 	ownerPid: number | undefined,
 	env: NodeJS.ProcessEnv,
 ): Set<string> {
 	const paths = new Set<string>();
+	const legacy = markerPath(getSharedProfilesRoot(env), sessionName);
+	if (readClosingRecord(legacy, sessionName, cwd, env) !== undefined) {
+		paths.add(legacy);
+	}
 	if (existsSync(path) || existsSync(`${path}.lock`)) {
 		paths.add(path);
 	}
 	if (ownerPid !== undefined) {
 		for (const location of listTabMarkerFiles(env)) {
-			const record = readSessionMarker(location);
-			if (record?.sessionName === sessionName && record.managedRoot === undefined) {
+			const record = readClosingRecord(location, sessionName, cwd, env);
+			if (
+				record?.sessionName === sessionName &&
+				(record.owners.length === 0 || liveSharedOwners(record).includes(ownerPid))
+			) {
 				paths.add(location);
 			}
 		}
@@ -685,6 +729,7 @@ function releasePaths(
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
 export async function closeSharedAttachedSession(options: {
+	readonly managedOnly?: ReadonlySet<string>;
 	readonly sessionName: string;
 	readonly ownerPid?: number;
 	readonly cwd: string;
@@ -694,14 +739,15 @@ export async function closeSharedAttachedSession(options: {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
 	const path = sessionPath(sessionName, cwd, env);
-	const paths = releasePaths(path, sessionName, ownerPid, env);
+	const paths = releasePaths(cwd, path, sessionName, ownerPid, env);
 	if (paths.size === 0 && ownerPid === undefined) {
-		await stopReleasedHosts([], cwd, env);
+		await stopReleasedHosts([], cwd, env, markerPath(getSharedProfilesRoot(env), sessionName));
 	}
 	let result = CLOSED;
 	for (const location of paths) {
 		const closed = await releaseSessionPath({
 			path: location,
+			managedOnly: options.managedOnly?.has(location) === true,
 			cwd,
 			env,
 			ownerPid,

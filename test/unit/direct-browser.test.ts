@@ -13,7 +13,7 @@ import {
 import { createServer, type Server } from "node:http";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
-import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -227,6 +227,11 @@ nodeIt(
 );
 
 nodeDescribe("direct clean auth & real-keychain shared host", () => {
+	beforeEach((t) => {
+		if ("mock" in t) {
+			t.mock.property(browserTiming, "hostWatchEnabled", false);
+		}
+	});
 	nodeIt(
 		"never publishes the PID of a launcher that exits zero during the startup check",
 		{
@@ -651,10 +656,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 				assert.equal(existsSync(`${profileDir}.lock`), false);
 				assert.equal(existsSync(agentLogPath), false, "cold auth must not spawn a host daemon");
 
-				const headlessOut = await runCliSubprocess(["auth", "--headless"], {
-					...env,
-					PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "0",
-				});
+				const headlessOut = await runCliSubprocess(["auth", "--headless"], env);
 				assert.match(headlessOut.stdout, /Switched shared browser/u);
 				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
 				assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);

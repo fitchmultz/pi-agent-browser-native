@@ -203,7 +203,7 @@ const SCRUBBED_TEST_ENV_KEYS = [
 ] as const;
 
 export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env, PI_AGENT_BROWSER_DISABLE_HOST_WATCHDOG: "1" };
+	const env: NodeJS.ProcessEnv = { ...process.env };
 	for (const key of SCRUBBED_TEST_ENV_KEYS) {
 		delete env[key];
 	}

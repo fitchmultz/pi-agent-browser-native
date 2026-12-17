@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import {
+	initRuntime,
+	shutdownManaged,
+} from "../../extensions/agent-browser/lib/managed-sessions.js";
+import { readSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
@@ -20,6 +27,8 @@ import {
 	closeServer,
 	createIsolatedTestEnv,
 	createTestExtensionContext,
+	createTestEventsPi,
+	createTestToolContext,
 	createTestExtensionHarness,
 	listenOnLoopback,
 	parseJsonRecord,
@@ -36,6 +45,130 @@ afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared persistent browser lifecycle", () => {
 	nodeIt(
+		"keeps the direct lease through a later shared attachment and closes the tab only on final release",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-direct-first-"));
+			fixtures.tempDirs.push(cwd);
+			const cdp = await fixtures.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+				HOME: cwd,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-browser"),
+			});
+			const root = "direct-first",
+				sessionName = buildRootSessionName(root);
+			const runtime = initRuntime({ freshSessions: new Set() });
+			const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
+			const ctx = await createTestToolContext(cwd, root);
+			const result = await tool.execute(
+				"direct",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(result.isError, false);
+			const path = sessionPath(sessionName, cwd, env);
+			const managed = readSessionMarker(path);
+			assert.equal(managed?.leases?.length, 1);
+			const host = await ensureSharedHost({
+				config: { mode: "shared", idleTimeoutMs: 0 },
+				cwd,
+				env,
+			});
+			const parent = { sessionName, cwd, env, ownerPid: process.ppid };
+			await ensureSessionAttachedToSharedHost({ ...parent, host });
+			assert.deepEqual(readSessionMarker(path)?.leases, managed.leases);
+			await closeSharedAttachedSession(parent);
+			assert.deepEqual(readSessionMarker(path)?.owners, [process.pid]);
+			assert.deepEqual(cdp.closedTargets, []);
+			assert.deepEqual(
+				await shutdownManaged({
+					root,
+					env,
+					cwd,
+					runtime,
+					ownerPid: process.pid,
+					event: { type: "session_shutdown", reason: "quit" },
+				}),
+				[],
+			);
+			const changed = { ...env, AGENT_BROWSER_SOCKET_DIR: join(cwd, "elsewhere") };
+			await closeSharedAttachedSession({ sessionName, cwd, env: changed, ownerPid: process.pid });
+			assert.deepEqual(cdp.closedTargets, ["T2"]);
+			assert.equal(existsSync(path), false);
+			assert.equal(existsSync(join(cwd, sessionName + ".pid")), false);
+		},
+	);
+	nodeIt(
+		"scopes default inventory markers by runtime directory even when the profile root is shared",
+		() => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-xdg-"));
+			fixtures.tempDirs.push(cwd);
+			const id = "root";
+			const paths = ["one", "two"].map((name) => {
+				const runtime = join(cwd, name);
+				const env = createIsolatedTestEnv({
+					HOME: cwd,
+					XDG_RUNTIME_DIR: runtime,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					AGENT_BROWSER_NAMESPACE: undefined,
+					AGENT_BROWSER_SOCKET_DIR: undefined,
+					AGENT_BROWSER_CONFIG: undefined,
+				});
+				const digest = createHash("sha256")
+					.update(join(runtime, "agent-browser"))
+					.digest("hex")
+					.slice(0, 16);
+				const path = sessionPath(id, cwd, env);
+				assert.equal(path, join(cwd, ".pi-tabs", `root.${digest}.json`));
+				return path;
+			});
+			assert.notEqual(paths[0], paths[1]);
+		},
+	);
+
+	nodeIt("only releases legacy unscoped markers in their original inventory", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-legacy-"));
+		fixtures.tempDirs.push(cwd);
+		const sessionName = "old-session";
+		const env = createIsolatedTestEnv({
+			HOME: cwd,
+			XDG_RUNTIME_DIR: cwd,
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			AGENT_BROWSER_NAMESPACE: undefined,
+			AGENT_BROWSER_CONFIG: undefined,
+		});
+		const custom = {
+			...env,
+			AGENT_BROWSER_NAMESPACE: "work",
+			AGENT_BROWSER_SOCKET_DIR: join(cwd, "custom"),
+		};
+		mkdirSync(join(cwd, ".pi-tabs"));
+		const file = join(cwd, ".pi-tabs", sessionName + ".json");
+		const close = (inventory: NodeJS.ProcessEnv) =>
+			closeSharedAttachedSession({ sessionName, cwd, env: inventory });
+		const base = { sessionName, daemonOnly: true, owners: [process.pid] };
+		writeFileSync(
+			file,
+			JSON.stringify({ ...base, socketDir: custom.AGENT_BROWSER_SOCKET_DIR, namespace: "work" }),
+		);
+		await close(env);
+		await close({ ...custom, AGENT_BROWSER_NAMESPACE: "other" });
+		await close({ ...custom, AGENT_BROWSER_SOCKET_DIR: cwd });
+		assert.ok(existsSync(file));
+		await close(custom);
+		assert.equal(existsSync(file), false);
+		writeFileSync(file, JSON.stringify(base));
+		await close(custom);
+		assert.ok(existsSync(file));
+		await close(env);
+		assert.equal(existsSync(file), false);
+	});
+	nodeIt(
 		"assigns separate locks before simultaneous first use of two socket directories",
 		async () => {
 			const cwd = mkdtempSync(join(tmpdir(), "piab-scope-"));
@@ -51,7 +184,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			const base = join(cwd, ".pi-tabs", sessionName + ".json");
 			assert.notEqual(a, base);
 			assert.notEqual(b, base);
-			assert.equal(sessionPath(sessionName, cwd, env), base);
+			assert.notEqual(sessionPath(sessionName, cwd, env), base);
 			assert.notEqual(
 				sessionPath(sessionName, cwd, { ...env, AGENT_BROWSER_NAMESPACE: "work" }),
 				base,
