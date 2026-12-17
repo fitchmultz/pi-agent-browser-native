@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.88 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(lifecycle): close browser and daemon cleanup gaps across crashes, approvals, and namespaces (#513) ([8c8a95d](https://github.com/fitchmultz/pi-agent-browser-native/commit/8c8a95de248ec93c45882e81ca3b736f94b67bd0))
+
+### What's Changed
+
+- fix(lifecycle): close browser and daemon cleanup gaps across crashes, approvals, and namespaces by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/513
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.87...v0.9.88
+
 ## 0.9.87 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
