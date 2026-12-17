@@ -555,6 +555,63 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		},
 	);
 
+	for (const childUsesBrowser of [false, true]) {
+		nodeIt(
+			childUsesBrowser
+				? "does not adopt a reloaded direct parent's lease on a same-PID child's browser call"
+				: "keeps a reloaded direct parent's daemon when a same-PID child quits without using the browser",
+			{ skip: process.platform === "win32" },
+			async (t) => {
+				const fixtures = createSharedFixtureTracker();
+				t.after(fixtures.cleanup);
+				const cwd = mkdtempSync(join(tmpdir(), "piab-direct-handoff-"));
+				fixtures.tempDirs.push(cwd);
+				const root = "direct-parent",
+					sessionName = buildRootSessionName(root);
+				const env = createIsolatedTestEnv({
+					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), 0),
+					HOME: cwd,
+					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+					PI_AGENT_BROWSER_MODE: "ephemeral",
+					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+				});
+				const path = sessionPath(sessionName, cwd, env);
+				const pidFile = join(cwd, sessionName + ".pid");
+				const parent = await createBrowserWorker(cwd, root, env);
+				try {
+					await parent.session.bindExtensions({});
+					await parent.call("parent-direct");
+					await parent.session.reload();
+					const handedOff = readSessionMarker(path);
+					assert.equal(handedOff?.leases?.[0]?.handoff, true);
+					assert.equal(handedOff.leases[0].sessionId, root);
+					const child = await createBrowserWorker(cwd, "same-pid-child", {
+						...env,
+						PI_SUBAGENT_CHILD: "1",
+						PI_SUBAGENT_ROOT_SESSION_ID: root,
+					});
+					try {
+						await child.session.bindExtensions({});
+						if (childUsesBrowser) {
+							await child.call("child-direct");
+							assert.equal(readSessionMarker(path)?.leases?.length, 2);
+						}
+						await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					} finally {
+						child.session.dispose();
+					}
+					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					assert.deepEqual(readSessionMarker(path), handedOff);
+					await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+					assert.equal(existsSync(pidFile), false);
+					assert.equal(existsSync(path), false);
+				} finally {
+					parent.session.dispose();
+				}
+			},
+		);
+	}
+
 	nodeIt(
 		"keeps a reloaded parent's claim when a same-PID direct child quits before the parent runs again",
 		{ skip: process.platform === "win32" },

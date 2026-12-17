@@ -166,6 +166,7 @@ export default function agentBrowserExtension(
 			cwd: safeCwd,
 			env,
 			ownerPid,
+			sessionId,
 			root,
 			event,
 		});

@@ -87,6 +87,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			assert.deepEqual(cdp.closedTargets, []);
 			assert.deepEqual(
 				await shutdownManaged({
+					sessionId: ctx.sessionManager.getSessionId(),
 					root,
 					env,
 					cwd,

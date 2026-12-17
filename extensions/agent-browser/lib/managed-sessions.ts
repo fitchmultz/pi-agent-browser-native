@@ -97,15 +97,19 @@ function hasSharedState(record: SharedSessionRecord): boolean {
 	);
 }
 
-interface TrackingRequest {
+interface LeaseOwner {
 	readonly runtime: Runtime;
+	readonly ownerPid: number;
+	readonly sessionId: string;
+}
+
+interface TrackingRequest extends LeaseOwner {
 	readonly inventory: DaemonInventory;
 	readonly sessionName: string;
 	readonly freshKey?: string;
 	readonly isClose: boolean;
 	readonly bypass: boolean;
 	readonly root: string;
-	readonly ownerPid: number;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
 }
@@ -133,23 +137,32 @@ function track(request: TrackingRequest, path: string): ManagedSession {
 	return session;
 }
 
-/** A sibling with its own lease must not consume a same-PID worker's pending handoff. */
+function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
+	return (
+		lease.pid === owner.ownerPid &&
+		(lease.sessionId === undefined || lease.sessionId === owner.sessionId)
+	);
+}
+
+function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {
+	return lease.handoff === true && sameSession(lease, owner);
+}
+
+/** An active instance releases its own lease, never a sibling's pending handoff. */
 function leaseOwner(
 	leases: readonly ManagedLease[],
-	instance: string,
-	pid: number,
+	owner: LeaseOwner,
 ): (lease: ManagedLease) => boolean {
-	if (leases.some((lease) => lease.id === instance)) {
-		return (lease) => lease.id === instance;
-	}
-	return (lease) => lease.handoff === true && lease.pid === pid;
+	const own = (lease: ManagedLease) =>
+		lease.id === owner.runtime.instance && sameSession(lease, owner);
+	return leases.some(own) ? own : (lease) => isSessionHandoff(lease, owner);
 }
 
 function registerLease(request: TrackingRequest, path: string): void {
 	const { runtime, ownerPid, sessionName, inventory, root } = request;
 	const current = readSessionMarker(path);
 	const leases = liveLeases(current);
-	const own = leaseOwner(leases, runtime.instance, ownerPid);
+	const own = leaseOwner(leases, request);
 	const others = leases.filter((lease) => !own(lease));
 	const record: SharedSessionRecord = {
 		...(current ?? { daemonOnly: true, owners: [] }),
@@ -159,16 +172,22 @@ function registerLease(request: TrackingRequest, path: string): void {
 	};
 	writeSessionMarker(
 		path,
-		withLeases(record, [...others, { id: runtime.instance, pid: ownerPid }]),
+		withLeases(record, [
+			...others,
+			{ id: runtime.instance, pid: ownerPid, sessionId: request.sessionId },
+		]),
 	);
 }
 
-function finishClose(runtime: Runtime, path: string, session: ManagedSession): void {
+function finishClose(request: TrackingRequest, path: string, session: ManagedSession): void {
+	const { runtime } = request;
 	if (runtime.managed.get(path)?.generation !== session.generation) {
 		return;
 	}
 	const record = readSessionMarker(path);
-	const others = liveLeases(record).filter((lease) => lease.id !== runtime.instance);
+	const others = liveLeases(record).filter(
+		(lease) => lease.id !== runtime.instance || !sameSession(lease, request),
+	);
 	if (record !== undefined && (others.length > 0 || hasSharedState(record))) {
 		writeSessionMarker(path, withLeases(record, others));
 	} else {
@@ -181,13 +200,13 @@ export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	request: TrackingRequest,
 	run: () => Promise<T>,
 ): Promise<T> {
-	const { runtime, inventory, sessionName, env } = request;
+	const { inventory, sessionName, env } = request;
 	const path = scopedMarkerPath(sessionName, inventory, env);
 	const session = track(request, path);
 	await withSessionLock(`${path}.lock`, async () => registerLease(request, path), request.signal);
 	const result = await run();
 	if (request.isClose && closeSucceeded(result.proc)) {
-		await withSessionLock(`${path}.lock`, async () => finishClose(runtime, path, session));
+		await withSessionLock(`${path}.lock`, async () => finishClose(request, path, session));
 	}
 	return result;
 }
@@ -224,12 +243,10 @@ export function keepsRootAttachment(event: ShutdownEvent): boolean {
 	return event.reason === "reload" || isHandoff(event);
 }
 
-interface Shutdown {
-	readonly runtime: Runtime;
+interface Shutdown extends LeaseOwner {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly root: string;
-	readonly ownerPid: number;
 	readonly event: ShutdownEvent;
 }
 
@@ -240,14 +257,14 @@ function keepSession(record: SharedSessionRecord, event: ShutdownEvent): boolean
 }
 
 async function releaseLocked(path: string, options: Shutdown): Promise<void> {
-	const { runtime, cwd, env, ownerPid, event } = options;
+	const { runtime, cwd, env, event } = options;
 	const record = readSessionMarker(path);
 	if (record?.sessionName === undefined) {
 		forget(runtime, path);
 		return;
 	}
 	const leases = liveLeases(record);
-	const own = leaseOwner(leases, runtime.instance, ownerPid);
+	const own = leaseOwner(leases, options);
 	const handoff = () =>
 		writeSessionMarker(
 			path,
@@ -278,14 +295,14 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 }
 
 export async function shutdownManaged(options: Shutdown): Promise<string[]> {
-	const { runtime, env, root, ownerPid } = options;
+	const { runtime, env, root } = options;
 	const paths = new Set(runtime.managed.keys());
 	const managedRoot = buildRootSessionName(root);
 	for (const path of listTabMarkerFiles(env)) {
 		const record = readSessionMarker(path);
 		if (
 			record?.managedRoot === managedRoot &&
-			record.leases?.some((entry) => entry.pid === ownerPid && entry.handoff === true) === true
+			record.leases?.some((entry) => isSessionHandoff(entry, options)) === true
 		) {
 			paths.add(path);
 		}

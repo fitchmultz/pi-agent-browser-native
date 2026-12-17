@@ -571,6 +571,7 @@ function dispatchManaged(
 			ownerPid,
 			env,
 			root: ctx.rootSessionId,
+			sessionId: ctx.sessionId,
 			isClose: parsed.isClose,
 			bypass: route.kind === "direct" && route.effectiveMode === "bypass",
 			...(managedFreshSession !== undefined ? { freshKey: ctx.freshKey } : {}),
