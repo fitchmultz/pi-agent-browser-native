@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.87 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: accelerate shared attach, lock wakeup, large JSON/snapshot indexing, and cold search (#512) ([c99963c](https://github.com/fitchmultz/pi-agent-browser-native/commit/c99963cc28b96db738e4ae0b89c8c23179a12d56))
+
+### What's Changed
+
+- perf: accelerate shared attach, lock wakeup, large JSON/snapshot indexing, and cold search by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/512
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.86...v0.9.87
+
 ## 0.9.86 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
