@@ -29,6 +29,31 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parsed.bypassesSharedHost, false);
 	});
 
+	nodeIt("keeps native observation, scrolling and session options separate from commands", () => {
+		for (const flags of [
+			["--observe", "false"],
+			["--observe=true"],
+			["--smooth-scrolling", "true"],
+			["--max-sessions", "2"],
+		]) {
+			const parsed = parseArgv([...flags, "screenshot", "out.png"]);
+			assert.equal(parsed.screenshotPath, "out.png");
+			assert.equal(parsed.bypassesSharedHost, false);
+			assert.ok(parseArgv([...flags, "close"]).isClose);
+		}
+	});
+
+	nodeIt("routes WebDriver connections directly and redacts both capability forms", () => {
+		const capabilities = '{"browserName":"firefox","vendor:options":{"key":"private"}}';
+		for (const flags of [["--capabilities", capabilities], [`--capabilities=${capabilities}`]]) {
+			const args = [...flags, "connect", "http://localhost:4444"];
+			const parsed = parseArgv(args);
+			assert.equal(parsed.command, "connect");
+			assert.ok(parsed.bypassesSharedHost);
+			assert.doesNotMatch(redactArgv(args).join(" "), /private/u);
+		}
+	});
+
 	nodeIt("treats wait --state as a wait predicate rather than launch storage state", () => {
 		const parsed = parseArgv(["wait", "#btn", "--state", "visible"]);
 		assert.equal(parsed.command, "wait");

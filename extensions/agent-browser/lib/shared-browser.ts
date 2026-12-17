@@ -391,7 +391,7 @@ function decodeAttachmentAttempt(
 		return { approval, proc: result };
 	}
 	const targetId = existingTarget ?? data?.targetId;
-	if (typeof targetId !== "string" || !hasText(targetId)) {
+	if (typeof targetId !== "string" || targetId.length === 0) {
 		throw new Error(`Shared tab attachment for "${sessionName}" returned no target ID.`);
 	}
 	return { targetId };

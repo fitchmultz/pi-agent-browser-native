@@ -11,6 +11,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	state: { type: "string" },
 	cdp: { type: "string" },
 	"cdp-headers": { type: "string" },
+	capabilities: { type: "string" },
 	"executable-path": { type: "string" },
 	extension: { type: "string" },
 	args: { type: "string" },
@@ -35,6 +36,7 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	"restore-check-fn": { type: "string" },
 	headers: { type: "string" },
 	"max-output": { type: "string" },
+	"max-sessions": { type: "string" },
 	"action-policy": { type: "string" },
 	"confirm-actions": { type: "string" },
 	"input-mode": { type: "string" },
@@ -62,6 +64,8 @@ const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	all: { type: "boolean" },
 	headed: { type: "boolean" },
 	background: { type: "boolean" },
+	observe: { type: "boolean" },
+	"smooth-scrolling": { type: "boolean" },
 	debug: { type: "boolean" },
 	"auto-connect": { type: "boolean" },
 	"no-auto-connect": { type: "boolean" },
@@ -90,6 +94,8 @@ const OPTIONAL_BOOL_FLAGS = new Set([
 	"json",
 	"headed",
 	"background",
+	"observe",
+	"smooth-scrolling",
 	"debug",
 	"auto-connect",
 	"no-auto-connect",
@@ -122,6 +128,7 @@ const SHARED_HOST_BYPASS_FLAGS = new Set([
 	"state",
 	"cdp",
 	"cdp-headers",
+	"capabilities",
 	"auto-connect",
 	"no-auto-connect",
 	"allowed-domains",
@@ -240,6 +247,7 @@ const TOP_LEVEL_COMMANDS = new Set([
 	"dashboard",
 	"plugin",
 	"plugins",
+	"poppy",
 	"chat",
 	"webmcp",
 	"flow",
@@ -491,14 +499,11 @@ function patchInlineValueOption(
 	args: readonly string[],
 ): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
 	const value = typeof token.value === "string" ? token.value : undefined;
-	if (token.name === "restore") {
-		return {
-			patch: {
-				bypassesFromOtherFlags: true,
-				bypassEntries: appendBypassEntry(state, `restore=${value ?? ""}`),
-			},
-			consumedNext: false,
-		};
+	if (token.name === "restore" || token.name === "capabilities") {
+		return { patch: patchBypass(state, token.name, value, true), consumedNext: false };
+	}
+	if (token.name === "observe") {
+		return { patch: {}, consumedNext: false };
 	}
 	if (token.name === "background" && (value === "true" || value === "false")) {
 		return { patch: { explicitBackground: value === "true" }, consumedNext: false };

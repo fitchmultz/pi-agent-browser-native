@@ -14,7 +14,8 @@ Each root session attaches with `--session pi-root-<20-hex> --cdp <port> --pin-t
 
 - Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
 - Pass `sessionMode: "fresh"` on each `agent_browser` call that uses the isolated browser. The same Pi root session reuses that browser until you close it or Pi shuts down. After closing, the next fresh call starts a new browser.
-- Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
+- Passing launch-conflicting flags (`--state`, `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--capabilities`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
+- With agent-browser 0.45.1+, `--observe`, `--smooth-scrolling` and `--max-sessions` work in shared calls. WebDriver `--capabilities` values are redacted in echoed arguments.
 
 ## Using `agent_browser`
 

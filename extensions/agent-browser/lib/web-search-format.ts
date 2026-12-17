@@ -216,7 +216,7 @@ function truncateSynthesisToBudget(
 	}).content;
 	let currentTotalBytes = measureWithSynthesis(candidate);
 	if (currentTotalBytes <= DEFAULT_MAX_BYTES) {
-		return hasText(candidate) ? candidate : undefined;
+		return candidate.length > 0 ? candidate : undefined;
 	}
 	const baseBytes = measureWithSynthesis(undefined);
 	// `,"synthesis":""` adds 15 bytes around the JSON-escaped inner string content.
@@ -238,7 +238,7 @@ function truncateSynthesisToBudget(
 		}).content;
 		currentTotalBytes = measureWithSynthesis(candidate);
 	}
-	return hasText(candidate) ? candidate : undefined;
+	return candidate.length > 0 ? candidate : undefined;
 }
 
 interface PayloadMetadata {

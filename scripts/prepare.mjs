@@ -6,7 +6,12 @@ import process from "node:process";
 import { promisify } from "node:util";
 
 const execFile = promisify(execFileCallback);
-const REQUIRED_MODULES = ["esbuild", "typebox", "@earendil-works/pi-coding-agent"];
+const REQUIRED_MODULES = [
+	"esbuild",
+	"typescript/async",
+	"typebox",
+	"@earendil-works/pi-coding-agent",
+];
 const OMIT_ENV = /^npm_config_(?:also|dev|dry[-_]run|include|omit|only|production)$/iu;
 
 function canResolveBuildDeps() {

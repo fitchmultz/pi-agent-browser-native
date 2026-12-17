@@ -79,7 +79,7 @@ function extractEventExecutionCwd(reply: unknown): string | undefined {
 		return undefined;
 	}
 	const candidate = reply.cwd;
-	return typeof candidate === "string" && isAbsolute(candidate) && isDirectoryAvailable(candidate)
+	return typeof candidate === "string" && isAbsolute(candidate) && isExistingDirectory(candidate)
 		? candidate
 		: undefined;
 }
@@ -100,14 +100,10 @@ export function resolveExecutionCwd(
 	if (fromEvent !== undefined) {
 		return fromEvent;
 	}
-	if (isDirectoryAvailable(ctx.cwd)) {
+	if (isExistingDirectory(ctx.cwd)) {
 		return isAbsolute(ctx.cwd) ? ctx.cwd : resolvePathSafe(ctx.cwd);
 	}
 	return resolveWorkingDirectory();
-}
-
-export function isDirectoryAvailable(dirPath: string): boolean {
-	return isExistingDirectory(dirPath);
 }
 
 function buildProfileOrEphemeralRoute(
