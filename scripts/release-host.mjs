@@ -40,9 +40,8 @@ for (const key of /** @type {const} */ ([
 	"runtimeLockSha256",
 	"runtimeGraphSha256",
 ])) {
-	assert.equal(
-		host[key],
-		expected[key],
+	assert.ok(
+		host[key] === expected[key],
 		`${hostFlavor} host ${key} differs from candidate preparation`,
 	);
 }
@@ -65,9 +64,8 @@ common.run("npm", ["run", "build"], { cwd: source, env: runtime, stdio: "inherit
 common.run("npm", ["run", "verify:package"], { cwd: source, env: runtime, stdio: "inherit" });
 common.run("npm", ["test"], { cwd: source, env: runtime, stdio: "inherit" });
 
-assert.equal(
-	common.sha256(tarball),
-	candidate.sha256,
+assert.ok(
+	common.sha256(tarball) === candidate.sha256,
 	"Candidate tarball changed during qualification",
 );
 common.writeJson(join(output, "report.json"), {

@@ -25,9 +25,8 @@ for (const [name, actual] of Object.entries({
 })) {
 	const expected = process.env[name];
 	if (expected !== undefined && expected.length > 0) {
-		assert.equal(
-			realpathSync(expected),
-			realpathSync(actual),
+		assert.ok(
+			realpathSync(expected) === realpathSync(actual),
 			`${name} must select the installed graph`,
 		);
 	}
@@ -36,11 +35,15 @@ if (
 	process.env.PI_COMPAT_EXPECTED_VERSION !== undefined &&
 	process.env.PI_COMPAT_EXPECTED_VERSION.length > 0
 ) {
-	assert.equal(manifest.version, process.env.PI_COMPAT_EXPECTED_VERSION);
+	assert.ok(
+		manifest.version === process.env.PI_COMPAT_EXPECTED_VERSION,
+		`Expected Pi ${process.env.PI_COMPAT_EXPECTED_VERSION}, found ${manifest.version}`,
+	);
 }
-assert.equal(
-	realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))),
-	realpathSync(hostIndex),
+assert.ok(
+	realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))) ===
+		realpathSync(hostIndex),
+	"Pi must resolve to the installed host entry point",
 );
 /** @param {string} filePath */
 const hash = (filePath) => cryptoHash("sha256", readFileSync(filePath), "hex");

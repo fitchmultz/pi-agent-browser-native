@@ -2,9 +2,11 @@
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { build } from "esbuild";
+import { API, formatDiagnostics } from "typescript/async";
 
 const root = resolve(import.meta.dirname, "..");
 const distDir = resolve(root, "dist");
+const cliEntry = resolve(root, "extensions/agent-browser/cli.ts");
 
 rmSync(distDir, { recursive: true, force: true });
 
@@ -31,15 +33,19 @@ await Promise.all([
 	}),
 	build({
 		...sharedOptions,
-		entryPoints: [resolve(root, "extensions/agent-browser/cli.ts")],
+		entryPoints: [cliEntry],
 		outfile: resolve(distDir, "cli/config.js"),
 	}),
 ]);
 
-writeFileSync(
-	resolve(distDir, "cli/config.d.ts"),
-	"export declare function runCli(argv?: readonly string[]): Promise<number>;\n",
-);
+await using compiler = new API();
+const declaration = await compiler.transpileDeclarationFromFile(cliEntry, {
+	reportDiagnostics: true,
+});
+if (declaration.diagnostics !== undefined && declaration.diagnostics.length > 0) {
+	throw new Error(formatDiagnostics(declaration.diagnostics, compiler));
+}
+writeFileSync(resolve(distDir, "cli/config.d.ts"), declaration.outputText);
 chmodSync(resolve(root, "scripts/config-cli.mjs"), 0o755);
 chmodSync(resolve(root, "scripts/doctor.mjs"), 0o755);
 console.error("Built dist/extensions/agent-browser/index.js and dist/cli/config.js");

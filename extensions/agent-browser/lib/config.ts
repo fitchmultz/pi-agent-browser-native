@@ -162,8 +162,8 @@ function hasText(value: string | undefined): value is string {
 }
 
 /** Check whether `dirPath` points to an existing directory on disk. */
-export function isExistingDirectory(dirPath: string | undefined): dirPath is string {
-	if (!hasText(dirPath) || dirPath.includes("\0")) {
+export function isExistingDirectory(dirPath: string): boolean {
+	if (dirPath.length === 0 || dirPath.includes("\0")) {
 		return false;
 	}
 	try {
@@ -185,7 +185,7 @@ export function safeProcessCwd(): string | undefined {
 
 /** Resolve a live working directory for subprocess spawns and path resolution when `cwd` was deleted. */
 export function resolveWorkingDirectory(preferred?: string): string {
-	if (isExistingDirectory(preferred)) {
+	if (preferred !== undefined && isExistingDirectory(preferred)) {
 		if (isAbsolute(preferred)) {
 			return resolve(preferred);
 		}
@@ -196,7 +196,7 @@ export function resolveWorkingDirectory(preferred?: string): string {
 	}
 	const fallbackCandidates = [safeProcessCwd(), tmpdir(), homedir()];
 	for (const candidate of fallbackCandidates) {
-		if (isExistingDirectory(candidate)) {
+		if (candidate !== undefined && isExistingDirectory(candidate)) {
 			return resolve(candidate);
 		}
 	}
@@ -612,7 +612,7 @@ function mergeWebSearchLayer(
 function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv): string[] {
 	const candidatePaths: string[] = [getGlobalConfigPath(env)];
 	if (
-		hasText(options.cwd) &&
+		options.cwd !== undefined &&
 		options.isProjectTrusted === true &&
 		isExistingDirectory(options.cwd)
 	) {

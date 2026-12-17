@@ -27,6 +27,7 @@ const SENSITIVE_VALUE_FLAGS = new Set([
 	"--body",
 	"--proxy",
 	"--cdp-headers",
+	"--capabilities",
 ]);
 
 const REDACTED = "[REDACTED]";

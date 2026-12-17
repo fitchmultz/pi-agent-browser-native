@@ -353,7 +353,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.equal(manifest.os, undefined);
 			assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
 			assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
-			assert.equal(TARGET_AGENT_BROWSER_VERSION, MINIMUM_AGENT_BROWSER_VERSION);
+			assert.match(TARGET_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
 			const devDeps =
 				typeof manifest.devDependencies === "object" && manifest.devDependencies !== null
 					? manifest.devDependencies
@@ -497,7 +497,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.match(helpRes.stdout, /browser\.executablePath/u);
 
 			const fakeBin = join(dir, "fake-ab");
-			writeFileSync(fakeBin, '#!/bin/sh\necho "agent-browser 0.45.0"\n');
+			writeFileSync(fakeBin, '#!/bin/sh\necho "agent-browser $AB_TEST_VERSION"\n');
 			chmodSync(fakeBin, 0o755);
 			const fakeBrowser = join(dir, "fake-chrome");
 			writeFileSync(fakeBrowser, "#!/bin/sh\n");
@@ -509,6 +509,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				...cleanEnv,
 				PATH: `${dir}:${process.env.PATH ?? ""}`,
 				PI_AGENT_BROWSER_BIN: fakeBin,
+				AB_TEST_VERSION: MINIMUM_AGENT_BROWSER_VERSION,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
 			};
 
@@ -521,6 +522,14 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			assert.ok(minimumPi.stdout.includes(`${fakeBin} version 0.45.0`));
 			assert.ok(minimumPi.stdout.includes(`browser.executablePath set: ${fakeBrowser}`));
 			assert.match(minimumPi.stdout, /Pi version satisfies the minimum runtime floor: 1\.9\.0/u);
+
+			const target = runCapturedDoctor({
+				...doctorEnv,
+				PI_TEST_VERSION: "1.9.0",
+				AB_TEST_VERSION: TARGET_AGENT_BROWSER_VERSION,
+			});
+			assert.equal(target.status, 0, target.stdout);
+			assert.ok(target.stdout.includes(`${fakeBin} version ${TARGET_AGENT_BROWSER_VERSION}`));
 
 			writeFileSync(
 				cfgPath,

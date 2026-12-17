@@ -22,7 +22,7 @@ import {
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
 } from "./browser-output.js";
-import { loadConfig, resolvePathSafe, type BrowserConfig } from "./config.js";
+import { isExistingDirectory, loadConfig, resolvePathSafe, type BrowserConfig } from "./config.js";
 import {
 	BROWSER_PROMPT_GUIDELINES,
 	BROWSER_PROMPT_SNIPPET,
@@ -38,7 +38,6 @@ import {
 import { redactArgv, redactText } from "./redact.js";
 import {
 	buildFreshSessionName,
-	isDirectoryAvailable,
 	planSessionRoute,
 	resolveExecutionCwd,
 	resolveOwnerPid,
@@ -607,7 +606,7 @@ export function createBrowserTool(
 			ctx: ExtensionToolContext,
 		): Promise<AgentToolResult<AgentBrowserDetails>> {
 			const cwd = resolveExecutionCwd(pi, ctx);
-			if (!isDirectoryAvailable(cwd)) {
+			if (!isExistingDirectory(cwd)) {
 				return {
 					isError: true,
 					content: [{ type: "text", text: `Execution directory does not exist: ${cwd}` }],

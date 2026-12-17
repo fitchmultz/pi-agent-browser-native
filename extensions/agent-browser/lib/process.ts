@@ -331,8 +331,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 				return;
 			}
 			if (error.code === "ENOENT") {
-				const checkedCwd: string | undefined = spawnCwd;
-				if (!isExistingDirectory(checkedCwd)) {
+				if (!isExistingDirectory(spawnCwd)) {
 					finish(1, `Working directory does not exist: ${spawnCwd}`);
 					return;
 				}

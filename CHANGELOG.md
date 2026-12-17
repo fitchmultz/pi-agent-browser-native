@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `agent_browser` recognizes agent-browser 0.45.1 observation, scrolling, session-limit and WebDriver options without mistaking their values for commands. WebDriver capabilities are redacted in echoed arguments.
+
 ## 0.9.88 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

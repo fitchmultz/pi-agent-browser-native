@@ -102,9 +102,10 @@ export async function inspectCandidate(values) {
 	assert.equal(candidate.name, "pi-agent-browser-native");
 	assert.equal(candidate.source, values["source-ref"]);
 	assert.equal(candidate.releaseSource, values["release-source"]);
-	assert.equal(
-		common.capture("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
-		candidate.source,
+	const head = common.capture("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim();
+	assert.ok(
+		head === candidate.source,
+		`Expected candidate source ${candidate.source}, got ${head}`,
 	);
 	assert.equal(
 		common.capture("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim(),
@@ -115,9 +116,12 @@ export async function inspectCandidate(values) {
 	assert.equal(manifest.version, candidate.version);
 	assert.equal(candidate.hosts.official.version, values["official-version"]);
 	assert.equal(candidate.hosts.fork.provenance.ref, values["fork-ref"]);
-	assert.equal(basename(candidate.filename), candidate.filename);
+	assert.ok(
+		basename(candidate.filename) === candidate.filename,
+		"Expected a bare tarball filename",
+	);
 	const tarball = join(resolve(artifactDir), candidate.filename);
-	assert.equal(common.sha256(tarball), candidate.sha256, "Candidate tarball differs from receipt");
+	assert.ok(common.sha256(tarball) === candidate.sha256, "Candidate tarball differs from receipt");
 	return { candidate, tarball, common, values };
 }
 
