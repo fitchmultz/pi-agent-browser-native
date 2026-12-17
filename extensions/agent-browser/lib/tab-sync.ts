@@ -200,6 +200,27 @@ export function parseJsonSafe(stdout: string): unknown {
 	}
 }
 
+export interface JsonProcessOutput {
+	readonly stdout: string;
+	readonly stdoutSpilled?: boolean;
+}
+
+const processJson = new WeakMap<JsonProcessOutput, { readonly value: unknown }>();
+
+/** Shared consumers inspect the same immutable response; skip only when stdout itself overflowed. */
+export function parseProcessJson(proc: JsonProcessOutput): unknown {
+	if (proc.stdoutSpilled === true) {
+		return undefined;
+	}
+	const cached = processJson.get(proc);
+	if (cached !== undefined) {
+		return cached.value;
+	}
+	const value = parseJsonSafe(proc.stdout);
+	processJson.set(proc, { value });
+	return value;
+}
+
 /** Classify a parsed `tab` command into a marker sync action, or undefined for read-only/non-tab calls. */
 export function classifyTabAction(
 	command: string | undefined,

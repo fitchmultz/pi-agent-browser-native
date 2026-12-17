@@ -274,12 +274,49 @@ nodeDescribe("spill JSON windows and envelope metadata", () => {
 				aborted: false,
 				stdout,
 				stderr: "",
+				stdoutSpilled: true,
 				spill: { ok: true, bytes: 300000, lines: 1, head: "snapshot" },
 			},
 		});
 		assert.equal(parked, false);
 		assert.equal(parse.mock.callCount(), 0);
 	});
+
+	nodeIt(
+		"preserves intact JSON stdout approvals and tab updates when only stderr spilled",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-stderr-spill-"));
+			tempDirs.push(dir);
+			const marker = join(dir, ".pi-tabs", "stderr-spill.json");
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+			writeFileSync(marker, JSON.stringify({ port: 9222, owners: [process.pid] }));
+			const stdout = JSON.stringify([
+				{ command: ["tab", "new"], success: true, result: { targetId: "T_BATCH_NEW" } },
+				{
+					command: ["click", "#pay"],
+					success: true,
+					result: { confirmation_required: true, confirmation_id: "c-stderr", action: "click" },
+				},
+			]);
+			const parked = await recordCommandApproval({
+				path: marker,
+				sessionName: "stderr-spill",
+				cwd: dir,
+				env: { AGENT_BROWSER_SOCKET_DIR: dir },
+				proc: {
+					exitCode: 1,
+					timedOut: false,
+					aborted: false,
+					stdout,
+					stderr: "E".repeat(4096),
+					spill: { ok: false, bytes: 300000, lines: 1, head: "E".repeat(128) },
+				},
+			});
+			assert.equal(parked, true);
+			const saved = parseJsonRecord(readFileSync(marker, "utf8"));
+			assert.equal(expectRecord(saved.pendingApproval, "pendingApproval").id, "c-stderr");
+		},
+	);
 });
 
 nodeDescribe("agent_browser output formatting, redaction & spill contracts", () => {

@@ -13,7 +13,6 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { detectWindowsBrowser } from "../../../scripts/windows-paths.mjs";
 import {
 	CONFIG_KEY_SPECS,
@@ -70,7 +69,33 @@ export {
 	type WebSearchProvider,
 };
 
-const execAsync = promisify(exec);
+function runShellSecretCommand(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+): Promise<string> {
+	return new Promise<string>((resolvePromise, rejectPromise) => {
+		const child = exec(
+			command,
+			{
+				cwd: resolveWorkingDirectory(),
+				encoding: "utf8",
+				timeout: 10_000,
+				env,
+				signal,
+			},
+			(error, stdout) => {
+				if (error !== null) {
+					rejectPromise(new Error(error.message, { cause: error }));
+					return;
+				}
+				resolvePromise(stdout);
+			},
+		);
+		// Match synchronous stdio:"ignore" so helpers probing stdin receive immediate EOF instead of hanging.
+		child.stdin?.end();
+	});
+}
 
 export interface BrowserProfileConfig {
 	readonly name?: string;
@@ -685,16 +710,9 @@ export async function resolveSecretValueAsync(
 	if (descriptor.kind === "value") {
 		return descriptor.value;
 	}
-	return resolveCommandSecretAsync(descriptor.command, env, signal, async (sharedSignal) => {
-		const { stdout } = await execAsync(descriptor.command, {
-			cwd: resolveWorkingDirectory(),
-			encoding: "utf8",
-			timeout: 10_000,
-			env,
-			signal: sharedSignal,
-		});
-		return stdout;
-	});
+	return resolveCommandSecretAsync(descriptor.command, env, signal, (sharedSignal) =>
+		runShellSecretCommand(descriptor.command, env, sharedSignal),
+	);
 }
 
 function readOrInitConfigRoot(filePath: string): Record<string, unknown> {

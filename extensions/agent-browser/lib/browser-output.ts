@@ -14,7 +14,9 @@ import { resolvePathSafe } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
-import { parseJsonSafe } from "./tab-sync.js";
+import { parseProcessJson } from "./tab-sync.js";
+
+export { parseProcessJson };
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_BATCH_IMAGES = 4;
@@ -158,22 +160,6 @@ function parseObjectEnvelope(parsed: Record<string, unknown>): ParsedEnvelope | 
 		warning: nonEmptyString(parsed.warning),
 		isBatch: false,
 	};
-}
-
-const processJson = new WeakMap<RunProcessResult, { readonly value: unknown }>();
-
-/** Shared consumers inspect the same immutable response, including failed parses. */
-export function parseProcessJson(proc: RunProcessResult): unknown {
-	if (proc.spill !== undefined) {
-		return undefined;
-	}
-	const cached = processJson.get(proc);
-	if (cached !== undefined) {
-		return cached.value;
-	}
-	const value = parseJsonSafe(proc.stdout);
-	processJson.set(proc, { value });
-	return value;
 }
 
 function parseUpstreamJson(proc: RunProcessResult): ParsedEnvelope | undefined {

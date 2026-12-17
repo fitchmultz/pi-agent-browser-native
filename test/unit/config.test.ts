@@ -202,6 +202,20 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(children.length, 0);
 	});
 
+	nodeIt(
+		"closes stdin on async !command lookups so stdin-probing helpers receive immediate EOF",
+		async () => {
+			const started = performance.now();
+			const value = await resolveSecretValueAsync(
+				"!read -r ignored || printf eof-secret",
+				"KEY",
+				{},
+			);
+			assert.equal(value, "eof-secret");
+			assert.ok(performance.now() - started < 2_000);
+		},
+	);
+
 	nodeIt("runs a cold command once for four callers sharing an environment", async () => {
 		const env = { LOG: join(makeTempDir(), "attempts") };
 		const resolve = () => resolveSecretValueAsync('!printf x >> "$LOG"; printf ok', "KEY", env);

@@ -1,8 +1,7 @@
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { parseProcessJson } from "./browser-output.js";
 import { resolveNativePath } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { matchesAgentBrowserDaemonProcess } from "./process-identity.js";
@@ -12,6 +11,7 @@ import {
 	type Approval,
 	type ApprovalAttachment,
 	getOwnedTargets,
+	parseProcessJson,
 	type PendingApproval,
 	readApproval,
 	readResponseData,
@@ -61,12 +61,11 @@ function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
 	return resolveNativePath(directory, cwd);
 }
 
-/** Read the local PID sidecar without dispatching anything to the daemon. */
-export async function readActiveDaemonPid(
+export function readDaemonPidFile(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-): Promise<number | undefined> {
+): number | undefined {
 	let value: string;
 	try {
 		value = readFileSync(`${daemonInventoryDir(cwd, env)}${sep}${sessionName}.pid`, "utf8").trim();
@@ -80,9 +79,39 @@ export async function readActiveDaemonPid(
 		return undefined;
 	}
 	const pid = Number(value);
-	return Number.isSafeInteger(pid) && pid > 0 && (await matchesAgentBrowserDaemonProcess(pid, env))
-		? pid
-		: undefined;
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+/** Seed a missing pinned `.target` binding before reattaching so `--pin-tab` restores `targetId` without opening an extra blank tab. */
+export function ensurePinnedTargetBinding(
+	sessionName: string,
+	targetId: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): void {
+	const dir = daemonInventoryDir(cwd, env);
+	const targetPath = `${dir}${sep}${sessionName}.target`;
+	if (existsSync(targetPath)) {
+		return;
+	}
+	try {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const temp = `${targetPath}.tmp.${process.pid}`;
+		writeFileSync(temp, JSON.stringify({ targetId, url: "", pinned: true }), { mode: 0o600 });
+		renameSync(temp, targetPath);
+	} catch {
+		// Best-effort hint; upstream attachment still enforces `--pin-tab`.
+	}
+}
+
+/** Read the local PID sidecar without dispatching anything to the daemon. */
+export async function readActiveDaemonPid(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<number | undefined> {
+	const pid = readDaemonPidFile(sessionName, cwd, env);
+	return pid !== undefined && (await matchesAgentBrowserDaemonProcess(pid, env)) ? pid : undefined;
 }
 
 export function isSameHost(

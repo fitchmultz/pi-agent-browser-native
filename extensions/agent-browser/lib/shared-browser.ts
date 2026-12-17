@@ -30,8 +30,10 @@ import { withProfileLock, withSessionLock } from "./profile-lock.js";
 import { listPageTargets, maybeStopUnusedSharedHost } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
+	ensurePinnedTargetBinding,
 	isSameHost,
 	readActiveDaemonPid,
+	readDaemonPidFile,
 	readLiveAttachmentRecord,
 	recordAttachmentAttempt,
 } from "./shared-session.js";
@@ -484,6 +486,9 @@ async function attachSessionTab(options: {
 	if ((await verifyBrowserEndpoint(host)) !== "match") {
 		throw new Error(`Shared browser endpoint changed on CDP port ${host.port}; retry the call.`);
 	}
+	if (existingTarget !== undefined) {
+		ensurePinnedTargetBinding(sessionName, existingTarget, cwd, env);
+	}
 	const result = await runAgentBrowser({
 		args: [
 			"--session",
@@ -548,7 +553,17 @@ async function attachmentDaemonPid(
 	if (options.forceReattach === true || options.precheckedDaemonPid === undefined) {
 		return readActiveDaemonPid(options.sessionName, options.cwd, env);
 	}
-	return options.precheckedDaemonPid ?? undefined;
+	if (options.precheckedDaemonPid === null) {
+		return undefined;
+	}
+	// Re-verify the PID sidecar and liveness after host ensure/reap in case the daemon exited meanwhile.
+	const currentPid = readDaemonPidFile(options.sessionName, options.cwd, env);
+	if (currentPid === options.precheckedDaemonPid && isProcessAlive(currentPid)) {
+		return currentPid;
+	}
+	return currentPid === undefined
+		? undefined
+		: readActiveDaemonPid(options.sessionName, options.cwd, env);
 }
 
 /** Attach to the existing root daemon while holding its session lock. */

@@ -118,6 +118,7 @@ export interface RunProcessResult {
 	readonly exitCode: number;
 	readonly timedOut: boolean;
 	readonly aborted: boolean;
+	readonly stdoutSpilled?: boolean;
 	readonly spawnError?: string;
 	readonly spill?: SpillResult;
 }
@@ -212,6 +213,7 @@ function buildFinalResult(
 		exitCode,
 		timedOut: flags.timedOut,
 		aborted: flags.aborted,
+		...(typeof out !== "string" ? { stdoutSpilled: true } : {}),
 		...(spill !== undefined ? { spill } : {}),
 		...(flags.spawnError !== undefined ? { spawnError: flags.spawnError } : {}),
 	};

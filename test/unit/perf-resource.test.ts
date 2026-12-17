@@ -289,9 +289,14 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 					precheckDaemonPid(),
 				]);
 				assert.equal(precheckedDaemonPid, pid);
-				rmSync(pidFile);
 				await ensureSessionAttachedLocked({ ...options, host, precheckedDaemonPid });
 				assert.equal(existsSync(log), false);
+				// If the daemon PID file disappears while ensureSharedHost runs, precheckedDaemonPid must not skip reattach.
+				rmSync(pidFile);
+				await ensureSessionAttachedLocked({ ...options, host, precheckedDaemonPid });
+				assert.match(readFileSync(log, "utf8"), /--pin-tab/u);
+				rmSync(pidFile, { force: true });
+				rmSync(log);
 				const missing = await precheckDaemonPid();
 				assert.equal(missing, null);
 				await ensureSessionAttachedLocked({ ...options, host });
