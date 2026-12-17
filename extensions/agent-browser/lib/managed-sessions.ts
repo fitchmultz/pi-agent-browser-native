@@ -138,10 +138,7 @@ function track(request: TrackingRequest, path: string): ManagedSession {
 }
 
 function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
-	return (
-		lease.pid === owner.ownerPid &&
-		(lease.sessionId === undefined || lease.sessionId === owner.sessionId)
-	);
+	return lease.pid === owner.ownerPid && lease.sessionId === owner.sessionId;
 }
 
 function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {

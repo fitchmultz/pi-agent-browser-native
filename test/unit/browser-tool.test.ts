@@ -21,8 +21,6 @@ import { buildRootSessionName } from "../../extensions/agent-browser/lib/session
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
 	extractParsedTabSyncUpdates,
-	readSessionMarker,
-	writeSessionMarker,
 	reportsUnexpectedLaunch,
 } from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
@@ -355,28 +353,6 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 			assert.equal(calls()[2]?.namespace, "browser");
 		},
 	);
-
-	nodeIt("releases a legacy handoff without a logical session ID on replacement quit", async () => {
-		const { worker, calls } = await managedFixture();
-		const parent = worker();
-		await parent.run(["get", "title"]);
-		await parent.quit("reload");
-		const [path] = parent.runtime.managed.keys();
-		assert.ok(path !== undefined);
-		const record = readSessionMarker(path);
-		const lease = record?.leases?.[0];
-		assert.ok(record !== undefined && lease?.handoff === true);
-		writeSessionMarker(path, {
-			...record,
-			leases: [{ id: lease.id, pid: lease.pid, handoff: true }],
-		});
-		assert.deepEqual(await worker().quit(), []);
-		assert.deepEqual(
-			calls().map((entry) => entry.close),
-			[false, true],
-		);
-		assert.equal(existsSync(path), false);
-	});
 
 	for (const disposition of ["handoff", "provisional"] as const) {
 		nodeIt(

@@ -11,8 +11,7 @@ export interface TabSyncUpdate {
 }
 
 export interface ManagedLease {
-	/** Missing only on leases written before logical session ownership. */
-	readonly sessionId?: string;
+	readonly sessionId: string;
 	readonly pid: number;
 	readonly id: string;
 	readonly handoff?: boolean;
@@ -138,7 +137,7 @@ function isManagedLease(value: unknown): value is ManagedLease {
 		isRecord(value) &&
 		typeof value.pid === "number" &&
 		typeof value.id === "string" &&
-		(value.sessionId === undefined || typeof value.sessionId === "string") &&
+		typeof value.sessionId === "string" &&
 		(value.handoff === undefined || typeof value.handoff === "boolean")
 	);
 }
