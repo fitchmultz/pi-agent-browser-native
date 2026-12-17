@@ -10,11 +10,14 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
+import {
+	withProfileLock,
+	withSessionLock,
+} from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	DEFAULT_TIMEOUT_MS,
 	MAX_DERIVED_EVAL_WATCHDOG_MS,
@@ -26,6 +29,92 @@ import {
 import { markerPath } from "../../extensions/agent-browser/lib/tab-sync.js";
 
 const exec = promisify(execFile);
+
+await it("hands four local callers the same lock in FIFO order without polling", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-fifo-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const lock = join(dir, "profile.lock");
+	const order: number[] = [];
+	// Exclude the one-time process identity lookup from the handoff measurement.
+	await withProfileLock(lock, async () => "warm");
+	const start = performance.now();
+	await Promise.all(
+		Array.from({ length: 4 }, (_, i) =>
+			withProfileLock(lock, async () => {
+				order.push(i);
+				await sleep(5);
+			}),
+		),
+	);
+	const elapsed = performance.now() - start;
+	assert.ok(elapsed < 80, `four 5 ms turns took ${elapsed} ms`);
+	assert.deepEqual(order, [0, 1, 2, 3]);
+	assert.deepEqual(readdirSync(dir), []);
+});
+
+await it("drops an aborted local waiter before staging and preserves the next turn", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-abort-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const lock = join(dir, "profile.lock");
+	const controller = new AbortController();
+	const held: PromiseWithResolvers<void> = Promise.withResolvers();
+	const release: PromiseWithResolvers<void> = Promise.withResolvers();
+	const first = withProfileLock(lock, async () => {
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const aborted = assert.rejects(
+		withSessionLock(relative(process.cwd(), lock), async () => "unexpected", controller.signal),
+		{ name: "AbortError" },
+	);
+	const next = withProfileLock(lock, async () => "next");
+	try {
+		controller.abort();
+		await aborted;
+		assert.deepEqual(readdirSync(dir), ["profile.lock"]);
+	} finally {
+		release.resolve();
+		await first;
+		assert.equal(await next, "next");
+	}
+	assert.deepEqual(readdirSync(dir), []);
+});
+
+await it("wakes promptly when a child releases a contended lock", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-wake-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const lock = join(dir, "profile.lock");
+	const program = `
+		import { readdirSync } from 'node:fs';
+		import { dirname } from 'node:path';
+		import { setTimeout } from 'node:timers/promises';
+		import { withProfileLock } from './extensions/agent-browser/lib/profile-lock.ts';
+		const lock = process.argv[1];
+		await withProfileLock(lock, async () => {
+			while (!readdirSync(dirname(lock)).some(name => name.includes('.pending-'))) {
+				await setTimeout(1);
+			}
+			await setTimeout(5);
+			console.log(process.hrtime.bigint().toString());
+		});`;
+	const child = exec(
+		process.execPath,
+		["--import", "tsx", "--input-type=module", "-e", program, lock],
+		{ timeout: 5_000 },
+	);
+	const ready = AbortSignal.timeout(2_500);
+	try {
+		while (!existsSync(lock)) {
+			await sleep(1, undefined, { signal: ready });
+		}
+		const acquired = await withProfileLock(lock, async () => process.hrtime.bigint());
+		const elapsed = Number(acquired - BigInt((await child).stdout.trim())) / 1e6;
+		assert.ok(elapsed >= 0 && elapsed < 80, `handoff took ${elapsed} ms`);
+	} finally {
+		await child;
+	}
+});
 
 await it("lets session commands and close wait beyond the startup deadline", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "piab-session-wait-"));

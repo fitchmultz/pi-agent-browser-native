@@ -189,17 +189,14 @@ export async function reapDeadTabMarkers(options: {
 	const unreapedRecords: SharedSessionRecord[] = [];
 	let hasUnknownUnreaped = false;
 
-	for (const filePath of listTabMarkerFiles(options.env)) {
+	const candidates = listTabMarkerFiles(options.env).filter((filePath) => {
 		const record = readSessionMarker(filePath);
-		if (record === undefined || hasLiveSessionOwner(record)) {
-			continue;
-		}
-		const outcome = await processDeadMarker({
-			filePath,
-			cwd: options.cwd,
-			env: options.env,
-			callbacks: options.callbacks,
-		});
+		return record !== undefined && !hasLiveSessionOwner(record);
+	});
+	const outcomes = await Promise.all(
+		candidates.map((filePath) => processDeadMarker({ ...options, filePath })),
+	);
+	for (const outcome of outcomes) {
 		if (outcome.status === "reaped") {
 			if (outcome.record?.port !== undefined) {
 				reapedRecords.push(outcome.record);
