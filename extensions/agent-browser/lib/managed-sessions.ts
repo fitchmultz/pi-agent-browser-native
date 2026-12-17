@@ -83,7 +83,7 @@ function withLeases(
 			liveSharedOwners(record),
 			leases,
 			leases.length > 0 ? managedRoot : undefined,
-			record.sharedInstances,
+			record.sharedClaims,
 		),
 	};
 }

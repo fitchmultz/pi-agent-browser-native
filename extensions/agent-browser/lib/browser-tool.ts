@@ -141,7 +141,7 @@ interface CallContext extends BrowserOutputContext {
 	readonly config: BrowserConfig;
 	readonly env: NodeJS.ProcessEnv;
 	readonly ownerPid: number;
-	readonly instance: string;
+	readonly sessionId: string;
 	readonly rootSessionId: string;
 	readonly managedFreshSession: string | undefined;
 	readonly inventory: DaemonInventory;
@@ -360,7 +360,7 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 		{
 			...root,
 			ownerPid: ctx.ownerPid,
-			instance: ctx.instance,
+			sessionId: ctx.sessionId,
 			config: ctx.config,
 			reserveProfileHost,
 			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
@@ -417,7 +417,6 @@ function resolveManagedFreshSession(
 }
 
 function buildCallContext(options: {
-	readonly instance: string;
 	readonly cwd: string;
 	readonly params: AgentBrowserParams;
 	readonly ctx: ExtensionToolContext;
@@ -433,7 +432,8 @@ function buildCallContext(options: {
 	});
 	const parsed: ParsedArgv = parseArgv(params.args);
 	const ownerPid = resolveOwnerPid(ctx);
-	const rootSessionId = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
+	const sessionId = ctx.sessionManager.getSessionId();
+	const rootSessionId = resolveRootSessionId(sessionId, env, ownerPid);
 	const inventory = daemonInventory(
 		cwd,
 		parsed.configPath === undefined
@@ -464,7 +464,7 @@ function buildCallContext(options: {
 		env,
 		cwd,
 		ownerPid,
-		instance: options.instance,
+		sessionId,
 		rootSessionId,
 		managedFreshSession,
 		inventory,
@@ -621,7 +621,6 @@ export function createBrowserTool(
 				activeFreshSessions,
 				env,
 				signal,
-				instance: managed.instance,
 			});
 
 			const useJsonEnvelope =

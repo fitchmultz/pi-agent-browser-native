@@ -287,7 +287,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 
 	nodeIt("releases pending attachment hosts on shutdown and crash recovery", async () => {
 		for (const crash of [false, true]) {
-			const { cwd, env, sessionName, park, record } = await setupTabApproval();
+			const { cwd, env, sessionName, park, record, ctx } = await setupTabApproval();
 			await park();
 			const activePort = join(cwd, "profile", "DevToolsActivePort");
 			assert.ok(existsSync(activePort));
@@ -298,7 +298,13 @@ nodeDescribe("shared session approvals & native inventory", () => {
 				);
 				await closeSharedAttachedSession({ sessionName: "other", cwd, env });
 			} else {
-				await closeSharedAttachedSession({ sessionName, cwd, env, ownerPid: process.pid });
+				await closeSharedAttachedSession({
+					sessionName,
+					cwd,
+					env,
+					ownerPid: process.pid,
+					sessionId: ctx.sessionManager.getSessionId(),
+				});
 			}
 			assert.equal(existsSync(activePort), false);
 		}

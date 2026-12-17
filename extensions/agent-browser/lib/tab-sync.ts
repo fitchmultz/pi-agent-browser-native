@@ -16,6 +16,11 @@ export interface ManagedLease {
 	readonly handoff?: boolean;
 }
 
+export interface SharedClaim {
+	readonly pid: number;
+	readonly sessionId: string;
+}
+
 interface SessionOwners {
 	readonly sessionName?: string;
 	readonly socketDir?: string;
@@ -23,7 +28,7 @@ interface SessionOwners {
 	readonly managedRoot?: string;
 	readonly leases?: readonly ManagedLease[];
 	readonly sharedOwners?: readonly number[];
-	readonly sharedInstances?: readonly ManagedLease[];
+	readonly sharedClaims?: readonly SharedClaim[];
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
@@ -135,13 +140,17 @@ function isManagedLease(value: unknown): value is ManagedLease {
 	);
 }
 
+function isSharedClaim(value: unknown): value is SharedClaim {
+	return isRecord(value) && typeof value.pid === "number" && typeof value.sessionId === "string";
+}
+
 function parseOwnership(record: Record<string, unknown>): SessionOwners {
 	return {
 		owners: parseNumberArray(record.owners),
 		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
 		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
-		...(Array.isArray(record.sharedInstances)
-			? { sharedInstances: record.sharedInstances.filter(isManagedLease) }
+		...(Array.isArray(record.sharedClaims)
+			? { sharedClaims: record.sharedClaims.filter(isSharedClaim) }
 			: {}),
 		...(Array.isArray(record.sharedOwners)
 			? { sharedOwners: parseNumberArray(record.sharedOwners) }

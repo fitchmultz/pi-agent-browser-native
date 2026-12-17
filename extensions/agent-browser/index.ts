@@ -157,10 +157,9 @@ export default function agentBrowserExtension(
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
-		const keepAttachments = keepsRootAttachment(event);
-
 		const ownerPid = resolveOwnerPid(ctx);
-		const root = resolveRootSessionId(ctx.sessionManager.getSessionId(), env, ownerPid);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const root = resolveRootSessionId(sessionId, env, ownerPid);
 
 		const failures = await shutdownManaged({
 			runtime,
@@ -174,9 +173,12 @@ export default function agentBrowserExtension(
 			ctx.ui.notify(message, "warning");
 		}
 
+		if (keepsRootAttachment(event)) {
+			return;
+		}
 		const result = await closeSharedAttachedSession({
 			sessionName: buildRootSessionName(root),
-			release: { instance: runtime.instance, retainOwner: keepAttachments },
+			sessionId,
 			cwd: safeCwd,
 			ownerPid,
 			env,

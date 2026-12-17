@@ -36,7 +36,6 @@ import {
 	sessionPath,
 	claimSharedOwner,
 	releaseSharedOwner,
-	type SharedRelease,
 	liveSharedOwners,
 	matchesLegacyInventory,
 	inventoryEnv,
@@ -267,7 +266,7 @@ async function finishPendingAttachment(
 /** Own the root daemon and serialize its commands and approval slot. */
 export async function withSharedSessionOwner<T>(
 	options: {
-		readonly instance?: string;
+		readonly sessionId?: string;
 		readonly sessionName: string;
 		readonly ownerPid: number;
 		readonly config: BrowserConfig;
@@ -303,7 +302,7 @@ export async function withSharedSessionOwner<T>(
 			const provenance = {
 				...daemonInventory(cwd, env),
 				sessionName,
-				...claimSharedOwner(prev, ownerPid, options.instance),
+				...claimSharedOwner(prev, ownerPid, options.sessionId),
 			};
 			const baseRecord: SharedSessionRecord =
 				prev === undefined ? { daemonOnly: true, ...provenance } : { ...prev, ...provenance };
@@ -612,7 +611,7 @@ function readClosingRecord(
 }
 
 async function closeSessionRecordLocked(options: {
-	readonly release: SharedRelease;
+	readonly sessionId: string | undefined;
 	readonly location: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -627,7 +626,10 @@ async function closeSessionRecordLocked(options: {
 	if (record === undefined) {
 		return { result: CLOSED };
 	}
-	if (ownerPid !== undefined && !releaseSharedOwner(location, record, ownerPid, options.release)) {
+	if (
+		ownerPid !== undefined &&
+		!releaseSharedOwner(location, record, ownerPid, options.sessionId)
+	) {
 		return { result: CLOSED };
 	}
 	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
@@ -657,7 +659,7 @@ async function closeSessionRecordLocked(options: {
 }
 
 async function releaseSessionPath(options: {
-	readonly release: SharedRelease;
+	readonly sessionId: string | undefined;
 	readonly path: string;
 	readonly sessionName: string;
 	readonly ownerPid: number | undefined;
@@ -715,7 +717,7 @@ function releasePaths(
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
 export async function closeSharedAttachedSession(options: {
-	readonly release?: SharedRelease;
+	readonly sessionId?: string;
 	readonly sessionName: string;
 	readonly ownerPid?: number;
 	readonly cwd: string;
@@ -733,7 +735,7 @@ export async function closeSharedAttachedSession(options: {
 	for (const location of paths) {
 		const closed = await releaseSessionPath({
 			path: location,
-			release: options.release ?? {},
+			sessionId: options.sessionId,
 			cwd,
 			env,
 			ownerPid,

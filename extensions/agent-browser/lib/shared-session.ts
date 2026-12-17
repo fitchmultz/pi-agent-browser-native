@@ -14,6 +14,7 @@ import {
 	getOwnedTargets,
 	markerPath,
 	type ManagedLease,
+	type SharedClaim,
 	parseProcessJson,
 	type PendingApproval,
 	readApproval,
@@ -124,7 +125,7 @@ export function matchesLegacyInventory(
 
 type Ownership = Pick<
 	SharedSessionRecord,
-	"owners" | "leases" | "sharedOwners" | "managedRoot" | "sharedInstances"
+	"owners" | "leases" | "sharedOwners" | "managedRoot" | "sharedClaims"
 >;
 
 export function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
@@ -141,13 +142,13 @@ export function ownership(
 	sharedOwners: readonly number[],
 	leases: readonly ManagedLease[],
 	managedRoot: string | undefined,
-	sharedInstances?: readonly ManagedLease[],
+	sharedClaims?: readonly SharedClaim[],
 ): Ownership {
 	return {
 		owners: [...new Set([...sharedOwners, ...leases.map((lease) => lease.pid)])],
 		sharedOwners,
-		...(sharedInstances !== undefined
-			? { sharedInstances: sharedInstances.filter((entry) => sharedOwners.includes(entry.pid)) }
+		...(sharedClaims !== undefined
+			? { sharedClaims: sharedClaims.filter((entry) => sharedOwners.includes(entry.pid)) }
 			: {}),
 		...(managedRoot !== undefined ? { leases, managedRoot } : {}),
 	};
@@ -156,40 +157,34 @@ export function ownership(
 export function claimSharedOwner(
 	record: SharedSessionRecord | undefined,
 	pid: number,
-	instance?: string,
+	sessionId?: string,
 ): Ownership {
 	const sharedOwners = [...new Set([...liveSharedOwners(record), pid])];
-	const claims = record?.sharedInstances ?? [];
+	const claims = record?.sharedClaims ?? [];
 	const active =
-		instance === undefined || claims.some((entry) => entry.id === instance)
+		sessionId === undefined ||
+		claims.some((entry) => entry.pid === pid && entry.sessionId === sessionId)
 			? claims
-			: [...claims, { pid, id: instance }];
+			: [...claims, { pid, sessionId }];
 	return ownership(sharedOwners, liveLeases(record), record?.managedRoot, active);
 }
 
-export interface SharedRelease {
-	readonly instance?: string;
-	readonly retainOwner?: boolean;
-}
-
-/** Reload leaves the PID as a durable owner, but releases this extension's claim on it.
- * Another active instance in the same process must still be able to finish its work. */
+/** A PID may serve several logical Pi sessions. Only the last claim releases that PID.
+ * Records predating structured claims fall back to their existing PID ownership. */
 export function releaseSharedOwner(
 	location: string,
 	record: SharedSessionRecord,
 	ownerPid: number,
-	release: SharedRelease,
+	sessionId: string | undefined,
 ): boolean {
-	const instances = record.sharedInstances?.filter(
-		(entry) =>
-			entry.pid !== ownerPid || (release.instance !== undefined && entry.id !== release.instance),
+	const claims = record.sharedClaims?.filter(
+		(entry) => entry.pid !== ownerPid || (sessionId !== undefined && entry.sessionId !== sessionId),
 	);
-	const retain =
-		release.retainOwner === true || instances?.some((entry) => entry.pid === ownerPid) === true;
-	const sharedOwners = liveSharedOwners(record).filter((pid) => retain || pid !== ownerPid);
-	const next = ownership(sharedOwners, liveLeases(record), record.managedRoot, instances);
+	const stillShared = claims?.some((entry) => entry.pid === ownerPid) === true;
+	const sharedOwners = liveSharedOwners(record).filter((pid) => pid !== ownerPid || stillShared);
+	const next = ownership(sharedOwners, liveLeases(record), record.managedRoot, claims);
 	writeSessionMarker(location, { ...record, ...next });
-	return !retain && next.owners.length === 0;
+	return next.owners.length === 0;
 }
 
 function daemonInventoryDir(cwd: string, env: NodeJS.ProcessEnv): string {
@@ -575,7 +570,7 @@ async function settleApprovedReplay(
 			liveSharedOwners(record),
 			liveLeases(record),
 			record.managedRoot,
-			record.sharedInstances,
+			record.sharedClaims,
 		),
 		targetId,
 		ownedTargetIds: resolveNextOwnedTargets(
