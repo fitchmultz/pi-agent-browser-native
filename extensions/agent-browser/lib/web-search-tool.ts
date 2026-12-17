@@ -12,6 +12,7 @@ import { normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS } from "./config-keys.js";
 import {
 	hasConfiguredSecretSource,
+	isUncachedCommandSecret,
 	loadConfig,
 	resolveSecretValueAsync,
 	type ExaSearchType,
@@ -37,6 +38,10 @@ import {
 export { dedupeResults, formatWebSearchText, normalizeResultUrl, sanitizeDisplayText };
 
 const DEFAULT_COUNT = 5;
+const DEFAULT_SEARCH_ENDPOINTS: Record<WebSearchProvider, string> = {
+	exa: "https://api.exa.ai/search",
+	brave: "https://api.search.brave.com/res/v1/web/search",
+};
 
 function stringEnum<const T extends readonly string[]>(
 	values: T,
@@ -222,6 +227,7 @@ function getSuppliedBraveOnlyParams(params: WebSearchParams): string[] {
 
 interface SelectProviderOptions {
 	readonly requested: "auto" | "exa" | "brave";
+	readonly toolOptions: WebSearchToolOptions;
 	readonly config: WebSearchConfig;
 	readonly env: NodeJS.ProcessEnv;
 	readonly requiresExa: boolean;
@@ -230,6 +236,9 @@ interface SelectProviderOptions {
 }
 
 function resolvePrimaryProvider(options: SelectProviderOptions): WebSearchProvider {
+	if (options.requested !== "auto") {
+		return options.requested;
+	}
 	if (options.requiresExa) {
 		return "exa";
 	}
@@ -239,36 +248,73 @@ function resolvePrimaryProvider(options: SelectProviderOptions): WebSearchProvid
 	return options.config.preferredProvider === "brave" ? "brave" : "exa";
 }
 
+interface PreconnectDispatcher {
+	readonly preconnect: (url: URL) => unknown;
+	readonly preconnected?: unknown;
+}
+
+function supportsPreconnect(candidate: unknown): candidate is PreconnectDispatcher {
+	return (
+		typeof candidate === "object" &&
+		candidate !== null &&
+		"preconnect" in candidate &&
+		typeof candidate.preconnect === "function"
+	);
+}
+
+function preconnectSearch(provider: WebSearchProvider, options: WebSearchToolOptions): void {
+	try {
+		if ("fetch" in options && options.fetch !== undefined) {
+			return;
+		}
+		const endpoint = provider === "exa" ? options.exaEndpoint : options.braveEndpoint;
+		const url = new URL(hasText(endpoint) ? endpoint : DEFAULT_SEARCH_ENDPOINTS[provider]);
+		if (url.protocol !== "https:") {
+			return;
+		}
+		for (const key of ["undici.globalDispatcher.2", "undici.globalDispatcher.1"]) {
+			const dispatcher: unknown = Reflect.get(globalThis, Symbol.for(key));
+			if (!supportsPreconnect(dispatcher)) {
+				continue;
+			}
+			// Fitch Pi has one staged socket, which may already be reserved for the model.
+			if (dispatcher.preconnected === undefined) {
+				Promise.resolve(dispatcher.preconnect(url)).catch(() => undefined);
+			}
+			return;
+		}
+	} catch {
+		// Preconnect is optional; only the search request can report transport errors.
+	}
+}
+
 async function selectProviderLazy(
 	options: SelectProviderOptions,
 ): Promise<{ readonly provider: WebSearchProvider; readonly apiKey: string }> {
 	const { requested, config, env, signal } = options;
-	const resolveOne = (provider: WebSearchProvider): Promise<string | undefined> =>
-		provider === "exa"
-			? resolveSecretValueAsync(config.exaApiKey, "EXA_API_KEY", env, signal)
-			: resolveSecretValueAsync(config.braveApiKey, "BRAVE_API_KEY", env, signal);
-
-	if (requested === "exa" || requested === "brave") {
-		const key = await resolveOne(requested);
-		if (!hasText(key)) {
-			const label = requested === "exa" ? "Exa" : "Brave";
-			const envName =
-				requested === "exa"
-					? "EXA_API_KEY / webSearch.exaApiKey"
-					: "BRAVE_API_KEY / webSearch.braveApiKey";
-			throw new Error(`${label} search requested, but ${envName} is not configured.`);
-		}
-		return { provider: requested, apiKey: key };
-	}
-
-	// Determine provider resolution priority first so an unselected provider's `!command` never runs.
 	const primary = resolvePrimaryProvider(options);
-	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
+	const resolveOne = (provider: WebSearchProvider): Promise<string | undefined> => {
+		const raw = provider === "exa" ? config.exaApiKey : config.braveApiKey;
+		const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
+		if (provider === primary && signal?.aborted !== true && isUncachedCommandSecret(raw, env)) {
+			preconnectSearch(provider, options.toolOptions);
+		}
+		return resolveSecretValueAsync(raw, envName, env, signal);
+	};
 
 	const primaryKey = await resolveOne(primary);
 	if (hasText(primaryKey)) {
 		return { provider: primary, apiKey: primaryKey };
 	}
+	if (requested !== "auto") {
+		const label = requested === "exa" ? "Exa" : "Brave";
+		const envName =
+			requested === "exa"
+				? "EXA_API_KEY / webSearch.exaApiKey"
+				: "BRAVE_API_KEY / webSearch.braveApiKey";
+		throw new Error(`${label} search requested, but ${envName} is not configured.`);
+	}
+	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
 	const fallbackKey = await resolveOne(fallback);
 	if (hasText(fallbackKey)) {
 		return { provider: fallback, apiKey: fallbackKey };
@@ -485,6 +531,7 @@ function buildSearchSuccessResult(
 
 async function selectAndValidateProvider(options: {
 	readonly inputs: ValidatedSearchInputs;
+	readonly toolOptions: WebSearchToolOptions;
 	readonly config: WebSearchConfig;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
@@ -497,6 +544,7 @@ async function selectAndValidateProvider(options: {
 	try {
 		selected = await selectProviderLazy({
 			requested: inputs.requestedProvider,
+			toolOptions: options.toolOptions,
 			config: options.config,
 			env: options.env,
 			requiresExa: inputs.exaOnlyParams.length > 0,
@@ -551,6 +599,7 @@ async function resolveSearchDispatchContext(
 	const { inputs } = parsed;
 	const selected = await selectAndValidateProvider({
 		inputs,
+		toolOptions: options,
 		config: config.webSearch,
 		env,
 		...(signal ? { signal } : {}),
