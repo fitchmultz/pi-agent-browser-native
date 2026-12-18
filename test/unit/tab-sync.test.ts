@@ -17,7 +17,7 @@ import {
 	parseJsonRecord,
 } from "../helpers.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
-import { createSharedFixtureTracker } from "../shared-fixtures.js";
+import { createSharedFixtureTracker, FAKE_DAEMON } from "../shared-fixtures.js";
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
@@ -63,11 +63,7 @@ nodeDescribe("shared tab sync & rogue launch recovery", () => {
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-if (args[0] === "--fake-daemon") {
-	setInterval(() => {}, 60_000);
-	process.on("SIGTERM", () => process.exit(0));
-	return;
-}
+${FAKE_DAEMON}
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");
 const profileIdx = args.indexOf("--profile");
 if (profileIdx !== -1 && args.includes("open")) {
@@ -146,7 +142,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 `,
 			);
 			chmodSync(fakeBin, 0o755);
-			const fakeDaemonPid = fixtures.spawnFakeDaemonProcess(fakeBin);
+			const fakeDaemonPid = await fixtures.spawnFakeDaemonProcess(fakeBin);
 			const profileRoot = join(dir, "profiles-root");
 			const env = createIsolatedTestEnv({
 				AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),

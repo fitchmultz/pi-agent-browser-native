@@ -9,7 +9,7 @@ import {
 	shutdownManaged,
 } from "../../extensions/agent-browser/lib/managed-sessions.js";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createSharedFixtureTracker } from "../shared-fixtures.js";
+import { createSharedFixtureTracker, FAKE_DAEMON } from "../shared-fixtures.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
 	buildJsonEnvelopeResult,
@@ -48,7 +48,7 @@ async function managedFixture() {
 		`#!/usr/bin/env node
 const fs=require("node:fs"),path=require("node:path");
 const args=process.argv.slice(2);
-if(args[0]==="--fake-daemon"){setInterval(()=>{},60000);return;}
+${FAKE_DAEMON}
 const log=${JSON.stringify(log)};
 const close=args.includes("close");
 const name=args[args.indexOf("--session")+1];
@@ -87,7 +87,7 @@ console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confi
 		PI_AGENT_BROWSER_BIN: bin,
 		PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 		AGENT_BROWSER_SOCKET_DIR: "run",
-		FAKE_DAEMON_PID: String(fixtures.spawnFakeDaemonProcess(bin)),
+		FAKE_DAEMON_PID: String(await fixtures.spawnFakeDaemonProcess(bin)),
 		PI_AGENT_BROWSER_MODE: "ephemeral",
 	});
 	const root = "managed-root";

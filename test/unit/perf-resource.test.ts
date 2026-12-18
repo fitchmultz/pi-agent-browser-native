@@ -436,7 +436,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			const first = await tracker.startMockCdpServer(),
 				second = await tracker.startMockCdpServer();
 			const env = createIsolatedTestEnv({
-				...tracker.fakeRootEnv(dir, join(dir, "calls"), first.port),
+				...(await tracker.fakeRootEnv(dir, join(dir, "calls"), first.port)),
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing"),
@@ -546,7 +546,7 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 			const cdp = await tracker.startMockCdpServer();
 			const log = join(dir, "calls");
 			const env = createIsolatedTestEnv({
-				...tracker.fakeRootEnv(dir, log, cdp.port),
+				...(await tracker.fakeRootEnv(dir, log, cdp.port)),
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			});
 			const config = { mode: "shared" as const, idleTimeoutMs: 0 };

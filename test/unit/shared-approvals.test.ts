@@ -120,7 +120,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		const log = join(cwd, "calls.jsonl");
 		const env = createIsolatedTestEnv({
 			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
-			...fixtures.fakeRootEnv(cwd, log, cdp.port),
+			...(await fixtures.fakeRootEnv(cwd, log, cdp.port)),
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 			PI_AGENT_BROWSER_MODE: "shared",
 			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -441,7 +441,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		const log = join(cwd, "calls.jsonl");
 		const env = createIsolatedTestEnv({
 			AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
-			...fixtures.fakeRootEnv(cwd, log, port),
+			...(await fixtures.fakeRootEnv(cwd, log, port)),
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 			PI_AGENT_BROWSER_MODE: "shared",
 			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -483,7 +483,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 			const log = join(cwd, "calls.jsonl");
 			const env = createIsolatedTestEnv({
 				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
-				...fixtures.fakeRootEnv(cwd, log, port),
+				...(await fixtures.fakeRootEnv(cwd, log, port)),
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
 				PI_AGENT_BROWSER_MODE: "shared",
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
