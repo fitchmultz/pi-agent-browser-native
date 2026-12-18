@@ -54,6 +54,7 @@ import {
 import {
 	createSharedFixtureTracker,
 	ensureSessionAttachedToSharedHost,
+	FAKE_DAEMON,
 } from "../shared-fixtures.js";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
@@ -578,7 +579,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				const root = "direct-parent",
 					sessionName = buildRootSessionName(root);
 				const env = createIsolatedTestEnv({
-					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), 0),
+					...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), 0)),
 					HOME: cwd,
 					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
@@ -633,7 +634,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const root = "reloaded-parent",
 				sessionName = buildRootSessionName(root);
 			const env = createIsolatedTestEnv({
-				...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+				...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port)),
 				HOME: cwd,
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 				PI_AGENT_BROWSER_MODE: "shared",
@@ -692,7 +693,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				const root = "reload-root",
 					sessionName = buildRootSessionName(root);
 				const env = createIsolatedTestEnv({
-					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port)),
 					HOME: cwd,
 					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 					PI_AGENT_BROWSER_MODE: "shared",
@@ -763,7 +764,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				const root = "mixed-root",
 					sessionName = buildRootSessionName(root);
 				const env = createIsolatedTestEnv({
-					...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+					...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port)),
 					HOME: cwd,
 					PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
@@ -845,7 +846,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				fakeBin,
 				`#!/usr/bin/env node
 const fs = require("node:fs");
-if(process.argv.includes("--fake-daemon")){setInterval(()=>{},60000);return;}
+${FAKE_DAEMON}
 const name=process.argv[process.argv.indexOf("--session")+1];
 const pidFile=require("node:path").join(process.env.AGENT_BROWSER_SOCKET_DIR,name+".pid");
 if(process.argv.includes("close"))fs.rmSync(pidFile,{force:true});
@@ -859,7 +860,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				const customEnv = createIsolatedTestEnv({
 					AGENT_BROWSER_SOCKET_DIR: dir,
 					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
-					FAKE_DAEMON_PID: String(fixture.spawnFakeDaemonProcess(fakeBin)),
+					FAKE_DAEMON_PID: String(await fixture.spawnFakeDaemonProcess(fakeBin)),
 					PI_AGENT_BROWSER_BIN: fakeBin,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
 					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),

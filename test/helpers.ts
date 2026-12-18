@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import type { Server } from "node:http";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
 	createEventBus,
 	createExtensionRuntime,
@@ -10,6 +9,7 @@ import {
 	ModelRegistry,
 	ModelRuntime,
 	SessionManager,
+	type AgentToolResult,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type ExtensionHandler,
@@ -221,7 +221,7 @@ export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS
 	return env;
 }
 
-export function getFirstText(content: readonly (TextContent | ImageContent)[]): string {
+export function getFirstText(content: Readonly<AgentToolResult["content"]>): string {
 	const first = content[0];
 	return first?.type === "text" ? first.text : "";
 }

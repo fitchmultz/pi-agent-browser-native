@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { fork, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
@@ -23,17 +24,17 @@ export interface SharedFixtureTracker {
 	readonly servers: Server[];
 	readonly spawnedDaemons: ChildProcess[];
 	readonly startMockCdpServer: () => Promise<MockCdpServer>;
-	readonly spawnFakeDaemonProcess: (fakeBin: string) => number;
+	readonly spawnFakeDaemonProcess: (fakeBin: string) => Promise<number>;
 	readonly fakeRootEnv: (
 		dir: string,
 		log: string,
 		port: number,
-	) => {
+	) => Promise<{
 		readonly PI_AGENT_BROWSER_BIN: string;
 		readonly AGENT_BROWSER_SOCKET_DIR: string;
 		readonly FAKE_DAEMON_PID: string;
 		readonly FAKE_TRACK_ROOT_STATE: string;
-	};
+	}>;
 	readonly cleanup: () => Promise<void>;
 }
 
@@ -44,17 +45,19 @@ export function ensureSessionAttachedToSharedHost(
 	return withProfileLock(`${path}.lock`, () => ensureSessionAttachedLocked(options));
 }
 
+export const FAKE_DAEMON = `if (process.argv[2] === "--fake-daemon") {
+	process.on("disconnect", () => process.exit(0));
+	process.send("ready");
+	return;
+}`;
+
 export function makeFakeAgentBrowser(dir: string, logPath: string, cdpPort: number): string {
 	const bin = join(dir, "fake-agent-browser");
 	const script = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
-if (args[0] === "--fake-daemon") {
-	setInterval(() => {}, 60_000);
-	process.on("SIGTERM", () => process.exit(0));
-	return;
-}
+${FAKE_DAEMON}
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, backgroundEnv: process.env.AGENT_BROWSER_BACKGROUND }) + "\\n");
 
 const profileIdx = args.indexOf("--profile");
@@ -191,19 +194,22 @@ export function createSharedFixtureTracker(): SharedFixtureTracker {
 	const servers: Server[] = [];
 	const spawnedDaemons: ChildProcess[] = [];
 
-	function spawnFakeDaemonProcess(fakeBin: string): number {
-		const child = spawn(process.execPath, [fakeBin, "--fake-daemon"], { stdio: "ignore" });
+	async function spawnFakeDaemonProcess(fakeBin: string): Promise<number> {
+		const child = fork(fakeBin, ["--fake-daemon"], { execArgv: [], stdio: "ignore" });
 		spawnedDaemons.push(child);
+		// Linux can expose a live PID with an empty /proc/<pid>/cmdline during exec.
+		const result: unknown[] = await Promise.race([once(child, "message"), once(child, "exit")]);
+		assert.equal(result[0], "ready", "fake daemon exited before signaling readiness");
 		assert.ok(child.pid !== undefined, "expected fake daemon child to have a pid");
 		return child.pid;
 	}
 
-	function fakeRootEnv(dir: string, log: string, port: number) {
+	async function fakeRootEnv(dir: string, log: string, port: number) {
 		const bin = makeFakeAgentBrowser(dir, log, port);
 		return {
 			PI_AGENT_BROWSER_BIN: bin,
 			AGENT_BROWSER_SOCKET_DIR: dir,
-			FAKE_DAEMON_PID: String(spawnFakeDaemonProcess(bin)),
+			FAKE_DAEMON_PID: String(await spawnFakeDaemonProcess(bin)),
 			FAKE_TRACK_ROOT_STATE: "1",
 		};
 	}

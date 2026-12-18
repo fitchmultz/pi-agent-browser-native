@@ -37,6 +37,7 @@ import {
 import {
 	createSharedFixtureTracker,
 	ensureSessionAttachedToSharedHost,
+	FAKE_DAEMON,
 	makeFakeAgentBrowser,
 } from "../shared-fixtures.js";
 
@@ -52,7 +53,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			fixtures.tempDirs.push(cwd);
 			const cdp = await fixtures.startMockCdpServer();
 			const env = createIsolatedTestEnv({
-				...fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port),
+				...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port)),
 				HOME: cwd,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
@@ -217,14 +218,13 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			writeFileSync(
 				bin,
 				`#!/usr/bin/env node
-if(process.argv.includes("--fake-daemon"))setInterval(()=>{},60000);
-else {
+${FAKE_DAEMON}
  require("node:fs").appendFileSync(${JSON.stringify(log)},JSON.stringify({ns:process.env.AGENT_BROWSER_NAMESPACE,dir:process.env.AGENT_BROWSER_SOCKET_DIR})+"\\n");
  console.log(JSON.stringify({success:true,data:{closed:true}}));
-}`,
+`,
 				{ mode: 0o755 },
 			);
-			const pid = fixtures.spawnFakeDaemonProcess(bin);
+			const pid = await fixtures.spawnFakeDaemonProcess(bin);
 			const env = createIsolatedTestEnv({
 				HOME: dir,
 				PI_AGENT_BROWSER_BIN: bin,
@@ -285,14 +285,13 @@ else {
 			writeFileSync(
 				bin,
 				`#!/usr/bin/env node
-if(process.argv.includes("--fake-daemon"))setInterval(()=>{},60000);
-else {
+${FAKE_DAEMON}
  require("node:fs").appendFileSync(${JSON.stringify(log)},process.argv.join(" ")+"\\n");
  console.log(JSON.stringify({success:true,data:process.env.CONFIRM?{confirmation_required:true,confirmation_id:"id",action:"close"}:{closed:true}}));
-}`,
+`,
 				{ mode: 0o755 },
 			);
-			const pid = fixtures.spawnFakeDaemonProcess(bin);
+			const pid = await fixtures.spawnFakeDaemonProcess(bin);
 			const env = createIsolatedTestEnv({
 				HOME: dir,
 				PI_AGENT_BROWSER_BIN: bin,
@@ -340,7 +339,7 @@ else {
 		const cdp = await fixtures.startMockCdpServer();
 		const log = join(cwd, "calls.jsonl");
 		const sessionName = "retry-cleanup";
-		const rootEnv = fixtures.fakeRootEnv(cwd, log, cdp.port);
+		const rootEnv = await fixtures.fakeRootEnv(cwd, log, cdp.port);
 		const env = createIsolatedTestEnv({
 			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 			...rootEnv,
@@ -413,7 +412,7 @@ else {
 			const log = join(cwd, "calls.jsonl");
 			const cdp = await fixtures.startMockCdpServer();
 			const fakeBin = makeFakeAgentBrowser(cwd, log, cdp.port);
-			const fakeDaemonPid = fixtures.spawnFakeDaemonProcess(fakeBin);
+			const fakeDaemonPid = await fixtures.spawnFakeDaemonProcess(fakeBin);
 			const env = createIsolatedTestEnv({
 				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-local-browser"),
 				PI_AGENT_BROWSER_BIN: fakeBin,
@@ -486,7 +485,7 @@ else {
 			const cdp = await fixtures.startMockCdpServer();
 			const { port } = cdp;
 			const fakeBin = makeFakeAgentBrowser(dir, logPath, port);
-			const fakeDaemonPid = fixtures.spawnFakeDaemonProcess(fakeBin);
+			const fakeDaemonPid = await fixtures.spawnFakeDaemonProcess(fakeBin);
 			const profileRoot = join(dir, "profiles-root");
 			const env = createIsolatedTestEnv({
 				AGENT_BROWSER_ARGS: "--disable-gpu",
