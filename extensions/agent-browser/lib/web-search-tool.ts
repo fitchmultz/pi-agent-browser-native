@@ -56,14 +56,11 @@ function stringEnum<const T extends readonly string[]>(
 
 export const WebSearchParamsSchema = Type.Object(
 	{
-		query: Type.String({
-			minLength: 1,
-			description: "Search query.",
-		}),
+		query: Type.String({ minLength: 1 }),
 		searchType: Type.Optional(
 			stringEnum(
 				["deep", "deep-lite", "auto", "lite"],
-				"Exa mode (default: configured defaultSearchType, else deep): deep (multi-step research + cited synthesis), deep-lite (fast synthesis), auto (ranked URLs), lite (cached).",
+				"Exa only: configured defaultSearchType, else deep (multi-step cited synthesis). deep-lite: fast synthesis; auto: ranked URLs; lite: cached.",
 			),
 		),
 		objective: Type.Optional(
@@ -112,7 +109,9 @@ export const WebSearchParamsSchema = Type.Object(
 			}),
 		),
 		safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
-		provider: Type.Optional(stringEnum(["auto", "exa", "brave"], "Provider.")),
+		provider: Type.Optional(
+			stringEnum(["auto", "exa", "brave"], "Default: auto. For Brave omit searchType, even auto."),
+		),
 		offset: Type.Optional(
 			Type.Integer({
 				minimum: 0,
@@ -354,17 +353,18 @@ function validateProviderParams(
 	explicit: boolean,
 ): AgentToolResult<WebSearchDetails> | undefined {
 	if (provider === "brave" && exaOnlyParams.length > 0) {
+		const hint = explicit ? 'use provider: "exa"' : "configure EXA_API_KEY / webSearch.exaApiKey";
 		return searchErrorResult(
-			`Brave search does not support Exa-only parameter(s): ${exaOnlyParams.join(", ")}. Resolved provider was brave; configure EXA_API_KEY / webSearch.exaApiKey or omit those parameters.`,
+			`These options are Exa-only: omit ${exaOnlyParams.join(", ")} for Brave or ${hint}.`,
 			"brave",
 		);
 	}
 	if (provider === "exa" && braveOnlyParams.length > 0) {
 		const hint = explicit
-			? 'pass provider: "brave" with BRAVE_API_KEY'
+			? 'use provider: "brave"'
 			: "configure BRAVE_API_KEY / webSearch.braveApiKey";
 		return searchErrorResult(
-			`Exa search does not support Brave-only parameter(s): ${braveOnlyParams.join(", ")}. Resolved provider was exa; ${hint} or omit those parameters.`,
+			`These options are Brave-only: omit ${braveOnlyParams.join(", ")} for Exa or ${hint}.`,
 			"exa",
 		);
 	}

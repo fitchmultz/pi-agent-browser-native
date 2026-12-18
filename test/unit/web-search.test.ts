@@ -245,14 +245,20 @@ nodeDescribe("agent_browser_web_search tool", () => {
 
 			const options = { env, braveRateLimitMs: 0, braveEndpoint: "https://brave.test/search" };
 			const search = createWebSearchTool(options);
-			const invalid = await search.execute(
-				"invalid",
-				{ query: "x", provider: "brave", searchType: "deep" },
-				undefined,
-				undefined,
-				ctx,
-			);
-			assert.equal(invalid.isError, true);
+			for (const searchType of ["deep", "auto"] as const) {
+				const invalid = await search.execute(
+					"invalid",
+					{ query: "x", provider: "brave", searchType },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(invalid.isError, true);
+				const message = getFirstText(invalid.content);
+				assert.match(message, /omit searchType.*Brave/u);
+				assert.match(message, /provider: "exa"/u);
+				assert.doesNotMatch(message, /key/iu);
+			}
 			await search.execute("aborted", { query: "x" }, AbortSignal.abort(), undefined, ctx);
 			assert.equal(requests.mock.callCount(), 0);
 			assert.equal(existsSync(log), false);
