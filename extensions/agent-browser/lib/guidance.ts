@@ -11,12 +11,13 @@ export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 ];
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
-	"Search public sources early and often to verify technical facts, check API and library behavior, investigate unfamiliar errors, and compare alternatives and trade-offs.";
+	"Search the live web for public facts, docs, APIs, libraries, errors and trade-offs. Exa (deep by default) or Brave.";
 
 export const WEB_SEARCH_PROMPT_SNIPPET =
-	"Check the live web for current docs, known issues, and alternatives.";
+	"Research current practices, alternatives and known issues.";
 
 export const WEB_SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-	"Start `agent_browser_web_search` alongside local checks. Run independent queries in parallel (e.g. API docs and known issues). Keep successful results if another query fails. Keep private details out of queries.",
-	"Use `agent_browser_web_search` before opening URLs with `agent_browser`. Refine searches when evidence is thin, conflicts, or leaves gaps. Cite the source URLs you rely on.",
+	"Use `agent_browser_web_search` early and often. Start from what you know, then verify it against live docs and the relevant source code for the version you use. Test where they disagree.",
+	"Check today's date in context or on the host before searching. Don't guess a year. Even for familiar problems, search current best practices, common pitfalls and alternatives in parallel with local checks. Choose what fits the project.",
+	"Check failed searches. Keep private details out of queries. Search before opening URLs with `agent_browser`. Prefer primary sources and cite the URLs you use.",
 ];
