@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.90 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Guide proactive web research and clarify Brave search options (#515) ([2677316](https://github.com/fitchmultz/pi-agent-browser-native/commit/26773167d7d8942616938a90c1f2164d6cefb305))
+
+### What's Changed
+
+- Guide proactive web research and clarify Brave search options by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/515
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.89...v0.9.90
+
 ## 0.9.89 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
