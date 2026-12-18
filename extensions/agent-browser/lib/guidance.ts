@@ -11,11 +11,12 @@ export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 ];
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
-	"Search the live web with Exa (`deep` default with cited synthesis) or Brave fallback.";
+	"Search public sources early and often to verify technical facts, check API and library behavior, investigate unfamiliar errors, and compare alternatives and trade-offs.";
 
 export const WEB_SEARCH_PROMPT_SNIPPET =
-	"Search the live web with Exa (`deep`, `deep-lite`, `auto`, `lite`) or Brave fallback.";
+	"Check the live web for current docs, known issues, and alternatives.";
 
 export const WEB_SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-	"Use `agent_browser_web_search` for live discovery before opening URLs with `agent_browser`, and cite result URLs when web evidence informs the answer.",
+	"Start `agent_browser_web_search` alongside local checks. Run independent queries in parallel (e.g. API docs and known issues). Keep successful results if another query fails. Keep private details out of queries.",
+	"Use `agent_browser_web_search` before opening URLs with `agent_browser`. Refine searches when evidence is thin, conflicts, or leaves gaps. Cite the source URLs you rely on.",
 ];
