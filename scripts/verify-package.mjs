@@ -184,7 +184,7 @@ async function runPackagedPiSmoke(workDir, tarball) {
 			);
 			console.log("✓ Packaged Pi smoke loaded and executed agent_browser cleanly.");
 		} finally {
-			session.dispose();
+			await Promise.try(() => session.dispose());
 		}
 	} finally {
 		if (previousBin === undefined) {
