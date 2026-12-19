@@ -4,6 +4,7 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	mkdtempDisposableSync,
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
@@ -104,8 +105,9 @@ async function createSearchSession(
 	tools?: string[],
 	settingsManager = SettingsManager.inMemory({}, { projectTrusted: true }),
 ) {
-	const cwd = mkdtempSync(join(tmpdir(), "piab-search-session-"));
-	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const cwd = cleanup.use(mkdtempDisposableSync(join(tmpdir(), "piab-search-session-"))).path;
 	const searchRequests = t.mock.method(globalThis, "fetch", () =>
 		Promise.resolve(
 			Response.json({
@@ -154,9 +156,9 @@ async function createSearchSession(
 		return session;
 	}
 	let session = await open();
-	t.after(() => session.dispose());
+	cleanup.defer(() => session.dispose());
 	async function resume(): Promise<void> {
-		session.dispose();
+		await Promise.try(() => session.dispose());
 		session = await open();
 		await session.bindExtensions({});
 	}
@@ -608,7 +610,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 						}
 						await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 					} finally {
-						child.session.dispose();
+						await Promise.try(() => child.session.dispose());
 					}
 					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
 					assert.deepEqual(readSessionMarker(path), handedOff);
@@ -616,7 +618,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					assert.equal(existsSync(pidFile), false);
 					assert.equal(existsSync(path), false);
 				} finally {
-					parent.session.dispose();
+					await Promise.try(() => parent.session.dispose());
 				}
 			},
 		);
@@ -663,7 +665,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					assert.equal(readSessionMarker(path)?.leases?.length, 1);
 					await child.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				} finally {
-					child.session.dispose();
+					await Promise.try(() => child.session.dispose());
 				}
 				assert.deepEqual(cdp.closedTargets, []);
 				assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
@@ -673,7 +675,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				assert.equal(existsSync(path), false);
 				assert.equal(existsSync(pidFile), false);
 			} finally {
-				parent.session.dispose();
+				await Promise.try(() => parent.session.dispose());
 			}
 		},
 	);
@@ -745,7 +747,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					assert.equal(existsSync(pidFile), false);
 					assert.equal(existsSync(marker), false);
 				} finally {
-					session.dispose();
+					await Promise.try(() => session.dispose());
 				}
 			},
 		);
@@ -829,7 +831,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					assert.equal(existsSync(pidFile), false);
 					assert.equal(existsSync(path), false);
 				} finally {
-					session.dispose();
+					await Promise.try(() => session.dispose());
 				}
 			},
 		);
@@ -906,7 +908,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 					});
 					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				} finally {
-					session.dispose();
+					await Promise.try(() => session.dispose());
 				}
 				const entries = readFileSync(logPath, "utf8")
 					.trim()

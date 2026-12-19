@@ -10,9 +10,11 @@ import {
 	type BrowserMode,
 } from "./config.js";
 
-export function resolveOwnerPid(
-	ctx: ExtensionContext & { managedHost?: { owner?: { pid?: number } } },
-): number {
+export function resolveOwnerPid(ctx: {
+	// Official Pi needs a shared context field because it doesn't declare managedHost.
+	readonly cwd: string;
+	readonly managedHost?: { readonly owner?: { readonly pid?: number } };
+}): number {
 	return ctx.managedHost?.owner?.pid ?? process.pid;
 }
 
