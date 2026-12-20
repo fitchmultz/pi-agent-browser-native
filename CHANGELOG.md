@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.9.91 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Wait for test daemons to start and accept each Pi host’s tool result types (#516) ([d356245](https://github.com/fitchmultz/pi-agent-browser-native/commit/d356245d1005302353ce43f381b4c517555a3933))
+
+### What's Changed
+
+- Wait for test daemons to start and accept each Pi host’s tool result types by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/516
+- Wait for session cleanup in browser checks on Official Pi and Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/517
+- Prefer signed-in macOS desktop tabs before /browser-auth interruptions by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/518
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.90...v0.9.91
+
 ## 0.9.90 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
