@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.92 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+
 - Pi loads browser and search code only when needed and skips browser cleanup in sessions that never used or inherited a browser.
+
+<!-- npm-release:unreleased:end -->
+
+- Load browser and search tools on demand and skip unused browser cleanup (#519) ([93d7f83](https://github.com/fitchmultz/pi-agent-browser-native/commit/93d7f837e4a28126617e390e373cb81f97c99015))
+
+### What's Changed
+
+- Load browser and search tools on demand and skip unused browser cleanup by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/519
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.91...v0.9.92
 
 ## 0.9.91 - 2026-12-20
 
