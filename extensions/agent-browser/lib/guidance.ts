@@ -7,7 +7,7 @@ export const BROWSER_PROMPT_SNIPPET =
 export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 	"Use `agent_browser` instead of shelling out; prefer `snapshot -i` for `@eN` refs, `batch --bail` (JSON argv array in `stdin`) for multi-step flows, and `eval --stdin` for JS.",
 	"Omit `--session` and `--profile` from `args` to keep shared logins (use the `profile` parameter for named shared profiles and `tab new` for extra tabs).",
-	"For interactive login or MFA, ask the user to run `/browser-auth <url>` (or `pi-agent-browser auth <url>`) once.",
+	"For login/MFA/SSO/passkeys/Turnstile, reuse a signed-in macOS tab (`macuse`, `allowFocus: false`) if suitable; else ask the user to run `/browser-auth <url>` once.",
 ];
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =
@@ -19,5 +19,5 @@ export const WEB_SEARCH_PROMPT_SNIPPET =
 export const WEB_SEARCH_PROMPT_GUIDELINES: readonly string[] = [
 	"Use `agent_browser_web_search` early and often, even for familiar decisions. Check today's date in context or on the host before searching. Don't guess a year.",
 	"Run multiple searches in parallel for current best practices, common pitfalls and alternatives. Read the evidence (`synthesis` or `results[].snippet`), not just URLs. Check failures and gaps.",
-	"Compare with the source code for your version and test disagreements. Keep private details out of queries. Search before opening URLs with `agent_browser`. Prefer primary sources and cite the URLs you use.",
+	"Compare with the source code for your version and test disagreements. Keep private details out of queries. Search before opening public URLs in a browser. Prefer primary sources and cite the URLs you use.",
 ];
