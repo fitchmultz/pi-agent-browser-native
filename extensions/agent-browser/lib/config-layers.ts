@@ -353,6 +353,9 @@ export function createStartupConfigLoader(env: NodeJS.ProcessEnv) {
 		return layer;
 	}
 	return (options: Omit<LoadConfigOptions, "env"> = {}): ResolvedConfig => {
+		if (!initial && layers.size === 0) {
+			return loadConfig({ ...options, env });
+		}
 		const config = resolveConfig(collectConfigPaths(options, env), env.PI_AGENT_BROWSER_MODE, read);
 		if (!initial) {
 			layers.clear();
