@@ -27,7 +27,7 @@
 		"pi-agent-browser-doctor": "scripts/doctor.mjs"
 	},
 	"files": [
-		"dist/extensions/agent-browser/index.js",
+		"dist/extensions/agent-browser/",
 		"dist/cli/config.js",
 		"scripts/agent-browser-target.mjs",
 		"scripts/config-cli.mjs",
