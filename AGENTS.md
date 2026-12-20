@@ -10,11 +10,11 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 
 Paths below are relative to `extensions/agent-browser/` unless noted.
 
-- `index.ts` registers `agent_browser`, conditional `agent_browser_web_search`, `/browser-auth` and shutdown handling. `lib/guidance.ts` supplies model instructions. `cli.ts` implements the configuration and sign-in CLI; `lib/config.ts` and `lib/config-keys.ts` resolve settings.
-- `lib/browser-tool.ts` routes calls using `lib/argv.ts`, `lib/upstream-launch-flags.ts` and `lib/session.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `lib/redact.ts`, `lib/json-document.ts` and `lib/spill.ts` for result handling.
+- `index.ts` registers `agent_browser`, conditional `agent_browser_web_search`, `/browser-auth` and shutdown handling. `lib/guidance.ts` supplies model instructions. `cli.ts` implements the configuration and sign-in CLI; `lib/config-layers.ts` reads settings and `lib/config-sources.ts` detects configured providers without running commands.
+- `lib/browser-tool.ts` registers the tool. `lib/browser-execute.ts` routes calls using `lib/argv.ts`, `lib/upstream-launch-flags.ts` and `lib/session.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `lib/redact.ts`, `lib/json-document.ts` and `lib/spill.ts` for result handling.
 - Profile lifetime: `lib/shared-browser.ts` coordinates sign-in and persistent hosts; `lib/direct-browser.ts` launches local browsers and `lib/browser-cdp.ts` checks endpoints. The profile on disk outlives the browser process.
 - Tab lifetime: `lib/session.ts:resolveRootSessionId` groups subagents with their root. `lib/shared-session.ts` manages attachment and approvals. `lib/tab-sync.ts` tracks tab markers; `lib/profile-lock.ts`, `lib/process-identity.ts` and `lib/shared-reap.ts` coordinate ownership and cleanup.
-- `lib/web-search-tool.ts` selects a provider and validates its parameters before calling `lib/exa.ts` or `lib/brave.ts`. `lib/web-search-format.ts` renders results.
+- `lib/web-search-tool.ts` registers the tool. `lib/web-search-execute.ts` selects a provider and validates its parameters before calling `lib/exa.ts` or `lib/brave.ts`. `lib/web-search-format.ts` renders results.
 
 ## Documentation map
 

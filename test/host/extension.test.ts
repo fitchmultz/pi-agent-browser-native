@@ -202,6 +202,31 @@ async function createSearchSession(
 
 nodeDescribe("web search in Pi sessions", () => {
 	nodeIt(
+		"rechecks changed global settings before binding without probing browser state on an unused shutdown",
+		async (t) => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-unused-"));
+			const global = join(dir.path, "global.json");
+			writeFileSync(global, JSON.stringify({ webSearch: { enabled: true } }));
+			let profileReads = 0;
+			const { session } = await createBrowserWorker(dir.path, "unused", {
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: global,
+				EXA_API_KEY: "test",
+				get PI_AGENT_BROWSER_PROFILE_ROOT() {
+					profileReads++;
+					return dir.path;
+				},
+			});
+			t.after(() => session.dispose());
+			assert.ok(session.getToolDefinition(searchName));
+			writeFileSync(global, JSON.stringify({ webSearch: { enabled: false } }));
+			await session.bindExtensions({});
+			assert.ok(!session.getActiveToolNames().includes(searchName));
+			const before = profileReads;
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			assert.equal(profileReads, before);
+		},
+	);
+	nodeIt(
 		"keeps explicitly selected global search available in an SDK without binding",
 		async (t) => {
 			const { checkSearch } = await createSearchSession(t, { EXA_API_KEY: "test" }, [searchName]);

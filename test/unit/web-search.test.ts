@@ -11,9 +11,11 @@ import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import { resetBraveRateLimiter } from "../../extensions/agent-browser/lib/brave.js";
 import { buildExaPayload } from "../../extensions/agent-browser/lib/exa.js";
 import {
-	createWebSearchTool,
 	dedupeResults,
 	normalizeResultUrl,
+} from "../../extensions/agent-browser/lib/web-search-format.js";
+import {
+	createWebSearchTool,
 	WebSearchParamsSchema,
 	type WebSearchToolOptions,
 } from "../../extensions/agent-browser/lib/web-search-tool.js";

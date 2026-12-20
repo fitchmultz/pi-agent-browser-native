@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi loads browser and search code only when needed and skips browser cleanup in sessions that never used or inherited a browser.
+
 ## 0.9.91 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->

@@ -6,11 +6,14 @@ import type {
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { createBrowserTool } from "./lib/browser-tool.js";
-import { loadConfig, resolveWorkingDirectory, type WebSearchConfig } from "./lib/config.js";
-import { initRuntime, shutdownManaged, keepsRootAttachment } from "./lib/managed-sessions.js";
-import { buildRootSessionName, resolveOwnerPid, resolveRootSessionId } from "./lib/session.js";
+import {
+	createStartupConfigLoader,
+	loadConfig,
+	resolveWorkingDirectory,
+	type WebSearchConfig,
+} from "./lib/config-layers.js";
+import type { BrowserToolRuntime } from "./lib/managed-sessions.js";
 import type { OpenSharedAuthResult } from "./lib/direct-browser.js";
-import { closeSharedAttachedSession, openSharedAuthWindow } from "./lib/shared-browser.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -97,7 +100,10 @@ export default function agentBrowserExtension(
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
-	const runtime = initRuntime({ freshSessions: new Set<string>() });
+	const runtime: BrowserToolRuntime = { freshSessions: new Set<string>() };
+	// A replacement worker can inherit a lease before it runs any tools. A forced
+	// shutdown may also precede session_start, so only skip after a known fresh start.
+	let mayHaveInherited = true;
 
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
@@ -117,15 +123,19 @@ export default function agentBrowserExtension(
 	};
 
 	// Pi applies explicit and restored tool selections before session_start.
-	syncWebSearch(loadConfig({ env: searchOptions.env }).webSearch);
-	pi.on("session_start", (_event, ctx) => {
-		const config = loadConfig({
-			cwd: ctx.cwd,
-			isProjectTrusted: ctx.isProjectTrusted(),
-			env: searchOptions.env,
-		});
-		syncWebSearch(config.webSearch);
-	});
+	const startupConfig = createStartupConfigLoader(searchOptions.env);
+	syncWebSearch(startupConfig().webSearch);
+	pi.on(
+		"session_start",
+		(event: SessionStartEvent & { restoredFromWorkingSession?: boolean }, ctx) => {
+			mayHaveInherited = event.reason === "reload" || event.restoredFromWorkingSession === true;
+			const config = startupConfig({
+				cwd: ctx.cwd,
+				isProjectTrusted: ctx.isProjectTrusted(),
+			});
+			syncWebSearch(config.webSearch);
+		},
+	);
 
 	pi.registerCommand("browser-auth", {
 		description:
@@ -139,6 +149,7 @@ export default function agentBrowserExtension(
 				env,
 			});
 			try {
+				const { openSharedAuthWindow } = await import("./lib/shared-browser.js");
 				const result = await openSharedAuthWindow({
 					config: config.browser,
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
@@ -156,13 +167,25 @@ export default function agentBrowserExtension(
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
+		if (!mayHaveInherited && runtime.instance === undefined) {
+			return;
+		}
+		const [
+			{ initRuntime, shutdownManaged, keepsRootAttachment },
+			{ buildRootSessionName, resolveOwnerPid, resolveRootSessionId },
+			{ closeSharedAttachedSession },
+		] = await Promise.all([
+			import("./lib/managed-sessions.js"),
+			import("./lib/session.js"),
+			import("./lib/shared-browser.js"),
+		]);
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
 		const ownerPid = resolveOwnerPid(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const root = resolveRootSessionId(sessionId, env, ownerPid);
 
 		const failures = await shutdownManaged({
-			runtime,
+			runtime: initRuntime(runtime),
 			cwd: safeCwd,
 			env,
 			ownerPid,
