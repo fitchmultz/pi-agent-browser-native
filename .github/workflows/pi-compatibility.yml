@@ -159,22 +159,14 @@ jobs:
           check-latest: true
           cache: npm
           cache-dependency-path: pi-host/package-lock.json
-      - name: Use the package npm version
-        run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
-      - name: Resolve the native model-data input before selecting a host cache
-        working-directory: pi-host
-        env:
-          PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run hydrate:model-data
-          git diff --exit-code
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('pi-host/package-lock.json', 'pi-host/packages/ai/src/providers/data/[!.]*.json') }}
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('pi-host/package-lock.json', 'pi-host/packages/ai/catalog/sources.snapshot.json.br', 'pi-host/packages/ai/src/providers/data/[!.]*.json') }}
+      - name: Use the package npm version
+        if: steps.package-cache.outputs.cache-hit != 'true'
+        run: npm install --global "$(node -p 'require("./extension/package.json").packageManager')"
       - name: Build the current fork packages
         if: steps.package-cache.outputs.cache-hit != 'true'
         working-directory: pi-host
@@ -183,6 +175,9 @@ jobs:
           PI_OFFLINE: "1"
           PI_TELEMETRY: "0"
         run: |
+          test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix packages/ai run hydrate-model-data -- --from-snapshot
           npm run build:offline
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$PI_FORK_REF"
           git diff --exit-code
