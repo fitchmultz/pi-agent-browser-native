@@ -1,11 +1,5 @@
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
-	formatSize,
-	truncateHead,
-	type AgentToolResult,
-	type ExtensionToolContext,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import type { WebSearchDetails, WebSearchParams, WebSearchToolOptions } from "./web-search-tool.js";
 import { DEFAULT_BRAVE_ENDPOINT, normalizeBraveSearchLang, searchBrave } from "./brave.js";
 import {

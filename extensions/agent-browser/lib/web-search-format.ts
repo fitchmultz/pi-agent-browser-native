@@ -5,9 +5,10 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
+	replaceControlCharacters,
+	stripTerminalSequences,
 	truncateHead,
-} from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
+} from "./pi-host.js";
 import type { WebSearchGrounding, WebSearchResponse, WebSearchResultItem } from "./exa.js";
 
 const TRACKING_PARAMS = new Set([

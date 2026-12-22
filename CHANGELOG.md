@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed browser and web search calls failing on first use when another package installed TypeBox alongside the extension in official Pi ([#522](https://github.com/fitchmultz/pi-agent-browser-native/issues/522)).
+
 ## 0.9.92 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
