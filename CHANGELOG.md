@@ -2,7 +2,23 @@
 
 ## Unreleased
 
+## 0.9.93 - 2026-12-22
+
+<!-- npm-release:unreleased:start -->
+
 - Fixed browser and web search calls failing on first use when another package installed TypeBox alongside the extension in official Pi ([#522](https://github.com/fitchmultz/pi-agent-browser-native/issues/522)).
+
+<!-- npm-release:unreleased:end -->
+
+- ci: check fork-package cache before install and skip redundant Chrome deps (#520) ([4582969](https://github.com/fitchmultz/pi-agent-browser-native/commit/45829693ede677db9d6296d8fa48d358b8602b67))
+
+### What's Changed
+
+- ci: check fork-package cache before install and skip redundant Chrome deps by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/520
+- Test against Pi 1.11.0 (PIF-421) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/521
+- Fix first browser and search calls on official Pi by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/523
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.92...v0.9.93
 
 ## 0.9.92 - 2026-12-20
 
