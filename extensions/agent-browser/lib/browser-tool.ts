@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type, type Static } from "typebox";
+import type { Static } from "typebox";
+import { Type } from "./pi-host.js";
 import type { AgentBrowserDetails } from "./browser-output.js";
 import type { BrowserToolRuntime } from "./managed-sessions.js";
 import {

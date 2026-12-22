@@ -1,5 +1,4 @@
-import { Type } from "typebox";
-import { Check } from "typebox/value";
+import { Check, Type } from "./pi-host.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS, type ExaSearchType } from "./config-keys.js";
 
 export { EXA_MAX_DOMAINS, EXA_MAX_RESULTS };

@@ -2,13 +2,8 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import type { ImageContent, JsonValue, TextContent } from "@earendil-works/pi-ai";
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
-	formatSize,
-	truncateHead,
-	type AgentToolResult,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import type { ParsedArgv } from "./argv.js";
 import { resolvePathSafe } from "./config.js";
 import type { RunProcessResult } from "./process.js";

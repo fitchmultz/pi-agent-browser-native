@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type, type Static, type TUnsafe } from "typebox";
+import type { Static, TUnsafe } from "typebox";
+import { Type } from "./pi-host.js";
 import {
 	EXA_MAX_DOMAINS,
 	EXA_MAX_RESULTS,
