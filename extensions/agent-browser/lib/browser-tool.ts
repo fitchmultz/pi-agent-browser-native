@@ -27,7 +27,7 @@ export const AgentBrowserParamsSchema = Type.Object(
 		sessionMode: Type.Optional(
 			Type.Union([Type.Literal("auto"), Type.Literal("fresh")], {
 				description:
-					'Session routing mode: `"auto"` (default, persistent shared browser in an isolated tab) or `"fresh"` (isolated unauthenticated browser reused until closed).',
+					'Session routing mode: `"auto"` (default, follows configured browser mode; shared by default) or `"fresh"` (isolated unauthenticated browser; fresh calls reuse it within the root session while running, headless defaults to a five-minute idle timeout unless overridden, and close starts over sooner).',
 			}),
 		),
 		profile: Type.Optional(

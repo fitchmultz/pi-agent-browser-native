@@ -203,7 +203,7 @@ async function runStatusCommand(rest: readonly string[], runtime: CliRuntime): P
 	runtime.log(`Shared profile:    ${host.profileDir} (${host.profileLabel})`);
 	runtime.log(`Browser binary:    ${host.executablePath ?? "(agent-browser default)"}`);
 	runtime.log(
-		`Web search:        ${config.webSearch.enabled ? `enabled (default: ${config.webSearch.preferredProvider}/${config.webSearch.defaultSearchType})` : "disabled"}`,
+		`Web search:        ${config.webSearch.enabled ? `enabled (preferred: ${config.webSearch.preferredProvider}; Exa search type: ${config.webSearch.defaultSearchType})` : "disabled"}`,
 	);
 	runtime.log(`Exa API key:       ${exaConfigured ? "configured" : "not set"}`);
 	runtime.log(`Brave API key:     ${braveConfigured ? "configured" : "not set"}`);
