@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.94 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs,cli: clarify fresh timeout, auto mode, --state, and web search status (#524) ([cd0cb98](https://github.com/fitchmultz/pi-agent-browser-native/commit/cd0cb98e7359c7240adb07782c7b47ee256a3be0))
+
+### What's Changed
+
+- fix: document headless fresh idle timeout, clarify auto mode/--state, and fix web search status by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/524
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.93...v0.9.94
+
 ## 0.9.93 - 2026-12-22
 
 <!-- npm-release:unreleased:start -->
