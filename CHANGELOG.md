@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+## 0.9.95 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
 - Shared browsers can shut down after Pi updates the extension, and their watchers stop retrying if the extension is removed.
 - Closing a fresh browser clears its leftover session files once the daemon has stopped.
+
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) (#525) ([d0f42b6](https://github.com/fitchmultz/pi-agent-browser-native/commit/d0f42b688d93d222aea2092d939f882ec334d729))
+
+### What's Changed
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/525
+- Keep browser cleanup working across Pi updates and late daemon exits by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/526
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.94...v0.9.95
 
 ## 0.9.94 - 2026-12-25
 
