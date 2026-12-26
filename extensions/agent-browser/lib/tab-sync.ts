@@ -27,6 +27,7 @@ interface SessionOwners {
 	readonly socketDir?: string;
 	readonly namespace?: string;
 	readonly managedRoot?: string;
+	readonly fresh?: "active" | "pendingCleanup";
 	readonly leases?: readonly ManagedLease[];
 	readonly sharedOwners?: readonly number[];
 	readonly sharedClaims?: readonly SharedClaim[];
@@ -149,6 +150,9 @@ function isSharedClaim(value: unknown): value is SharedClaim {
 function parseOwnership(record: Record<string, unknown>): SessionOwners {
 	return {
 		owners: parseNumberArray(record.owners),
+		...(record.fresh === "active" || record.fresh === "pendingCleanup"
+			? { fresh: record.fresh }
+			: {}),
 		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
 		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
 		...(Array.isArray(record.sharedClaims)

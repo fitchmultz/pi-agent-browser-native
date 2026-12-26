@@ -25,10 +25,7 @@ import {
 } from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { resolveWatchdogTimeoutMs } from "../../extensions/agent-browser/lib/process.js";
-import {
-	buildFreshSessionName,
-	buildRootSessionName,
-} from "../../extensions/agent-browser/lib/session.js";
+import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
@@ -172,48 +169,61 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		);
 	}
 
-	nodeIt(
-		"reaps old files after late daemon exit but preserves live and recent sessions",
-		async () => {
-			const { worker, dir, env, root } = await managedFixture();
-			const { run, runtime } = worker();
-			const stale = new Date(Date.now() - 120_000);
-			const base = (name: string) => join(dir, "run", name);
-			const sidecars = (name: string) =>
-				[".lock", ".target", ".config"].map((suffix) => {
-					const file = base(name) + suffix;
-					writeFileSync(file, "held");
-					utimesSync(file, stale, stale);
-					return file;
-				});
+	nodeIt("leaves an aged explicit session with a fresh-looking name alone", async () => {
+		const { worker, dir, env } = await managedFixture();
+		const { run, runtime } = worker();
+		const name = "pi-fresh-12345678-abcdef01";
+		const stale = new Date(Date.now() - 120_000);
+		assert.equal((await run(["--session", name, "get", "title"])).isError, false);
+		assert.equal(runtime.managed.size, 0);
+		const files = [".lock", ".target", ".config"].map((suffix) => join(dir, "run", name + suffix));
+		for (const file of files) {
+			writeFileSync(file, "named");
+			utimesSync(file, stale, stale);
+		}
+		assert.equal((await run(["--session", name, "close"])).isError, false);
+		assert.equal(existsSync(join(dir, "run", name + ".pid")), false);
+		await maybeStopUnusedSharedHost({ cwd: dir, env });
+		assert.ok(files.every(existsSync));
+	});
 
+	nodeIt(
+		"retries late daemon cleanup only in its recorded inventory without closing again",
+		async () => {
+			const { worker, dir, env, calls } = await managedFixture();
+			const { run, runtime } = worker();
+			env.AGENT_BROWSER_NAMESPACE = "original";
 			await run(["get", "title"], true);
 			const [name] = runtime.freshSessions;
-			assert.ok(name !== undefined);
-			const late = sidecars(name);
+			const [marker] = runtime.managed.keys();
+			assert.ok(name !== undefined && marker !== undefined);
+			const base = join(dir, "run", "namespaces", "original", "run", name);
+			const files = [".lock", ".target", ".config"].map((suffix) => base + suffix);
+			for (const file of files) {
+				writeFileSync(file, "late");
+			}
 			env.FAIL = "keep-pid";
 			assert.equal((await run(["close"], true)).isError, false);
 			delete env.FAIL;
-			assert.ok(late.every(existsSync));
-			rmSync(`${base(name)}.pid`);
-
-			await run(["get", "title"], true);
-			const [active] = runtime.freshSessions;
-			assert.ok(active !== undefined);
-			const guarded = [...sidecars(active), ...sidecars("pi-fresh-manual"), ...sidecars("user")];
-			rmSync(`${base(active)}.pid`); // Only the Pi marker protects this session.
-			for (const suffix of [".pid", ".sock", ".port", ".restart"]) {
-				const busy = buildFreshSessionName(root);
-				guarded.push(...sidecars(busy));
-				writeFileSync(base(busy) + suffix, String(process.pid));
+			assert.equal(runtime.freshSessions.size, 0);
+			env.AGENT_BROWSER_NAMESPACE = "other";
+			env.AGENT_BROWSER_SOCKET_DIR = "elsewhere";
+			const reap = () => maybeStopUnusedSharedHost({ cwd: dir, env });
+			await reap();
+			assert.ok(existsSync(marker));
+			assert.equal(calls().length, 2);
+			assert.ok(files.every(existsSync));
+			rmSync(base + ".pid");
+			for (const suffix of [".sock", ".port", ".restart"]) {
+				writeFileSync(base + suffix, "active");
+				await reap();
+				assert.ok(files.every(existsSync));
+				rmSync(base + suffix);
 			}
-			const recent = buildFreshSessionName(root);
-			guarded.push(...sidecars(recent));
-			writeFileSync(`${base(recent)}.target`, "recent");
-
-			await maybeStopUnusedSharedHost({ cwd: dir, env });
-			assert.deepEqual(late.filter(existsSync), []);
-			assert.ok(guarded.every(existsSync));
+			await reap();
+			assert.deepEqual(files.filter(existsSync), []);
+			assert.equal(existsSync(marker), false);
+			assert.equal(calls().length, 2);
 		},
 	);
 

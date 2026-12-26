@@ -165,6 +165,7 @@ function registerLease(request: TrackingRequest, path: string): void {
 		sessionName,
 		...inventory,
 		managedRoot: buildRootSessionName(root),
+		...(request.freshKey !== undefined ? { fresh: "active" } : {}),
 	};
 	writeSessionMarker(
 		path,
