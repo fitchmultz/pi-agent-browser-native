@@ -2,7 +2,21 @@
 
 ## Unreleased
 
+## 0.9.96 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
 - Fresh browser cleanup keeps the lock file that `agent-browser` uses to prevent competing daemon starts for the same session.
+
+<!-- npm-release:unreleased:end -->
+
+- Preserve the agent-browser spawn lock during fresh browser cleanup (#527) ([73f204b](https://github.com/fitchmultz/pi-agent-browser-native/commit/73f204b393c6fb2a4a52d7fa0b38736ebfd574a2))
+
+### What's Changed
+
+- Preserve the agent-browser spawn lock during fresh browser cleanup by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/527
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.95...v0.9.96
 
 ## 0.9.95 - 2026-12-26
 
