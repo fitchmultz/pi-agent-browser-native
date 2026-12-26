@@ -1,1 +1,0 @@
-- Fresh browser cleanup no longer retries file deletion by session name. If the daemon may still be running or restarting, Pi leaves its files in place so a later cleanup cannot erase another caller’s tab binding.

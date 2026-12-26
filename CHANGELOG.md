@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.9.97 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
+- Fresh browser cleanup no longer retries file deletion by session name. If the daemon may still be running or restarting, Pi leaves its files in place so a later cleanup cannot erase another caller’s tab binding.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep fresh cleanup from deleting a later session’s tab binding (#528) ([8452f45](https://github.com/fitchmultz/pi-agent-browser-native/commit/8452f45ef74057ee4d78b33530e18f8989a2081e))
+
+### What's Changed
+
+- Keep fresh cleanup from deleting a later session’s tab binding by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/528
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.96...v0.9.97
+
 ## 0.9.96 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->
