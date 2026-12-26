@@ -35,7 +35,6 @@ import {
 	parseJsonSafe,
 	readSessionMarker,
 	type SharedSessionRecord,
-	writeSessionMarker,
 } from "./tab-sync.js";
 
 export async function verifiedProfileEndpoint(
@@ -267,53 +266,35 @@ type DeadMarkerOutcome =
 	| { readonly status: "kept"; readonly record?: SharedSessionRecord }
 	| { readonly status: "live" };
 
-function removeFreshFiles(base: string): boolean {
+function removeFreshFiles(base: string): void {
 	try {
 		const present = (suffix: string) =>
 			lstatSync(base + suffix, { throwIfNoEntry: false }) !== undefined;
 		if ([".pid", ".sock", ".port", ".restart"].some(present)) {
-			return false;
+			return;
 		}
 		// agent-browser locks the .lock inode. Unlinking it lets a second command lock a new inode.
 		for (const suffix of [".target", ".config"]) {
 			rmSync(base + suffix, { force: true });
 		}
-		return true;
 	} catch {
-		// Preserve ownership so a later reap can retry a failed unlink.
-		return false;
+		// A later retry by name could delete a new caller's binding.
 	}
 }
 
 /** Called under the session lock after the last owner releases a closed or dead daemon. */
-export function removeClosedSession(
-	path: string,
-	record: SharedSessionRecord | undefined,
-): boolean {
+export function removeClosedSession(path: string, record: SharedSessionRecord | undefined): void {
 	const { sessionName, socketDir, namespace, fresh } = record ?? {};
 	if (
-		fresh !== undefined &&
+		fresh === "active" &&
 		sessionName !== undefined &&
 		/^pi-fresh-[a-f0-9]{8}-[a-f0-9]{8}$/u.test(sessionName) &&
 		socketDir !== undefined &&
-		namespace !== undefined &&
-		!removeFreshFiles(join(inventoryDirectory({ socketDir, namespace }), sessionName))
+		namespace !== undefined
 	) {
-		// A successful close can return before the daemon removes its PID and socket.
-		if (fresh !== "pendingCleanup") {
-			writeSessionMarker(path, {
-				daemonOnly: true,
-				owners: [],
-				fresh: "pendingCleanup",
-				sessionName,
-				socketDir,
-				namespace,
-			});
-		}
-		return false;
+		removeFreshFiles(join(inventoryDirectory({ socketDir, namespace }), sessionName));
 	}
 	rmSync(path, { force: true });
-	return true;
 }
 
 interface DeadMarkerOptions {
@@ -328,7 +309,7 @@ async function closeDeadOwnerSession(
 	current: SharedSessionRecord,
 	{ sessionName, cwd, env, callbacks }: DeadMarkerOptions,
 ): Promise<boolean> {
-	// Pending cleanup owns only the files, never a daemon that may have reused the name.
+	// Legacy pending markers no longer own the name. Retire only the Pi marker.
 	if (current.fresh === "pendingCleanup") {
 		return true;
 	}
@@ -357,7 +338,8 @@ async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMar
 		if (!(await closeDeadOwnerSession(current, options))) {
 			return { status: "kept", record: current };
 		}
-		return { status: removeClosedSession(filePath, current) ? "reaped" : "kept", record: current };
+		removeClosedSession(filePath, current);
+		return { status: "reaped", record: current };
 	});
 }
 
