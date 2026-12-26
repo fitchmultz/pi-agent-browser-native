@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fresh browser cleanup keeps the lock file that `agent-browser` uses to prevent competing daemon starts for the same session.
+
 ## 0.9.95 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->
