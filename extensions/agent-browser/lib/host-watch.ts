@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { browserTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import { isHostWatcher } from "./process-identity.js";
@@ -44,6 +43,9 @@ while kill -0 "$host" 2>/dev/null; do
   grace=$((grace - 1))
   if has_owner; then
     grace=$5
+  elif [ ! -f "$cli" ] || [ ! -f "\${cli%/*}/../dist/cli/config.js" ]; then
+    # Only the CLI can verify the host identity, holds and leases under lock.
+    [ "$grace" -gt 0 ] || exit 0
   elif [ "$found" = 1 ] || [ "$grace" -le 0 ]; then
     if PI_AGENT_BROWSER_WATCH_PID=$$ "$node" "$cli" _reap-host "$profile" "$session"; then exit 0; fi
     grace=$5
@@ -67,8 +69,35 @@ function watchEnv(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return resolved;
 }
 
+// The standalone CLI also launches hosts, so Pi's resolveGitPackagePath isn't always
+// available. Follow its sibling selector even if our pinned generation is no longer current.
+function watchPackageRoot(): string {
+	const root = resolve(import.meta.dirname, "../../..");
+	const generation = /^\.pi-git-[a-zA-Z0-9]{6}$/u;
+	if (!generation.test(basename(root))) {
+		return root;
+	}
+	try {
+		const owner = readFileSync(join(`${root}.state`, "owner"), "utf8");
+		if (owner !== basename(owner) || owner === "." || owner === "..") {
+			return root;
+		}
+		const live = join(dirname(root), owner);
+		const selected = readlinkSync(live);
+		if (
+			generation.test(selected) &&
+			readFileSync(join(dirname(root), `${selected}.state`, "owner"), "utf8") === owner
+		) {
+			return live;
+		}
+	} catch {
+		// Local checkout, or the installer already retired the selector.
+	}
+	return root;
+}
+
 function watchCli(): string | undefined {
-	const root = fileURLToPath(new URL("../../../", import.meta.url));
+	const root = watchPackageRoot();
 	const cli = join(root, "scripts", "config-cli.mjs");
 	return existsSync(cli) && existsSync(join(root, "dist", "cli", "config.js")) ? cli : undefined;
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Shared browsers can shut down after Pi updates the extension, and their watchers stop retrying if the extension is removed.
+- Closing a fresh browser clears its leftover session files once the daemon has stopped.
+
 ## 0.9.94 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

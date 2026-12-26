@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -8,16 +8,18 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { once } from "node:events";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { buildSync } from "esbuild";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
@@ -216,6 +218,68 @@ function stopFixture(pid: number | undefined): void {
 }
 
 nodeDescribe("direct shared host cleanup", { skip: process.platform === "win32" }, () => {
+	for (const change of ["update", "uninstall"]) {
+		nodeIt(`retires the detached watcher after a Pi Git package ${change}`, async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-watch-git-"));
+			tempDirs.push(dir);
+			const name = "pi-agent-browser-native";
+			const live = join(dir, name);
+			const generation = mkdtempSync(join(dir, ".pi-git-"));
+			const ready = join(dir, "reaped");
+			const owner = markerPath(dir, "watch");
+			mkdirSync(join(dir, ".pi-tabs"));
+			writeFileSync(owner, JSON.stringify({ profileDir: dir, owners: [process.pid] }));
+			function install(root: string): void {
+				mkdirSync(`${root}.state`);
+				writeFileSync(join(`${root}.state`, "owner"), name);
+				mkdirSync(join(root, "scripts"));
+				mkdirSync(join(root, "dist", "cli"), { recursive: true });
+				writeFileSync(join(root, "dist", "cli", "config.js"), "");
+				writeFileSync(
+					join(root, "scripts", "config-cli.mjs"),
+					`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(ready)}, process.argv[2]);`,
+				);
+				symlinkSync(basename(root), live);
+			}
+			install(generation);
+			const entry = "dist/extensions/agent-browser/watch.mjs";
+			buildSync({
+				stdin: {
+					resolveDir: process.cwd(),
+					contents: `import { startHostWatch } from "./extensions/agent-browser/lib/host-watch.ts";
+startHostWatch({profileDir: process.cwd(), cwd: process.cwd(), hostSession: "watch",
+env: process.env, intervalMs: 30, graceMs: 90}, process.ppid);`,
+				},
+				bundle: true,
+				format: "esm",
+				platform: "node",
+				outfile: join(generation, entry),
+			});
+			execFileSync(process.execPath, [join(live, entry)], {
+				cwd: dir,
+				env: createIsolatedTestEnv({ HOME: dir, PI_AGENT_BROWSER_PROFILE_ROOT: dir }),
+			});
+			const watcher = watcherPid(dir);
+			assert.ok(watcher !== undefined);
+			try {
+				rmSync(live);
+				if (change === "update") {
+					install(mkdtempSync(join(dir, ".pi-git-")));
+				}
+				rmSync(generation, { recursive: true });
+				writeFileSync(owner, JSON.stringify({ profileDir: dir, owners: [] }));
+				await waitUntil(() => probeProcess(watcher) === "dead");
+				if (change === "update") {
+					assert.equal(readFileSync(ready, "utf8"), "_reap-host");
+				} else {
+					assert.equal(existsSync(ready), false);
+				}
+			} finally {
+				stopFixture(watcher);
+			}
+		});
+	}
+
 	nodeIt(
 		"never starts a close-confirmation daemon on a cold direct launch and stops the sleeping watcher on clean shutdown",
 		async () => {
@@ -616,7 +680,7 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 		t.after(() => clearTimeout(timeout));
 		const result = await reapDeadTabMarkers({
 			cwd: dir,
-			env: { PI_AGENT_BROWSER_PROFILE_ROOT: dir },
+			env: { PI_AGENT_BROWSER_PROFILE_ROOT: dir, AGENT_BROWSER_SOCKET_DIR: dir },
 			callbacks: {
 				async closeRecordedTarget(record) {
 					assert.ok(record.targetId !== undefined);
