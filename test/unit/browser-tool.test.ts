@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
+	fstatSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { afterEach, describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	initRuntime,
@@ -135,11 +139,19 @@ console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confi
 	return { dir, root, worker, calls, env, bin };
 }
 
+function trackSpawnLock(t: TestContext, base: string): () => void {
+	const path = `${base}.lock`;
+	// Keep the original inode open, as an agent-browser command waiting for the lock would.
+	const fd = openSync(path, "wx", 0o600);
+	t.after(() => closeSync(fd));
+	return () => assert.equal(statSync(path, { throwIfNoEntry: false })?.ino, fstatSync(fd).ino);
+}
+
 nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" }, () => {
 	for (const operation of ["close", "shutdown", "reap"]) {
 		nodeIt(
-			`removes retired fresh session files on ${operation} in the original namespace`,
-			async () => {
+			`clears retired fresh files but preserves the spawn lock on ${operation} in the original namespace`,
+			async (t) => {
 				const { worker, env, dir } = await managedFixture();
 				const { run, quit, runtime } = worker();
 				env.AGENT_BROWSER_NAMESPACE = "isolated";
@@ -148,7 +160,8 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				const [marker] = runtime.managed.keys();
 				assert.ok(name !== undefined && marker !== undefined);
 				const base = join(dir, "run", "namespaces", "isolated", "run", name);
-				const files = [".lock", ".target", ".config"].map((ext) => base + ext);
+				const assertSameLock = trackSpawnLock(t, base);
+				const files = [".target", ".config"].map((ext) => base + ext);
 				for (const file of files) {
 					writeFileSync(file, "stale");
 				}
@@ -165,6 +178,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				}
 				assert.equal(existsSync(marker), false);
 				assert.deepEqual(files.filter(existsSync), []);
+				assertSameLock();
 			},
 		);
 	}
@@ -189,7 +203,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 
 	nodeIt(
 		"retries late daemon cleanup only in its recorded inventory without closing again",
-		async () => {
+		async (t) => {
 			const { worker, dir, env, calls } = await managedFixture();
 			const { run, runtime } = worker();
 			env.AGENT_BROWSER_NAMESPACE = "original";
@@ -198,7 +212,8 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 			const [marker] = runtime.managed.keys();
 			assert.ok(name !== undefined && marker !== undefined);
 			const base = join(dir, "run", "namespaces", "original", "run", name);
-			const files = [".lock", ".target", ".config"].map((suffix) => base + suffix);
+			const assertSameLock = trackSpawnLock(t, base);
+			const files = [".target", ".config"].map((suffix) => base + suffix);
 			for (const file of files) {
 				writeFileSync(file, "late");
 			}
@@ -224,6 +239,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 			assert.deepEqual(files.filter(existsSync), []);
 			assert.equal(existsSync(marker), false);
 			assert.equal(calls().length, 2);
+			assertSameLock();
 		},
 	);
 

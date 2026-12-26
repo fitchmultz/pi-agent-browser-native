@@ -267,7 +267,6 @@ type DeadMarkerOutcome =
 	| { readonly status: "kept"; readonly record?: SharedSessionRecord }
 	| { readonly status: "live" };
 
-// Upstream preserves tab bindings and spawn locks across daemon restarts.
 function removeFreshFiles(base: string): boolean {
 	try {
 		const present = (suffix: string) =>
@@ -275,7 +274,8 @@ function removeFreshFiles(base: string): boolean {
 		if ([".pid", ".sock", ".port", ".restart"].some(present)) {
 			return false;
 		}
-		for (const suffix of [".target", ".config", ".lock"]) {
+		// agent-browser locks the .lock inode. Unlinking it lets a second command lock a new inode.
+		for (const suffix of [".target", ".config"]) {
 			rmSync(base + suffix, { force: true });
 		}
 		return true;
