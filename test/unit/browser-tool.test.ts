@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
@@ -17,7 +25,11 @@ import {
 } from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { resolveWatchdogTimeoutMs } from "../../extensions/agent-browser/lib/process.js";
-import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import {
+	buildFreshSessionName,
+	buildRootSessionName,
+} from "../../extensions/agent-browser/lib/session.js";
+import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
 	extractParsedTabSyncUpdates,
@@ -127,6 +139,84 @@ console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confi
 }
 
 nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" }, () => {
+	for (const operation of ["close", "shutdown", "reap"]) {
+		nodeIt(
+			`removes retired fresh session files on ${operation} in the original namespace`,
+			async () => {
+				const { worker, env, dir } = await managedFixture();
+				const { run, quit, runtime } = worker();
+				env.AGENT_BROWSER_NAMESPACE = "isolated";
+				await run(["get", "title"], true);
+				const [name] = runtime.freshSessions;
+				const [marker] = runtime.managed.keys();
+				assert.ok(name !== undefined && marker !== undefined);
+				const base = join(dir, "run", "namespaces", "isolated", "run", name);
+				const files = [".lock", ".target", ".config"].map((ext) => base + ext);
+				for (const file of files) {
+					writeFileSync(file, "stale");
+				}
+				if (operation === "close") {
+					await run(["close"], true);
+				} else if (operation === "shutdown") {
+					env.AGENT_BROWSER_NAMESPACE = "other";
+					assert.deepEqual(await quit(), []);
+				} else {
+					const record = parseJsonRecord(readFileSync(marker, "utf8"));
+					writeFileSync(marker, JSON.stringify({ ...record, owners: [], leases: [] }));
+					rmSync(`${base}.pid`);
+					await maybeStopUnusedSharedHost({ cwd: dir, env });
+				}
+				assert.equal(existsSync(marker), false);
+				assert.deepEqual(files.filter(existsSync), []);
+			},
+		);
+	}
+
+	nodeIt(
+		"reaps old files after late daemon exit but preserves live and recent sessions",
+		async () => {
+			const { worker, dir, env, root } = await managedFixture();
+			const { run, runtime } = worker();
+			const stale = new Date(Date.now() - 120_000);
+			const base = (name: string) => join(dir, "run", name);
+			const sidecars = (name: string) =>
+				[".lock", ".target", ".config"].map((suffix) => {
+					const file = base(name) + suffix;
+					writeFileSync(file, "held");
+					utimesSync(file, stale, stale);
+					return file;
+				});
+
+			await run(["get", "title"], true);
+			const [name] = runtime.freshSessions;
+			assert.ok(name !== undefined);
+			const late = sidecars(name);
+			env.FAIL = "keep-pid";
+			assert.equal((await run(["close"], true)).isError, false);
+			delete env.FAIL;
+			assert.ok(late.every(existsSync));
+			rmSync(`${base(name)}.pid`);
+
+			await run(["get", "title"], true);
+			const [active] = runtime.freshSessions;
+			assert.ok(active !== undefined);
+			const guarded = [...sidecars(active), ...sidecars("pi-fresh-manual"), ...sidecars("user")];
+			rmSync(`${base(active)}.pid`); // Only the Pi marker protects this session.
+			for (const suffix of [".pid", ".sock", ".port", ".restart"]) {
+				const busy = buildFreshSessionName(root);
+				guarded.push(...sidecars(busy));
+				writeFileSync(base(busy) + suffix, String(process.pid));
+			}
+			const recent = buildFreshSessionName(root);
+			guarded.push(...sidecars(recent));
+			writeFileSync(`${base(recent)}.target`, "recent");
+
+			await maybeStopUnusedSharedHost({ cwd: dir, env });
+			assert.deepEqual(late.filter(existsSync), []);
+			assert.ok(guarded.every(existsSync));
+		},
+	);
+
 	for (const [mode, reason] of [
 		["ephemeral", "reload"],
 		["profile", "handoff"],

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { basename, extname, join } from "node:path";
 import {
 	type BrowserEndpoint,
 	parseBrowserEndpoint,
@@ -20,13 +20,21 @@ import {
 } from "./direct-browser.js";
 import { watcherPid } from "./host-watch.js";
 import { runAgentBrowser } from "./process.js";
-import { closeSucceeded, inspectActiveDaemonPid, inventoryEnv } from "./shared-session.js";
+import {
+	closeSucceeded,
+	daemonInventory,
+	inspectActiveDaemonPid,
+	inventoryDirectory,
+	inventoryEnv,
+	scopedMarkerPath,
+} from "./shared-session.js";
 import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
 import {
 	type ApprovalAttachment,
 	type AttachedSessionRecord,
 	getOwnedTargets,
+	markerPath,
 	parseJsonSafe,
 	readSessionMarker,
 	type SharedSessionRecord,
@@ -261,6 +269,89 @@ type DeadMarkerOutcome =
 	| { readonly status: "kept"; readonly record?: SharedSessionRecord }
 	| { readonly status: "live" };
 
+const FRESH_NAME = /^pi-fresh-[a-f0-9]{8}-[a-f0-9]{8}$/u;
+const FRESH_SIDECARS = [".target", ".config", ".lock"];
+const ORPHAN_GRACE_MS = 60_000;
+
+function present(path: string): boolean {
+	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+// Upstream preserves tab bindings and spawn locks across restarts. Only generated
+// fresh names are retired permanently. Never unlink during a restart or late exit.
+function removeFreshFiles(base: string, cutoff?: number): void {
+	try {
+		const mtimeMs = (suffix: string) =>
+			lstatSync(base + suffix, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+		if (cutoff !== undefined && FRESH_SIDECARS.some((suffix) => mtimeMs(suffix) >= cutoff)) {
+			return;
+		}
+		if ([".pid", ".sock", ".port", ".restart"].some((suffix) => present(base + suffix))) {
+			return;
+		}
+		for (const suffix of FRESH_SIDECARS) {
+			rmSync(base + suffix, { force: true });
+		}
+	} catch {
+		// A sidecar cleanup failure must not turn a successful close into a failed command.
+	}
+}
+
+/** Called under the session lock after the last owner releases a closed or dead daemon. */
+export function removeClosedSession(path: string, record: SharedSessionRecord | undefined): void {
+	rmSync(path, { force: true });
+	const { sessionName, socketDir, namespace } = record ?? {};
+	if (
+		sessionName !== undefined &&
+		FRESH_NAME.test(sessionName) &&
+		socketDir !== undefined &&
+		namespace !== undefined
+	) {
+		removeFreshFiles(join(inventoryDirectory({ socketDir, namespace }), sessionName));
+	}
+}
+
+function freshSessionNames(dir: string): Set<string> {
+	const names = new Set<string>();
+	try {
+		for (const file of readdirSync(dir)) {
+			const ext = extname(file);
+			const name = basename(file, ext);
+			if (FRESH_SIDECARS.includes(ext) && FRESH_NAME.test(name)) {
+				names.add(name);
+			}
+		}
+	} catch {
+		// The inventory need not exist yet.
+	}
+	return names;
+}
+
+/** A successful close can return before the daemon removes its PID and socket. */
+async function reapOrphanedFreshFiles(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+	const inventory = daemonInventory(cwd, env);
+	const dir = inventoryDirectory(inventory);
+	const cutoff = Date.now() - ORPHAN_GRACE_MS;
+	for (const name of freshSessionNames(dir)) {
+		const marker = scopedMarkerPath(name, inventory, env);
+		const lock = `${marker}.lock`;
+		const legacy = markerPath(getSharedProfilesRoot(env), name);
+		const tracked = () => present(marker) || present(legacy);
+		try {
+			if (tracked() || present(lock)) {
+				continue;
+			}
+			await withSessionLock(lock, async () => {
+				if (!tracked()) {
+					removeFreshFiles(join(dir, name), cutoff);
+				}
+			});
+		} catch {
+			// Leave an unverifiable session for the next reap.
+		}
+	}
+}
+
 async function reapSingleDeadMarker(options: {
 	readonly filePath: string;
 	readonly sessionName: string;
@@ -289,7 +380,7 @@ async function reapSingleDeadMarker(options: {
 		) {
 			return { status: "kept", record: current };
 		}
-		rmSync(filePath, { force: true });
+		removeClosedSession(filePath, current);
 		return { status: "reaped", record: current };
 	});
 }
@@ -348,6 +439,7 @@ export async function reapDeadTabMarkers(options: {
 	const unreapedRecords: SharedSessionRecord[] = [];
 	let hasUnknownUnreaped = false;
 
+	await reapOrphanedFreshFiles(options.cwd, options.env);
 	const candidates = listTabMarkerFiles(options.env).filter((filePath) => {
 		if (filePath === options.lockedPath) {
 			return false;

@@ -1,11 +1,10 @@
 import type { SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
 import { SHUTDOWN_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { buildRootSessionName } from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
 import { withSessionLock } from "./profile-lock.js";
-import { listTabMarkerFiles } from "./shared-reap.js";
+import { listTabMarkerFiles, removeClosedSession } from "./shared-reap.js";
 import {
 	closeSucceeded,
 	scopedMarkerPath,
@@ -188,7 +187,7 @@ function finishClose(request: TrackingRequest, path: string, session: ManagedSes
 	if (record !== undefined && (others.length > 0 || hasSharedState(record))) {
 		writeSessionMarker(path, withLeases(record, others));
 	} else {
-		rmSync(path, { force: true });
+		removeClosedSession(path, record);
 	}
 	forget(runtime, path);
 }
@@ -286,7 +285,7 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 			}
 			throw error;
 		}
-		rmSync(path, { force: true });
+		removeClosedSession(path, record);
 	}
 	forget(runtime, path);
 }
