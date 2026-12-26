@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import {
 	chmodSync,
 	closeSync,
@@ -35,6 +36,7 @@ import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared
 import {
 	extractParsedTabSyncUpdates,
 	reportsUnexpectedLaunch,
+	writeSessionMarker,
 } from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	createIsolatedTestEnv,
@@ -73,6 +75,8 @@ const pidFile=path.join(inventory,name+".pid");
 fs.mkdirSync(inventory,{recursive:true});
 if(!close || process.env.FAIL)fs.writeFileSync(pidFile,process.env.FAKE_DAEMON_PID);
 else fs.rmSync(pidFile,{force:true});
+// agent-browser 0.45.1 persists the binding after browser commands and keeps it on daemon close.
+if(args.includes("get"))fs.writeFileSync(path.join(inventory,name+".target"),JSON.stringify({targetId:process.env.FAKE_DAEMON_PID,url:"",pinned:false}));
 fs.appendFileSync(log,JSON.stringify({name,close,namespace:process.env.AGENT_BROWSER_NAMESPACE,dir:process.env.AGENT_BROWSER_SOCKET_DIR})+"\\n");
 if(process.env.OVERLAP){
  const end=Date.now()+1200;
@@ -201,47 +205,80 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		assert.ok(files.every(existsSync));
 	});
 
-	nodeIt(
-		"retries late daemon cleanup only in its recorded inventory without closing again",
-		async (t) => {
-			const { worker, dir, env, calls } = await managedFixture();
-			const { run, runtime } = worker();
-			env.AGENT_BROWSER_NAMESPACE = "original";
+	for (const [scenario, legacy, live] of [
+		["after a crash", false, false],
+		["with a legacy marker and a live replacement", true, true],
+		["with a legacy marker after replacement close", true, false],
+	] as const) {
+		nodeIt(
+			`retires the fresh marker without deleting a reused session's binding ${scenario}`,
+			async (t) => {
+				const { worker, dir, env, calls, bin } = await managedFixture();
+				const { run, runtime, quit } = worker();
+				const reap = () => maybeStopUnusedSharedHost({ cwd: dir, env });
+				assert.equal((await run(["get", "title"], true)).isError, false);
+				const [name] = runtime.freshSessions;
+				const [marker] = runtime.managed.keys();
+				const [daemon] = fixtures.spawnedDaemons;
+				assert.ok(name !== undefined && marker !== undefined && daemon !== undefined);
+				const base = join(dir, "run", name);
+				const assertSameLock = trackSpawnLock(t, base);
+				const exited = once(daemon, "exit");
+				daemon.kill("SIGKILL");
+				await exited;
+				await reap();
+				assert.ok(existsSync(marker), "the Pi owner still holds its lease");
+				assert.deepEqual(await quit(), []);
+				assert.ok(existsSync(base + ".pid"));
+				assert.equal(runtime.managed.size, 0);
+				assert.equal(runtime.freshSessions.size, 0);
+				const retained = existsSync(marker);
+				if (legacy) {
+					writeSessionMarker(marker, {
+						daemonOnly: true,
+						fresh: "pendingCleanup",
+						owners: [],
+						sessionName: name,
+						socketDir: join(dir, "run"),
+						namespace: "",
+					});
+				}
+
+				env.FAKE_DAEMON_PID = String(await fixtures.spawnFakeDaemonProcess(bin));
+				assert.equal((await run(["--session", name, "get", "title"])).isError, false);
+				if (!live) {
+					assert.equal((await run(["--session", name, "close"])).isError, false);
+				}
+				await reap();
+				const binding = parseJsonRecord(readFileSync(base + ".target", "utf8"));
+				assert.equal(binding.targetId, env.FAKE_DAEMON_PID);
+				assert.equal(existsSync(marker), false);
+				assert.equal(retained, false);
+				assert.equal(calls().length, live ? 2 : 3);
+				assertSameLock();
+			},
+		);
+	}
+
+	nodeIt("leaves native files in place when a transport or restart is still present", async () => {
+		const { worker, dir, env } = await managedFixture();
+		const { run, runtime } = worker();
+		for (const suffix of [".sock", ".port", ".restart"]) {
 			await run(["get", "title"], true);
 			const [name] = runtime.freshSessions;
 			const [marker] = runtime.managed.keys();
 			assert.ok(name !== undefined && marker !== undefined);
-			const base = join(dir, "run", "namespaces", "original", "run", name);
-			const assertSameLock = trackSpawnLock(t, base);
-			const files = [".target", ".config"].map((suffix) => base + suffix);
+			const base = join(dir, "run", name);
+			const files = [".target", ".config", suffix].map((ext) => base + ext);
 			for (const file of files) {
-				writeFileSync(file, "late");
+				writeFileSync(file, "active");
 			}
-			env.FAIL = "keep-pid";
 			assert.equal((await run(["close"], true)).isError, false);
-			delete env.FAIL;
-			assert.equal(runtime.freshSessions.size, 0);
-			env.AGENT_BROWSER_NAMESPACE = "other";
-			env.AGENT_BROWSER_SOCKET_DIR = "elsewhere";
-			const reap = () => maybeStopUnusedSharedHost({ cwd: dir, env });
-			await reap();
-			assert.ok(existsSync(marker));
-			assert.equal(calls().length, 2);
+			await maybeStopUnusedSharedHost({ cwd: dir, env });
 			assert.ok(files.every(existsSync));
-			rmSync(base + ".pid");
-			for (const suffix of [".sock", ".port", ".restart"]) {
-				writeFileSync(base + suffix, "active");
-				await reap();
-				assert.ok(files.every(existsSync));
-				rmSync(base + suffix);
-			}
-			await reap();
-			assert.deepEqual(files.filter(existsSync), []);
 			assert.equal(existsSync(marker), false);
-			assert.equal(calls().length, 2);
-			assertSameLock();
-		},
-	);
+		}
+	});
 
 	for (const [mode, reason] of [
 		["ephemeral", "reload"],
