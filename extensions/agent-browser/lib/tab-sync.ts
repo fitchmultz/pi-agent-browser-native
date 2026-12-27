@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgv, type ParsedArgv } from "./argv.js";
 import { type BrowserEndpoint, parseBrowserEndpoint } from "./browser-cdp.js";
@@ -15,11 +15,319 @@ export interface ManagedLease {
 	readonly pid: number;
 	readonly id: string;
 	readonly handoff?: boolean;
+	readonly creationTime?: string;
 }
 
 export interface SharedClaim {
 	readonly pid: number;
 	readonly sessionId: string;
+	readonly creationTime?: string;
+}
+
+export function filterClaimsByOwnerCreationTimes(
+	claims: readonly SharedClaim[] | undefined,
+	ownerCreationTimes: Readonly<Record<string, string>> | undefined,
+	liveCreationTimeFor?: (pid: number) => string | undefined,
+): readonly SharedClaim[] | undefined {
+	return claims?.filter((entry) => {
+		const recorded = ownerCreationTimes?.[String(entry.pid)];
+		if (recorded === undefined) {
+			return true;
+		}
+		if (entry.creationTime !== undefined) {
+			return entry.creationTime === recorded;
+		}
+		const live = liveCreationTimeFor?.(entry.pid);
+		return live === undefined || live === recorded;
+	});
+}
+
+export function withoutOwnerCreationTimes(
+	existing: Readonly<Record<string, string>> | undefined,
+	pids: Iterable<number>,
+): Readonly<Record<string, string>> | undefined {
+	if (existing === undefined) {
+		return undefined;
+	}
+	const dropped = new Set([...pids].map(String));
+	const retained = Object.fromEntries(
+		Object.entries(existing).filter(([key]) => !dropped.has(key)),
+	);
+	return Object.keys(retained).length > 0 ? retained : undefined;
+}
+
+export function withoutClaimCreationTimeForPid(
+	claims: readonly SharedClaim[] | undefined,
+	pid: number,
+): readonly SharedClaim[] | undefined {
+	if (claims === undefined) {
+		return undefined;
+	}
+	const next = claims.map((entry) =>
+		entry.pid === pid && entry.creationTime !== undefined
+			? { pid: entry.pid, sessionId: entry.sessionId }
+			: entry,
+	);
+	return next.some((entry, index) => entry !== claims[index]) ? next : claims;
+}
+
+export function withoutLeaseCreationTimeForPid(
+	leases: readonly ManagedLease[] | undefined,
+	pid: number,
+): readonly ManagedLease[] | undefined {
+	if (leases === undefined) {
+		return undefined;
+	}
+	const next = leases.map((entry) => {
+		if (entry.pid !== pid || entry.creationTime === undefined) {
+			return entry;
+		}
+		return {
+			id: entry.id,
+			pid: entry.pid,
+			sessionId: entry.sessionId,
+			...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
+		};
+	});
+	return next.some((entry, index) => entry !== leases[index]) ? next : leases;
+}
+
+export function backfillClaimCreationTimeForPid(
+	claims: readonly SharedClaim[] | undefined,
+	pid: number,
+	creationTime: string,
+): readonly SharedClaim[] | undefined {
+	if (claims === undefined) {
+		return undefined;
+	}
+	const next = claims.map((entry) =>
+		entry.pid === pid && entry.creationTime === undefined
+			? { pid: entry.pid, sessionId: entry.sessionId, creationTime }
+			: entry,
+	);
+	return next.some((entry, index) => entry !== claims[index]) ? next : claims;
+}
+
+export function backfillLeaseCreationTimeForPid(
+	leases: readonly ManagedLease[] | undefined,
+	pid: number,
+	creationTime: string,
+): readonly ManagedLease[] | undefined {
+	if (leases === undefined) {
+		return undefined;
+	}
+	const next = leases.map((entry) => {
+		if (entry.pid !== pid || entry.creationTime !== undefined) {
+			return entry;
+		}
+		return {
+			id: entry.id,
+			pid: entry.pid,
+			sessionId: entry.sessionId,
+			...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
+			creationTime,
+		};
+	});
+	return next.some((entry, index) => entry !== leases[index]) ? next : leases;
+}
+
+function strippedOwnerFields(
+	record: SharedSessionRecord,
+	pid: number,
+): Pick<SessionOwners, "ownerCreationTimes" | "sharedClaims" | "leases"> {
+	const { ownerCreationTimes, sharedClaims, leases } = record;
+	const nextCreationTimes = withoutOwnerCreationTimes(ownerCreationTimes, [pid]);
+	const nextClaims = withoutClaimCreationTimeForPid(sharedClaims, pid);
+	const nextLeases = withoutLeaseCreationTimeForPid(leases, pid);
+	return {
+		...(nextCreationTimes !== undefined ? { ownerCreationTimes: nextCreationTimes } : {}),
+		...(nextClaims !== undefined ? { sharedClaims: nextClaims } : {}),
+		...(nextLeases !== undefined ? { leases: nextLeases } : {}),
+	};
+}
+
+function applyOwnerFields(
+	record: SharedSessionRecord,
+	fields: Pick<SessionOwners, "ownerCreationTimes" | "sharedClaims" | "leases">,
+): SharedSessionRecord {
+	if (record.port !== undefined) {
+		const {
+			ownerCreationTimes: _oldTimes,
+			sharedClaims: _oldClaims,
+			leases: _oldLeases,
+			...base
+		} = record;
+		const cleaned: AttachedSessionRecord = { ...base, ...fields };
+		return cleaned;
+	}
+	const {
+		ownerCreationTimes: _oldTimes,
+		sharedClaims: _oldClaims,
+		leases: _oldLeases,
+		...base
+	} = record;
+	const cleaned: SharedSessionRecord = { ...base, ...fields };
+	return cleaned;
+}
+
+export function withoutOwnerPidCreationTimes(
+	record: SharedSessionRecord,
+	pid: number,
+): SharedSessionRecord {
+	return applyOwnerFields(record, strippedOwnerFields(record, pid));
+}
+
+export function withOwnerPidCreationTime(
+	record: SharedSessionRecord,
+	pid: number,
+	creationTime: string,
+): SharedSessionRecord {
+	const recorded = record.ownerCreationTimes?.[String(pid)];
+	if (recorded !== undefined && recorded !== creationTime) {
+		return record;
+	}
+	const sharedClaims = backfillClaimCreationTimeForPid(record.sharedClaims, pid, creationTime);
+	const leases = backfillLeaseCreationTimeForPid(record.leases, pid, creationTime);
+	return applyOwnerFields(record, {
+		ownerCreationTimes: { ...record.ownerCreationTimes, [String(pid)]: creationTime },
+		...(sharedClaims !== undefined ? { sharedClaims } : {}),
+		...(leases !== undefined ? { leases } : {}),
+	});
+}
+
+export function withoutOwnerPidCreationTimesWhenUnreadable(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+	creationTime: string | undefined,
+): SharedSessionRecord | undefined {
+	return creationTime === undefined && record !== undefined
+		? withoutOwnerPidCreationTimes(record, pid)
+		: record;
+}
+
+function appendCreationStamps(
+	stamps: string[],
+	entries: readonly { readonly pid: number; readonly creationTime?: string }[] | undefined,
+	pid: number,
+): void {
+	for (const entry of entries ?? []) {
+		if (entry.pid === pid && entry.creationTime !== undefined) {
+			stamps.push(entry.creationTime);
+		}
+	}
+}
+
+export function ownerCreationStamps(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+): readonly string[] {
+	const stamps: string[] = [];
+	appendCreationStamps(stamps, record?.sharedClaims, pid);
+	appendCreationStamps(stamps, record?.leases, pid);
+	const mapped = record?.ownerCreationTimes?.[String(pid)];
+	if (mapped !== undefined) {
+		stamps.push(mapped);
+	}
+	return stamps;
+}
+
+export function hasUnstampedCreationTime(
+	sharedClaims: readonly SharedClaim[] | undefined,
+	leases: readonly ManagedLease[] | undefined,
+	pid: number,
+): boolean {
+	return (
+		sharedClaims?.some((entry) => entry.pid === pid && entry.creationTime === undefined) === true ||
+		leases?.some((entry) => entry.pid === pid && entry.creationTime === undefined) === true
+	);
+}
+
+function seedCreationTimes(
+	times: Map<string, string>,
+	ownerSet: ReadonlySet<number>,
+	existing: Readonly<Record<string, string>> | undefined,
+): void {
+	for (const [key, value] of Object.entries(existing ?? {})) {
+		if (/^\d+$/u.test(key) && ownerSet.has(Number(key)) && value.length > 0) {
+			times.set(key, value);
+		}
+	}
+}
+
+function setCreationTime(
+	times: Map<string, string>,
+	ownerSet: ReadonlySet<number>,
+	pid: number,
+	creationTime: string | undefined,
+): void {
+	if (creationTime !== undefined && ownerSet.has(pid)) {
+		times.set(String(pid), creationTime);
+	}
+}
+
+export function collectCreationTimes(
+	owners: readonly number[],
+	leases: readonly ManagedLease[],
+	sharedClaims: readonly SharedClaim[] | undefined,
+	existing: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> | undefined {
+	const ownerSet = new Set(owners);
+	const times = new Map<string, string>();
+	seedCreationTimes(times, ownerSet, existing);
+	const unstamped = new Set<number>();
+	for (const entry of [...(sharedClaims ?? []), ...leases]) {
+		if (entry.creationTime === undefined) {
+			unstamped.add(entry.pid);
+		}
+	}
+	for (const claim of sharedClaims ?? []) {
+		if (!unstamped.has(claim.pid)) {
+			setCreationTime(times, ownerSet, claim.pid, claim.creationTime);
+		}
+	}
+	for (const lease of leases) {
+		if (!unstamped.has(lease.pid)) {
+			setCreationTime(times, ownerSet, lease.pid, lease.creationTime);
+		}
+	}
+	return times.size > 0 ? Object.fromEntries(times) : undefined;
+}
+
+export function ownerHasUnstampedEntry(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+): boolean {
+	return hasUnstampedCreationTime(record?.sharedClaims, record?.leases, pid);
+}
+
+export function omitOwnerCreationTimesRecord(
+	record: SharedSessionRecord,
+): Omit<SharedSessionRecord, "ownerCreationTimes"> {
+	const { ownerCreationTimes: _previousTimes, ...rest } = record;
+	return rest;
+}
+
+export function refreshOwnersMarkerIfNeeded(
+	path: string,
+	prev: SharedSessionRecord | undefined,
+	next: SharedSessionRecord,
+): void {
+	if (!existsSync(path) || JSON.stringify(next) !== JSON.stringify(prev)) {
+		writeSessionMarker(path, next);
+	}
+}
+
+export function clearAttachingProfileDir(path: string, profileDir: string): void {
+	try {
+		const current = readSessionMarker(path);
+		if (current === undefined || current.attachingProfileDir !== profileDir) {
+			return;
+		}
+		const { attachingProfileDir: _reserved, ...rest } = current;
+		writeSessionMarker(path, rest);
+	} catch {
+		// Best-effort cleanup; never turn a completed command into a failure.
+	}
 }
 
 interface SessionOwners {
@@ -31,6 +339,7 @@ interface SessionOwners {
 	readonly leases?: readonly ManagedLease[];
 	readonly sharedOwners?: readonly number[];
 	readonly sharedClaims?: readonly SharedClaim[];
+	readonly ownerCreationTimes?: Readonly<Record<string, string>>;
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
@@ -133,31 +442,75 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 		: undefined;
 }
 
-function isManagedLease(value: unknown): value is ManagedLease {
-	return (
-		isRecord(value) &&
-		typeof value.pid === "number" &&
-		typeof value.id === "string" &&
-		typeof value.sessionId === "string" &&
-		(value.handoff === undefined || typeof value.handoff === "boolean")
-	);
+function parseManagedLease(value: unknown): ManagedLease | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.pid !== "number" ||
+		typeof value.id !== "string" ||
+		typeof value.sessionId !== "string" ||
+		!(value.handoff === undefined || typeof value.handoff === "boolean")
+	) {
+		return undefined;
+	}
+	const creationTime = nonEmptyString(value.creationTime);
+	return {
+		pid: value.pid,
+		id: value.id,
+		sessionId: value.sessionId,
+		...(value.handoff !== undefined ? { handoff: value.handoff } : {}),
+		...(creationTime !== undefined ? { creationTime } : {}),
+	};
 }
 
-function isSharedClaim(value: unknown): value is SharedClaim {
-	return isRecord(value) && typeof value.pid === "number" && typeof value.sessionId === "string";
+function parseSharedClaim(value: unknown): SharedClaim | undefined {
+	if (!isRecord(value) || typeof value.pid !== "number" || typeof value.sessionId !== "string") {
+		return undefined;
+	}
+	const creationTime = nonEmptyString(value.creationTime);
+	return {
+		pid: value.pid,
+		sessionId: value.sessionId,
+		...(creationTime !== undefined ? { creationTime } : {}),
+	};
+}
+
+function parseOwnerCreationTimes(value: unknown): Readonly<Record<string, string>> | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	const entries: [string, string][] = [];
+	for (const [key, raw] of Object.entries(value)) {
+		const creationTime = nonEmptyString(raw);
+		if (/^\d+$/u.test(key) && creationTime !== undefined) {
+			entries.push([key, creationTime]);
+		}
+	}
+	return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function parseOwnership(record: Record<string, unknown>): SessionOwners {
+	const leases = Array.isArray(record.leases)
+		? record.leases.flatMap((lease) => {
+				const parsed = parseManagedLease(lease);
+				return parsed !== undefined ? [parsed] : [];
+			})
+		: undefined;
+	const sharedClaims = Array.isArray(record.sharedClaims)
+		? record.sharedClaims.flatMap((claim) => {
+				const parsed = parseSharedClaim(claim);
+				return parsed !== undefined ? [parsed] : [];
+			})
+		: undefined;
+	const ownerCreationTimes = parseOwnerCreationTimes(record.ownerCreationTimes);
 	return {
 		owners: parseNumberArray(record.owners),
 		...(record.fresh === "active" || record.fresh === "pendingCleanup"
 			? { fresh: record.fresh }
 			: {}),
 		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
-		...(Array.isArray(record.leases) ? { leases: record.leases.filter(isManagedLease) } : {}),
-		...(Array.isArray(record.sharedClaims)
-			? { sharedClaims: record.sharedClaims.filter(isSharedClaim) }
-			: {}),
+		...(leases !== undefined ? { leases } : {}),
+		...(sharedClaims !== undefined ? { sharedClaims } : {}),
+		...(ownerCreationTimes !== undefined ? { ownerCreationTimes } : {}),
 		...(Array.isArray(record.sharedOwners)
 			? { sharedOwners: parseNumberArray(record.sharedOwners) }
 			: {}),

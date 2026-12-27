@@ -1,8 +1,10 @@
-import { execFile } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { promisify } from "node:util";
+import { parsePsCreationTime, readPsCreationTimesAsync } from "./process-identity-ps.js";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import {
 	DARWIN_BROWSER_CANDIDATES,
@@ -415,8 +417,14 @@ export type ProcessOwnership =
 	| { readonly kind: "match"; readonly pid: number; readonly creationTime: string }
 	| { readonly kind: "dead" | "mismatch" | "unknown" };
 
+const MAX_PID = 2_147_483_647;
+
+function isValidPid(pid: number): boolean {
+	return Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PID;
+}
+
 export function probeProcess(pid: number): "live" | "dead" | "unknown" {
-	if (!Number.isSafeInteger(pid) || pid <= 0) {
+	if (!isValidPid(pid)) {
 		return "unknown";
 	}
 	try {
@@ -469,10 +477,183 @@ async function readPs(
 	};
 }
 
+let selfCreationTime: string | undefined;
+const creationTimePass = new AsyncLocalStorage<Map<number, string | undefined>>();
+
+/** Reuse process start-time reads only within one command/cleanup operation. */
+export function runWithProcessIdentityPass<T>(run: () => T): T {
+	if (creationTimePass.getStore() !== undefined) {
+		return run();
+	}
+	return creationTimePass.run(new Map(), run);
+}
+
+/** Async pass wrapper that warms known PIDs with non-blocking ps before sync checks run. */
+export async function runWithProcessIdentityPassAsync<T>(
+	pids: Iterable<number>,
+	run: () => T | Promise<T>,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Promise<T> {
+	if (creationTimePass.getStore() !== undefined) {
+		return run();
+	}
+	const pass = new Map<number, string | undefined>();
+	return await creationTimePass.run(pass, async () => {
+		await prefetchProcessCreationTimes(pids, env, platform);
+		return run();
+	});
+}
+
+function collectMissingPids(
+	pids: Iterable<number>,
+	pass: Map<number, string | undefined>,
+): number[] {
+	return [...new Set(pids)].filter((pid) => isValidPid(pid) && !pass.has(pid));
+}
+
+function prefetchLinuxCreationTimes(
+	pids: readonly number[],
+	pass: Map<number, string | undefined>,
+): void {
+	for (const pid of pids) {
+		let creationTime: string | undefined;
+		try {
+			creationTime = linuxCreationTime(pid);
+		} catch {
+			creationTime = undefined;
+		}
+		pass.set(pid, creationTime);
+	}
+}
+
+function prefetchAsyncPids(
+	pids: readonly number[],
+	pass: Map<number, string | undefined>,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): number[] {
+	const asyncPids: number[] = [];
+	for (const pid of pids) {
+		if (pid === process.pid && platform === process.platform) {
+			pass.set(pid, readProcessCreationTimeSync(pid, env, platform));
+		} else {
+			asyncPids.push(pid);
+		}
+	}
+	return asyncPids;
+}
+
+function excludeConfirmedDeadPids(
+	pids: readonly number[],
+	pass: Map<number, string | undefined>,
+): number[] {
+	const livePids: number[] = [];
+	for (const pid of pids) {
+		if (probeProcess(pid) === "dead") {
+			pass.set(pid, undefined);
+		} else {
+			livePids.push(pid);
+		}
+	}
+	return livePids;
+}
+
+export async function prefetchProcessCreationTimes(
+	pids: Iterable<number>,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): Promise<void> {
+	const pass = creationTimePass.getStore();
+	if (pass === undefined) {
+		return;
+	}
+	const missing = collectMissingPids(pids, pass);
+	if (missing.length === 0) {
+		return;
+	}
+	if (platform === "win32") {
+		for (const pid of missing) {
+			pass.set(pid, undefined);
+		}
+		return;
+	}
+	if (platform === "linux" || platform === "android") {
+		prefetchLinuxCreationTimes(missing, pass);
+		return;
+	}
+	const asyncPids = excludeConfirmedDeadPids(prefetchAsyncPids(missing, pass, env, platform), pass);
+	if (asyncPids.length === 0) {
+		return;
+	}
+	const values = await readPsCreationTimesAsync(asyncPids, env);
+	for (const pid of asyncPids) {
+		pass.set(pid, values.get(pid));
+	}
+}
+
+function readPsCreationTimeSync(pid: number, env: NodeJS.ProcessEnv): string {
+	return parsePsCreationTime(
+		execFileSync("ps", ["-ww", "-p", String(pid), "-o", "lstart="], {
+			stdio: ["ignore", "pipe", "ignore"],
+			encoding: "utf8",
+			env: { ...env, LC_ALL: "C", TZ: "UTC" },
+			timeout: 1_000,
+		}),
+	);
+}
+
+function readPlatformCreationTimeSync(
+	pid: number,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): string | undefined {
+	if (platform === "linux" || platform === "android") {
+		return linuxCreationTime(pid);
+	}
+	if (platform === "win32") {
+		return undefined;
+	}
+	if (pid === process.pid && platform === process.platform) {
+		selfCreationTime ??= readPsCreationTimeSync(pid, env);
+		return selfCreationTime;
+	}
+	return readPsCreationTimeSync(pid, env);
+}
+
+/**
+ * Read a stable process start identity without blocking on async work. Legacy records without a
+ * recorded identity keep the existing PID-liveness fallback.
+ */
+export function readProcessCreationTimeSync(
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (!isValidPid(pid)) {
+		return undefined;
+	}
+	const pass = creationTimePass.getStore();
+	if (pass?.has(pid) === true) {
+		return pass.get(pid);
+	}
+	let creationTime: string | undefined;
+	try {
+		creationTime = readPlatformCreationTimeSync(pid, env, platform);
+	} catch {
+		creationTime = undefined;
+	}
+	pass?.set(pid, creationTime);
+	return creationTime;
+}
+
 export async function readProcessCreationTime(
 	pid: number,
 	env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | undefined> {
+	if (!isValidPid(pid)) {
+		return undefined;
+	}
 	try {
 		if (process.platform === "linux" || process.platform === "android") {
 			return linuxCreationTime(pid);

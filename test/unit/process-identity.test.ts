@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -20,6 +21,9 @@ import {
 	inspectProfileBrowserProcess,
 	matchesProfileBrowserArgv,
 	matchesWindowsDaemonExecutable,
+	readProcessCreationTimeSync,
+	runWithProcessIdentityPass,
+	runWithProcessIdentityPassAsync,
 } from "../../extensions/agent-browser/lib/process-identity.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
@@ -29,6 +33,431 @@ import {
 	stopSharedHost,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { createIsolatedTestEnv } from "../helpers.js";
+
+nodeIt(
+	"suppresses sync ps stderr and deduplicates process identity reads only within one pass",
+	{ skip: process.platform === "win32" },
+	(t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-identity-pass-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const countFile = join(dir, "ps-count");
+		const startFile = join(dir, "ps-start");
+		const startOne = "Tue Jan  1 01:02:03 2030";
+		const startTwo = "Wed Jan  2 04:05:06 2031";
+		writeFileSync(startFile, startOne);
+		const ps = join(dir, "ps");
+		writeFileSync(
+			ps,
+			`#!/bin/sh
+printf x >> ${JSON.stringify(countFile)}
+cat ${JSON.stringify(startFile)}
+printf '%s\\n' 'ps diagnostic leak' >&2
+`,
+			{ mode: 0o755 },
+		);
+		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+			stdio: "ignore",
+		});
+		const childPid = child.pid;
+		assert.ok(childPid !== undefined);
+		t.after(() => {
+			if (child.exitCode === null) {
+				child.kill("SIGTERM");
+			}
+		});
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+
+		assert.equal(readProcessCreationTimeSync(childPid, env, "darwin"), startOne);
+		assert.equal(psCalls(), 1);
+		writeFileSync(startFile, startTwo);
+		assert.equal(readProcessCreationTimeSync(childPid, env, "darwin"), startTwo);
+		assert.equal(psCalls(), 2, "separate calls must not reuse another PID's cached identity");
+		const inPass = runWithProcessIdentityPass(() => [
+			readProcessCreationTimeSync(childPid, env, "darwin"),
+			readProcessCreationTimeSync(childPid, env, "darwin"),
+			readProcessCreationTimeSync(childPid, env, "darwin"),
+		]);
+		assert.deepEqual(inPass, [startTwo, startTwo, startTwo]);
+		assert.equal(psCalls(), 3, "one pass must reuse its cached identity lookup");
+
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity.ts",
+			import.meta.url,
+		).href;
+		const script = `import { readProcessCreationTimeSync } from ${JSON.stringify(moduleUrl)};
+const value = readProcessCreationTimeSync(${childPid}, process.env, "darwin");
+process.stdout.write(value ?? "undefined");
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{
+				cwd: process.cwd(),
+				env,
+				encoding: "utf8",
+			},
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout, startTwo);
+		assert.equal(result.stderr, "", "ps stderr must never leak");
+	},
+);
+
+nodeIt(
+	"falls back to per-PID ps lookups after a batch fails, skips confirmed dead PIDs, and filters non-PIDs",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-identity-invalid-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const logFile = join(dir, "ps.log");
+		const startFile = join(dir, "ps-start");
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		writeFileSync(startFile, startTime);
+		const ps = join(dir, "ps");
+		writeFileSync(
+			ps,
+			`#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(logFile)}
+case "$*" in *"-o pid=,lstart="*) exit 1;; esac
+cat ${JSON.stringify(startFile)}
+`,
+			{ mode: 0o755 },
+		);
+		const children = [0, 1].map(() =>
+			spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
+		);
+		t.after(() => {
+			for (const child of children) {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			}
+		});
+		const [first, second] = children;
+		const firstPid = first?.pid;
+		const secondPid = second?.pid;
+		assert.ok(firstPid !== undefined && secondPid !== undefined);
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const psLines = () =>
+			existsSync(logFile)
+				? readFileSync(logFile, "utf8")
+						.trim()
+						.split("\n")
+						.filter((line) => line.length > 0)
+				: [];
+
+		const values = await runWithProcessIdentityPassAsync(
+			[firstPid, 99_999_999, secondPid],
+			() => [
+				readProcessCreationTimeSync(firstPid, env, "darwin"),
+				readProcessCreationTimeSync(99_999_999, env, "darwin"),
+				readProcessCreationTimeSync(secondPid, env, "darwin"),
+			],
+			env,
+			"darwin",
+		);
+		assert.deepEqual(values, [startTime, undefined, startTime]);
+		const lines = psLines();
+		assert.equal(lines.length, 3, "one batch attempt plus two live per-PID fallbacks");
+		assert.match(lines[0] ?? "", /-o pid=,lstart=/u);
+		assert.equal(
+			lines.some((line) => line.includes("99999999")),
+			false,
+			"confirmed dead PIDs must be skipped before querying ps",
+		);
+		for (const pid of [firstPid, secondPid]) {
+			assert.equal(
+				lines.slice(1).filter((line) => line.includes(`-p ${pid} `)).length,
+				1,
+				`live PID ${pid} must be retried individually`,
+			);
+		}
+
+		const callsBeforeInvalid = psLines().length;
+		const filtered = await runWithProcessIdentityPassAsync(
+			[0, -1, 1.5, Number.NaN, 2_147_483_648],
+			() =>
+				[0, -1, 1.5, Number.NaN, 2_147_483_648].map((pid) =>
+					readProcessCreationTimeSync(pid, env, "darwin"),
+				),
+			env,
+			"darwin",
+		);
+		assert.deepEqual(filtered, [undefined, undefined, undefined, undefined, undefined]);
+		assert.equal(psLines().length, callsBeforeInvalid, "invalid PIDs must not invoke ps");
+	},
+);
+
+nodeIt(
+	"bounds concurrent per-PID ps fallbacks after a failed batch",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-identity-bounded-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const logFile = join(dir, "ps.log");
+		const startFile = join(dir, "ps-start");
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		writeFileSync(startFile, startTime);
+		writeFileSync(logFile, "");
+		const ps = join(dir, "ps");
+		writeFileSync(
+			ps,
+			`#!/bin/sh
+case "$*" in *"-o pid=,lstart="*) exit 1;; esac
+printf 'start\\n' >> ${JSON.stringify(logFile)}
+sleep 0.3
+printf 'end\\n' >> ${JSON.stringify(logFile)}
+cat ${JSON.stringify(startFile)}
+`,
+			{ mode: 0o755 },
+		);
+		const fakePids = Array.from({ length: 8 }, (_, index) => 900_001 + index);
+		const livePids = new Set(fakePids);
+		const realKill = process.kill.bind(process);
+		t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+			if (livePids.has(candidate)) {
+				assert.equal(signal, 0);
+				return true;
+			}
+			return realKill(candidate, signal);
+		});
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+
+		const values = await runWithProcessIdentityPassAsync(
+			fakePids,
+			() => fakePids.map((pid) => readProcessCreationTimeSync(pid, env, "darwin")),
+			env,
+			"darwin",
+		);
+		assert.deepEqual(
+			values,
+			fakePids.map(() => startTime),
+		);
+		const events = readFileSync(logFile, "utf8")
+			.trim()
+			.split("\n")
+			.filter((event) => event.length > 0);
+		let active = 0;
+		let maxActive = 0;
+		for (const event of events) {
+			active += event === "start" ? 1 : -1;
+			maxActive = Math.max(maxActive, active);
+		}
+		assert.equal(events.filter((event) => event === "start").length, fakePids.length);
+		assert.equal(active, 0);
+		assert.ok(maxActive <= 4, `expected at most 4 concurrent ps lookups, saw ${maxActive}`);
+	},
+);
+
+nodeIt(
+	"skips per-PID ps fallback when ps is missing or the batch times out",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-identity-timeout-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const countFile = join(dir, "ps-count");
+		const startFile = join(dir, "ps-start");
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		writeFileSync(startFile, startTime);
+		const ps = join(dir, "ps");
+		writeFileSync(
+			ps,
+			`#!/bin/sh
+printf x >> ${JSON.stringify(countFile)}
+case "$*" in *"-o pid=,lstart="*) exec sleep 5;; esac
+cat ${JSON.stringify(startFile)}
+`,
+			{ mode: 0o755 },
+		);
+		const children = [0, 1].map(() =>
+			spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
+		);
+		t.after(() => {
+			for (const child of children) {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			}
+		});
+		const firstPid = children[0]?.pid;
+		const secondPid = children[1]?.pid;
+		assert.ok(firstPid !== undefined && secondPid !== undefined);
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+
+		const values = await runWithProcessIdentityPassAsync(
+			[firstPid, secondPid],
+			() => [
+				readProcessCreationTimeSync(firstPid, env, "darwin"),
+				readProcessCreationTimeSync(secondPid, env, "darwin"),
+			],
+			env,
+			"darwin",
+		);
+		assert.deepEqual(values, [undefined, undefined]);
+		assert.equal(psCalls(), 1, "a timed-out batch must not launch per-PID fallbacks");
+
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity-ps.ts",
+			import.meta.url,
+		).href;
+		const script = `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const childProcess = require("node:child_process");
+let calls = 0;
+let failure;
+childProcess.execFile = (_file, _args, options, callback) => {
+	calls += 1;
+	const done = typeof options === "function" ? options : callback;
+	done(failure);
+};
+const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
+const results = [];
+for (const nextFailure of [
+	Object.assign(new Error("spawn ps ENOENT"), { code: "ENOENT" }),
+	Object.assign(new Error("ps timed out"), { code: null, killed: true, signal: "SIGTERM" }),
+]) {
+	failure = nextFailure;
+	const before = calls;
+	const values = await readPsCreationTimesAsync([101, 102, 103], process.env);
+	results.push(\`\${calls - before}:\${[101, 102, 103].map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
+}
+process.stdout.write(results.join("\\n"));
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{ cwd: process.cwd(), env, encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			["1:undefined,undefined,undefined", "1:undefined,undefined,undefined"].join("\n"),
+			"missing ps and timeouts must not launch per-PID fallbacks",
+		);
+	},
+);
+
+nodeIt(
+	"splits ps batches in half when the argument list exceeds ARG_MAX",
+	{ skip: process.platform === "win32" },
+	() => {
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity-ps.ts",
+			import.meta.url,
+		).href;
+		const script = `import { createRequire } from "node:module";
+import { promisify } from "node:util";
+const require = createRequire(import.meta.url);
+const childProcess = require("node:child_process");
+let calls = 0;
+const execFile = (_file, args, _options, callback) => {
+	calls += 1;
+	const pidArg = args[args.indexOf("-p") + 1];
+	const pids = String(pidArg ?? "")
+		.split(",")
+		.filter((pid) => pid.length > 0)
+		.map(Number);
+	const isBatch = args.includes("pid=,lstart=");
+	if (isBatch && pids.length > 2) {
+		callback(Object.assign(new Error("spawn ps E2BIG"), { code: "E2BIG" }));
+		return;
+	}
+	const stdout = isBatch
+		? pids.map((pid) => \`\${pid} ${startTime}\\n\`).join("")
+		: ${JSON.stringify(`${startTime}\n`)};
+	callback(null, stdout, "");
+};
+execFile[promisify.custom] = (_file, args, options) =>
+	new Promise((resolve, reject) => {
+		execFile(_file, args, options, (error, stdout, stderr) => {
+			if (error) reject(error);
+			else resolve({ stdout, stderr });
+		});
+	});
+childProcess.execFile = execFile;
+const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
+const pids = [101, 102, 103, 104];
+const values = await readPsCreationTimesAsync(pids, process.env);
+process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{ cwd: process.cwd(), env: createIsolatedTestEnv(), encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			`3:${[startTime, startTime, startTime, startTime].join(",")}`,
+			"E2BIG batches must split into two half-sized ps calls",
+		);
+	},
+);
+
+nodeIt(
+	"splits ps batches in half when batch output exceeds maxBuffer",
+	{ skip: process.platform === "win32" },
+	() => {
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity-ps.ts",
+			import.meta.url,
+		).href;
+		const script = `import { createRequire } from "node:module";
+import { promisify } from "node:util";
+const require = createRequire(import.meta.url);
+const childProcess = require("node:child_process");
+let calls = 0;
+const execFile = (_file, args, _options, callback) => {
+	calls += 1;
+	const pidArg = args[args.indexOf("-p") + 1];
+	const pids = String(pidArg ?? "")
+		.split(",")
+		.filter((pid) => pid.length > 0)
+		.map(Number);
+	const isBatch = args.includes("pid=,lstart=");
+	if (isBatch && pids.length > 2) {
+		callback(
+			Object.assign(new RangeError("stdout maxBuffer length exceeded"), {
+				code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+			}),
+		);
+		return;
+	}
+	const stdout = isBatch
+		? pids.map((pid) => \`\${pid} ${startTime}\\n\`).join("")
+		: ${JSON.stringify(`${startTime}\n`)};
+	callback(null, stdout, "");
+};
+execFile[promisify.custom] = (_file, args, options) =>
+	new Promise((resolve, reject) => {
+		execFile(_file, args, options, (error, stdout, stderr) => {
+			if (error) reject(error);
+			else resolve({ stdout, stderr });
+		});
+	});
+childProcess.execFile = execFile;
+const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
+const pids = [101, 102, 103, 104];
+const values = await readPsCreationTimesAsync(pids, process.env);
+process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{ cwd: process.cwd(), env: createIsolatedTestEnv(), encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			`3:${[startTime, startTime, startTime, startTime].join(",")}`,
+			"maxBuffer errors must split into two half-sized ps calls",
+		);
+	},
+);
 
 nodeIt(
 	"matches the full Linux Chromium profile even when part of its name looks like a switch",

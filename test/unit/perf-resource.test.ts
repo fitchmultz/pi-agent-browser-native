@@ -27,6 +27,7 @@ import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/pr
 import {
 	matchesAgentBrowserDaemonProcess,
 	probeProcess,
+	readProcessCreationTimeSync,
 } from "../../extensions/agent-browser/lib/process-identity.js";
 import { planSessionRoute } from "../../extensions/agent-browser/lib/session.js";
 import {
@@ -542,6 +543,86 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			assert.equal(existsSync(join(profile, "DevToolsActivePort")), false);
 			assert.equal(existsSync(join(work, "DevToolsActivePort")), true);
 			await tool.execute("switch", { args: ["close"] }, undefined, undefined, ctx);
+		},
+	);
+
+	nodeIt(
+		"reaps a watched host when marker owners only reference a recycled owner PID",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-watch-recycled-"));
+			tempDirs.push(dir);
+			const profileDir = join(dir, "profile");
+			const log = join(dir, "browser.log");
+			let hostPid: number | undefined;
+			const cdp = await startCdpWithWsClose([], () => stopFixture(hostPid));
+			t.mock.property(browserTiming, "hostWatchIntervalMs", 100);
+			t.mock.property(browserTiming, "hostWatchGraceMs", 200);
+			const config = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: makeFakeDirectChrome(dir, log, cdp.port),
+			};
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_BIN: join(dir, "no-agent-browser"),
+			});
+			const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			const unrelatedPid = unrelated.pid;
+			assert.ok(unrelatedPid !== undefined);
+			let marker: string | undefined;
+			try {
+				await ensureSharedHost({ config, cwd: dir, env });
+				hostPid = Number(parseJsonRecord(readFileSync(log, "utf8")).pid);
+				const watcher = watcherPid(profileDir);
+				assert.ok(watcher !== undefined);
+				mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+				marker = sessionPath("watch-recycled", dir, env);
+				const markerRecord = (creationTime: string) => ({
+					sessionName: "watch-recycled",
+					port: cdp.port,
+					browserId: "/devtools/browser/perf-fixture",
+					profileDir,
+					hostSession: "pi-shared-browser",
+					owners: [unrelatedPid],
+					sharedOwners: [unrelatedPid],
+					ownerCreationTimes: { [String(unrelatedPid)]: creationTime },
+					sharedClaims: [
+						{
+							pid: unrelatedPid,
+							sessionId: "root",
+							creationTime,
+						},
+					],
+				});
+				const actualCreationTime = readProcessCreationTimeSync(unrelatedPid);
+				assert.ok(actualCreationTime !== undefined);
+				writeSessionMarker(marker, markerRecord(actualCreationTime));
+				await sleep(350);
+				assert.equal(
+					probeProcess(watcher),
+					"live",
+					"matching owner identity keeps the watcher alive",
+				);
+				assert.equal(probeProcess(hostPid), "live");
+				writeSessionMarker(marker, markerRecord("stale-start-time"));
+				await waitUntil(() => probeProcess(watcher) === "dead", 1500);
+				assert.equal(probeProcess(hostPid), "dead");
+				assert.equal(existsSync(marker), false);
+			} finally {
+				if (unrelated.exitCode === null) {
+					unrelated.kill("SIGTERM");
+				}
+				stopFixture(hostPid);
+				stopFixture(watcherPid(profileDir));
+				if (existsSync(log)) {
+					stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8")).pid));
+				}
+			}
 		},
 	);
 });
