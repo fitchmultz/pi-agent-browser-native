@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.9.98 - 2026-12-27
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: batch automatic npm versioning daily (PIF-450) (#529) ([333da3e](https://github.com/fitchmultz/pi-agent-browser-native/commit/333da3e14257aadc21c381cdf29740c82028b382))
+
+### What's Changed
+
+- ci: batch automatic npm versioning daily (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/529
+- fix(process): escalate abort termination and enable erasableSyntaxOnly (PIF-453) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/530
+- perf: throttle warm tab-marker reaping and reuse redacted JSON overflow output by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/531
+- fix: verify process identity for shared session ownership and cleanup by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/533
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.97...v0.9.98
+
 ## 0.9.97 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->
