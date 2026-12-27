@@ -700,12 +700,12 @@ export async function reapDeadSessionsForEnsure(options: {
 	readonly force: boolean;
 	readonly lockedPath?: string;
 	readonly runReap?: () => Promise<unknown>;
-}): Promise<void> {
+}): Promise<boolean> {
 	const root = getSharedProfilesRoot(options.env);
 	const now = Date.now();
 	const last = lastEnsureReapAt.get(root);
 	if (!options.force && isWithinReapTtl(last, now)) {
-		return;
+		return false;
 	}
 	pruneExpiredEnsureReaps(now);
 	await (options.runReap
@@ -719,4 +719,5 @@ export async function reapDeadSessionsForEnsure(options: {
 	// Record completion only after a successful reap so concurrent failures never suppress retries.
 	const completedAt = Date.now();
 	lastEnsureReapAt.set(root, Math.max(lastEnsureReapAt.get(root) ?? 0, completedAt));
+	return true;
 }

@@ -1344,6 +1344,26 @@ if (args.includes("tab")) {
 				"first attach right after ensureSharedHost must not perform a duplicate marker scan",
 			);
 
+			// A dead marker planted before a TTL-hit ensureSharedHost + new attach must reap immediately.
+			fakeNow += 5_000;
+			const hostOnTtlHit = await ensureSharedHost({ config, cwd: root, env });
+			assert.equal(
+				existsSync(plantedAfterEnsure),
+				true,
+				"TTL-hit ensureSharedHost must skip reaping",
+			);
+			await ensureSessionAttachedLocked({
+				sessionName: "pi-root-attach-after-ttl-hit",
+				host: hostOnTtlHit,
+				cwd: root,
+				env,
+			});
+			assert.equal(
+				existsSync(plantedAfterEnsure),
+				false,
+				"new attach after a TTL-hit ensureSharedHost must force an immediate marker reap",
+			);
+
 			// Two concurrent forced reaps that both fail must not suppress a subsequent warm reap.
 			const failEnv = createIsolatedTestEnv({
 				HOME: failRoot,
