@@ -28,6 +28,7 @@ import {
 	type HostReference,
 	listTabMarkerFiles,
 	maybeStopUnusedSharedHost,
+	reapDeadSessionsForEnsure,
 	verifiedProfileEndpoint,
 } from "./shared-reap.js";
 import {
@@ -151,6 +152,8 @@ async function startSharedHostProcess(options: {
 	return startAgentBrowserHostProcess(options);
 }
 
+const reapedOnEnsure = new WeakSet<SharedHostInfo>();
+
 /**
  * Ensure the persistent shared browser host is running for the selected profile and return its live CDP port.
  * Fast path when already running: reads DevToolsActivePort + 1 ms loopback check (zero subprocesses).
@@ -171,8 +174,17 @@ export async function ensureSharedHost(options: {
 
 	const existing = await verifiedProfileEndpoint(profileDir);
 	if (existing !== undefined) {
-		await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
-		return { ...existing, profileDir, hostSession, profileLabel };
+		const reaped = await reapDeadSessionsForEnsure({
+			profileDir,
+			cwd: options.cwd,
+			env,
+			force: false,
+		});
+		const info = { ...existing, profileDir, hostSession, profileLabel };
+		if (reaped) {
+			reapedOnEnsure.add(info);
+		}
+		return info;
 	}
 
 	const lockPath = `${profileDir}.lock`;
@@ -191,20 +203,9 @@ export async function ensureSharedHost(options: {
 		});
 		return { ...endpoint, profileDir, hostSession, profileLabel };
 	});
-	await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
+	await reapDeadSessionsForEnsure({ profileDir, cwd: options.cwd, env, force: true });
+	reapedOnEnsure.add(info);
 	return info;
-}
-
-async function reapDeadSessionsForEnsure(
-	profileDir: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<void> {
-	await maybeStopUnusedSharedHost({
-		excludeProfileDir: profileDir,
-		cwd,
-		env,
-	});
 }
 
 function refreshOwnersMarkerIfNeeded(
@@ -559,7 +560,7 @@ async function attachLocked(
 		existingTarget,
 		signal: options.signal,
 	});
-	return recordAttachmentAttempt({
+	const recorded = await recordAttachmentAttempt({
 		path,
 		host,
 		ownership: ownerState,
@@ -570,6 +571,15 @@ async function attachLocked(
 		cwd,
 		env,
 	});
+	const alreadyReaped = reapedOnEnsure.delete(host);
+	await reapDeadSessionsForEnsure({
+		profileDir: host.profileDir,
+		cwd,
+		env,
+		force: !alreadyReaped,
+		lockedPath: path,
+	});
+	return recorded;
 }
 
 /** Synchronize tab changes while holding the root session lock. */

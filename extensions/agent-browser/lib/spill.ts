@@ -123,7 +123,11 @@ function unwrapSingleTextField(doc: Document, data: Span | undefined): Span | un
 	return single ?? data;
 }
 
-function renderValueBody(doc: Document, rendered: Span | undefined): Iterable<string> {
+function renderValueBody(
+	doc: Document,
+	rendered: Span | undefined,
+	preRendered?: Iterable<string>,
+): Iterable<string> {
 	if (!rendered || doc.byte(rendered.start) === 110) {
 		return ["OK"];
 	}
@@ -132,7 +136,7 @@ function renderValueBody(doc: Document, rendered: Span | undefined): Iterable<st
 			? ["(empty)"]
 			: redactChunks(doc.chunks(rendered, true));
 	}
-	return doc.json(rendered);
+	return preRendered ?? doc.json(rendered);
 }
 
 function withWarningPrefix(
@@ -252,22 +256,39 @@ type OverflowStructuredSpec =
 	| { readonly kind: "textFromHead" }
 	| { readonly kind: "oversized" };
 
-function readBoundedJsonData(doc: Document, span: Span, maxBytes: number): OverflowStructuredSpec {
+function readBoundedJsonData(
+	doc: Document,
+	span: Span,
+	maxBytes: number,
+	retainChunks: boolean,
+): { readonly spec: OverflowStructuredSpec; readonly chunks?: Iterable<string> } {
+	const iter = doc.json(span);
 	let bytes = 0;
 	const parts: string[] = [];
-	for (const chunk of doc.json(span)) {
-		bytes += Buffer.byteLength(chunk, "utf8");
+	// Use manual iteration so early return does not invoke iter.return() and truncate the stream.
+	for (let step = iter.next(); step.done !== true; step = iter.next()) {
+		bytes += Buffer.byteLength(step.value, "utf8");
+		parts.push(step.value);
 		if (bytes > maxBytes) {
-			return { kind: "oversized" };
+			return retainChunks
+				? {
+						spec: { kind: "oversized" },
+						chunks: (function* (): Generator<string> {
+							yield* parts;
+							yield* iter;
+						})(),
+					}
+				: { spec: { kind: "oversized" } };
 		}
-		parts.push(chunk);
 	}
+	const joined = parts.join("");
+	let spec: OverflowStructuredSpec;
 	try {
-		const parsed: unknown = JSON.parse(parts.join(""));
-		return { kind: "data", value: parsed };
+		spec = { kind: "data", value: JSON.parse(joined) };
 	} catch {
-		return { kind: "oversized" };
+		spec = { kind: "oversized" };
 	}
+	return retainChunks ? { spec, chunks: [joined] } : { spec };
 }
 
 interface RenderedOverflow {
@@ -448,17 +469,30 @@ function selectObjectOverflowContent(
 	doc: Document,
 	root: Span,
 	options: OverflowOptions,
-	state: { readonly ok: boolean; readonly hasStderr: boolean; readonly fallback: Iterable<string> },
+	state: {
+		readonly ok: boolean;
+		readonly hasStderr: boolean;
+		readonly fallback: Iterable<string>;
+		readonly data: Span | undefined;
+		readonly unwrapped: Span | undefined;
+		readonly preRenderedData: Iterable<string> | undefined;
+	},
 ): Iterable<string> {
 	if (options.explicitJson) {
-		return doc.json(root);
+		return state.data !== undefined && state.preRenderedData !== undefined
+			? doc.json(root, false, false, {
+					key: "data",
+					span: state.data,
+					chunks: state.preRenderedData,
+				})
+			: doc.json(root);
 	}
 	const error = doc.field(root, "error");
 	if (!state.ok && error && doc.byte(error.start) === 34) {
 		return redactChunks(doc.chunks(error, true));
 	}
 	if (state.ok || !state.hasStderr) {
-		const body = renderValueBody(doc, unwrapSingleTextField(doc, doc.field(root, "data")));
+		const body = renderValueBody(doc, state.unwrapped, state.preRenderedData);
 		return withWarningPrefix(doc, doc.field(root, "warning"), body);
 	}
 	return state.fallback;
@@ -477,18 +511,19 @@ function collectObjectScreenshot(
 	return hasText(resolved) ? [resolved] : [];
 }
 
-function resolveObjectStructuredSpec(
+function resolveObjectStructuredData(
 	doc: Document,
 	data: Span | undefined,
 	ok: boolean,
-): OverflowStructuredSpec | undefined {
+	retainChunks: boolean,
+): { readonly spec?: OverflowStructuredSpec; readonly chunks?: Iterable<string> } {
 	if (!ok) {
-		return undefined;
+		return {};
 	}
 	if (data === undefined) {
-		return { kind: "textFromHead" };
+		return { spec: { kind: "textFromHead" } };
 	}
-	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES);
+	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES, retainChunks);
 }
 
 function buildNonEnvelopeOverflow(initial: {
@@ -515,6 +550,50 @@ function readSpilledApprovalFields(
 	};
 }
 
+function shouldRetainDataChunks(
+	doc: Document,
+	data: Span | undefined,
+	unwrapped: Span | undefined,
+	ok: boolean,
+	explicitJson: boolean,
+): boolean {
+	if (!ok || data === undefined) {
+		return false;
+	}
+	if (explicitJson) {
+		return true;
+	}
+	const byte = doc.byte(data.start);
+	return unwrapped === data && byte !== 34 && byte !== 110;
+}
+
+function buildObjectContentAndStructured(
+	doc: Document,
+	root: Span,
+	data: Span | undefined,
+	options: OverflowOptions,
+	state: { readonly ok: boolean; readonly hasStderr: boolean; readonly fallback: Iterable<string> },
+): { readonly content: Iterable<string>; readonly structured?: OverflowStructuredSpec } {
+	const unwrapped =
+		!options.explicitJson && (state.ok || !state.hasStderr)
+			? unwrapSingleTextField(doc, data)
+			: undefined;
+	const retainChunks = shouldRetainDataChunks(doc, data, unwrapped, state.ok, options.explicitJson);
+	const { spec: structured, chunks: dataChunks } = resolveObjectStructuredData(
+		doc,
+		data,
+		state.ok,
+		retainChunks,
+	);
+	const content = selectObjectOverflowContent(doc, root, options, {
+		...state,
+		data,
+		unwrapped,
+		preRenderedData: dataChunks,
+	});
+	return { content, ...(structured !== undefined ? { structured } : {}) };
+}
+
 function renderObjectOverflow(
 	doc: Document,
 	root: Span,
@@ -535,12 +614,11 @@ function renderObjectOverflow(
 			? extractTabUpdateFromDataSpan(doc, data, options.command, options.subcommand)
 			: undefined;
 	const screenshots = collectObjectScreenshot(doc, data, ok, options);
-	const content = selectObjectOverflowContent(doc, root, options, {
+	const { content, structured } = buildObjectContentAndStructured(doc, root, data, options, {
 		ok,
 		hasStderr,
 		fallback: initial.content,
 	});
-	const structured = resolveObjectStructuredSpec(doc, data, ok);
 	return {
 		ok,
 		content,

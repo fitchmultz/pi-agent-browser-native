@@ -1015,4 +1015,137 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			}
 		},
 	);
+
+	nodeIt(
+		"reuses bounded redacted JSON output for data objects and explicit --json envelopes without calling doc.json(data) twice",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-spill-reuse-"));
+			tempDirs.push(dir);
+			const cases = [
+				{
+					name: "small-data-pretty-envelope",
+					explicitJson: false,
+					payload: JSON.stringify(
+						{
+							success: true,
+							data: {
+								token: "secret-should-redact",
+								items: Array.from({ length: 40 }, (_, i) => ({
+									id: i,
+									label: `row-${i}`,
+								})),
+							},
+							warning: "keep warning",
+							padding: "P".repeat(DEFAULT_MAX_BYTES + 1024),
+						},
+						null,
+						2,
+					),
+				},
+				{
+					name: "oversized-data-unwrapped-body",
+					explicitJson: false,
+					payload: JSON.stringify({
+						success: true,
+						data: {
+							password: "pw-should-redact",
+							body: "X".repeat(DEFAULT_MAX_BYTES + 8192),
+							extra: 42,
+						},
+					}),
+				},
+				{
+					name: "explicit-json-envelope",
+					explicitJson: true,
+					payload: JSON.stringify({
+						success: true,
+						data: {
+							cookies: [{ name: "sid", value: "cookie-secret" }],
+							note: "Z".repeat(DEFAULT_MAX_BYTES + 4096),
+						},
+					}),
+				},
+			];
+
+			const originalDescriptor = Object.getOwnPropertyDescriptor(JsonDocument.prototype, "json");
+			const originalJson: unknown = originalDescriptor?.value;
+			assert.ok(originalDescriptor !== undefined && typeof originalJson === "function");
+			for (const testCase of cases) {
+				const file = join(dir, `${testCase.name}.json`);
+				writeFileSync(file, testCase.payload);
+				const fd = openSync(file, "r");
+				const jsonCalls: Array<{ start: number; end: number }> = [];
+				Object.defineProperty(JsonDocument.prototype, "json", {
+					configurable: true,
+					writable: true,
+					value(
+						this: JsonDocument,
+						span: { start: number; end: number },
+						cookieArray?: boolean,
+						cookie?: boolean,
+						preRendered?: {
+							key: string;
+							span: { start: number; end: number };
+							chunks: Iterable<string>;
+						},
+					): unknown {
+						jsonCalls.push({ start: span.start, end: span.end });
+						return Reflect.apply(originalJson, this, [span, cookieArray, cookie, preRendered]);
+					},
+				});
+				let spill: ReturnType<typeof renderOverflow>;
+				try {
+					spill = renderOverflow(
+						{
+							fd,
+							bytes: Buffer.byteLength(testCase.payload),
+							lines: testCase.payload.split("\n").length,
+						},
+						"",
+						0,
+						{
+							json: true,
+							explicitJson: testCase.explicitJson,
+							cwd: dir,
+							maxScreenshots: 0,
+						},
+					);
+				} finally {
+					Object.defineProperty(JsonDocument.prototype, "json", originalDescriptor);
+					closeSync(fd);
+				}
+				assert.ok(spill !== undefined, testCase.name);
+				const dataCallStarts = jsonCalls.filter((call) => call.start > 0);
+				const uniqueDataStarts = new Set(dataCallStarts.map((c) => `${c.start}:${c.end}`));
+				assert.equal(
+					dataCallStarts.length,
+					uniqueDataStarts.size,
+					`${testCase.name}: expected no duplicate doc.json(data) call, saw ${JSON.stringify(jsonCalls)}`,
+				);
+				const rendered = spill.path !== undefined ? readFileSync(spill.path, "utf8") : spill.head;
+				if (spill.path !== undefined) {
+					rmSync(spill.path, { force: true });
+				}
+				assert.ok(!rendered.includes("secret-should-redact"), testCase.name);
+				assert.ok(!rendered.includes("pw-should-redact"), testCase.name);
+				assert.ok(!rendered.includes("cookie-secret"), testCase.name);
+				if (testCase.name === "small-data-pretty-envelope") {
+					assert.ok(rendered.startsWith("Warning: keep warning\n"), rendered.slice(0, 80));
+					assert.equal(spill.hasStructuredData, true);
+					assert.deepEqual(
+						expectRecord(spill.structuredData, "structuredData").token,
+						"[REDACTED]",
+					);
+				} else if (testCase.name === "explicit-json-envelope") {
+					const parsed = parseJsonRecord(rendered);
+					assert.equal(parsed.success, true);
+				} else {
+					assert.equal(spill.hasStructuredData, undefined);
+					const parsed = parseJsonRecord(rendered);
+					assert.equal(parsed.password, "[REDACTED]");
+					assert.equal(parsed.extra, 42);
+				}
+			}
+		},
+	);
 });
