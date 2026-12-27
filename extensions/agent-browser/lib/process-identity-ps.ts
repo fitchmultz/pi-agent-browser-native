@@ -59,7 +59,12 @@ function isRetryableBatchError(error: unknown): boolean {
 	if ("signal" in error && typeof error.signal === "string" && error.signal.length > 0) {
 		return false;
 	}
-	return "code" in error && typeof error.code === "number";
+	return (
+		"code" in error &&
+		(typeof error.code === "number" ||
+			error.code === "E2BIG" ||
+			error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+	);
 }
 
 function isArgListTooLongError(error: unknown): boolean {
@@ -124,12 +129,12 @@ export async function readPsCreationTimesAsync(
 			values.set(pid, found.get(pid));
 		}
 	} catch (error) {
-		if (isArgListTooLongError(error)) {
-			return readSplitPsCreationTimesAsync(pids, env);
-		}
 		if (!isRetryableBatchError(error)) {
 			// Missing ps executables and timed-out batches will fail the same way per PID.
 			return values;
+		}
+		if (isArgListTooLongError(error)) {
+			return readSplitPsCreationTimesAsync(pids, env);
 		}
 		const fallback = await readPsCreationTimesPerPid(pids, env);
 		for (const pid of pids) {

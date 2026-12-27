@@ -398,6 +398,59 @@ process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefi
 );
 
 nodeIt(
+	"falls back to per-PID ps lookups when batch output exceeds maxBuffer",
+	{ skip: process.platform === "win32" },
+	() => {
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity-ps.ts",
+			import.meta.url,
+		).href;
+		const script = `import { createRequire } from "node:module";
+import { promisify } from "node:util";
+const require = createRequire(import.meta.url);
+const childProcess = require("node:child_process");
+let calls = 0;
+const execFile = (_file, args, _options, callback) => {
+	calls += 1;
+	if (args.includes("pid=,lstart=")) {
+		callback(
+			Object.assign(new RangeError("stdout maxBuffer length exceeded"), {
+				code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+			}),
+		);
+		return;
+	}
+	callback(null, ${JSON.stringify(`${startTime}\n`)}, "");
+};
+execFile[promisify.custom] = (_file, args, options) =>
+	new Promise((resolve, reject) => {
+		execFile(_file, args, options, (error, stdout, stderr) => {
+			if (error) reject(error);
+			else resolve({ stdout, stderr });
+		});
+	});
+childProcess.execFile = execFile;
+const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
+const pids = [101, 102, 103];
+const values = await readPsCreationTimesAsync(pids, process.env);
+process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{ cwd: process.cwd(), env: createIsolatedTestEnv(), encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			`4:${[startTime, startTime, startTime].join(",")}`,
+			"maxBuffer errors must retry each PID individually",
+		);
+	},
+);
+
+nodeIt(
 	"matches the full Linux Chromium profile even when part of its name looks like a switch",
 	{ skip: process.platform === "win32" },
 	(t) => {
