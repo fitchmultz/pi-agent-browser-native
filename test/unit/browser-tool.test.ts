@@ -5,6 +5,7 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readFileSync,
@@ -29,7 +30,10 @@ import {
 	parseProcessJson,
 } from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
-import { resolveWatchdogTimeoutMs } from "../../extensions/agent-browser/lib/process.js";
+import {
+	resolveWatchdogTimeoutMs,
+	runAgentBrowser,
+} from "../../extensions/agent-browser/lib/process.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
@@ -732,6 +736,263 @@ nodeDescribe("agent_browser tool execution", () => {
 		},
 	);
 
+	nodeIt(
+		"fails explicitly when a selected working directory vanishes instead of using the launch cwd",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-vanished-cwd-"));
+			tempDirs.push(dir);
+			const launchDir = join(dir, "launch");
+			const vanishedDir = join(dir, "vanished");
+			mkdirSync(launchDir);
+			mkdirSync(vanishedDir);
+			const logPath = join(launchDir, "calls.jsonl");
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: makeFakeBinary(dir, logPath),
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const ctx = await createTestToolContext(vanishedDir);
+			rmSync(vanishedDir, { recursive: true, force: true });
+			const originalCwd = process.cwd.bind(process);
+			process.cwd = () => launchDir;
+			try {
+				const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+				const res = await tool.execute(
+					"vanished",
+					{ args: ["get", "title"], outputPath: "artifact.txt" },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(res.isError, true);
+				assert.match(getFirstText(res.content), /Execution directory does not exist/u);
+				assert.ok(getFirstText(res.content).includes(vanishedDir));
+				assert.equal(existsSync(logPath), false);
+				assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
+			} finally {
+				process.cwd = originalCwd;
+			}
+		},
+	);
+
+	nodeIt(
+		"fails explicitly when pi-change-working-dir selects a vanished working directory",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-selected-vanished-"));
+			tempDirs.push(dir);
+			const launchDir = join(dir, "launch");
+			mkdirSync(launchDir);
+			const vanishedDir = join(dir, "selected-worktree");
+			const logPath = join(launchDir, "calls.jsonl");
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: makeFakeBinary(dir, logPath),
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const pi = createTestEventsPi();
+			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+				expectRecord(request, "working-dir request").result = { cwd: vanishedDir };
+			});
+			const tool = createBrowserTool(pi, { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(launchDir);
+			const res = await tool.execute(
+				"selected-vanished",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(res.isError, true);
+			assert.match(getFirstText(res.content), /Execution directory does not exist/u);
+			assert.ok(getFirstText(res.content).includes(vanishedDir));
+			assert.equal(existsSync(logPath), false);
+		},
+	);
+
+	nodeIt(
+		"fails explicitly when the selected working directory vanishes before spawn, output write, or relative cwd resolution",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-cwd-toctou-"));
+			tempDirs.push(dir);
+			const launchDir = join(dir, "launch");
+			const spawnDir = join(dir, "spawn-vanished");
+			const outputDir = join(dir, "output-vanished");
+			mkdirSync(launchDir);
+			mkdirSync(spawnDir);
+			mkdirSync(outputDir);
+			const logPath = join(launchDir, "calls.jsonl");
+			const fakeBin = join(dir, "toctou-browser.cjs");
+			writeFileSync(
+				fakeBin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("remove-cwd")) {
+	fs.rmSync(process.cwd(), { recursive: true, force: true });
+	console.log(JSON.stringify({ success: true, data: { clicked: true }, error: null }));
+	process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + "\\n");
+console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }));
+`,
+				{ mode: 0o755 },
+			);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: fakeBin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			rmSync(spawnDir, { recursive: true, force: true });
+			const spawnResult = await runAgentBrowser({
+				args: ["--version"],
+				cwd: spawnDir,
+				env,
+			});
+			assert.ok(
+				spawnResult.spawnError?.includes(`Working directory does not exist: ${spawnDir}`) === true,
+			);
+			assert.equal(existsSync(logPath), false);
+
+			const originalCwd = process.cwd.bind(process);
+			process.cwd = () => launchDir;
+			try {
+				const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+				const ctx = await createTestToolContext(outputDir);
+				const result = await tool.execute(
+					"output-vanished",
+					{ args: ["click", "remove-cwd"], outputPath: "artifact.txt" },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(result.isError, false);
+				assert.equal(result.details.exitCode, 0);
+				assert.equal(result.details.outputPath, undefined);
+				const resultText = getFirstText(result.content);
+				assert.match(
+					resultText,
+					/Warning: Failed to save output to artifact\.txt after command execution/u,
+				);
+				assert.match(resultText, /Working directory does not exist/u);
+				assert.ok(resultText.includes(outputDir));
+				assert.ok(resultText.includes("clicked"));
+				assert.equal(expectRecord(result.structuredContent).outputPath, undefined);
+				assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
+
+				const relativeCtx = await createTestToolContext(launchDir);
+				Object.defineProperty(relativeCtx, "cwd", {
+					value: "selected-relative-vanished-xyz",
+					configurable: true,
+				});
+				const dotCtx = await createTestToolContext(launchDir);
+				Object.defineProperty(dotCtx, "cwd", { value: ".", configurable: true });
+				process.cwd = () => {
+					const error = Object.assign(new Error("ENOENT: uv_cwd"), { code: "ENOENT" });
+					throw error;
+				};
+				const relativeResult = await tool.execute(
+					"relative-cwd-vanished",
+					{ args: ["get", "title"] },
+					undefined,
+					undefined,
+					relativeCtx,
+				);
+				assert.equal(relativeResult.isError, true);
+				assert.equal(
+					getFirstText(relativeResult.content),
+					"Execution directory does not exist: selected-relative-vanished-xyz",
+				);
+				const dotResult = await tool.execute(
+					"relative-dot-cwd-vanished",
+					{ args: ["get", "title"] },
+					undefined,
+					undefined,
+					dotCtx,
+				);
+				assert.equal(dotResult.isError, true);
+				assert.equal(getFirstText(dotResult.content), "Execution directory does not exist: .");
+				assert.equal(existsSync(logPath), false);
+			} finally {
+				process.cwd = originalCwd;
+			}
+		},
+	);
+
+	nodeIt(
+		"preserves batch errorCode and bounded preview when outputPath cannot be written",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-save-outcome-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-save-outcome.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("outcome-batch")) {
+	console.log(JSON.stringify([
+		{ command: ["click", "#buy"], success: false, code: "outcome_unknown", error: "Lost daemon response" },
+	]));
+	process.exit(2);
+}
+console.log(JSON.stringify({
+	success: true,
+	data: { text: "PREVIEW-MARKER " + "Y".repeat(80_000) },
+	error: null,
+}));
+`,
+				{ mode: 0o755 },
+			);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(dir);
+			const unwritableDir = join(dir, "existing-dir");
+			mkdirSync(unwritableDir);
+
+			const failed = await tool.execute(
+				"save-batch",
+				{ args: ["batch", "outcome-batch"], outputPath: unwritableDir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(failed.isError, true);
+			assert.equal(failed.details.exitCode, 2);
+			assert.equal(failed.details.errorCode, "outcome_unknown");
+			assert.equal(failed.details.outputPath, undefined);
+			assert.equal(failed.structuredContent, undefined);
+			const failedText = getFirstText(failed.content);
+			assert.match(
+				failedText,
+				/Warning: Failed to save output to .*existing-dir after command execution/u,
+			);
+			assert.match(failedText, /outcome_unknown/u);
+			assert.match(failedText, /Lost daemon response/u);
+
+			const huge = await tool.execute(
+				"save-huge",
+				{ args: ["get", "text"], outputPath: unwritableDir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(huge.isError, false);
+			assert.equal(huge.details.exitCode, 0);
+			assert.equal(huge.details.outputPath, undefined);
+			const hugeText = getFirstText(huge.content);
+			assert.match(
+				hugeText,
+				/Warning: Failed to save output to .*existing-dir after command execution/u,
+			);
+			assert.ok(hugeText.includes("PREVIEW-MARKER"));
+			assert.match(hugeText, /Output truncated/u);
+			assert.ok(Buffer.byteLength(hugeText, "utf8") < 60_000);
+			const hugeStructured = expectRecord(huge.structuredContent, "huge.structuredContent");
+			assert.equal(hugeStructured.outputPath, undefined);
+			assert.equal(hugeStructured.data, undefined);
+			assert.equal(hugeStructured.text, undefined);
+		},
+	);
+
 	nodeIt("reuses a fresh browser session until it is closed", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-tool-fresh-"));
 		tempDirs.push(dir);
@@ -991,6 +1252,47 @@ nodeDescribe("agent_browser tool execution", () => {
 		},
 	);
 
+	nodeIt("analyzes stdin batch steps once across validation and watchdog setup", async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-batch-single-parse-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		const bin = join(dir, "fake-batch-once.cjs");
+		writeFileSync(
+			bin,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+let stdin = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { stdin += chunk; });
+process.stdin.on("end", () => {
+	fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin }) + "\\n");
+	console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+});
+`,
+			{ mode: 0o755 },
+		);
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_BIN: bin,
+			PI_AGENT_BROWSER_MODE: "ephemeral",
+		});
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const ctx = await createTestToolContext(dir);
+		const stdin = '[["get","title"],["wait","40000"]]';
+		const parse = t.mock.method(JSON, "parse");
+		const result = await tool.execute(
+			"batch-once",
+			{ args: ["batch"], stdin },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(result.isError, false);
+		const stdinParses = parse.mock.calls.filter((call) => call.arguments[0] === stdin).length;
+		assert.equal(stdinParses, 1);
+		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, 1);
+	});
+
 	nodeIt(
 		"preserves upstream error code in --json output and clarifies wrapper watchdog timeout",
 		async () => {
@@ -1060,6 +1362,11 @@ if (args.includes("sleep-long")) {
 			assert.equal(resolveWatchdogTimeoutMs(undefined, 600_000), 615_000);
 			assert.equal(resolveWatchdogTimeoutMs(undefined, 700_000), 615_000);
 			assert.equal(resolveWatchdogTimeoutMs(25_000, 600_000), 25_000);
+			assert.equal(parseArgv(["wait", "90000"]).evalTimeoutMs, 90_000);
+			assert.equal(
+				resolveWatchdogTimeoutMs(undefined, parseArgv(["wait", "90000"]).evalTimeoutMs),
+				105_000,
+			);
 		},
 	);
 });

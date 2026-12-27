@@ -13,6 +13,7 @@ import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
 	createTestToolContext,
+	expectRecord,
 	getFirstText,
 	parseJsonRecord,
 } from "../helpers.js";
@@ -111,11 +112,11 @@ if (args.includes("batch") && args.includes("tab-batch")) {
 	]));
 	process.exit(0);
 }
-if (args.includes("rogue-fail") || args.includes("rogue-spill") || args.includes("rogue-batch")) {
+if (args.includes("data-rogue-fail") || args.includes("data-rogue-spill") || (args.includes("batch") && !args.includes("tab-batch"))) {
 	const count = fs.existsSync(${JSON.stringify(stateFile)}) ? Number(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")) : 0;
 	fs.writeFileSync(${JSON.stringify(stateFile)}, String(count + 1));
 	const isFirst = count % 2 === 0;
-	if (args.includes("rogue-fail")) {
+	if (args.includes("data-rogue-fail")) {
 		if (isFirst) {
 			console.log(JSON.stringify({ success: false, error: "Not logged in", data: { lifecycle: { launched: true, reused: false } } }));
 			process.exit(1);
@@ -123,7 +124,7 @@ if (args.includes("rogue-fail") || args.includes("rogue-spill") || args.includes
 		console.log(JSON.stringify({ success: true, data: { title: "RecoveredAfterFail", lifecycle: { launched: false, reused: true } }, error: null }));
 		process.exit(0);
 	}
-	if (args.includes("rogue-batch")) {
+	if (args.includes("batch")) {
 		if (isFirst) {
 			console.log(JSON.stringify([{ command: ["get", "title"], success: true, result: { title: "Wrong", lifecycle: { launched: true, reused: false } } }]));
 			process.exit(0);
@@ -253,7 +254,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			// 2) Rogue local browser recovery on failed calls, batch calls, and >256 KiB spills.
 			const failRecover = await tool.execute(
 				"s5",
-				{ args: ["rogue-fail"] },
+				{ args: ["get", "attr", "data-rogue-fail"] },
 				undefined,
 				undefined,
 				ctx,
@@ -263,7 +264,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 			const batchRecover = await tool.execute(
 				"s5b",
-				{ args: ["batch", "rogue-batch"] },
+				{ args: ["batch"], stdin: '[["get","title"]]' },
 				undefined,
 				undefined,
 				ctx,
@@ -273,7 +274,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 			const spillRecover = await tool.execute(
 				"s6",
-				{ args: ["rogue-spill"] },
+				{ args: ["get", "text", "data-rogue-spill"] },
 				undefined,
 				undefined,
 				ctx,
@@ -327,6 +328,357 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			assert.ok(cdp.closedTargets.includes("T3"));
 			assert.ok(cdp.closedTargets.includes("T4"));
 			assert.ok(!cdp.closedTargets.includes("T_OTHER"), "shutdown must never close unowned tabs");
+
+			const reopen = await tool.execute(
+				"s10",
+				{ args: ["tab", "new", "https://second.example"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(reopen.isError, false);
+			const closeSaveFail = await tool.execute(
+				"s11",
+				{ args: ["close"], outputPath: dir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(closeSaveFail.isError, false);
+			assert.equal(closeSaveFail.details.exitCode, 0);
+			assert.equal(closeSaveFail.details.outputPath, undefined);
+			const closeSaveFailText = getFirstText(closeSaveFail.content);
+			assert.match(
+				closeSaveFailText,
+				/Warning: Failed to save output to .*after command execution/u,
+			);
+			assert.match(closeSaveFailText, /Closed session tab/u);
+			assert.equal(
+				expectRecord(closeSaveFail.structuredContent, "closeSaveFail.structuredContent").outputPath,
+				undefined,
+			);
+		},
+	);
+
+	nodeIt(
+		"never replays mutating commands, mutating batches, or outcome_unknown failures, while retrying proven pre-execution failures",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-shared-replay-safety-"));
+			fixtures.tempDirs.push(dir);
+			const logPath = join(dir, "calls.jsonl");
+			const stateFile = join(dir, "retry-state.json");
+			const probeStateFile = join(dir, "probe-state.json");
+			const cdp = await fixtures.startMockCdpServer();
+			const fakeBin = join(dir, "fake-agent-browser");
+			writeFileSync(
+				fakeBin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+${FAKE_DAEMON}
+let stdin = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { stdin += chunk; });
+process.stdin.on("end", () => {
+	fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin }) + "\\n");
+	const profileIdx = args.indexOf("--profile");
+	if (profileIdx !== -1 && args.includes("open")) {
+		const pdir = args[profileIdx + 1];
+		fs.mkdirSync(pdir, { recursive: true });
+		fs.writeFileSync(path.join(pdir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser/fixture\\n");
+		console.log(JSON.stringify({ success: true, data: { url: "about:blank" }, error: null }));
+		process.exit(0);
+	}
+	const sessionIdx = args.indexOf("--session");
+	const pidPath = path.join(${JSON.stringify(dir)}, args[sessionIdx + 1] + ".pid");
+	if (args.includes("--cdp")) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
+	if (args.includes("close") && !args.includes("tab")) {
+		fs.rmSync(pidPath, { force: true });
+		console.log(JSON.stringify({ success: true, data: { closed: true }, error: null }));
+		process.exit(0);
+	}
+	if (args.includes("tab") && args.includes("new")) {
+		console.log(JSON.stringify({ success: true, data: { tabId: "t2", targetId: "T2", url: "about:blank" }, error: null }));
+		process.exit(0);
+	}
+	if (JSON.stringify(args).includes("data-replay-probe") || stdin.includes("data-replay-probe")) {
+		const state = fs.existsSync(${JSON.stringify(probeStateFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(probeStateFile)}, "utf8")) : {};
+		const key = JSON.stringify({ args, stdin });
+		state[key] = (state[key] ?? 0) + 1;
+		fs.writeFileSync(${JSON.stringify(probeStateFile)}, JSON.stringify(state));
+		if (args.includes("batch")) {
+			if (state[key] === 1) {
+				console.log(JSON.stringify([{ command: ["get", "title"], success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused" }]));
+				process.exit(1);
+			}
+			console.log(JSON.stringify([{ command: ["get", "title"], success: true, result: { ok: true } }]));
+			process.exit(0);
+		}
+		if (state[key] === 1) {
+			console.log(JSON.stringify({ success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused", data: null }));
+			process.exit(1);
+		}
+		console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+		process.exit(0);
+	}
+	if (args.includes("batch")) {
+		console.log(JSON.stringify([{ command: ["click", "#batch-buy"], success: false, error: "target closed: WebSocket closed" }]));
+		process.exit(1);
+	}
+	if (args.includes("data-eval-newline-cdp")) {
+		const error = "Error(\\"oops\\nCDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused\\")";
+		console.log(JSON.stringify({ success: false, error, data: null }));
+		process.exit(1);
+	}
+	if (args.includes("click")) {
+		if (args.includes("data-retry-click")) {
+			const state = fs.existsSync(${JSON.stringify(stateFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8")) : { count: 0 };
+			state.count += 1;
+			fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(state));
+			if (state.count === 1) {
+				console.log(JSON.stringify({ success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused" }));
+				process.exit(1);
+			}
+			console.log(JSON.stringify({ success: true, data: { clicked: true, lifecycle: { launched: false, reused: true } }, error: null }));
+			process.exit(0);
+		}
+		if (args.includes("data-rogue-click")) {
+			console.log(JSON.stringify({ success: true, data: { clicked: true, lifecycle: { launched: true, reused: false } }, error: null }));
+			process.exit(0);
+		}
+		console.log(JSON.stringify({ success: false, error: "target closed: WebSocket closed", data: { lifecycle: { reused: true } } }));
+		process.exit(1);
+	}
+	if (args.includes("data-outcome-unknown")) {
+		console.log(JSON.stringify({ success: false, code: "outcome_unknown", error: "WebSocket closed while reading daemon response (the command reached the daemon but no response came back)", data: null }));
+		process.exit(1);
+	}
+	if (args.includes("data-outcome-text")) {
+		console.error("outcome_unknown: WebSocket closed before daemon response");
+		process.exit(1);
+	}
+	console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+});
+`,
+			);
+			chmodSync(fakeBin, 0o755);
+			const fakeDaemonPid = await fixtures.spawnFakeDaemonProcess(fakeBin);
+			const env = createIsolatedTestEnv({
+				AGENT_BROWSER_EXECUTABLE_PATH: join(dir, "no-local-browser"),
+				PI_AGENT_BROWSER_BIN: fakeBin,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				FAKE_DAEMON_PID: String(fakeDaemonPid),
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-config.json"),
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_INTERCOM_ROOT_SESSION_ID: "",
+				PI_INTERCOM_PARENT_SESSION_ID: "",
+				PI_SUBAGENT_CHILD: "0",
+			});
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(dir, "tab-sync-replay-session");
+			const matchingCalls = (needle: string) =>
+				readFileSync(logPath, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => parseJsonRecord(line))
+					.filter(
+						(entry) =>
+							JSON.stringify(entry.args).includes(needle) ||
+							(typeof entry.stdin === "string" && entry.stdin.includes(needle)),
+					).length;
+
+			const staleClick = await tool.execute(
+				"stale-click",
+				{ args: ["click", "data-stale-click"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(staleClick.isError, true);
+			assert.equal(matchingCalls("data-stale-click"), 1);
+
+			const mutatingBatch = await tool.execute(
+				"mutating-batch",
+				{ args: ["batch"], stdin: '[["click","#batch-buy"]]' },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(mutatingBatch.isError, true);
+			assert.equal(matchingCalls("#batch-buy"), 1);
+
+			const outcomeUnknown = await tool.execute(
+				"outcome-unknown",
+				{ args: ["get", "attr", "data-outcome-unknown"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(outcomeUnknown.isError, true);
+			assert.equal(outcomeUnknown.details.errorCode, "outcome_unknown");
+			assert.equal(matchingCalls("data-outcome-unknown"), 1);
+
+			const unstructuredOutcomeUnknown = await tool.execute(
+				"outcome-unknown-text",
+				{ args: ["get", "attr", "data-outcome-text"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(unstructuredOutcomeUnknown.isError, true);
+			assert.equal(matchingCalls("data-outcome-text"), 1);
+
+			const rogueClick = await tool.execute(
+				"rogue-click",
+				{ args: ["click", "data-rogue-click"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(rogueClick.isError, false);
+			assert.equal(matchingCalls("data-rogue-click"), 1);
+
+			const retryClick = await tool.execute(
+				"retry-click",
+				{ args: ["click", "data-retry-click"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(retryClick.isError, false);
+			assert.equal(matchingCalls("data-retry-click"), 2);
+
+			const unsupportedWait = await tool.execute(
+				"unsupported-wait",
+				{ args: ["wait", "--timeout=90000", "data-replay-probe-wait-eq"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(unsupportedWait.isError, true);
+			assert.match(
+				getFirstText(unsupportedWait.content),
+				/Unsupported wait option --timeout=90000/u,
+			);
+			assert.equal(matchingCalls("data-replay-probe-wait-eq"), 0);
+
+			const newlineEval = await tool.execute(
+				"newline-eval",
+				{ args: ["eval", "data-eval-newline-cdp"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(newlineEval.isError, true);
+			assert.equal(matchingCalls("data-eval-newline-cdp"), 1);
+
+			for (const [id, command] of [
+				["ro-batch-positional", "get title data-replay-probe-ro-positional"],
+				["ro-batch-wait-text", "wait --text 999999 data-replay-probe-ro-wait-text"],
+				[
+					"ro-batch-wait-text-timeout",
+					"wait --text --timeout=90000 data-replay-probe-ro-wait-text-timeout",
+				],
+				["ro-batch-snapshot", "snapshot --compact data-replay-probe-ro-snapshot"],
+				["ro-batch-tab-list", "tab list data-replay-probe-ro-tab-list"],
+				["ro-batch-cookies", "cookies get data-replay-probe-ro-cookies"],
+			] as const) {
+				const needle = command.split(" ").at(-1) ?? command;
+				const result = await tool.execute(
+					id,
+					{ args: ["batch", command] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(result.isError, false, `${id}: ${getFirstText(result.content)}`);
+				assert.equal(matchingCalls(needle), 2, `${id} must replay a read-only batch`);
+			}
+
+			const stdinPayload = '[["get","title","data-replay-probe-ro-stdin"]]';
+			const parse = t.mock.method(JSON, "parse");
+			const stdinReadOnlyBatch = await tool.execute(
+				"ro-batch-stdin",
+				{ args: ["batch"], stdin: stdinPayload },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(stdinReadOnlyBatch.isError, false);
+			assert.equal(matchingCalls("data-replay-probe-ro-stdin"), 2);
+			assert.equal(
+				parse.mock.calls.filter((call) => call.arguments[0] === stdinPayload).length,
+				1,
+				"stdin batch steps must be parsed once across validation, watchdog and replay",
+			);
+
+			for (const [id, command] of [
+				["mut-batch-install", "install data-replay-probe-mut-install"],
+				["mut-batch-auth-save", "auth save data-replay-probe-mut-auth-save"],
+				["mut-batch-auth-delete", "auth delete data-replay-probe-mut-auth-delete"],
+				["mut-batch-state-clear", "state clear data-replay-probe-mut-state-clear"],
+				["mut-batch-state-clean", "state clean data-replay-probe-mut-state-clean"],
+				["mut-batch-state-rename", "state rename data-replay-probe-mut-state-rename"],
+				[
+					"mut-batch-keyboard-help",
+					"keyboard inserttext --help data-replay-probe-mut-keyboard-help",
+				],
+				["mut-batch-wait-fn", "wait --fn data-replay-probe-mut-wait-fn-long"],
+				["mut-batch-wait-f", "wait -f data-replay-probe-mut-wait-short-f"],
+				["mut-batch-wait-text-fn", "wait --text --fn data-replay-probe-mut-wait-text-fn"],
+				[
+					"mut-batch-wait-text-session-fn",
+					"wait --text --session --fn data-replay-probe-mut-wait-text-session-fn",
+				],
+				["mut-batch-wait-download", "wait --download data-replay-probe-mut-wait-download-long"],
+				["mut-batch-wait-d", "wait -d data-replay-probe-mut-wait-short-d"],
+				[
+					"mut-batch-wait-fn-after-dashdash",
+					"wait -- --fn data-replay-probe-mut-wait-fn-after-dashdash",
+				],
+				[
+					"mut-batch-wait-download-after-dashdash",
+					"wait -- --download data-replay-probe-mut-wait-download-after-dashdash",
+				],
+				["mut-batch-snapshot-delta", "snapshot --delta data-replay-probe-mut-snapshot-delta"],
+				["mut-batch-snapshot-full", "snapshot --full data-replay-probe-mut-snapshot-full"],
+			] as const) {
+				const needle = command.split(" ").at(-1) ?? command;
+				const result = await tool.execute(
+					id,
+					{ args: ["batch", command] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(result.isError, true, `${id} must not replay`);
+				assert.equal(matchingCalls(needle), 1, `${id} must run exactly once`);
+			}
+
+			for (const [id, command, needle] of [
+				[
+					"mut-batch-wait-quote-escape",
+					`wait --text "a\\"" --fn "mutate() data-replay-probe-mut-wait-quote-escape"`,
+					"data-replay-probe-mut-wait-quote-escape",
+				],
+				[
+					"mut-batch-wait-mid-token-fn",
+					`wait --"fn" "mutate() data-replay-probe-mut-wait-mid-token"`,
+					"data-replay-probe-mut-wait-mid-token",
+				],
+			] as const) {
+				const result = await tool.execute(
+					id,
+					{ args: ["batch", command] },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(result.isError, true, `${id} must not replay`);
+				assert.equal(matchingCalls(needle), 1, `${id} must run exactly once`);
+			}
 		},
 	);
 });

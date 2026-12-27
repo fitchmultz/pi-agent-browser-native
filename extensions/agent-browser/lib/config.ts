@@ -30,6 +30,8 @@ export {
 	loadConfig,
 	resolveNativePath,
 	resolvePathSafe,
+	resolvePathWithinWorkingDirectory,
+	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
 	safeProcessCwd,
 	type BrowserConfig,

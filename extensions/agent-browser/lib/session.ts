@@ -3,8 +3,7 @@ import { isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "./argv.js";
 import {
-	isExistingDirectory,
-	resolvePathSafe,
+	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
 	type BrowserConfig,
 	type BrowserMode,
@@ -81,14 +80,15 @@ function extractEventExecutionCwd(reply: unknown): string | undefined {
 		return undefined;
 	}
 	const candidate = reply.cwd;
-	return typeof candidate === "string" && isAbsolute(candidate) && isExistingDirectory(candidate)
+	return typeof candidate === "string" && candidate.length > 0 && isAbsolute(candidate)
 		? candidate
 		: undefined;
 }
 
 /**
  * Resolve the active execution working directory, honoring `pi-change-working-dir` if installed
- * and falling back safely when `ctx.cwd` or `process.cwd()` has been deleted.
+ * Return a selected directory path even when it has vanished so the caller fails explicitly
+ * instead of silently writing artifacts to the launch working directory.
  */
 export function resolveExecutionCwd(
 	pi: Pick<ExtensionAPI, "events">,
@@ -102,8 +102,8 @@ export function resolveExecutionCwd(
 	if (fromEvent !== undefined) {
 		return fromEvent;
 	}
-	if (isExistingDirectory(ctx.cwd)) {
-		return isAbsolute(ctx.cwd) ? ctx.cwd : resolvePathSafe(ctx.cwd);
+	if (ctx.cwd.length > 0) {
+		return resolveSelectedWorkingDirectory(ctx.cwd);
 	}
 	return resolveWorkingDirectory();
 }

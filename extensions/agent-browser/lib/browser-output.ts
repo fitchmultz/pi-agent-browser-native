@@ -1,14 +1,29 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
-import type { ImageContent, JsonValue, TextContent } from "@earendil-works/pi-ai";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname } from "node:path";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
+import { formatSize } from "./pi-host.js";
 import type { ParsedArgv } from "./argv.js";
-import { resolvePathSafe } from "./config.js";
+import { resolvePathWithinWorkingDirectory } from "./config.js";
+import {
+	applyOutputPathOrTruncate,
+	boundedPreviewFromText,
+	formatSaveFailureWarning,
+	prependWarning,
+	writeSpillFile,
+} from "./output-save.js";
 import type { RunProcessResult } from "./process.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
+import {
+	appendStructuredSpillNotice,
+	buildInlineStructuredPayload,
+	buildStructuredBase,
+	extractSpillInlinePayload,
+	finalizeBoundedStructured,
+	withStructuredSpillNoticeIfAdded,
+	type StructuredResolution,
+} from "./structured-output.js";
 import { parseProcessJson } from "./tab-sync.js";
 
 export { parseProcessJson };
@@ -123,6 +138,7 @@ function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
 	const cleaned = stripLifecycleNoise(parsed.map(sanitizeBatchStep));
 	let failed = false;
 	let firstCode: string | undefined;
+	let outcomeUnknown = false;
 	for (const step of parsed) {
 		if (!isRecord(step)) {
 			continue;
@@ -130,14 +146,18 @@ function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
 		const stepFailed = step.success === false || nonEmptyString(step.error) !== undefined;
 		if (stepFailed) {
 			failed = true;
-			firstCode ??= nonEmptyString(step.code);
+			const code = nonEmptyString(step.code);
+			if (code === "outcome_unknown") {
+				outcomeUnknown = true;
+			}
+			firstCode ??= code;
 		}
 	}
 	return {
 		ok: !failed,
 		data: cleaned,
 		error: failed ? "One or more batch steps failed." : undefined,
-		code: firstCode,
+		code: outcomeUnknown ? "outcome_unknown" : firstCode,
 		warning: undefined,
 		isBatch: true,
 	};
@@ -169,7 +189,12 @@ function resolveExistingImagePath(candidate: unknown, cwd: string): string | und
 	if (typeof candidate !== "string" || candidate.trim().length === 0) {
 		return undefined;
 	}
-	const resolved = resolvePathSafe(candidate, cwd);
+	let resolved: string;
+	try {
+		resolved = resolvePathWithinWorkingDirectory(candidate, cwd);
+	} catch {
+		return undefined;
+	}
 	if (!IMAGE_MIME_BY_EXT.has(extname(resolved).toLowerCase()) || !existsSync(resolved)) {
 		return undefined;
 	}
@@ -335,150 +360,6 @@ function inlineSnapshotText(command: string | undefined, data: unknown, original
 	return compact === data ? original : JSON.stringify(compact, null, 2);
 }
 
-function writeSpillFile(content: string): string {
-	const dir = join(tmpdir(), "pi-agent-browser-output");
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const filePath = join(dir, `output-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
-	writeFileSync(filePath, content, { mode: 0o600 });
-	return filePath;
-}
-
-export function applyOutputPathOrTruncate(
-	fullText: string,
-	outputPath: string | undefined,
-	cwd: string,
-): { readonly visibleText: string; readonly savedPath?: string } {
-	if (outputPath !== undefined && outputPath.trim().length > 0) {
-		const resolved = resolvePathSafe(outputPath, cwd);
-		mkdirSync(dirname(resolved), { recursive: true });
-		writeFileSync(resolved, fullText, "utf8");
-		const preview =
-			fullText.length > 800
-				? `${fullText.slice(0, 800)}\n... (${formatSize(Buffer.byteLength(fullText, "utf8"))} total)`
-				: fullText;
-		return {
-			visibleText: `Saved output (${formatSize(Buffer.byteLength(fullText, "utf8"))}) to ${resolved}\n\n${preview}`,
-			savedPath: resolved,
-		};
-	}
-
-	const truncated = truncateHead(fullText, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: DEFAULT_MAX_LINES,
-	});
-	if (!truncated.truncated) {
-		return { visibleText: fullText };
-	}
-
-	const spillPath = writeSpillFile(fullText);
-	return {
-		visibleText: `${truncated.content}\n\n[Output truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}); full output saved to ${spillPath}]`,
-		savedPath: spillPath,
-	};
-}
-
-function toJsonRecord(value: Record<string, unknown>, depth: number): { [key: string]: JsonValue } {
-	const out: { [key: string]: JsonValue } = {};
-	for (const [k, v] of Object.entries(value)) {
-		if (v !== undefined) {
-			out[k] = toJsonValue(v, depth + 1);
-		}
-	}
-	return out;
-}
-
-function toJsonValue(value: unknown, depth = 0): JsonValue {
-	if (depth > 20 || value === null) {
-		return null;
-	}
-	switch (typeof value) {
-		case "string":
-		case "boolean":
-			return value;
-		case "number":
-			return Number.isFinite(value) ? value : null;
-		case "object":
-			if (Array.isArray(value)) {
-				return value.map((item) => toJsonValue(item, depth + 1));
-			}
-			return isRecord(value) ? toJsonRecord(value, depth) : null;
-		case "undefined":
-		case "bigint":
-		case "function":
-		case "symbol":
-		default:
-			return null;
-	}
-}
-
-function fitsStructuredBudget(value: JsonValue): boolean {
-	return Buffer.byteLength(JSON.stringify(value), "utf8") <= DEFAULT_MAX_BYTES;
-}
-
-function appendStructuredSpillNotice(visibleText: string, spillPath: string): string {
-	const base = pickNonEmpty(visibleText, "(empty)");
-	return `${base}\n\n[Structured output omitted to fit context budget; full output saved to ${spillPath}]`;
-}
-
-interface StructuredResolution {
-	readonly structured: JsonValue;
-	readonly spillPath?: string;
-}
-
-type InlineStructuredPayload = { readonly data: JsonValue } | { readonly text: string } | undefined;
-
-function buildStructuredBase(
-	ctx: BrowserOutputContext,
-	exitCode: number,
-	includeSession: boolean,
-	firstScreenshot?: string,
-): { readonly [key: string]: JsonValue } {
-	return {
-		ok: true,
-		...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
-		...(includeSession && hasText(ctx.route.sessionName) ? { session: ctx.route.sessionName } : {}),
-		exitCode,
-		...(hasText(firstScreenshot) ? { screenshotPath: firstScreenshot } : {}),
-	};
-}
-
-function withStructuredSpillNoticeIfAdded(
-	visibleText: string,
-	savedPath: string | undefined,
-	effectivePath: string | undefined,
-): string {
-	if (!hasText(savedPath) && hasText(effectivePath)) {
-		return appendStructuredSpillNotice(visibleText, effectivePath);
-	}
-	return visibleText;
-}
-
-function finalizeBoundedStructured(
-	base: { readonly [key: string]: JsonValue },
-	inlinePayload: InlineStructuredPayload,
-	existingPath: string | undefined,
-	createSpillFile: () => string,
-): StructuredResolution {
-	if (inlinePayload !== undefined) {
-		const candidate: JsonValue = {
-			...base,
-			...inlinePayload,
-			...(hasText(existingPath) ? { outputPath: existingPath } : {}),
-		};
-		if (fitsStructuredBudget(candidate)) {
-			return {
-				structured: candidate,
-				...(hasText(existingPath) ? { spillPath: existingPath } : {}),
-			};
-		}
-	}
-	const spillPath = hasText(existingPath) ? existingPath : createSpillFile();
-	return {
-		structured: { ...base, outputPath: spillPath },
-		spillPath,
-	};
-}
-
 export function buildAbortedOrTimedOutResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
@@ -503,21 +384,26 @@ export function buildAbortedOrTimedOutResult(
 	};
 }
 
+function spillTruncationNotice(
+	preview: { readonly bytes: number; readonly lines: number },
+	spill: { readonly bytes: number; readonly lines: number },
+	path: string | undefined,
+): string {
+	const savedNotice = hasText(path) ? `; full output saved to ${path}` : "";
+	return `[Output truncated: showing ${preview.lines} of ${spill.lines} lines (${formatSize(preview.bytes)} of ${formatSize(spill.bytes)})${savedNotice}]`;
+}
+
 function formatSpillPreviewText(
 	spill: NonNullable<RunProcessResult["spill"]>,
 	path: string | undefined,
 ): string {
-	const { head, bytes, lines, ok } = spill;
-	const preview = truncateHead(head, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: DEFAULT_MAX_LINES,
-	});
+	const preview = boundedPreviewFromText(spill.head);
 	const wasTruncated =
-		preview.truncated || bytes > preview.outputBytes || lines > preview.outputLines;
-	if (wasTruncated && hasText(path)) {
-		return `${preview.content}\n\n[Output truncated: showing ${preview.outputLines} of ${lines} lines (${formatSize(preview.outputBytes)} of ${formatSize(bytes)}); full output saved to ${path}]`;
+		preview.truncated || spill.bytes > preview.bytes || spill.lines > preview.lines;
+	if (wasTruncated) {
+		return `${preview.content}\n\n${spillTruncationNotice(preview, spill, path)}`;
 	}
-	if (ok && hasText(path)) {
+	if (hasText(path) && spill.ok) {
 		return appendStructuredSpillNotice(preview.content, path);
 	}
 	return pickNonEmpty(preview.content, "(empty)");
@@ -529,14 +415,15 @@ function formatSpillText(
 	effectivePath: string | undefined,
 ): string {
 	if (ctx.parsed.explicitJson === true) {
-		return hasText(effectivePath)
-			? JSON.stringify({
-					success: spill.ok,
-					outputPath: effectivePath,
-					bytes: spill.bytes,
-					lines: spill.lines,
-				})
-			: pickNonEmpty(spill.head, "(empty)");
+		if (!hasText(effectivePath)) {
+			return formatSpillPreviewText(spill, effectivePath);
+		}
+		return JSON.stringify({
+			success: spill.ok,
+			outputPath: effectivePath,
+			bytes: spill.bytes,
+			lines: spill.lines,
+		});
 	}
 	if (hasText(ctx.outputPath) && hasText(effectivePath)) {
 		return `Saved output (${formatSize(spill.bytes)}) to ${effectivePath}\n\n${spill.head.slice(0, 800)}`;
@@ -544,16 +431,44 @@ function formatSpillText(
 	return formatSpillPreviewText(spill, effectivePath);
 }
 
-function extractSpillInlinePayload(
+function spillSaveWarning(spill: NonNullable<RunProcessResult["spill"]>): string | undefined {
+	return hasText(spill.saveError)
+		? formatSaveFailureWarning(spill.saveTarget, spill.saveError)
+		: undefined;
+}
+
+function resolveSpillStructured(
+	proc: RunProcessResult,
 	spill: NonNullable<RunProcessResult["spill"]>,
-): InlineStructuredPayload {
-	if (spill.hasStructuredData === true) {
-		return { data: toJsonValue(spill.structuredData) };
+	ctx: BrowserOutputContext,
+	paths: readonly string[],
+	saveWarning: string | undefined,
+): StructuredResolution | undefined {
+	if (!spill.ok) {
+		return undefined;
 	}
-	if (spill.structuredText !== undefined) {
-		return { text: spill.structuredText };
-	}
-	return undefined;
+	return finalizeBoundedStructured(
+		buildStructuredBase(ctx, proc.exitCode, true, paths[0]),
+		extractSpillInlinePayload(spill),
+		spill.path,
+		saveWarning === undefined ? () => writeSpillFile(spill.head) : undefined,
+	);
+}
+
+function buildSpillDetails(
+	proc: RunProcessResult,
+	spill: NonNullable<RunProcessResult["spill"]>,
+	ctx: BrowserOutputContext,
+	paths: readonly string[],
+	effectivePath: string | undefined,
+): AgentBrowserDetails {
+	return {
+		...baseDetails(ctx, proc.exitCode),
+		...(hasText(effectivePath) ? { outputPath: effectivePath } : {}),
+		...(hasText(spill.errorCode) ? { errorCode: spill.errorCode } : {}),
+		...(paths.length > 0 ? { screenshotPaths: paths } : {}),
+		...(ctx.parsed.isInspection ? { inspection: true } : {}),
+	};
 }
 
 export function buildSpillResult(
@@ -562,31 +477,53 @@ export function buildSpillResult(
 	ctx: BrowserOutputContext,
 ): AgentToolResult<AgentBrowserDetails> {
 	const paths = spill.screenshots ?? [];
-	const resolvedStructured = spill.ok
-		? finalizeBoundedStructured(
-				buildStructuredBase(ctx, proc.exitCode, true, paths[0]),
-				extractSpillInlinePayload(spill),
-				spill.path,
-				() => writeSpillFile(spill.head),
-			)
-		: undefined;
+	const saveWarning = spillSaveWarning(spill);
+	const resolvedStructured = resolveSpillStructured(proc, spill, ctx, paths, saveWarning);
 	const effectivePath = resolvedStructured?.spillPath ?? spill.path;
+	const warning = saveWarning ?? resolvedStructured?.spillWarning;
 	return {
 		isError: !spill.ok,
 		content: [
-			{ type: "text", text: formatSpillText(spill, ctx, effectivePath) },
+			{ type: "text", text: prependWarning(warning, formatSpillText(spill, ctx, effectivePath)) },
 			...loadImageAttachments(paths),
 		],
 		...(resolvedStructured !== undefined
 			? { structuredContent: resolvedStructured.structured }
 			: {}),
-		details: {
-			...baseDetails(ctx, proc.exitCode),
-			...(hasText(effectivePath) ? { outputPath: effectivePath } : {}),
-			...(hasText(spill.errorCode) ? { errorCode: spill.errorCode } : {}),
-			...(paths.length > 0 ? { screenshotPaths: paths } : {}),
-			...(ctx.parsed.isInspection ? { inspection: true } : {}),
-		},
+		details: buildSpillDetails(proc, spill, ctx, paths, effectivePath),
+	};
+}
+
+function resolvePlainTextStructured(
+	proc: RunProcessResult,
+	ctx: BrowserOutputContext,
+	rawText: string,
+	savedPath: string | undefined,
+	saveWarning: string | undefined,
+): StructuredResolution | undefined {
+	if (proc.exitCode !== 0) {
+		return undefined;
+	}
+	return finalizeBoundedStructured(
+		buildStructuredBase(ctx, proc.exitCode, false),
+		{ text: rawText },
+		savedPath,
+		saveWarning === undefined ? () => writeSpillFile(rawText) : undefined,
+	);
+}
+
+function buildPlainTextDetails(
+	proc: RunProcessResult,
+	ctx: BrowserOutputContext,
+	effectivePath: string | undefined,
+): AgentBrowserDetails {
+	return {
+		...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
+		mode: ctx.route.effectiveMode,
+		exitCode: proc.exitCode,
+		...(ctx.parsed.isInspection ? { inspection: true } : {}),
+		...(hasText(effectivePath) ? { outputPath: effectivePath } : {}),
+		args: ctx.redactedArgs,
 	};
 }
 
@@ -596,17 +533,19 @@ export function buildPlainTextResult(
 ): AgentToolResult<AgentBrowserDetails> {
 	const rawText = redactText(pickNonEmpty(proc.stdout, proc.stderr).trim());
 	const isError = proc.exitCode !== 0;
-	const { visibleText, savedPath } = applyOutputPathOrTruncate(rawText, ctx.outputPath, ctx.cwd);
-	const resolvedStructured = isError
-		? undefined
-		: finalizeBoundedStructured(
-				buildStructuredBase(ctx, proc.exitCode, false),
-				{ text: rawText },
-				savedPath,
-				() => writeSpillFile(rawText),
-			);
+	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
+		rawText,
+		ctx.outputPath,
+		ctx.cwd,
+	);
+	const resolvedStructured = resolvePlainTextStructured(proc, ctx, rawText, savedPath, saveWarning);
 	const effectivePath = resolvedStructured?.spillPath ?? savedPath;
-	const finalVisibleText = withStructuredSpillNoticeIfAdded(visibleText, savedPath, effectivePath);
+	const warning = saveWarning ?? resolvedStructured?.spillWarning;
+	const finalVisibleText = withStructuredSpillNoticeIfAdded(
+		prependWarning(warning, visibleText),
+		savedPath,
+		effectivePath,
+	);
 	const fallbackText = isError ? `Command exited ${proc.exitCode}` : "OK";
 	return {
 		isError,
@@ -614,14 +553,7 @@ export function buildPlainTextResult(
 		...(resolvedStructured !== undefined
 			? { structuredContent: resolvedStructured.structured }
 			: {}),
-		details: {
-			...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
-			mode: ctx.route.effectiveMode,
-			exitCode: proc.exitCode,
-			...(ctx.parsed.isInspection ? { inspection: true } : {}),
-			...(hasText(effectivePath) ? { outputPath: effectivePath } : {}),
-			args: ctx.redactedArgs,
-		},
+		details: buildPlainTextDetails(proc, ctx, effectivePath),
 	};
 }
 
@@ -744,6 +676,7 @@ interface EnvelopeStructuredInput {
 	readonly redactedData: unknown;
 	readonly fullText: string;
 	readonly savedPath: string | undefined;
+	readonly allowSpill: boolean;
 	readonly firstScreenshot: string | undefined;
 }
 
@@ -754,15 +687,11 @@ function resolveEnvelopeStructured(
 	if (!input.ok) {
 		return undefined;
 	}
-	const inlinePayload: InlineStructuredPayload =
-		input.redactedData !== undefined
-			? { data: toJsonValue(input.redactedData) }
-			: { text: input.fullText };
 	return finalizeBoundedStructured(
 		buildStructuredBase(ctx, input.exitCode, true, input.firstScreenshot),
-		inlinePayload,
+		buildInlineStructuredPayload(input.redactedData, input.fullText),
 		input.savedPath,
-		() => writeSpillFile(input.fullText),
+		input.allowSpill ? () => writeSpillFile(input.fullText) : undefined,
 	);
 }
 
@@ -781,40 +710,79 @@ function canCompactSnapshots(
 	);
 }
 
+function resolveEnvelopeOk(proc: RunProcessResult, envelope: ParsedEnvelope | undefined): boolean {
+	return proc.exitCode === 0 && (envelope === undefined || envelope.ok);
+}
+
+interface FinalEnvelopeTextInput {
+	readonly ctx: BrowserOutputContext;
+	readonly envelope: ParsedEnvelope | undefined;
+	readonly ok: boolean;
+	readonly redactedData: unknown;
+	readonly visibleText: string;
+	readonly savedPath: string | undefined;
+	readonly effectivePath: string | undefined;
+	readonly warning: string | undefined;
+}
+
+function formatFinalEnvelopeText(input: FinalEnvelopeTextInput): string {
+	const compact =
+		input.warning === undefined &&
+		canCompactSnapshots(input.ctx.parsed, input.envelope, input.ok, input.effectivePath);
+	const composedText = prependWarning(input.warning, input.visibleText);
+	return formatFinalJsonEnvelopeText(
+		input.ctx.parsed.explicitJson,
+		input.ok,
+		compact
+			? inlineSnapshotText(input.ctx.parsed.command, input.redactedData, composedText)
+			: composedText,
+		input.savedPath,
+		input.effectivePath,
+	);
+}
+
 export function buildJsonEnvelopeResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
 ): AgentToolResult<AgentBrowserDetails> {
 	const envelope = parseUpstreamJson(proc);
-	const ok = proc.exitCode === 0 && (envelope ? envelope.ok : true);
-	const redactedData = envelope ? redactValue(envelope.data) : undefined;
+	const ok = resolveEnvelopeOk(proc, envelope);
+	const redactedData = envelope === undefined ? undefined : redactValue(envelope.data);
 	const screenshotPaths = ok
 		? collectScreenshotPaths(ctx.parsed.command, ctx.parsed.screenshotPath, envelope, ctx.cwd)
 		: [];
 	const fullText = formatJsonEnvelopeText(proc, ctx.parsed, envelope, ok, redactedData);
-	const { visibleText, savedPath } = applyOutputPathOrTruncate(fullText, ctx.outputPath, ctx.cwd);
+	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
+		fullText,
+		ctx.outputPath,
+		ctx.cwd,
+	);
 	const resolvedStructured = resolveEnvelopeStructured(ctx, {
 		ok,
 		exitCode: proc.exitCode,
 		redactedData,
 		fullText,
 		savedPath,
+		allowSpill: saveWarning === undefined,
 		firstScreenshot: screenshotPaths[0],
 	});
 	const effectivePath = resolvedStructured?.spillPath ?? savedPath;
-	const compact = canCompactSnapshots(ctx.parsed, envelope, ok, effectivePath);
-	const text = formatFinalJsonEnvelopeText(
-		ctx.parsed.explicitJson,
+	const warning = saveWarning ?? resolvedStructured?.spillWarning;
+	const text = formatFinalEnvelopeText({
+		ctx,
+		envelope,
 		ok,
-		compact ? inlineSnapshotText(ctx.parsed.command, redactedData, visibleText) : visibleText,
+		redactedData,
+		visibleText,
 		savedPath,
 		effectivePath,
-	);
+		warning,
+	});
 	const content: (TextContent | ImageContent)[] = [
 		{ type: "text", text },
 		...loadImageAttachments(screenshotPaths),
 	];
-	return {
+	const result: AgentToolResult<AgentBrowserDetails> = {
 		isError: !ok,
 		content,
 		...(resolvedStructured !== undefined
@@ -828,4 +796,5 @@ export function buildJsonEnvelopeResult(
 			screenshotPaths,
 		),
 	};
+	return result;
 }

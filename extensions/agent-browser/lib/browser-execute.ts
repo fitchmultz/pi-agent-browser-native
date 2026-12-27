@@ -7,7 +7,6 @@ import type {
 import type { AgentBrowserParams } from "./browser-tool.js";
 import { parseArgv, type ParsedArgv } from "./argv.js";
 import {
-	applyOutputPathOrTruncate,
 	baseDetails,
 	buildAbortedOrTimedOutResult,
 	buildJsonEnvelopeResult,
@@ -51,6 +50,7 @@ import {
 	sessionKey,
 	type BrowserToolRuntime,
 } from "./managed-sessions.js";
+import { applyOutputPathOrTruncate, prependWarning } from "./output-save.js";
 import {
 	daemonInventory,
 	type DaemonInventory,
@@ -75,6 +75,8 @@ interface CallContext extends BrowserOutputContext {
 	readonly managedFreshSession: string | undefined;
 	readonly inventory: DaemonInventory;
 	readonly freshKey: string;
+	readonly readOnlyInvocation: boolean;
+	readonly unsupportedWaitTimeout?: string;
 	readonly signal?: AbortSignal;
 }
 
@@ -117,8 +119,15 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
 	const rawText = formatSharedCloseRawText(sessionName, closed);
-	const { visibleText, savedPath } = applyOutputPathOrTruncate(rawText, ctx.outputPath, ctx.cwd);
-	const text = pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session.");
+	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
+		rawText,
+		ctx.outputPath,
+		ctx.cwd,
+	);
+	const text = prependWarning(
+		saveWarning,
+		pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session."),
+	);
 	const exitCode = closed.closed ? 0 : 1;
 	return {
 		isError: !closed.closed,
@@ -161,16 +170,71 @@ function createOverflowRenderer(
 		});
 }
 
-function shouldReattachSharedCall(proc: RunProcessResult): boolean {
-	if (proc.aborted || proc.timedOut) {
-		return false;
-	}
-	if (proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) {
+const PRE_DISPATCH_CDP_ERROR =
+	/^(?:Error:\s*)?(?:CDP connection failed:|Failed to connect to CDP:)/u;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function matchesPreDispatchError(text: string): boolean {
+	return PRE_DISPATCH_CDP_ERROR.test(text.trimStart());
+}
+
+function hasOutcomeUnknown(proc: RunProcessResult): boolean {
+	if (proc.spill?.errorCode === "outcome_unknown") {
 		return true;
 	}
-	return (
-		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc))
-	);
+	const parsed = parseProcessJson(proc);
+	if (Array.isArray(parsed)) {
+		return parsed.some((step) => isRecord(step) && step.code === "outcome_unknown");
+	}
+	if (isRecord(parsed) && parsed.code === "outcome_unknown") {
+		return true;
+	}
+	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
+}
+
+function isPreDispatchFailure(proc: RunProcessResult): boolean {
+	if (proc.exitCode === 0 || proc.spill !== undefined) {
+		return false;
+	}
+	const parsed = parseProcessJson(proc);
+	if (Array.isArray(parsed)) {
+		const first: unknown = parsed[0];
+		if (!isRecord(first) || first.success === true) {
+			return false;
+		}
+		const error = typeof first.error === "string" ? first.error : "";
+		return matchesPreDispatchError(error);
+	}
+	if (isRecord(parsed)) {
+		const error = typeof parsed.error === "string" ? parsed.error : "";
+		return matchesPreDispatchError(error);
+	}
+	return matchesPreDispatchError(`${proc.stderr}\n${proc.stdout}`);
+}
+
+function failureAllowsReplay(ctx: CallContext, proc: RunProcessResult): boolean {
+	if (isPreDispatchFailure(proc)) {
+		return ctx.parsed.command !== "batch" || ctx.readOnlyInvocation;
+	}
+	return isStaleCdpError(`${proc.stderr}\n${proc.stdout}`) && ctx.readOnlyInvocation;
+}
+
+function shouldReattachSharedCall(ctx: CallContext, proc: RunProcessResult): boolean {
+	if (proc.aborted || proc.timedOut || hasOutcomeUnknown(proc)) {
+		return false;
+	}
+	const unexpectedLaunch =
+		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc));
+	if (unexpectedLaunch) {
+		return ctx.readOnlyInvocation;
+	}
+	if (proc.exitCode === 0) {
+		return false;
+	}
+	return failureAllowsReplay(ctx, proc);
 }
 
 function syncSharedTabsAfterRun(
@@ -251,7 +315,7 @@ async function runWithSharedTab(
 		return approvalResult(parked);
 	}
 	const result = await run();
-	if (result.parked || !shouldReattachSharedCall(result.proc)) {
+	if (result.parked || !shouldReattachSharedCall(ctx, result.proc)) {
 		return result;
 	}
 	if (hasText(result.proc.spill?.path) && !hasText(ctx.params.outputPath)) {
@@ -359,7 +423,10 @@ function buildCallContext(options: {
 		isProjectTrusted: ctx.isProjectTrusted(),
 		env,
 	});
-	const parsed: ParsedArgv = parseArgv(params.args);
+	const parsed: ParsedArgv = parseArgv(
+		params.args,
+		params.stdin === undefined ? {} : { batchStdin: params.stdin },
+	);
 	const ownerPid = resolveOwnerPid(ctx);
 	const sessionId = ctx.sessionManager.getSessionId();
 	const rootSessionId = resolveRootSessionId(sessionId, env, ownerPid);
@@ -398,6 +465,10 @@ function buildCallContext(options: {
 		managedFreshSession,
 		inventory,
 		freshKey,
+		readOnlyInvocation: parsed.isReadOnly,
+		...(parsed.unsupportedWaitTimeout !== undefined
+			? { unsupportedWaitTimeout: parsed.unsupportedWaitTimeout }
+			: {}),
 		redactedArgs: redactArgv(params.args),
 		timeoutMs: resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
 		...(hasText(params.outputPath) ? { outputPath: params.outputPath } : {}),
@@ -511,14 +582,83 @@ function dispatchManaged(
 	);
 }
 
-export async function executeBrowser(options: {
+interface ExecuteBrowserOptions {
 	readonly pi: Pick<ExtensionAPI, "events">;
 	readonly runtime: BrowserToolRuntime;
 	readonly env: NodeJS.ProcessEnv;
 	readonly params: AgentBrowserParams;
 	readonly signal: AbortSignal | undefined;
 	readonly ctx: ExtensionToolContext;
-}): Promise<AgentToolResult<AgentBrowserDetails>> {
+}
+
+export function executeBrowser(
+	options: ExecuteBrowserOptions,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
+	return executeBrowserInPass(options);
+}
+
+function errorToolResult(
+	message: string,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	return {
+		isError: true,
+		content: [{ type: "text", text: redactText(message) }],
+		details: baseDetails(callCtx, 1),
+	};
+}
+
+function unsupportedWaitResult(
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> | undefined {
+	const option = callCtx.unsupportedWaitTimeout;
+	return option === undefined
+		? undefined
+		: {
+				isError: true,
+				content: [
+					{
+						type: "text",
+						text: `Unsupported wait option ${option}. Use "--timeout <ms>" instead.`,
+					},
+				],
+				details: baseDetails(callCtx, 1),
+			};
+}
+
+function dispatchFailureResult(
+	error: unknown,
+	signal: AbortSignal | undefined,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	if (signal?.aborted === true) {
+		return buildAbortedOrTimedOutResult(
+			{ stdout: "", stderr: "", exitCode: 130, aborted: true, timedOut: false },
+			callCtx,
+		);
+	}
+	return errorToolResult(error instanceof Error ? error.message : String(error), callCtx);
+}
+
+function finalizeRoutedResult(
+	routed: RoutedRunResult,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	try {
+		return finalizeProcessResult(
+			routed.proc,
+			callCtx,
+			routed.useJsonEnvelope,
+			routed.tabSyncWarning,
+		);
+	} catch (error) {
+		return errorToolResult(error instanceof Error ? error.message : String(error), callCtx);
+	}
+}
+
+async function executeBrowserInPass(
+	options: ExecuteBrowserOptions,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
 	const { pi, runtime, env, params, signal, ctx } = options;
 	const cwd = resolveExecutionCwd(pi, ctx);
 	if (!isExistingDirectory(cwd)) {
@@ -537,6 +677,10 @@ export async function executeBrowser(options: {
 		env,
 		signal,
 	});
+	const unsupported = unsupportedWaitResult(callCtx);
+	if (unsupported !== undefined) {
+		return unsupported;
+	}
 
 	const useJsonEnvelope =
 		!callCtx.parsed.isInspection &&
@@ -549,19 +693,7 @@ export async function executeBrowser(options: {
 		}
 		routed = await dispatchManaged(runtime, callCtx, useJsonEnvelope);
 	} catch (error) {
-		if (signal?.aborted === true) {
-			return buildAbortedOrTimedOutResult(
-				{ stdout: "", stderr: "", exitCode: 130, aborted: true, timedOut: false },
-				callCtx,
-			);
-		}
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			isError: true,
-			content: [{ type: "text", text: redactText(message) }],
-			details: baseDetails(callCtx, 1),
-		};
+		return dispatchFailureResult(error, signal, callCtx);
 	}
-
-	return finalizeProcessResult(routed.proc, callCtx, routed.useJsonEnvelope, routed.tabSyncWarning);
+	return finalizeRoutedResult(routed, callCtx);
 }
