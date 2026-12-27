@@ -147,6 +147,7 @@ export function resolveWatchdogTimeoutMs(
 }
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
+const SIGTERM_GRACE_MS = 250;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (process.platform === "win32") {
@@ -250,11 +251,14 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 	}
 
-	const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-	const combinedSignal =
-		options.signal && timeoutSignal
-			? AbortSignal.any([options.signal, timeoutSignal])
-			: (options.signal ?? timeoutSignal);
+	const captureFailure = new AbortController();
+	const signals = [captureFailure.signal];
+	if (options.signal) {
+		signals.push(options.signal);
+	}
+	if (timeoutMs > 0) {
+		signals.push(AbortSignal.timeout(timeoutMs));
+	}
 	const spawnCwd = resolveWorkingDirectory(options.cwd);
 
 	return new Promise<RunProcessResult>((resolvePromise) => {
@@ -263,15 +267,18 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
-			...(combinedSignal ? { signal: combinedSignal, killSignal: "SIGTERM" } : {}),
+			signal: AbortSignal.any(signals),
+			killSignal: "SIGTERM",
 		});
 
 		const stdout = new OutputCapture();
 		const stderr = new OutputCapture();
 		let settled = false;
+		let terminationCode: 1 | 124 | 130 | undefined;
+		let captureError: string | undefined;
 		let exitTimer: NodeJS.Timeout | undefined;
 
-		const finish = (exitCode: number, spawnError?: string) => {
+		const finish = (exitCode: number, spawnError = captureError) => {
 			if (settled) {
 				return;
 			}
@@ -279,11 +286,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			if (exitTimer) {
 				clearTimeout(exitTimer);
 			}
-			const aborted = Boolean(options.signal?.aborted);
-			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
+			const aborted = terminationCode === 130;
+			const timedOut = terminationCode === 124;
 			let result: RunProcessResult;
 			try {
-				result = buildFinalResult(stdout, stderr, options, exitCode, {
+				result = buildFinalResult(stdout, stderr, options, terminationCode ?? exitCode, {
 					aborted,
 					timedOut,
 					...(spawnError !== undefined ? { spawnError } : {}),
@@ -309,14 +316,16 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			[child.stderr, stderr],
 		] as const) {
 			pipe.on("data", (chunk: Buffer) => {
-				if (settled) {
+				if (settled || captureError !== undefined) {
 					return;
 				}
 				try {
 					capture.append(chunk);
 				} catch (error) {
-					child.kill();
-					finish(1, error instanceof Error ? error.message : String(error));
+					// Keep draining both pipes while the original termination request runs to exit.
+					captureError = error instanceof Error ? error.message : String(error);
+					terminationCode ??= 1;
+					captureFailure.abort();
 				}
 			});
 		}
@@ -327,7 +336,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 
 		child.once("error", (error: NodeJS.ErrnoException) => {
 			if (error.name === "AbortError") {
-				finish(options.signal?.aborted === true ? 130 : 124);
+				// Node sent SIGTERM, but the CLI may still be running. Only signal this child.
+				terminationCode ??= options.signal?.aborted === true ? 130 : 124;
+				const killTimer = setTimeout(() => child.kill("SIGKILL"), SIGTERM_GRACE_MS);
+				killTimer.unref();
+				child.once("exit", () => clearTimeout(killTimer));
 				return;
 			}
 			if (error.code === "ENOENT") {
