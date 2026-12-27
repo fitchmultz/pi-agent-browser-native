@@ -8,6 +8,8 @@ import {
 	batchPositionalCommands,
 	consumedWaitOperandIndices,
 	findUnsupportedWaitTimeout,
+	isReadOnlyParsed,
+	type ReadOnlyArgvFields,
 	splitBatchCommand,
 } from "./argv-tables.js";
 
@@ -77,6 +79,7 @@ export interface ParsedArgv {
 	readonly waitHasFn: boolean;
 	readonly waitHasDownload: boolean;
 	readonly snapshotUpdatesDelta: boolean;
+	readonly isReadOnly: boolean;
 	readonly unsupportedWaitTimeout?: string;
 }
 
@@ -597,28 +600,116 @@ function scanArgvTokens(args: readonly string[], batchItem: boolean): ScanState 
 	return state;
 }
 
-function analyzeBatchPositional(args: readonly string[], commandIndex: number) {
+type BatchStdin =
+	| { readonly kind: "absent" }
+	| { readonly kind: "invalid" }
+	| { readonly kind: "steps"; readonly steps: readonly (readonly string[])[] };
+
+function parseBatchStdin(stdin: string | undefined): BatchStdin {
+	const trimmed = stdin?.trim();
+	if (trimmed === undefined || trimmed.length === 0) {
+		return { kind: "absent" };
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (!Array.isArray(parsed)) {
+			return { kind: "invalid" };
+		}
+		const steps: (readonly string[])[] = [];
+		for (const step of parsed) {
+			if (!Array.isArray(step) || !step.every((item): item is string => typeof item === "string")) {
+				return { kind: "invalid" };
+			}
+			steps.push(step);
+		}
+		return { kind: "steps", steps };
+	} catch {
+		return { kind: "invalid" };
+	}
+}
+
+function summarizeBatchDurations(steps: readonly ParsedArgv[]): {
+	readonly total: number;
+	readonly found: boolean;
+} {
 	let total = 0;
-	let foundTimeout = false;
+	let found = false;
+	for (const step of steps) {
+		if (step.evalTimeoutMs !== undefined) {
+			total += step.evalTimeoutMs;
+			found = true;
+		}
+	}
+	return { total, found };
+}
+
+function summarizeBatchSteps(steps: readonly ParsedArgv[]): {
+	readonly unsupportedWaitTimeout?: string;
+	readonly waitHasFn: boolean;
+	readonly waitHasDownload: boolean;
+} {
 	let unsupportedWaitTimeout: string | undefined;
 	let waitHasFn = false;
 	let waitHasDownload = false;
-	for (const command of batchPositionalCommands(args, commandIndex)) {
-		const tokens = splitBatchCommand(command);
-		const step = parseArgv(tokens, { batchItem: true });
+	for (const step of steps) {
 		unsupportedWaitTimeout ??= step.unsupportedWaitTimeout;
 		waitHasFn ||= step.waitHasFn;
 		waitHasDownload ||= step.waitHasDownload;
-		if (step.evalTimeoutMs !== undefined) {
-			total += step.evalTimeoutMs;
-			foundTimeout = true;
-		}
 	}
 	return {
-		...(foundTimeout ? { timeoutMs: Math.min(total, Number.MAX_SAFE_INTEGER) } : {}),
 		...(unsupportedWaitTimeout !== undefined ? { unsupportedWaitTimeout } : {}),
 		waitHasFn,
 		waitHasDownload,
+	};
+}
+
+function maxBatchTimeout(
+	positional: { readonly total: number; readonly found: boolean },
+	stdin: { readonly total: number; readonly found: boolean },
+): number | undefined {
+	const positionalTimeoutMs = positional.found
+		? Math.min(positional.total, Number.MAX_SAFE_INTEGER)
+		: undefined;
+	const stdinTimeoutMs = stdin.found ? Math.min(stdin.total, Number.MAX_SAFE_INTEGER) : undefined;
+	if (positionalTimeoutMs === undefined) {
+		return stdinTimeoutMs;
+	}
+	if (stdinTimeoutMs === undefined) {
+		return positionalTimeoutMs;
+	}
+	return Math.max(positionalTimeoutMs, stdinTimeoutMs);
+}
+
+function parseBatchSteps(steps: readonly (readonly string[])[]): ParsedArgv[] {
+	return steps.map((tokens) => parseArgv(tokens, { batchItem: true }));
+}
+
+function analyzeBatchSteps(
+	args: readonly string[],
+	commandIndex: number,
+	stdin: string | undefined,
+) {
+	const positionalSteps = batchPositionalCommands(args, commandIndex).map(splitBatchCommand);
+	const stdinResult = parseBatchStdin(stdin);
+	const positionalParsed = parseBatchSteps(positionalSteps);
+	const stdinParsed = stdinResult.kind === "steps" ? parseBatchSteps(stdinResult.steps) : [];
+	const allSteps = [...positionalParsed, ...stdinParsed];
+	const summary = summarizeBatchSteps(allSteps);
+	const hasInput = positionalSteps.length > 0 || stdinResult.kind !== "absent";
+	const allReadOnly =
+		stdinResult.kind !== "invalid" && hasInput && allSteps.every((step) => isReadOnlyParsed(step));
+	const timeoutMs = maxBatchTimeout(
+		summarizeBatchDurations(positionalParsed),
+		summarizeBatchDurations(stdinParsed),
+	);
+	return {
+		...(timeoutMs !== undefined ? { timeoutMs } : {}),
+		...(summary.unsupportedWaitTimeout !== undefined
+			? { unsupportedWaitTimeout: summary.unsupportedWaitTimeout }
+			: {}),
+		waitHasFn: summary.waitHasFn,
+		waitHasDownload: summary.waitHasDownload,
+		allReadOnly,
 	};
 }
 
@@ -634,19 +725,22 @@ function doesStateBypassSharedHost(state: Readonly<ScanState>): boolean {
 function resolveParsedTimeouts(
 	args: readonly string[],
 	state: Readonly<ScanState>,
+	batchStdin: string | undefined,
 ): {
 	readonly evalTimeoutMs: number | undefined;
 	readonly unsupportedWaitTimeout: string | undefined;
 	readonly waitHasFn: boolean;
 	readonly waitHasDownload: boolean;
+	readonly batchReadOnly: boolean | undefined;
 } {
 	if (state.command === "batch") {
-		const analysis = analyzeBatchPositional(args, state.commandIndex);
+		const analysis = analyzeBatchSteps(args, state.commandIndex, batchStdin);
 		return {
 			evalTimeoutMs: analysis.timeoutMs,
 			unsupportedWaitTimeout: state.unsupportedWaitTimeout ?? analysis.unsupportedWaitTimeout,
 			waitHasFn: state.waitHasFn || analysis.waitHasFn,
 			waitHasDownload: state.waitHasDownload || analysis.waitHasDownload,
+			batchReadOnly: analysis.allReadOnly,
 		};
 	}
 	return {
@@ -654,6 +748,7 @@ function resolveParsedTimeouts(
 		unsupportedWaitTimeout: state.unsupportedWaitTimeout,
 		waitHasFn: state.waitHasFn,
 		waitHasDownload: state.waitHasDownload,
+		batchReadOnly: undefined,
 	};
 }
 
@@ -666,20 +761,39 @@ function resolveBypassSignature(
 		: undefined;
 }
 
+function resolveReadOnly(
+	batchItem: boolean,
+	batchReadOnly: boolean | undefined,
+	fields: ReadOnlyArgvFields,
+): boolean {
+	if (!batchItem && batchReadOnly !== undefined) {
+		return batchReadOnly;
+	}
+	return isReadOnlyParsed(fields);
+}
+
 /**
  * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
  * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
  */
 export function parseArgv(
 	args: readonly string[],
-	options: { readonly batchItem?: boolean } = {},
+	options: { readonly batchItem?: boolean; readonly batchStdin?: string } = {},
 ): ParsedArgv {
 	const state = scanArgvTokens(args, options.batchItem === true);
-	const { evalTimeoutMs, unsupportedWaitTimeout, waitHasFn, waitHasDownload } =
-		resolveParsedTimeouts(args, state);
+	const { evalTimeoutMs, unsupportedWaitTimeout, waitHasFn, waitHasDownload, batchReadOnly } =
+		resolveParsedTimeouts(args, state, options.batchStdin);
 	const bypassesSharedHost = doesStateBypassSharedHost(state);
 	const bypassSignature = resolveBypassSignature(state, bypassesSharedHost);
 	const isClose = state.command !== undefined && CLOSE_COMMANDS.has(state.command);
+	const isReadOnly = resolveReadOnly(options.batchItem === true, batchReadOnly, {
+		command: state.command,
+		subcommand: state.subcommand,
+		isInspection: state.isInspection,
+		waitHasFn,
+		waitHasDownload,
+		snapshotUpdatesDelta: state.snapshotUpdatesDelta,
+	});
 	return {
 		command: state.command,
 		subcommand: state.subcommand,
@@ -704,6 +818,7 @@ export function parseArgv(
 		waitHasFn,
 		waitHasDownload,
 		snapshotUpdatesDelta: state.snapshotUpdatesDelta,
+		isReadOnly,
 		...(unsupportedWaitTimeout !== undefined ? { unsupportedWaitTimeout } : {}),
 	};
 }

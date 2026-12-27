@@ -1,25 +1,27 @@
 import assert from "node:assert/strict";
-import {
+import fs, {
 	chmodSync,
 	closeSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
-	applyOutputPathOrTruncate,
 	buildJsonEnvelopeResult,
 	collectScreenshotPaths,
 } from "../../extensions/agent-browser/lib/browser-output.js";
+import { applyOutputPathOrTruncate } from "../../extensions/agent-browser/lib/output-save.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	JsonDocument,
@@ -1203,6 +1205,16 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 		timeouts.length = 0;
 
 		await tool.execute(
+			"batch-mixed-timeout",
+			{ args: ["batch", "wait 40000"], stdin: '[["wait","40000"]]' },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(timeouts, [60_000]);
+		timeouts.length = 0;
+
+		await tool.execute(
 			"batch-stdin-raw-session-timeout",
 			{
 				args: ["batch"],
@@ -1214,6 +1226,115 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 		);
 		assert.deepEqual(timeouts, [135_000]);
 	});
+
+	nodeIt(
+		"preserves command outcome and errorCode when overflow outputPath saving fails",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-spill-save-fail-"));
+			tempDirs.push(dir);
+			const workDir = join(dir, "work");
+			mkdirSync(workDir);
+			const bin = join(dir, "fake-spill-save-fail.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.writeFileSync(path.join(process.cwd(), "blocked"), "not a directory");
+const huge = "X".repeat(270 * 1024);
+if (args.includes("large-outcome")) {
+	console.log(JSON.stringify([
+		{ command: ["click", "#buy"], success: false, code: "outcome_unknown", error: "Lost daemon response", result: { snapshot: huge } },
+	]));
+	process.exitCode = 2;
+	return;
+}
+if (args.includes("many-lines")) {
+	process.stdout.write("x\\n".repeat(150_000));
+	return;
+}
+console.log(JSON.stringify({
+	success: true,
+	data: { text: "PREVIEW-MARKER " + huge },
+	error: null,
+}));
+`,
+				{ mode: 0o755 },
+			);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(workDir);
+
+			const ok = await tool.execute(
+				"spill-save-ok",
+				{ args: ["get", "text"], outputPath: "blocked/out.json" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(ok.isError, false);
+			assert.equal(ok.details.exitCode, 0);
+			assert.equal(ok.details.outputPath, undefined);
+			const okText = getFirstText(ok.content);
+			assert.match(
+				okText,
+				/Warning: Failed to save output to .*blocked[\\/]out\.json after command execution/u,
+			);
+			assert.ok(okText.includes("PREVIEW-MARKER"));
+			assert.match(okText, /Output truncated: showing 1 of 1 lines \(50\.0KB of 270\.0KB\)/u);
+			assert.ok(Buffer.byteLength(okText, "utf8") < 60_000);
+			const okStructured = expectRecord(ok.structuredContent, "ok.structuredContent");
+			assert.equal(okStructured.outputPath, undefined);
+			assert.equal(okStructured.data, undefined);
+			assert.equal(okStructured.text, undefined);
+			assert.equal(existsSync(join(workDir, "blocked", "out.json")), false);
+
+			const failed = await tool.execute(
+				"spill-save-fail",
+				{ args: ["batch", "large-outcome"], outputPath: "blocked/out.json" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(failed.isError, true);
+			assert.equal(failed.details.exitCode, 2);
+			assert.equal(failed.details.errorCode, "outcome_unknown");
+			assert.equal(failed.details.outputPath, undefined);
+			const failText = getFirstText(failed.content);
+			assert.match(
+				failText,
+				/Warning: Failed to save output to .*blocked[\\/]out\.json after command execution/u,
+			);
+			assert.match(failText, /Lost daemon response/u);
+			assert.match(failText, /Output truncated: showing \d+ of \d+ lines/u);
+			assert.ok(Buffer.byteLength(failText, "utf8") < 60_000);
+
+			const manyLines = await tool.execute(
+				"spill-save-many-lines",
+				{ args: ["many-lines"], outputPath: "blocked/out.json" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(manyLines.isError, false);
+			assert.equal(manyLines.details.exitCode, 0);
+			assert.equal(manyLines.details.outputPath, undefined);
+			const linesText = getFirstText(manyLines.content);
+			assert.match(
+				linesText,
+				/Warning: Failed to save output to .*blocked[\\/]out\.json after command execution/u,
+			);
+			assert.match(
+				linesText,
+				/Output truncated: showing 2000 of 150000 lines \(3\.9KB of 293\.0KB\)/u,
+			);
+			assert.ok(Buffer.byteLength(linesText, "utf8") < 10_000);
+		},
+	);
 
 	nodeIt("redacts inline --cdp-headers= and keeps wait metadata in JSON output", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-inline-cdp-headers-"));
@@ -1435,7 +1556,7 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 	});
 
 	nodeIt(
-		"fails relative output and spill writes when the selected working directory vanished",
+		"reports save failures without redirecting relative output or spill writes after cwd vanishes",
 		() => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-output-cwd-"));
 			tempDirs.push(dir);
@@ -1450,39 +1571,229 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			const originalCwd = process.cwd.bind(process);
 			process.cwd = () => launchDir;
 			try {
-				assert.throws(
-					() => applyOutputPathOrTruncate("saved text", "artifact.txt", vanishedDir),
-					/Working directory does not exist/u,
-				);
+				const applied = applyOutputPathOrTruncate("saved text", "artifact.txt", vanishedDir);
+				assert.equal(applied.visibleText, "saved text");
+				assert.equal(applied.savedPath, undefined);
+				assert.match(applied.saveWarning ?? "", /Working directory does not exist/u);
 				const fd = openSync(file, "r");
+				let spill: ReturnType<typeof renderOverflow>;
 				try {
-					assert.throws(
-						() =>
-							renderOverflow(
-								{
-									fd,
-									bytes: Buffer.byteLength(payload, "utf8"),
-									lines: payload.split("\n").length,
-								},
-								"",
-								0,
-								{
-									json: true,
-									explicitJson: false,
-									cwd: vanishedDir,
-									outputPath: "spill.txt",
-									maxScreenshots: 0,
-								},
-							),
-						/Working directory does not exist/u,
+					spill = renderOverflow(
+						{
+							fd,
+							bytes: Buffer.byteLength(payload, "utf8"),
+							lines: payload.split("\n").length,
+						},
+						"",
+						0,
+						{
+							json: true,
+							explicitJson: false,
+							cwd: vanishedDir,
+							outputPath: "spill.txt",
+							maxScreenshots: 0,
+						},
 					);
 				} finally {
 					closeSync(fd);
 				}
+				assert.ok(spill !== undefined);
+				assert.equal(spill.ok, true);
+				assert.equal(spill.path, undefined);
+				assert.equal(spill.saveTarget, "spill.txt");
+				assert.match(spill.saveError ?? "", /Working directory does not exist/u);
 				assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
 				assert.equal(existsSync(join(launchDir, "spill.txt")), false);
 			} finally {
 				process.cwd = originalCwd;
+			}
+		},
+	);
+
+	nodeIt("treats a deferred closeSync failure as a save failure during overflow spill", (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-spill-close-"));
+		tempDirs.push(dir);
+		const file = join(dir, "response.json");
+		const payload = JSON.stringify({ success: true, data: { text: "close failure preview" } });
+		writeFileSync(file, payload);
+		const savedPath = join(dir, "saved.txt");
+		writeFileSync(savedPath, "existing caller artifact");
+		const fd = openSync(file, "r");
+		const originalClose = fs.closeSync;
+		t.mock.method(fs, "closeSync", (targetFd: number) => {
+			originalClose(targetFd);
+			throw new Error("deferred close failure");
+		});
+		syncBuiltinESMExports();
+		let spill: ReturnType<typeof renderOverflow>;
+		try {
+			spill = renderOverflow(
+				{
+					fd,
+					bytes: Buffer.byteLength(payload, "utf8"),
+					lines: payload.split("\n").length,
+				},
+				"",
+				0,
+				{
+					json: true,
+					explicitJson: false,
+					cwd: dir,
+					outputPath: "saved.txt",
+					maxScreenshots: 0,
+				},
+			);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			closeSync(fd);
+		}
+		assert.ok(spill !== undefined);
+		assert.equal(spill.ok, true);
+		assert.equal(spill.path, undefined);
+		assert.match(spill.saveError ?? "", /deferred close failure/u);
+		assert.ok(spill.saveTarget !== undefined && spill.saveTarget.endsWith("saved.txt"));
+		assert.equal(spill.head, "close failure preview");
+		assert.equal(existsSync(savedPath), true);
+		assert.equal(readFileSync(savedPath, "utf8"), "existing caller artifact");
+		assert.deepEqual(
+			readdirSync(dir).filter((name) => name.includes(".tmp")),
+			[],
+		);
+	});
+
+	nodeIt(
+		"atomically replaces outputPath so write or rename failures leave existing artifacts byte-identical",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-atomic-output-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-atomic.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("large")) {
+	console.log(JSON.stringify({ success: true, data: { text: "LARGE-ATOMIC " + "Z".repeat(270 * 1024) }, error: null }));
+	return;
+}
+console.log(JSON.stringify({ success: true, data: { text: "INLINE-ATOMIC" }, error: null }));
+`,
+				{ mode: 0o755 },
+			);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(dir);
+			const target = join(dir, "artifact.txt");
+			const sentinel = "PRE-EXISTING ARTIFACT BYTES\n\0binary-ish";
+			writeFileSync(target, sentinel);
+			const tempFiles = () => readdirSync(dir).filter((name) => name.includes(".tmp"));
+
+			const originalRename = fs.renameSync;
+			let renameCalls = 0;
+			t.mock.method(fs, "renameSync", (from: string, to: string): void => {
+				if (to !== target) {
+					originalRename(from, to);
+					return;
+				}
+				renameCalls += 1;
+				throw new Error("simulated rename failure");
+			});
+			syncBuiltinESMExports();
+			try {
+				const inline = await tool.execute(
+					"atomic-inline-rename",
+					{ args: ["get", "text"], outputPath: target },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(inline.isError, false);
+				assert.equal(inline.details.exitCode, 0);
+				assert.equal(inline.details.outputPath, undefined);
+				assert.match(
+					getFirstText(inline.content),
+					/Failed to save output to .*artifact\.txt after command execution: simulated rename failure/u,
+				);
+				assert.ok(getFirstText(inline.content).includes("INLINE-ATOMIC"));
+				assert.equal(readFileSync(target, "utf8"), sentinel);
+				assert.deepEqual(tempFiles(), []);
+
+				const overflow = await tool.execute(
+					"atomic-spill-rename",
+					{ args: ["large"], outputPath: target },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(overflow.isError, false);
+				assert.equal(overflow.details.exitCode, 0);
+				assert.equal(overflow.details.outputPath, undefined);
+				assert.match(
+					getFirstText(overflow.content),
+					/Failed to save output to .*artifact\.txt after command execution: simulated rename failure/u,
+				);
+				assert.match(getFirstText(overflow.content), /Output truncated: showing 1 of 1 lines/u);
+				assert.equal(readFileSync(target, "utf8"), sentinel);
+				assert.deepEqual(tempFiles(), []);
+			} finally {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
+			}
+			assert.equal(renameCalls, 2);
+
+			const originalWriteSync = fs.writeSync;
+			t.mock.method(
+				fs,
+				"writeSync",
+				(
+					fd: number,
+					buffer: NodeJS.ArrayBufferView,
+					offset?: number | null,
+					length?: number | null,
+					position?: number | null,
+				): number => {
+					const chunk = Buffer.isBuffer(buffer)
+						? buffer
+						: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+					if (chunk.includes("INLINE-ATOMIC")) {
+						throw new Error("simulated write failure");
+					}
+					if (position !== undefined) {
+						return originalWriteSync(fd, buffer, offset, length, position);
+					}
+					if (length !== undefined) {
+						return originalWriteSync(fd, buffer, offset, length);
+					}
+					if (offset !== undefined) {
+						return originalWriteSync(fd, buffer, offset);
+					}
+					return originalWriteSync(fd, buffer);
+				},
+			);
+			syncBuiltinESMExports();
+			try {
+				const failedWrite = await tool.execute(
+					"atomic-inline-write",
+					{ args: ["get", "text"], outputPath: target },
+					undefined,
+					undefined,
+					ctx,
+				);
+				assert.equal(failedWrite.isError, false);
+				assert.equal(failedWrite.details.exitCode, 0);
+				assert.equal(failedWrite.details.outputPath, undefined);
+				assert.match(
+					getFirstText(failedWrite.content),
+					/Failed to save output to .*artifact\.txt after command execution: simulated write failure/u,
+				);
+				assert.equal(readFileSync(target, "utf8"), sentinel);
+				assert.deepEqual(tempFiles(), []);
+			} finally {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
 			}
 		},
 	);

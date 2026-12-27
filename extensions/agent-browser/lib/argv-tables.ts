@@ -364,3 +364,50 @@ export function findUnsupportedWaitTimeout(
 ): string | undefined {
 	return tokens.find((token, index) => token.startsWith("--timeout=") && !consumed.has(index));
 }
+
+export interface ReadOnlyArgvFields {
+	readonly command: string | undefined;
+	readonly subcommand: string | undefined;
+	readonly isInspection: boolean;
+	readonly waitHasFn: boolean;
+	readonly waitHasDownload: boolean;
+	readonly snapshotUpdatesDelta: boolean;
+}
+
+const READ_ONLY_COMMANDS = new Set(["get", "is", "snapshot", "wait", "read"]);
+const READ_ONLY_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["tab", new Set(["list"])],
+	["cookies", new Set(["get"])],
+	["state", new Set(["list", "show"])],
+	["auth", new Set(["list", "show"])],
+	["session", new Set(["list", "info", "id"])],
+]);
+
+function hasReadOnlyCommandFlags(command: string, parsed: ReadOnlyArgvFields): boolean {
+	if (command === "wait") {
+		return !parsed.waitHasFn && !parsed.waitHasDownload;
+	}
+	return !(command === "snapshot" && parsed.snapshotUpdatesDelta);
+}
+
+function isReadOnlySubcommand(command: string, subcommand: string | undefined): boolean {
+	const allowed = READ_ONLY_SUBCOMMANDS.get(command);
+	return allowed !== undefined && subcommand !== undefined && allowed.has(subcommand);
+}
+
+export function isReadOnlyParsed(parsed: ReadOnlyArgvFields): boolean {
+	const command = parsed.command;
+	if (parsed.isInspection || command === undefined) {
+		return false;
+	}
+	if (!hasReadOnlyCommandFlags(command, parsed)) {
+		return false;
+	}
+	if (READ_ONLY_COMMANDS.has(command)) {
+		return true;
+	}
+	if (command === "cookies" && parsed.subcommand === undefined) {
+		return true;
+	}
+	return isReadOnlySubcommand(command, parsed.subcommand);
+}

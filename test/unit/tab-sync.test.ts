@@ -332,7 +332,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 	nodeIt(
 		"never replays mutating commands, mutating batches, or outcome_unknown failures, while retrying proven pre-execution failures",
-		async () => {
+		async (t) => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-shared-replay-safety-"));
 			fixtures.tempDirs.push(dir);
 			const logPath = join(dir, "calls.jsonl");
@@ -567,15 +567,22 @@ process.stdin.on("end", () => {
 				assert.equal(matchingCalls(needle), 2, `${id} must replay a read-only batch`);
 			}
 
+			const stdinPayload = '[["get","title","data-replay-probe-ro-stdin"]]';
+			const parse = t.mock.method(JSON, "parse");
 			const stdinReadOnlyBatch = await tool.execute(
 				"ro-batch-stdin",
-				{ args: ["batch"], stdin: '[["get","title","data-replay-probe-ro-stdin"]]' },
+				{ args: ["batch"], stdin: stdinPayload },
 				undefined,
 				undefined,
 				ctx,
 			);
 			assert.equal(stdinReadOnlyBatch.isError, false);
 			assert.equal(matchingCalls("data-replay-probe-ro-stdin"), 2);
+			assert.equal(
+				parse.mock.calls.filter((call) => call.arguments[0] === stdinPayload).length,
+				1,
+				"stdin batch steps must be parsed once across validation, watchdog and replay",
+			);
 
 			for (const [id, command] of [
 				["mut-batch-install", "install data-replay-probe-mut-install"],

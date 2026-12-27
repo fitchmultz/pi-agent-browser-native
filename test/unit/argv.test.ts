@@ -284,6 +284,67 @@ nodeDescribe("parseArgv", () => {
 	);
 
 	nodeIt(
+		"analyzes positional and stdin batch steps once with shared timeout, wait and read-only metadata",
+		(t) => {
+			const stdin = '[["wait","40000"],["get","title"]]';
+			const parse = t.mock.method(JSON, "parse");
+			const parsed = parseArgv(["batch", "wait 30000", "cookies get"], { batchStdin: stdin });
+			assert.equal(parse.mock.callCount(), 1);
+			assert.equal(parsed.evalTimeoutMs, 40_000);
+			assert.equal(parsed.waitHasFn, false);
+			assert.equal(parsed.waitHasDownload, false);
+			assert.equal(parsed.isReadOnly, true);
+
+			assert.equal(
+				parseArgv(["batch", "wait 50000"], { batchStdin: '[["wait","40000"]]' }).evalTimeoutMs,
+				50_000,
+			);
+			const waitFn = parseArgv(["batch"], {
+				batchStdin: '[["wait","--fn","mutate()"]]',
+			});
+			assert.equal(waitFn.waitHasFn, true);
+			assert.equal(waitFn.isReadOnly, false);
+
+			const unsupported = parseArgv(["batch", "get title"], {
+				batchStdin: '[["wait","--timeout=90000"]]',
+			});
+			assert.equal(unsupported.unsupportedWaitTimeout, "--timeout=90000");
+			assert.equal(unsupported.evalTimeoutMs, undefined);
+			assert.equal(unsupported.isReadOnly, true);
+		},
+	);
+
+	nodeIt(
+		"keeps invalid stdin non-replayable and never treats nested batch steps as read-only",
+		() => {
+			for (const stdin of ["not json", '{"steps":[]}', '[["get",1]]', "[null]"]) {
+				assert.equal(parseArgv(["batch"], { batchStdin: stdin }).isReadOnly, false, stdin);
+				assert.equal(
+					parseArgv(["batch", "get title"], { batchStdin: stdin }).isReadOnly,
+					false,
+					stdin,
+				);
+			}
+			assert.equal(parseArgv(["batch"]).isReadOnly, false);
+			assert.equal(parseArgv(["batch"], { batchStdin: "   " }).isReadOnly, false);
+			assert.equal(parseArgv(["batch"], { batchStdin: "[]" }).isReadOnly, true);
+			assert.equal(parseArgv(["batch", "get title"], { batchStdin: "[]" }).isReadOnly, true);
+			assert.equal(
+				parseArgv(["batch"], { batchStdin: '[["get","title"],["click","#buy"]]' }).isReadOnly,
+				false,
+			);
+			assert.equal(
+				parseArgv(["batch"], { batchStdin: '[["batch","get title"]]' }).isReadOnly,
+				false,
+			);
+			assert.equal(parseArgv(["batch", "get title"], { batchItem: true }).isReadOnly, false);
+			for (const command of ["wait --fn mutate()", "snapshot --delta", "install foo"]) {
+				assert.equal(parseArgv(["batch", command]).isReadOnly, false, command);
+			}
+		},
+	);
+
+	nodeIt(
 		"tokenizes batch shell words, scans wait flags after --, consumes wait text literally, and accepts +duration",
 		() => {
 			assert.deepEqual(splitBatchCommand(`wait --text "a\\"" --fn "mutate()"`), [

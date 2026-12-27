@@ -827,7 +827,7 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("remove-cwd")) {
 	fs.rmSync(process.cwd(), { recursive: true, force: true });
-	console.log(JSON.stringify({ success: true, data: { title: "gone" }, error: null }));
+	console.log(JSON.stringify({ success: true, data: { clicked: true }, error: null }));
 	process.exit(0);
 }
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + "\\n");
@@ -857,14 +857,23 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 				const ctx = await createTestToolContext(outputDir);
 				const result = await tool.execute(
 					"output-vanished",
-					{ args: ["get", "title", "remove-cwd"], outputPath: "artifact.txt" },
+					{ args: ["click", "remove-cwd"], outputPath: "artifact.txt" },
 					undefined,
 					undefined,
 					ctx,
 				);
-				assert.equal(result.isError, true);
-				assert.match(getFirstText(result.content), /Working directory does not exist/u);
-				assert.ok(getFirstText(result.content).includes(outputDir));
+				assert.equal(result.isError, false);
+				assert.equal(result.details.exitCode, 0);
+				assert.equal(result.details.outputPath, undefined);
+				const resultText = getFirstText(result.content);
+				assert.match(
+					resultText,
+					/Warning: Failed to save output to artifact\.txt after command execution/u,
+				);
+				assert.match(resultText, /Working directory does not exist/u);
+				assert.ok(resultText.includes(outputDir));
+				assert.ok(resultText.includes("clicked"));
+				assert.equal(expectRecord(result.structuredContent).outputPath, undefined);
 				assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
 
 				const relativeCtx = await createTestToolContext(launchDir);
@@ -903,6 +912,84 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 			} finally {
 				process.cwd = originalCwd;
 			}
+		},
+	);
+
+	nodeIt(
+		"preserves batch errorCode and bounded preview when outputPath cannot be written",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-save-outcome-"));
+			tempDirs.push(dir);
+			const bin = join(dir, "fake-save-outcome.cjs");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("outcome-batch")) {
+	console.log(JSON.stringify([
+		{ command: ["click", "#buy"], success: false, code: "outcome_unknown", error: "Lost daemon response" },
+	]));
+	process.exit(2);
+}
+console.log(JSON.stringify({
+	success: true,
+	data: { text: "PREVIEW-MARKER " + "Y".repeat(80_000) },
+	error: null,
+}));
+`,
+				{ mode: 0o755 },
+			);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: bin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+			});
+			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const ctx = await createTestToolContext(dir);
+			const unwritableDir = join(dir, "existing-dir");
+			mkdirSync(unwritableDir);
+
+			const failed = await tool.execute(
+				"save-batch",
+				{ args: ["batch", "outcome-batch"], outputPath: unwritableDir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(failed.isError, true);
+			assert.equal(failed.details.exitCode, 2);
+			assert.equal(failed.details.errorCode, "outcome_unknown");
+			assert.equal(failed.details.outputPath, undefined);
+			assert.equal(failed.structuredContent, undefined);
+			const failedText = getFirstText(failed.content);
+			assert.match(
+				failedText,
+				/Warning: Failed to save output to .*existing-dir after command execution/u,
+			);
+			assert.match(failedText, /outcome_unknown/u);
+			assert.match(failedText, /Lost daemon response/u);
+
+			const huge = await tool.execute(
+				"save-huge",
+				{ args: ["get", "text"], outputPath: unwritableDir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(huge.isError, false);
+			assert.equal(huge.details.exitCode, 0);
+			assert.equal(huge.details.outputPath, undefined);
+			const hugeText = getFirstText(huge.content);
+			assert.match(
+				hugeText,
+				/Warning: Failed to save output to .*existing-dir after command execution/u,
+			);
+			assert.ok(hugeText.includes("PREVIEW-MARKER"));
+			assert.match(hugeText, /Output truncated/u);
+			assert.ok(Buffer.byteLength(hugeText, "utf8") < 60_000);
+			const hugeStructured = expectRecord(huge.structuredContent, "huge.structuredContent");
+			assert.equal(hugeStructured.outputPath, undefined);
+			assert.equal(hugeStructured.data, undefined);
+			assert.equal(hugeStructured.text, undefined);
 		},
 	);
 
@@ -1164,6 +1251,47 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 			assert.equal(records[3]?.backgroundEnv, "0");
 		},
 	);
+
+	nodeIt("analyzes stdin batch steps once across validation and watchdog setup", async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-batch-single-parse-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "calls.jsonl");
+		const bin = join(dir, "fake-batch-once.cjs");
+		writeFileSync(
+			bin,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+let stdin = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { stdin += chunk; });
+process.stdin.on("end", () => {
+	fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, stdin }) + "\\n");
+	console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+});
+`,
+			{ mode: 0o755 },
+		);
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_BIN: bin,
+			PI_AGENT_BROWSER_MODE: "ephemeral",
+		});
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const ctx = await createTestToolContext(dir);
+		const stdin = '[["get","title"],["wait","40000"]]';
+		const parse = t.mock.method(JSON, "parse");
+		const result = await tool.execute(
+			"batch-once",
+			{ args: ["batch"], stdin },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(result.isError, false);
+		const stdinParses = parse.mock.calls.filter((call) => call.arguments[0] === stdin).length;
+		assert.equal(stdinParses, 1);
+		assert.equal(readFileSync(logPath, "utf8").trim().split("\n").length, 1);
+	});
 
 	nodeIt(
 		"preserves upstream error code in --json output and clarifies wrapper watchdog timeout",

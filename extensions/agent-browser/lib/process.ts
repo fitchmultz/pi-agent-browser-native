@@ -22,6 +22,8 @@ export interface SpillResult {
 	readonly head: string;
 	readonly bytes: number;
 	readonly lines: number;
+	readonly saveError?: string;
+	readonly saveTarget?: string;
 	readonly ok: boolean;
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
