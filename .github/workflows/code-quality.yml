@@ -28,6 +28,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
           docs_only=false
           if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             changed="$(git diff --name-only HEAD^1 HEAD)"
@@ -52,8 +53,33 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies
         run: |
+          set -euo pipefail
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
+      - name: Lint GitHub Actions workflows and shell steps
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          actionlint_archive="$tmp/actionlint_1.7.12_linux_amd64.tar.gz"
+          shellcheck_archive="$tmp/shellcheck-v0.12.0.linux.x86_64.tar.xz"
+          curl -fsSL -o "$actionlint_archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL -o "$shellcheck_archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz"
+          sha256sum -c <<EOF
+          8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $actionlint_archive
+          28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $shellcheck_archive
+          EOF
+          tar -xzf "$actionlint_archive" -C "$tmp" actionlint
+          tar -xJf "$shellcheck_archive" -C "$tmp" shellcheck-v0.12.0/shellcheck
+          # actionlint 1.7.12 rejects GitHub's concurrency.queue key (rhysd/actionlint#657).
+          "$tmp/actionlint" \
+            -shellcheck "$tmp/shellcheck-v0.12.0/shellcheck" \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            .github/workflows/*.yml
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
         run: npm run format:check
@@ -85,6 +111,7 @@ jobs:
       - name: Install locked dependencies and upstream agent-browser
         if: needs.scope.outputs.docs-only != 'true'
         run: |
+          set -euo pipefail
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
           UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.TARGET_AGENT_BROWSER_VERSION))')"
@@ -98,6 +125,7 @@ jobs:
       - name: Run real upstream browser lifecycle integration tests
         if: needs.scope.outputs.docs-only != 'true'
         run: |
+          set -euo pipefail
           npm run build
           npm run test:real
       - name: Ensure checks do not modify tracked files
