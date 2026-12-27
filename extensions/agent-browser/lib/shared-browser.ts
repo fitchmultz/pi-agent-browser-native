@@ -563,7 +563,7 @@ async function attachLocked(
 		profileDir: host.profileDir,
 		cwd,
 		env,
-		force: true,
+		force: false,
 		lockedPath: path,
 	});
 	return recorded;

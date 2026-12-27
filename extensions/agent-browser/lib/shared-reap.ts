@@ -699,6 +699,7 @@ export async function reapDeadSessionsForEnsure(options: {
 	readonly env: NodeJS.ProcessEnv;
 	readonly force: boolean;
 	readonly lockedPath?: string;
+	readonly runReap?: () => Promise<unknown>;
 }): Promise<void> {
 	const root = getSharedProfilesRoot(options.env);
 	const now = Date.now();
@@ -707,20 +708,15 @@ export async function reapDeadSessionsForEnsure(options: {
 		return;
 	}
 	pruneExpiredEnsureReaps(now);
-	lastEnsureReapAt.set(root, now);
-	try {
-		await maybeStopUnusedSharedHost({
-			excludeProfileDir: options.profileDir,
-			...(options.lockedPath !== undefined ? { lockedPath: options.lockedPath } : {}),
-			cwd: options.cwd,
-			env: options.env,
-		});
-	} catch (error) {
-		if (last === undefined) {
-			lastEnsureReapAt.delete(root);
-		} else {
-			lastEnsureReapAt.set(root, last);
-		}
-		throw error;
-	}
+	await (options.runReap
+		? options.runReap()
+		: maybeStopUnusedSharedHost({
+				excludeProfileDir: options.profileDir,
+				...(options.lockedPath !== undefined ? { lockedPath: options.lockedPath } : {}),
+				cwd: options.cwd,
+				env: options.env,
+			}));
+	// Record completion only after a successful reap so concurrent failures never suppress retries.
+	const completedAt = Date.now();
+	lastEnsureReapAt.set(root, Math.max(lastEnsureReapAt.get(root) ?? 0, completedAt));
 }

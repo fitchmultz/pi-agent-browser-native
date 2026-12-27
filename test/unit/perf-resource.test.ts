@@ -37,7 +37,10 @@ import {
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
-import { reapDeadTabMarkers } from "../../extensions/agent-browser/lib/shared-reap.js";
+import {
+	reapDeadSessionsForEnsure,
+	reapDeadTabMarkers,
+} from "../../extensions/agent-browser/lib/shared-reap.js";
 import {
 	markerPath,
 	readSessionMarker,
@@ -1261,6 +1264,137 @@ cat ${JSON.stringify(psOutputFile)}
 			fakeNow += 20_000;
 			await ensureSharedHost({ config, cwd: rootA, env: envA });
 			assert.equal(existsSync(deadA2), false, "expired TTL must trigger marker reap");
+			assert.equal(wsClosed, 0);
+		},
+	);
+
+	nodeIt(
+		"skips duplicate tab-marker reap on first attach after ensureSharedHost and does not cache failed concurrent reaps",
+		async (t) => {
+			const root = mkdtempSync(join(tmpdir(), "piab-reap-attach-"));
+			const failRoot = mkdtempSync(join(tmpdir(), "piab-reap-fail-"));
+			tempDirs.push(root, failRoot);
+			let wsClosed = 0;
+			const cdp = await startCdpWithWsClose([], () => {
+				wsClosed += 1;
+			});
+			const bin = join(root, "fake-agent-browser");
+			writeFileSync(
+				bin,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const session = args[args.indexOf("--session") + 1];
+const dir = process.env.AGENT_BROWSER_SOCKET_DIR;
+if (dir && session) {
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, session + ".pid"), String(process.pid));
+}
+if (args.includes("tab")) {
+	console.log(JSON.stringify({ success: true, data: { targetId: "T_ATTACH_1" }, error: null }));
+}
+`,
+			);
+			chmodSync(bin, 0o755);
+			const env = createIsolatedTestEnv({
+				HOME: root,
+				PI_AGENT_BROWSER_PROFILE_ROOT: root,
+				AGENT_BROWSER_SOCKET_DIR: root,
+				PI_AGENT_BROWSER_BIN: bin,
+			});
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const profileDir = resolveSharedProfileDir(config, undefined, env).profileDir;
+			mkdirSync(profileDir, { recursive: true });
+			writeFileSync(
+				join(profileDir, "DevToolsActivePort"),
+				`${cdp.port}\n/devtools/browser/perf-fixture\n`,
+			);
+
+			const realNow = Date.now;
+			let fakeNow = realNow();
+			Date.now = () => fakeNow;
+			t.after(() => {
+				Date.now = realNow;
+			});
+
+			const host = await ensureSharedHost({ config, cwd: root, env });
+			const tabsDir = join(root, ".pi-tabs");
+			mkdirSync(tabsDir, { recursive: true });
+			const plantedAfterEnsure = join(tabsDir, "dead-after-ensure.json");
+			writeFileSync(
+				plantedAfterEnsure,
+				JSON.stringify({
+					port: cdp.port,
+					browserId: "/devtools/browser/perf-fixture",
+					owners: [999_999_999],
+					targetId: "T_DEAD_AFTER",
+					ownedTargetIds: ["T_DEAD_AFTER"],
+				}),
+			);
+			await ensureSessionAttachedLocked({
+				sessionName: "pi-root-attach-once",
+				host,
+				cwd: root,
+				env,
+			});
+			assert.equal(
+				existsSync(plantedAfterEnsure),
+				true,
+				"first attach right after ensureSharedHost must not perform a duplicate marker scan",
+			);
+
+			// Two concurrent forced reaps that both fail must not suppress a subsequent warm reap.
+			const failEnv = createIsolatedTestEnv({
+				HOME: failRoot,
+				PI_AGENT_BROWSER_PROFILE_ROOT: failRoot,
+				AGENT_BROWSER_SOCKET_DIR: failRoot,
+			});
+			const failProfile = resolveSharedProfileDir(config, undefined, failEnv).profileDir;
+			let releaseFirst: (() => void) | undefined;
+			const firstStarted = new Promise<void>((resolve) => {
+				releaseFirst = resolve;
+			});
+			let failAttempts = 0;
+			const failingReap = async () => {
+				failAttempts += 1;
+				if (failAttempts === 1) {
+					releaseFirst?.();
+					await sleep(20);
+				}
+				throw new Error("simulated reap failure");
+			};
+			const first = reapDeadSessionsForEnsure({
+				profileDir: failProfile,
+				cwd: failRoot,
+				env: failEnv,
+				force: true,
+				runReap: failingReap,
+			});
+			await firstStarted;
+			fakeNow += 5_000;
+			const second = reapDeadSessionsForEnsure({
+				profileDir: failProfile,
+				cwd: failRoot,
+				env: failEnv,
+				force: true,
+				runReap: failingReap,
+			});
+			const results = await Promise.allSettled([first, second]);
+			assert.equal(results[0].status, "rejected");
+			assert.equal(results[1].status, "rejected");
+
+			let warmCalls = 0;
+			await reapDeadSessionsForEnsure({
+				profileDir: failProfile,
+				cwd: failRoot,
+				env: failEnv,
+				force: false,
+				runReap: async () => {
+					warmCalls += 1;
+				},
+			});
+			assert.equal(warmCalls, 1, "failed concurrent forced reaps must not poison TTL cache");
 			assert.equal(wsClosed, 0);
 		},
 	);
