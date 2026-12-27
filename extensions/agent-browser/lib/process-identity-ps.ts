@@ -59,7 +59,7 @@ function isRetryableBatchError(error: unknown): boolean {
 	if ("signal" in error && typeof error.signal === "string" && error.signal.length > 0) {
 		return false;
 	}
-	return "code" in error && typeof error.code === "number";
+	return "code" in error && (typeof error.code === "number" || error.code === "E2BIG");
 }
 
 async function readPsCreationTimesPerPid(
@@ -106,7 +106,7 @@ export async function readPsCreationTimesAsync(
 		}
 	} catch (error) {
 		if (!isRetryableBatchError(error)) {
-			// A missing ps executable or a timed-out batch will fail the same way per PID.
+			// Missing ps executables and timed-out batches will fail the same way per PID.
 			return values;
 		}
 		const fallback = await readPsCreationTimesPerPid(pids, env);

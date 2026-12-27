@@ -340,6 +340,54 @@ process.stdout.write(results.join("\\n"));
 );
 
 nodeIt(
+	"falls back to per-PID ps lookups when the batch exceeds ARG_MAX",
+	{ skip: process.platform === "win32" },
+	() => {
+		const startTime = "Tue Jan  1 01:02:03 2030";
+		const moduleUrl = new URL(
+			"../../extensions/agent-browser/lib/process-identity-ps.ts",
+			import.meta.url,
+		).href;
+		const script = `import { createRequire } from "node:module";
+import { promisify } from "node:util";
+const require = createRequire(import.meta.url);
+const childProcess = require("node:child_process");
+let calls = 0;
+const execFile = (_file, args, _options, callback) => {
+	calls += 1;
+	if (args.includes("pid=,lstart=")) {
+		callback(Object.assign(new Error("spawn ps E2BIG"), { code: "E2BIG" }));
+		return;
+	}
+	callback(null, ${JSON.stringify(`${startTime}\n`)}, "");
+};
+execFile[promisify.custom] = (_file, args, options) =>
+	new Promise((resolve, reject) => {
+		execFile(_file, args, options, (error, stdout, stderr) => {
+			if (error) reject(error);
+			else resolve({ stdout, stderr });
+		});
+	});
+childProcess.execFile = execFile;
+const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
+const values = await readPsCreationTimesAsync([101, 102, 103], process.env);
+process.stdout.write(\`\${calls}:\${[101, 102, 103].map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
+`;
+		const result = spawnSync(
+			process.execPath,
+			["--import", "tsx", "--input-type=module", "-e", script],
+			{ cwd: process.cwd(), env: createIsolatedTestEnv(), encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			`4:${[startTime, startTime, startTime].join(",")}`,
+			"E2BIG batches must retry each PID individually",
+		);
+	},
+);
+
+nodeIt(
 	"matches the full Linux Chromium profile even when part of its name looks like a switch",
 	{ skip: process.platform === "win32" },
 	(t) => {
