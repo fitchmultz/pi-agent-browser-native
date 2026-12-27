@@ -676,7 +676,12 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				await parent.call("open-shared");
 				const attached = readSessionMarker(path);
 				assert.equal(attached?.port, cdp.port);
-				assert.deepEqual(attached.sharedClaims, [{ pid: process.pid, sessionId: root }]);
+				const claims = attached.sharedClaims ?? [];
+				assert.equal(claims.length, 1);
+				assert.deepEqual(
+					claims.map((claim) => ({ pid: claim.pid, sessionId: claim.sessionId })),
+					[{ pid: process.pid, sessionId: root }],
+				);
 				await parent.session.reload();
 				const child = await createBrowserWorker(cwd, "direct-child", {
 					...env,

@@ -16,7 +16,7 @@ import {
 	stopSharedHostLocked,
 } from "./direct-browser.js";
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
-import { probeProcess } from "./process-identity.js";
+import { probeProcess, runWithProcessIdentityPassAsync } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
 import {
 	CLOSED,
@@ -27,16 +27,17 @@ import {
 	hostReferences,
 	type HostReference,
 	listTabMarkerFiles,
+	markerPrefetchPids,
 	maybeStopUnusedSharedHost,
 	reapDeadSessionsForEnsure,
 	verifiedProfileEndpoint,
 } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
+	claimSharedOwnerWithPrefetch,
 	daemonInventory,
 	sessionPath,
-	claimSharedOwner,
-	releaseSharedOwner,
+	releaseSharedOwnerWithPrefetch,
 	liveSharedOwners,
 	matchesLegacyInventory,
 	inventoryEnv,
@@ -51,14 +52,17 @@ import {
 import {
 	applyTabSyncUpdates,
 	type AttachedSessionRecord,
+	clearAttachingProfileDir,
 	didUnexpectedlyLaunchLocalBrowser,
 	extractTabSyncUpdates,
 	isStaleCdpError,
+	omitOwnerCreationTimesRecord,
 	parseJsonSafe,
 	markerPath,
 	readApproval,
 	readResponseData,
 	readSessionMarker,
+	refreshOwnersMarkerIfNeeded,
 	type SharedSessionRecord,
 	type TabSyncUpdate,
 	writeSessionMarker,
@@ -208,29 +212,6 @@ export async function ensureSharedHost(options: {
 	return info;
 }
 
-function refreshOwnersMarkerIfNeeded(
-	path: string,
-	prev: SharedSessionRecord | undefined,
-	next: SharedSessionRecord,
-): void {
-	if (!existsSync(path) || JSON.stringify(next) !== JSON.stringify(prev)) {
-		writeSessionMarker(path, next);
-	}
-}
-
-function clearAttachingProfileDir(path: string, profileDir: string): void {
-	try {
-		const current = readSessionMarker(path);
-		if (current === undefined || current.attachingProfileDir !== profileDir) {
-			return;
-		}
-		const { attachingProfileDir: _reserved, ...rest } = current;
-		writeSessionMarker(path, rest);
-	} catch {
-		// Best-effort cleanup; never turn a completed command into a failure.
-	}
-}
-
 async function stopReleasedHosts(
 	released: readonly HostReference[],
 	cwd: string,
@@ -300,13 +281,16 @@ export async function withSharedSessionOwner<T>(
 				cwd,
 				env,
 			});
+			const claimed = await claimSharedOwnerWithPrefetch(prev, ownerPid, options.sessionId, env);
 			const provenance = {
 				...daemonInventory(cwd, env),
 				sessionName,
-				...claimSharedOwner(prev, ownerPid, options.sessionId),
+				...claimed,
 			};
 			const baseRecord: SharedSessionRecord =
-				prev === undefined ? { daemonOnly: true, ...provenance } : { ...prev, ...provenance };
+				prev === undefined
+					? { daemonOnly: true, ...provenance }
+					: { ...omitOwnerCreationTimesRecord(prev), ...provenance };
 			const attached = attachedTo(prev, targetProfileDir);
 			const needsHostReservation = options.reserveProfileHost === true && !attached;
 			const record: SharedSessionRecord = needsHostReservation
@@ -339,13 +323,6 @@ export async function withSharedSessionOwner<T>(
 	);
 }
 
-function isPreviousDaemon(
-	prev: AttachedSessionRecord | undefined,
-	pid: number | undefined,
-): boolean {
-	return prev !== undefined && pid !== undefined && prev.pid === pid;
-}
-
 async function detachStaleAttachment(options: {
 	readonly prev: AttachedSessionRecord | undefined;
 	readonly sameHost: boolean;
@@ -362,7 +339,10 @@ async function detachStaleAttachment(options: {
 		}
 	}
 	// A daemon started by a URL read already owns the current policy and pending approvals.
-	if (options.forceReattach || isPreviousDaemon(options.prev, options.pid)) {
+	if (
+		options.forceReattach ||
+		(options.prev !== undefined && options.pid !== undefined && options.prev.pid === options.pid)
+	) {
 		const closed = await disconnectDaemon(options.sessionName, options.cwd, options.env);
 		if (!closed.closed) {
 			throw new Error(closed.stderr.length > 0 ? closed.stderr : closed.stdout);
@@ -515,14 +495,16 @@ async function attachLocked(
 	const { sessionName, host, cwd } = options;
 	options.signal?.throwIfAborted();
 	const record = readSessionMarker(path);
-	const ownerState = claimSharedOwner(record, options.ownerPid ?? process.pid);
+	const ownerPid = options.ownerPid ?? process.pid;
+	const ownerState = await claimSharedOwnerWithPrefetch(record, ownerPid, undefined, env);
 	const prev = record?.port !== undefined ? record : undefined;
 	const sameHost = isSameHost(prev, host);
 	const forceReattach = options.forceReattach === true;
 	const pid = await attachmentDaemonPid(options, env);
 	const reusable = reusableAttachment(prev, sameHost, pid, forceReattach);
 	if (reusable !== undefined) {
-		const { attachingProfileDir: _reserved, ...cleanReusable } = reusable;
+		const { attachingProfileDir: _reserved, ...cleanReusable } =
+			omitOwnerCreationTimesRecord(reusable);
 		refreshOwnersMarkerIfNeeded(path, reusable, {
 			...cleanReusable,
 			profileDir: host.profileDir,
@@ -636,11 +618,17 @@ async function closeSessionRecordLocked(options: {
 	if (record === undefined) {
 		return { result: CLOSED };
 	}
-	if (
-		ownerPid !== undefined &&
-		!releaseSharedOwner(location, record, ownerPid, options.sessionId)
-	) {
-		return { result: CLOSED };
+	if (ownerPid !== undefined) {
+		const released = await releaseSharedOwnerWithPrefetch(
+			location,
+			record,
+			ownerPid,
+			options.sessionId,
+			env,
+		);
+		if (!released) {
+			return { result: CLOSED };
+		}
 	}
 	const target = record.port !== undefined ? await closeRecordedTarget(record) : CLOSED;
 	if (!target.closed) {
@@ -737,7 +725,11 @@ export async function closeSharedAttachedSession(options: {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
 	const path = sessionPath(sessionName, cwd, env);
-	const paths = releasePaths(cwd, path, sessionName, ownerPid, env);
+	const paths = await runWithProcessIdentityPassAsync(
+		markerPrefetchPids(env, [path], ownerPid !== undefined ? [ownerPid] : []),
+		() => releasePaths(cwd, path, sessionName, ownerPid, env),
+		env,
+	);
 	if (paths.size === 0 && ownerPid === undefined) {
 		await stopReleasedHosts([], cwd, env, markerPath(getSharedProfilesRoot(env), sessionName));
 	}

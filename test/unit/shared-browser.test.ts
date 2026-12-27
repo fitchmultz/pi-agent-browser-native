@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,10 +17,32 @@ import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	initRuntime,
+	runManaged,
 	shutdownManaged,
 } from "../../extensions/agent-browser/lib/managed-sessions.js";
-import { readSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
-import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	backfillClaimCreationTimeForPid,
+	backfillLeaseCreationTimeForPid,
+	getOwnedTargets,
+	readSessionMarker,
+	type SharedSessionRecord,
+	writeSessionMarker,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
+import {
+	hasLiveSessionOwner,
+	reapDeadTabMarkers,
+} from "../../extensions/agent-browser/lib/shared-reap.js";
+import {
+	claimSharedOwner,
+	daemonInventory,
+	isLiveOwnerPid,
+	liveLeases,
+	liveSharedOwners,
+	recordAttachmentAttempt,
+	releaseSharedOwner,
+	sessionPath,
+} from "../../extensions/agent-browser/lib/shared-session.js";
+import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-identity.js";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
@@ -43,6 +73,36 @@ import {
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
+
+function installFakePs(dir: string, startFile: string, logFile: string): void {
+	const ps = join(dir, "ps");
+	writeFileSync(
+		ps,
+		`#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(logFile)}
+case "$*" in
+	*"-o pid=,lstart="*)
+		pids=
+		previous=
+		for arg in "$@"; do
+			if [ "$previous" = "-p" ]; then pids=$arg; fi
+			previous=$arg
+		done
+		old_ifs=$IFS
+		IFS=,
+		for pid in $pids; do
+			if [ -n "$pid" ]; then printf '%s %s\\n' "$pid" "$(cat ${JSON.stringify(startFile)})"; fi
+		done
+		IFS=$old_ifs
+		;;
+	*)
+		cat ${JSON.stringify(startFile)}
+		;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+}
 
 nodeDescribe("shared persistent browser lifecycle", () => {
 	nodeIt(
@@ -75,6 +135,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			const path = sessionPath(sessionName, cwd, env);
 			const managed = readSessionMarker(path);
 			assert.equal(managed?.leases?.length, 1);
+			assert.equal(managed.leases[0]?.creationTime, readProcessCreationTimeSync(process.pid));
 			const host = await ensureSharedHost({
 				config: { mode: "shared", idleTimeoutMs: 0 },
 				cwd,
@@ -83,6 +144,10 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			const parent = { sessionName, cwd, env, ownerPid: process.ppid };
 			await ensureSessionAttachedToSharedHost({ ...parent, host });
 			assert.deepEqual(readSessionMarker(path)?.leases, managed.leases);
+			assert.equal(
+				readSessionMarker(path)?.ownerCreationTimes?.[String(process.ppid)],
+				readProcessCreationTimeSync(process.ppid),
+			);
 			await closeSharedAttachedSession(parent);
 			assert.deepEqual(readSessionMarker(path)?.owners, [process.pid]);
 			assert.deepEqual(cdp.closedTargets, []);
@@ -786,4 +851,1246 @@ ${FAKE_DAEMON}
 			assert.equal(envZeroAttach?.backgroundEnv, "0");
 		},
 	);
+
+	nodeIt(
+		"rejects recycled-PID leases and owners while preserving legacy identity-less records",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-recycled-owner-"));
+			fixtures.tempDirs.push(dir);
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				AGENT_BROWSER_NAMESPACE: undefined,
+				AGENT_BROWSER_CONFIG: undefined,
+			});
+			const path = sessionPath("recycled-owner", dir, env);
+			const actualCreationTime = readProcessCreationTimeSync(process.pid);
+			assert.ok(actualCreationTime !== undefined);
+			const base = {
+				daemonOnly: true as const,
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+			};
+			const staleClaim = {
+				pid: process.pid,
+				sessionId: "root",
+				creationTime: "stale-start-time",
+			};
+			const staleLease = {
+				id: "lease-1",
+				pid: process.pid,
+				sessionId: "root",
+				creationTime: "stale-start-time",
+			};
+			writeSessionMarker(path, {
+				...base,
+				sharedClaims: [staleClaim],
+				leases: [staleLease],
+			});
+			const recycled = readSessionMarker(path);
+			assert.ok(recycled !== undefined);
+			assert.deepEqual(liveSharedOwners(recycled), []);
+			assert.deepEqual(liveLeases(recycled), []);
+			assert.equal(hasLiveSessionOwner(recycled), false);
+
+			writeSessionMarker(path, {
+				...base,
+				sharedClaims: [{ ...staleClaim, creationTime: actualCreationTime }],
+				leases: [{ ...staleLease, creationTime: actualCreationTime }],
+			});
+			const live = readSessionMarker(path);
+			assert.ok(live !== undefined);
+			assert.deepEqual(liveSharedOwners(live), [process.pid]);
+			assert.equal(liveLeases(live).length, 1);
+			assert.equal(hasLiveSessionOwner(live), true);
+
+			writeSessionMarker(path, {
+				...base,
+				leases: [{ id: "legacy-lease", pid: process.pid, sessionId: "root" }],
+			});
+			const legacy = readSessionMarker(path);
+			assert.ok(legacy !== undefined);
+			assert.deepEqual(liveSharedOwners(legacy), [process.pid]);
+			assert.equal(liveLeases(legacy).length, 1);
+			assert.equal(hasLiveSessionOwner(legacy), true);
+		},
+	);
+
+	nodeIt(
+		"reaps markers whose only owner is a recycled PID so a leaked shared host can stop",
+		{ skip: process.platform === "win32" },
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-recycled-reap-"));
+			fixtures.tempDirs.push(dir);
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				AGENT_BROWSER_NAMESPACE: undefined,
+				AGENT_BROWSER_CONFIG: undefined,
+			});
+			const recycledPath = sessionPath("recycled-reap", dir, env);
+			writeSessionMarker(recycledPath, {
+				port: 9222,
+				browserId: "/devtools/browser/fixture",
+				profileDir: join(dir, "profile"),
+				hostSession: "pi-shared-browser",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				ownerCreationTimes: { [String(process.pid)]: "stale-start-time" },
+				sharedClaims: [{ pid: process.pid, sessionId: "root", creationTime: "stale-start-time" }],
+				targetId: "T_RECYCLED",
+				ownedTargetIds: ["T_RECYCLED"],
+			});
+			const legacyPath = sessionPath("legacy-live", dir, env);
+			writeSessionMarker(legacyPath, {
+				port: 9222,
+				browserId: "/devtools/browser/fixture",
+				profileDir: join(dir, "profile"),
+				hostSession: "pi-shared-browser",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				targetId: "T_LEGACY",
+				ownedTargetIds: ["T_LEGACY"],
+			});
+			const closedTargets: string[] = [];
+			const summary = await reapDeadTabMarkers({
+				cwd: dir,
+				env,
+				callbacks: {
+					async closeRecordedTarget(record) {
+						closedTargets.push(...getOwnedTargets(record));
+						return { closed: true };
+					},
+					inspectActiveDaemonPid: async () => ({ status: "dead" }),
+					disconnectDaemon: async () => assert.fail("no daemon to disconnect"),
+				},
+			});
+			assert.equal(summary.reapedRecords.length, 1);
+			assert.deepEqual(closedTargets, ["T_RECYCLED"]);
+			assert.equal(existsSync(recycledPath), false);
+			assert.equal(existsSync(legacyPath), true);
+		},
+	);
+
+	nodeIt(
+		"deduplicates process identity reads within one ownership pass but re-reads on later passes",
+		{ skip: process.platform !== "darwin" },
+		(t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-owner-identity-pass-"));
+			fixtures.tempDirs.push(dir);
+			const countFile = join(dir, "ps-count");
+			const startFile = join(dir, "ps-start");
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			writeFileSync(startFile, startOne);
+			const ps = join(dir, "ps");
+			writeFileSync(
+				ps,
+				`#!/bin/sh
+printf x >> ${JSON.stringify(countFile)}
+cat ${JSON.stringify(startFile)}
+`,
+			);
+			chmodSync(ps, 0o755);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			assert.ok(child.pid !== undefined);
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const record = {
+				daemonOnly: true as const,
+				owners: [child.pid],
+				sharedOwners: [child.pid],
+				sharedClaims: [{ pid: child.pid, sessionId: "root", creationTime: startOne }],
+				leases: [{ id: "lease", pid: child.pid, sessionId: "root", creationTime: startOne }],
+				ownerCreationTimes: { [String(child.pid)]: startOne },
+			};
+			const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
+
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			try {
+				const claimed = claimSharedOwner(record, child.pid, "root");
+				assert.deepEqual(claimed.sharedOwners, [child.pid]);
+				assert.equal(psCalls(), 1, "one ownership pass must share its identity lookup");
+
+				writeFileSync(startFile, startTwo);
+				assert.deepEqual(liveSharedOwners(record), []);
+				assert.equal(psCalls(), 2, "later passes must refresh process identity");
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"prefetches all shared owner PIDs in one batch before claiming ownership",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-multi-owner-prefetch-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, startOne);
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const children = [0, 1].map(() =>
+				spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
+			);
+			t.after(() => {
+				for (const child of children) {
+					if (child.exitCode === null) {
+						child.kill("SIGTERM");
+					}
+				}
+			});
+			const firstPid = children[0]?.pid;
+			const secondPid = children[1]?.pid;
+			assert.ok(firstPid !== undefined && secondPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			const sessionName = "multi-owner-prefetch";
+			mkdirSync(join(dir, "profiles", ".pi-tabs"), { recursive: true });
+			writeSessionMarker(sessionPath(sessionName, dir, env), {
+				daemonOnly: true,
+				owners: [firstPid, secondPid],
+				sharedOwners: [firstPid, secondPid],
+				sharedClaims: [
+					{ pid: firstPid, sessionId: "root", creationTime: startOne },
+					{ pid: secondPid, sessionId: "root", creationTime: startOne },
+				],
+				leases: [
+					{ id: "lease-1", pid: firstPid, sessionId: "root", creationTime: startOne },
+					{ id: "lease-2", pid: secondPid, sessionId: "root", creationTime: startOne },
+				],
+				ownerCreationTimes: {
+					[String(firstPid)]: startOne,
+					[String(secondPid)]: startOne,
+				},
+			});
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			try {
+				const claimed = await withSharedSessionOwner(
+					{
+						sessionName,
+						ownerPid: firstPid,
+						sessionId: "root",
+						config: { mode: "shared", idleTimeoutMs: 0 },
+						cwd: dir,
+						env,
+					},
+					async (state) => state.record,
+				);
+				assert.deepEqual(
+					[...claimed.owners].sort((a, b) => a - b),
+					[firstPid, secondPid].sort((a, b) => a - b),
+				);
+				const ownerCalls = readFileSync(logFile, "utf8")
+					.trim()
+					.split("\n")
+					.filter((line) => line.includes(String(firstPid)) || line.includes(String(secondPid)));
+				assert.equal(ownerCalls.length, 1, ownerCalls.join("\n"));
+				assert.match(ownerCalls[0] ?? "", new RegExp(`${firstPid},${secondPid}`, "u"));
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"refreshes process identity inside the shared-session callback instead of across the lock",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-shared-pass-scope-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, startOne);
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			await withSharedSessionOwner(
+				{
+					sessionName: "shared-pass-scope",
+					ownerPid,
+					sessionId: "root",
+					config: { mode: "shared", idleTimeoutMs: 0 },
+					cwd: dir,
+					env,
+				},
+				async () => {
+					writeFileSync(startFile, startTwo);
+					assert.equal(readProcessCreationTimeSync(ownerPid, env, "darwin"), startTwo);
+				},
+			);
+		},
+	);
+
+	nodeIt(
+		"refreshes process identity inside runManaged instead of across its full lifetime",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-managed-pass-scope-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, startOne);
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			const runtime = initRuntime({ freshSessions: new Set() });
+			await runManaged(
+				{
+					runtime,
+					inventory: daemonInventory(dir, env),
+					sessionName: "managed-pass-scope",
+					ownerPid,
+					sessionId: "root",
+					isClose: false,
+					bypass: false,
+					root: "root",
+					env,
+				},
+				async () => {
+					writeFileSync(startFile, startTwo);
+					assert.equal(readProcessCreationTimeSync(ownerPid, env, "darwin"), startTwo);
+					return {
+						proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+					};
+				},
+			);
+		},
+	);
+
+	nodeIt(
+		"filters legacy sharedClaims against ownerCreationTimes when merging and retaining claims",
+		{ skip: process.platform !== "darwin" },
+		(t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-claim-filter-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, startOne);
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const pid = child.pid;
+			assert.ok(pid !== undefined);
+			writeFileSync(startFile, startTwo);
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			try {
+				const record = {
+					daemonOnly: true as const,
+					owners: [pid],
+					sharedOwners: [pid],
+					ownerCreationTimes: { [String(pid)]: startOne },
+					sharedClaims: [{ pid, sessionId: "root" }],
+				};
+				const claimed = claimSharedOwner(record, pid);
+				assert.deepEqual(claimed.sharedClaims, []);
+
+				const marker = join(dir, "release-marker.json");
+				const liveRecord = {
+					daemonOnly: true as const,
+					owners: [pid],
+					sharedOwners: [pid],
+					ownerCreationTimes: { [String(pid)]: startTwo },
+					sharedClaims: [{ pid, sessionId: "other-session" }],
+				};
+				assert.equal(releaseSharedOwner(marker, liveRecord, pid, "current-session"), false);
+				assert.deepEqual(readSessionMarker(marker)?.sharedClaims, [
+					{ pid, sessionId: "other-session" },
+				]);
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"deletes stale ownerCreationTimes when identity reads return undefined during claim or lease writes",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-stale-owner-times-"));
+			fixtures.tempDirs.push(dir);
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, "");
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			try {
+				const record = {
+					daemonOnly: true as const,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					ownerCreationTimes: { [String(ownerPid)]: "stale-start-time" },
+					sharedClaims: [{ pid: ownerPid, sessionId: "root", creationTime: "stale-start-time" }],
+				};
+				const claimed = claimSharedOwner(record, ownerPid, "root");
+				assert.equal(claimed.ownerCreationTimes?.[String(ownerPid)], undefined);
+				assert.deepEqual(claimed.sharedClaims, [{ pid: ownerPid, sessionId: "root" }]);
+				const { ownerCreationTimes: _staleTimes, ...recordBase } = record;
+				writeFileSync(startFile, "recovered-start-time");
+				assert.deepEqual(liveSharedOwners({ ...recordBase, ...claimed }), [ownerPid]);
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+			});
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+			const root = "root";
+			const sessionName = "managed-stale-owner-times";
+			const path = sessionPath(sessionName, dir, env);
+			writeSessionMarker(path, {
+				daemonOnly: true,
+				sessionName,
+				owners: [ownerPid],
+				sharedOwners: [ownerPid],
+				managedRoot: buildRootSessionName(root),
+				ownerCreationTimes: { [String(ownerPid)]: "stale-start-time" },
+				sharedClaims: [{ pid: ownerPid, sessionId: "root", creationTime: "stale-start-time" }],
+			});
+			const runtime = initRuntime({ freshSessions: new Set() });
+			await runManaged(
+				{
+					runtime,
+					inventory: daemonInventory(dir, env),
+					sessionName,
+					ownerPid,
+					sessionId: "root",
+					isClose: false,
+					bypass: false,
+					root,
+					env,
+				},
+				async () => ({
+					proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+				}),
+			);
+			assert.equal(readSessionMarker(path)?.ownerCreationTimes?.[String(ownerPid)], undefined);
+
+			const reloadRoot = "reload-root";
+			const rootSessionName = buildRootSessionName(reloadRoot);
+			const reloadPath = sessionPath(rootSessionName, dir, env);
+			writeSessionMarker(reloadPath, {
+				daemonOnly: true,
+				sessionName: rootSessionName,
+				managedRoot: rootSessionName,
+				owners: [ownerPid],
+				sharedOwners: [ownerPid],
+				leases: [{ id: "handoff-lease", pid: ownerPid, sessionId: reloadRoot, handoff: true }],
+				ownerCreationTimes: { [String(ownerPid)]: "stale-start-time" },
+				sharedClaims: [{ pid: ownerPid, sessionId: reloadRoot, creationTime: "stale-start-time" }],
+			});
+			assert.deepEqual(
+				await shutdownManaged({
+					sessionId: reloadRoot,
+					root: reloadRoot,
+					env,
+					cwd: dir,
+					runtime: initRuntime({ freshSessions: new Set() }),
+					ownerPid,
+					event: { type: "session_shutdown", reason: "reload" },
+				}),
+				[],
+			);
+			assert.equal(
+				readSessionMarker(reloadPath)?.ownerCreationTimes?.[String(ownerPid)],
+				undefined,
+			);
+		},
+	);
+
+	nodeIt(
+		"preserves live legacy sibling claims when learning or matching ownerCreationTimes",
+		{ skip: process.platform !== "darwin" },
+		(t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-live-legacy-claim-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, startOne);
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const pid = child.pid;
+			assert.ok(pid !== undefined);
+			const base = {
+				daemonOnly: true as const,
+				owners: [pid],
+				sharedOwners: [pid],
+				sharedClaims: [{ pid, sessionId: "sibling" }],
+			};
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			try {
+				const learned = claimSharedOwner(base, pid, "root");
+				assert.equal(learned.ownerCreationTimes?.[String(pid)], startOne);
+				const learnedClaims = learned.sharedClaims;
+				assert.ok(learnedClaims !== undefined);
+				assert.deepEqual(learnedClaims.map((entry) => entry.sessionId).sort(), ["root", "sibling"]);
+				const learnedSibling = learnedClaims.find((entry) => entry.sessionId === "sibling");
+				assert.ok(learnedSibling !== undefined);
+				assert.ok(
+					learnedSibling.creationTime === undefined || learnedSibling.creationTime === startOne,
+				);
+				assert.equal(
+					learnedClaims.find((entry) => entry.sessionId === "root")?.creationTime,
+					startOne,
+				);
+
+				const matched = claimSharedOwner(
+					{ ...base, ownerCreationTimes: { [String(pid)]: startOne } },
+					pid,
+					"root",
+				);
+				const matchedClaims = matched.sharedClaims;
+				assert.ok(matchedClaims !== undefined);
+				assert.deepEqual(matchedClaims.map((entry) => entry.sessionId).sort(), ["root", "sibling"]);
+				assert.equal(matched.ownerCreationTimes?.[String(pid)], startOne);
+
+				writeFileSync(startFile, startTwo);
+				const reused = claimSharedOwner(
+					{ ...base, ownerCreationTimes: { [String(pid)]: startOne } },
+					pid,
+					"root",
+				);
+				const reusedClaims = reused.sharedClaims;
+				assert.ok(reusedClaims !== undefined);
+				assert.deepEqual(
+					reusedClaims.map((entry) => entry.sessionId),
+					["root"],
+				);
+				assert.equal(reusedClaims[0]?.creationTime, startTwo);
+				assert.equal(reused.ownerCreationTimes?.[String(pid)], startTwo);
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"clears stale owner state in shared-session markers when the own PID lookup is unreadable",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-shared-stale-owner-times-"));
+			fixtures.tempDirs.push(dir);
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, "");
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			mkdirSync(join(dir, "profiles", ".pi-tabs"), { recursive: true });
+			const sessionName = "shared-stale-owner-times";
+			const path = sessionPath(sessionName, dir, env);
+			writeSessionMarker(path, {
+				daemonOnly: true,
+				sessionName,
+				owners: [ownerPid],
+				sharedOwners: [ownerPid],
+				ownerCreationTimes: { [String(ownerPid)]: "stale-start-time" },
+				sharedClaims: [{ pid: ownerPid, sessionId: "root", creationTime: "stale-start-time" }],
+			});
+			const record = await withSharedSessionOwner(
+				{
+					sessionName,
+					ownerPid,
+					sessionId: "root",
+					config: { mode: "shared", idleTimeoutMs: 0 },
+					cwd: dir,
+					env,
+				},
+				async (state) => state.record,
+			);
+			assert.equal(record.ownerCreationTimes?.[String(ownerPid)], undefined);
+			assert.deepEqual(record.sharedClaims, [{ pid: ownerPid, sessionId: "root" }]);
+			const persisted = readSessionMarker(path);
+			assert.equal(persisted?.ownerCreationTimes?.[String(ownerPid)], undefined);
+			assert.deepEqual(persisted?.sharedClaims, [{ pid: ownerPid, sessionId: "root" }]);
+			assert.ok(!JSON.stringify(persisted).includes("stale-start-time"));
+			writeFileSync(startFile, "recovered-start-time");
+			assert.deepEqual(liveSharedOwners(persisted), [ownerPid]);
+		},
+	);
+
+	nodeIt(
+		"preserves ownerCreationTimes for unrelated PIDs during lease and handoff writes",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-preserve-third-party-times-"));
+			fixtures.tempDirs.push(dir);
+			const thirdStart = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, "");
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const children = [0, 1].map(() =>
+				spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
+			);
+			t.after(() => {
+				for (const child of children) {
+					if (child.exitCode === null) {
+						child.kill("SIGTERM");
+					}
+				}
+			});
+			const ownerPid = children[0]?.pid;
+			const thirdPid = children[1]?.pid;
+			assert.ok(ownerPid !== undefined && thirdPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			mkdirSync(join(dir, "profiles", ".pi-tabs"), { recursive: true });
+			const root = "root";
+			const sessionName = "managed-preserve-third-party-times";
+			const path = sessionPath(sessionName, dir, env);
+			writeSessionMarker(path, {
+				daemonOnly: true,
+				sessionName,
+				owners: [ownerPid, thirdPid],
+				sharedOwners: [ownerPid, thirdPid],
+				managedRoot: buildRootSessionName(root),
+				ownerCreationTimes: {
+					[String(ownerPid)]: "stale-start-time",
+					[String(thirdPid)]: thirdStart,
+				},
+				sharedClaims: [
+					{ pid: ownerPid, sessionId: "root", creationTime: "stale-start-time" },
+					{ pid: thirdPid, sessionId: "root", creationTime: thirdStart },
+				],
+			});
+			const runtime = initRuntime({ freshSessions: new Set() });
+			await runManaged(
+				{
+					runtime,
+					inventory: daemonInventory(dir, env),
+					sessionName,
+					ownerPid,
+					sessionId: "root",
+					isClose: false,
+					bypass: false,
+					root,
+					env,
+				},
+				async () => ({
+					proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+				}),
+			);
+			const afterLease = readSessionMarker(path);
+			assert.ok(afterLease !== undefined);
+			assert.equal(afterLease.ownerCreationTimes?.[String(ownerPid)], undefined);
+			assert.equal(afterLease.ownerCreationTimes?.[String(thirdPid)], thirdStart);
+			assert.ok(afterLease.sharedOwners?.includes(thirdPid) === true);
+
+			const reloadRoot = "reload-preserve-third-party-times";
+			const rootSessionName = buildRootSessionName(reloadRoot);
+			const reloadPath = sessionPath(rootSessionName, dir, env);
+			writeSessionMarker(reloadPath, {
+				daemonOnly: true,
+				sessionName: rootSessionName,
+				managedRoot: rootSessionName,
+				owners: [ownerPid, thirdPid],
+				sharedOwners: [ownerPid, thirdPid],
+				leases: [
+					{ id: "handoff-lease", pid: ownerPid, sessionId: reloadRoot, handoff: true },
+					{ id: "third-lease", pid: thirdPid, sessionId: reloadRoot, creationTime: thirdStart },
+				],
+				ownerCreationTimes: {
+					[String(ownerPid)]: "stale-start-time",
+					[String(thirdPid)]: thirdStart,
+				},
+				sharedClaims: [
+					{ pid: ownerPid, sessionId: reloadRoot, creationTime: "stale-start-time" },
+					{ pid: thirdPid, sessionId: reloadRoot, creationTime: thirdStart },
+				],
+			});
+			assert.deepEqual(
+				await shutdownManaged({
+					sessionId: reloadRoot,
+					root: reloadRoot,
+					env,
+					cwd: dir,
+					runtime: initRuntime({ freshSessions: new Set() }),
+					ownerPid,
+					event: { type: "session_shutdown", reason: "reload" },
+				}),
+				[],
+			);
+			const afterHandoff = readSessionMarker(reloadPath);
+			assert.equal(afterHandoff?.ownerCreationTimes?.[String(ownerPid)], undefined);
+			assert.equal(afterHandoff?.ownerCreationTimes?.[String(thirdPid)], thirdStart);
+		},
+	);
+
+	nodeIt(
+		"strips stale owner stamps across all structures and recognizes recovered live owners",
+		{ skip: process.platform !== "darwin" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-recovered-owner-stamps-"));
+			fixtures.tempDirs.push(dir);
+			const startOne = "Tue Jan  1 01:02:03 2030";
+			const startTwo = "Wed Jan  2 04:05:06 2031";
+			const startFile = join(dir, "ps-start");
+			const logFile = join(dir, "ps.log");
+			writeFileSync(startFile, "");
+			writeFileSync(logFile, "");
+			installFakePs(dir, startFile, logFile);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const env = createIsolatedTestEnv({
+				PATH: `${dir}:${previousPath ?? ""}`,
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			mkdirSync(join(dir, "profiles", ".pi-tabs"), { recursive: true });
+			const root = "root";
+			const managedRoot = buildRootSessionName(root);
+			const assertRecovered = (persisted: SharedSessionRecord | undefined): void => {
+				assert.ok(persisted !== undefined);
+				assert.deepEqual(liveSharedOwners(persisted), [ownerPid]);
+				assert.equal(hasLiveSessionOwner(persisted), true);
+			};
+			try {
+				const sessionA = "combo-managed-managed";
+				const pathA = sessionPath(sessionA, dir, env);
+				writeSessionMarker(pathA, {
+					daemonOnly: true,
+					sessionName: sessionA,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					managedRoot,
+					leases: [
+						{
+							id: "old-managed-lease",
+							pid: ownerPid,
+							sessionId: "old-root",
+							creationTime: startOne,
+						},
+					],
+					ownerCreationTimes: { [String(ownerPid)]: startOne },
+				});
+				await runManaged(
+					{
+						runtime: initRuntime({ freshSessions: new Set() }),
+						inventory: daemonInventory(dir, env),
+						sessionName: sessionA,
+						ownerPid,
+						sessionId: "new-root",
+						isClose: false,
+						bypass: false,
+						root,
+						env,
+					},
+					async () => ({
+						proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+					}),
+				);
+				const persistedA = readSessionMarker(pathA);
+				assert.ok(persistedA !== undefined);
+				assert.equal(persistedA.ownerCreationTimes?.[String(ownerPid)], undefined);
+				assert.ok(persistedA.leases !== undefined);
+				assert.ok(persistedA.leases.some((lease) => lease.id === "old-managed-lease"));
+				assert.ok(persistedA.leases.every((lease) => lease.creationTime === undefined));
+				writeFileSync(startFile, startTwo);
+				assertRecovered(persistedA);
+
+				writeFileSync(startFile, "");
+				const sessionB = "combo-shared-claim-managed-lease";
+				const pathB = sessionPath(sessionB, dir, env);
+				writeSessionMarker(pathB, {
+					daemonOnly: true,
+					sessionName: sessionB,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					managedRoot,
+					sharedClaims: [{ pid: ownerPid, sessionId: "old-root", creationTime: startOne }],
+					ownerCreationTimes: { [String(ownerPid)]: startOne },
+				});
+				await runManaged(
+					{
+						runtime: initRuntime({ freshSessions: new Set() }),
+						inventory: daemonInventory(dir, env),
+						sessionName: sessionB,
+						ownerPid,
+						sessionId: "new-root",
+						isClose: false,
+						bypass: false,
+						root,
+						env,
+					},
+					async () => ({
+						proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+					}),
+				);
+				const persistedB = readSessionMarker(pathB);
+				assert.ok(persistedB !== undefined);
+				assert.equal(persistedB.ownerCreationTimes?.[String(ownerPid)], undefined);
+				assert.ok(persistedB.sharedClaims !== undefined);
+				assert.ok(persistedB.sharedClaims.some((claim) => claim.sessionId === "old-root"));
+				assert.ok(persistedB.sharedClaims.every((claim) => claim.creationTime === undefined));
+				assert.ok((persistedB.leases ?? []).every((lease) => lease.creationTime === undefined));
+				writeFileSync(startFile, startTwo);
+				assertRecovered(persistedB);
+
+				writeFileSync(startFile, "");
+				const sessionC = "combo-managed-lease-shared-claim";
+				const pathC = sessionPath(sessionC, dir, env);
+				writeSessionMarker(pathC, {
+					daemonOnly: true,
+					sessionName: sessionC,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					managedRoot,
+					leases: [
+						{
+							id: "old-managed-lease",
+							pid: ownerPid,
+							sessionId: "old-root",
+							creationTime: startOne,
+						},
+					],
+					ownerCreationTimes: { [String(ownerPid)]: startOne },
+				});
+				await withSharedSessionOwner(
+					{
+						sessionName: sessionC,
+						ownerPid,
+						sessionId: "root",
+						config: { mode: "shared", idleTimeoutMs: 0 },
+						cwd: dir,
+						env,
+					},
+					async (state) => state.record,
+				);
+				const persistedC = readSessionMarker(pathC);
+				assert.ok(persistedC !== undefined);
+				assert.equal(persistedC.ownerCreationTimes?.[String(ownerPid)], undefined);
+				assert.ok(persistedC.leases !== undefined);
+				assert.ok(persistedC.leases.some((lease) => lease.id === "old-managed-lease"));
+				assert.ok(persistedC.leases.every((lease) => lease.creationTime === undefined));
+				assert.ok(
+					(persistedC.sharedClaims ?? []).every((claim) => claim.creationTime === undefined),
+				);
+				writeFileSync(startFile, startTwo);
+				assertRecovered(persistedC);
+
+				writeFileSync(startFile, "");
+				const pathD = join(dir, "release-stale-stamps.json");
+				writeSessionMarker(pathD, {
+					daemonOnly: true,
+					sessionName: "release-stale-stamps",
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					managedRoot,
+					leases: [
+						{
+							id: "sibling-lease",
+							pid: ownerPid,
+							sessionId: "sibling",
+							creationTime: startOne,
+						},
+					],
+					sharedClaims: [{ pid: ownerPid, sessionId: "sibling", creationTime: startOne }],
+					ownerCreationTimes: { [String(ownerPid)]: startOne },
+				});
+				const recordD = readSessionMarker(pathD);
+				assert.ok(recordD !== undefined);
+				assert.equal(releaseSharedOwner(pathD, recordD, ownerPid, "current-session"), false);
+				const persistedD = readSessionMarker(pathD);
+				assert.ok(persistedD !== undefined);
+				assert.equal(persistedD.ownerCreationTimes?.[String(ownerPid)], undefined);
+				assert.ok(persistedD.leases?.every((lease) => lease.creationTime === undefined) === true);
+				assert.ok(
+					persistedD.sharedClaims?.every((claim) => claim.creationTime === undefined) === true,
+				);
+				writeFileSync(startFile, startTwo);
+				assertRecovered(persistedD);
+
+				const mixed: SharedSessionRecord = {
+					daemonOnly: true,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					sharedClaims: [{ pid: ownerPid, sessionId: "old", creationTime: startOne }],
+					leases: [{ id: "new", pid: ownerPid, sessionId: "new" }],
+				};
+				assert.deepEqual(liveSharedOwners(mixed), [ownerPid]);
+				assert.equal(hasLiveSessionOwner(mixed), true);
+			} finally {
+				if (previousPath === undefined) {
+					delete process.env.PATH;
+				} else {
+					process.env.PATH = previousPath;
+				}
+			}
+		},
+	);
+
+	nodeIt(
+		"rejects legacy unstamped claims when ownerCreationTimes detects PID reuse",
+		{ skip: process.platform === "win32" },
+		(t) => {
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const record: SharedSessionRecord = {
+				daemonOnly: true,
+				owners: [ownerPid],
+				sharedOwners: [ownerPid],
+				sharedClaims: [{ pid: ownerPid, sessionId: "dead-legacy" }],
+				ownerCreationTimes: { [String(ownerPid)]: "Mon Jan  1 00:00:00 2020" },
+			};
+			assert.equal(isLiveOwnerPid(record, ownerPid), false);
+			assert.deepEqual(liveSharedOwners(record), []);
+			assert.equal(hasLiveSessionOwner(record), false);
+		},
+	);
+
+	nodeIt(
+		"does not rebuild stale ownerCreationTimes from claims when an unstamped lease exists",
+		{ skip: process.platform === "win32" },
+		(t) => {
+			const children = [0, 1].map(() =>
+				spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
+			);
+			t.after(() => {
+				for (const child of children) {
+					if (child.exitCode === null) {
+						child.kill("SIGTERM");
+					}
+				}
+			});
+			const ownerPid = children[0]?.pid;
+			const otherPid = children[1]?.pid;
+			assert.ok(ownerPid !== undefined && otherPid !== undefined);
+			const record: SharedSessionRecord = {
+				daemonOnly: true,
+				owners: [ownerPid, otherPid],
+				sharedOwners: [ownerPid, otherPid],
+				sharedClaims: [
+					{
+						pid: ownerPid,
+						sessionId: "old-session",
+						creationTime: "Mon Jan  1 00:00:00 2020",
+					},
+				],
+				leases: [{ id: "new-lease", pid: ownerPid, sessionId: "new-session" }],
+			};
+			const claimed = claimSharedOwner(record, otherPid, "other-session");
+			assert.equal(claimed.ownerCreationTimes?.[String(ownerPid)], undefined);
+			const persisted: SharedSessionRecord = { ...record, ...claimed };
+			assert.deepEqual(
+				liveSharedOwners(persisted).sort((a, b) => a - b),
+				[ownerPid, otherPid].sort((a, b) => a - b),
+			);
+		},
+	);
+
+	nodeIt("pending approval attachment writes omit stale ownerCreationTimes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-approval-owner-times-"));
+		fixtures.tempDirs.push(dir);
+		const env = createIsolatedTestEnv({
+			HOME: dir,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+			AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+		});
+		const path = join(dir, "approval-marker.json");
+		const stale = "Mon Jan  1 00:00:00 2020";
+		const result = await recordAttachmentAttempt({
+			path,
+			prev: {
+				sessionName: "approval-session",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				ownerCreationTimes: { [String(process.pid)]: stale },
+				port: 9222,
+				browserId: "/devtools/browser/test",
+			},
+			host: { port: 9222, browserId: "/devtools/browser/test" },
+			ownership: { owners: [process.pid], sharedOwners: [process.pid] },
+			sessionName: "approval-session",
+			cwd: dir,
+			env,
+			existingTarget: undefined,
+			attempt: {
+				approval: { id: "approval-1", action: "click" },
+				proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+			},
+		});
+		assert.ok(result !== undefined);
+		const saved = readSessionMarker(path);
+		assert.ok(saved !== undefined);
+		assert.equal(saved.ownerCreationTimes?.[String(process.pid)], undefined);
+		assert.equal(saved.pendingApproval?.id, "approval-1");
+	});
+
+	nodeIt(
+		"releaseSharedOwner omits stale ownerCreationTimes when releasing the last stamped owner",
+		{ skip: process.platform === "win32" },
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-release-owner-times-"));
+			fixtures.tempDirs.push(dir);
+			const path = join(dir, "release-marker.json");
+			const stale = "Mon Jan  1 00:00:00 2020";
+			const record: SharedSessionRecord = {
+				daemonOnly: true,
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				ownerCreationTimes: { [String(process.pid)]: stale },
+				sharedClaims: [{ pid: process.pid, sessionId: "current-session", creationTime: stale }],
+			};
+			assert.equal(releaseSharedOwner(path, record, process.pid, "current-session"), true);
+			const saved = readSessionMarker(path);
+			assert.ok(saved !== undefined);
+			assert.equal(saved.ownerCreationTimes?.[String(process.pid)], undefined);
+		},
+	);
+
+	nodeIt(
+		"backfills unstamped siblings with freshly verified owner identity",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-verified-owner-backfill-"));
+			fixtures.tempDirs.push(dir);
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const ownerPid = child.pid;
+			assert.ok(ownerPid !== undefined);
+			const env = createIsolatedTestEnv({
+				PATH: process.env.PATH ?? "",
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
+			});
+			mkdirSync(join(dir, "profiles", ".pi-tabs"), { recursive: true });
+			const root = "root";
+			const managedRoot = buildRootSessionName(root);
+			const sessionName = "verified-owner-managed";
+			const path = sessionPath(sessionName, dir, env);
+			writeSessionMarker(path, {
+				daemonOnly: true,
+				sessionName,
+				owners: [ownerPid],
+				sharedOwners: [ownerPid],
+				managedRoot,
+				sharedClaims: [{ pid: ownerPid, sessionId: "legacy" }],
+				leases: [{ id: "legacy-lease", pid: ownerPid, sessionId: "legacy" }],
+			});
+			const fresh = readProcessCreationTimeSync(ownerPid, env);
+			assert.ok(fresh !== undefined);
+			await runManaged(
+				{
+					runtime: initRuntime({ freshSessions: new Set() }),
+					inventory: daemonInventory(dir, env),
+					sessionName,
+					ownerPid,
+					sessionId: "root",
+					isClose: false,
+					bypass: false,
+					root,
+					env,
+				},
+				async () => ({
+					proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+				}),
+			);
+			const persisted = readSessionMarker(path);
+			assert.ok(persisted !== undefined);
+			assert.equal(persisted.ownerCreationTimes?.[String(ownerPid)], fresh);
+			assert.ok(persisted.sharedClaims?.every((claim) => claim.creationTime === fresh) === true);
+			assert.ok(persisted.leases?.every((lease) => lease.creationTime === fresh) === true);
+
+			const claimed = claimSharedOwner(
+				{
+					daemonOnly: true,
+					owners: [ownerPid],
+					sharedOwners: [ownerPid],
+					managedRoot,
+					sharedClaims: [{ pid: ownerPid, sessionId: "legacy" }],
+					leases: [{ id: "legacy-lease", pid: ownerPid, sessionId: "legacy" }],
+				},
+				ownerPid,
+				"root",
+			);
+			assert.equal(claimed.ownerCreationTimes?.[String(ownerPid)], fresh);
+			assert.ok(claimed.sharedClaims?.every((claim) => claim.creationTime === fresh) === true);
+			assert.ok(claimed.leases?.every((lease) => lease.creationTime === fresh) === true);
+		},
+	);
+
+	nodeIt("backfills only unstamped claims and leases without overwriting explicit stamps", () => {
+		const claims = [
+			{ pid: 42, sessionId: "legacy" },
+			{ pid: 42, sessionId: "stamped", creationTime: "explicit" },
+		];
+		assert.deepEqual(backfillClaimCreationTimeForPid(claims, 42, "fresh"), [
+			{ pid: 42, sessionId: "legacy", creationTime: "fresh" },
+			{ pid: 42, sessionId: "stamped", creationTime: "explicit" },
+		]);
+		const leases = [
+			{ id: "legacy", pid: 42, sessionId: "legacy" },
+			{
+				id: "stamped",
+				pid: 42,
+				sessionId: "stamped",
+				handoff: true,
+				creationTime: "explicit",
+			},
+		];
+		assert.deepEqual(backfillLeaseCreationTimeForPid(leases, 42, "fresh"), [
+			{ id: "legacy", pid: 42, sessionId: "legacy", creationTime: "fresh" },
+			{
+				id: "stamped",
+				pid: 42,
+				sessionId: "stamped",
+				handoff: true,
+				creationTime: "explicit",
+			},
+		]);
+	});
 });

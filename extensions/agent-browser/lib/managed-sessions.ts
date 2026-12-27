@@ -3,10 +3,15 @@ import { randomUUID } from "node:crypto";
 import { SHUTDOWN_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { buildRootSessionName } from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
+import {
+	readProcessCreationTimeSync,
+	runWithProcessIdentityPassAsync,
+} from "./process-identity.js";
 import { withSessionLock } from "./profile-lock.js";
 import { listTabMarkerFiles, removeClosedSession } from "./shared-reap.js";
 import {
 	closeSucceeded,
+	collectSharedRecordPids,
 	scopedMarkerPath,
 	liveLeases,
 	liveSharedOwners,
@@ -19,8 +24,14 @@ import {
 import {
 	readSessionMarker,
 	writeSessionMarker,
+	backfillLeaseCreationTimeForPid,
+	filterClaimsByOwnerCreationTimes,
 	type ManagedLease,
 	type SharedSessionRecord,
+	withoutLeaseCreationTimeForPid,
+	withoutOwnerCreationTimes,
+	withoutOwnerPidCreationTimes,
+	withOwnerPidCreationTime,
 } from "./tab-sync.js";
 
 interface ManagedSession extends DaemonInventory {
@@ -74,16 +85,44 @@ function forget(runtime: Runtime, key: string): void {
 function withLeases(
 	record: SharedSessionRecord,
 	leases: readonly ManagedLease[],
+	ownerPid: number,
 ): SharedSessionRecord {
-	const { leases: _previous, sharedOwners: _shared, managedRoot, ...base } = record;
+	const verifiedCreationTime = readProcessCreationTimeSync(ownerPid);
+	const cleanedRecord =
+		verifiedCreationTime === undefined
+			? withoutOwnerPidCreationTimes(record, ownerPid)
+			: withOwnerPidCreationTime(record, ownerPid, verifiedCreationTime);
+	const recordedCreationTime = record.ownerCreationTimes?.[String(ownerPid)];
+	let cleanedLeases: readonly ManagedLease[];
+	if (verifiedCreationTime === undefined) {
+		cleanedLeases = withoutLeaseCreationTimeForPid(leases, ownerPid) ?? [];
+	} else if (recordedCreationTime === undefined || recordedCreationTime === verifiedCreationTime) {
+		cleanedLeases =
+			backfillLeaseCreationTimeForPid(leases, ownerPid, verifiedCreationTime) ?? leases;
+	} else {
+		cleanedLeases = leases;
+	}
+	const {
+		leases: _previous,
+		sharedOwners: _shared,
+		ownerCreationTimes: _previousTimes,
+		managedRoot,
+		...base
+	} = cleanedRecord;
+	const computed = ownership(
+		liveSharedOwners(cleanedRecord),
+		cleanedLeases,
+		cleanedLeases.length > 0 ? managedRoot : undefined,
+		filterClaimsByOwnerCreationTimes(
+			cleanedRecord.sharedClaims,
+			cleanedRecord.ownerCreationTimes,
+			readProcessCreationTimeSync,
+		),
+		cleanedRecord.ownerCreationTimes,
+	);
 	return {
 		...base,
-		...ownership(
-			liveSharedOwners(record),
-			leases,
-			leases.length > 0 ? managedRoot : undefined,
-			record.sharedClaims,
-		),
+		...computed,
 	};
 }
 
@@ -160,8 +199,18 @@ function registerLease(request: TrackingRequest, path: string): void {
 	const leases = liveLeases(current);
 	const own = leaseOwner(leases, request);
 	const others = leases.filter((lease) => !own(lease));
+	const creationTime = readProcessCreationTimeSync(ownerPid);
+	const { ownerCreationTimes, ...currentBase } = current ?? {
+		daemonOnly: true as const,
+		owners: [],
+	};
+	const nextCreationTimes =
+		creationTime === undefined
+			? withoutOwnerCreationTimes(ownerCreationTimes, [ownerPid])
+			: ownerCreationTimes;
 	const record: SharedSessionRecord = {
-		...(current ?? { daemonOnly: true, owners: [] }),
+		...currentBase,
+		...(nextCreationTimes !== undefined ? { ownerCreationTimes: nextCreationTimes } : {}),
 		sessionName,
 		...inventory,
 		managedRoot: buildRootSessionName(root),
@@ -169,10 +218,19 @@ function registerLease(request: TrackingRequest, path: string): void {
 	};
 	writeSessionMarker(
 		path,
-		withLeases(record, [
-			...others,
-			{ id: runtime.instance, pid: ownerPid, sessionId: request.sessionId },
-		]),
+		withLeases(
+			record,
+			[
+				...others,
+				{
+					id: runtime.instance,
+					pid: ownerPid,
+					sessionId: request.sessionId,
+					...(creationTime !== undefined ? { creationTime } : {}),
+				},
+			],
+			ownerPid,
+		),
 	);
 }
 
@@ -186,7 +244,7 @@ function finishClose(request: TrackingRequest, path: string, session: ManagedSes
 		(lease) => lease.id !== runtime.instance || !sameSession(lease, request),
 	);
 	if (record !== undefined && (others.length > 0 || hasSharedState(record))) {
-		writeSessionMarker(path, withLeases(record, others));
+		writeSessionMarker(path, withLeases(record, others, request.ownerPid));
 	} else {
 		removeClosedSession(path, record);
 	}
@@ -200,10 +258,28 @@ export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	const { inventory, sessionName, env } = request;
 	const path = scopedMarkerPath(sessionName, inventory, env);
 	const session = track(request, path);
-	await withSessionLock(`${path}.lock`, async () => registerLease(request, path), request.signal);
+	await withSessionLock(
+		`${path}.lock`,
+		async () => {
+			const current = readSessionMarker(path);
+			await runWithProcessIdentityPassAsync(
+				collectSharedRecordPids(current, [request.ownerPid]),
+				() => registerLease(request, path),
+				env,
+			);
+		},
+		request.signal,
+	);
 	const result = await run();
 	if (request.isClose && closeSucceeded(result.proc)) {
-		await withSessionLock(`${path}.lock`, async () => finishClose(request, path, session));
+		await withSessionLock(`${path}.lock`, async () => {
+			const current = readSessionMarker(path);
+			await runWithProcessIdentityPassAsync(
+				collectSharedRecordPids(current, [request.ownerPid]),
+				() => finishClose(request, path, session),
+				env,
+			);
+		});
 	}
 	return result;
 }
@@ -260,34 +336,49 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 		forget(runtime, path);
 		return;
 	}
-	const leases = liveLeases(record);
-	const own = leaseOwner(leases, options);
-	const handoff = () =>
-		writeSessionMarker(
-			path,
-			withLeases(
+	type ReleasePlan =
+		| { readonly kind: "keep"; readonly record: SharedSessionRecord }
+		| { readonly kind: "others"; readonly record: SharedSessionRecord }
+		| { readonly kind: "close"; readonly handoffRecord: SharedSessionRecord };
+	const plan = await runWithProcessIdentityPassAsync(
+		collectSharedRecordPids(record, [options.ownerPid]),
+		(): ReleasePlan => {
+			const leases = liveLeases(record);
+			const own = leaseOwner(leases, options);
+			const handoffRecord = withLeases(
 				record,
 				leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
-			),
-		);
-	if (keepSession(record, event)) {
-		handoff();
+				options.ownerPid,
+			);
+			if (keepSession(record, event)) {
+				return { kind: "keep", record: handoffRecord };
+			}
+			const others = leases.filter((entry) => !own(entry));
+			if (others.length > 0 || hasSharedState(record)) {
+				return { kind: "others", record: withLeases(record, others, options.ownerPid) };
+			}
+			return { kind: "close", handoffRecord };
+		},
+		env,
+	);
+	if (plan.kind === "keep") {
+		writeSessionMarker(path, plan.record);
 		return;
 	}
-	const others = leases.filter((entry) => !own(entry));
-	if (others.length > 0 || hasSharedState(record)) {
-		writeSessionMarker(path, withLeases(record, others));
-	} else {
-		try {
-			await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env));
-		} catch (error) {
-			if (event.reason === "reload") {
-				handoff();
-			}
-			throw error;
-		}
-		removeClosedSession(path, record);
+	if (plan.kind === "others") {
+		writeSessionMarker(path, plan.record);
+		forget(runtime, path);
+		return;
 	}
+	try {
+		await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env));
+	} catch (error) {
+		if (event.reason === "reload") {
+			writeSessionMarker(path, plan.handoffRecord);
+		}
+		throw error;
+	}
+	removeClosedSession(path, record);
 	forget(runtime, path);
 }
 

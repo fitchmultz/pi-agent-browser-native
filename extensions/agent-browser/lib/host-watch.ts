@@ -10,10 +10,25 @@ const label = (dir: string, pid: number) => `pi-agent-browser-watch:${pid}:${dir
 
 // The shell is only a wakeup filter. The CLI re-reads and locks the records before cleanup.
 // JSON emitted by writeSessionMarker is compact and owners is always a numeric array.
-const WATCH = `
+export const HOST_WATCH_SCRIPT = `
 host=$1 profile=$2 session=$3 interval=$4 grace=$5 tabs=$6 needle=$7 node=$8 cli=$9
 trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null; fi; exit 0' TERM
 set -f
+has_identity() {
+  pid=$1
+  created=$2
+  if [ -r /proc/self/stat ]; then
+    [ -r "/proc/$pid/stat" ] || return 1
+    stat=
+    IFS= read -r stat < "/proc/$pid/stat" || [ -n "$stat" ] || return 1
+    rest=\${stat##*) }
+    actual=$(printf '%s\\n' "$rest" | cut -d' ' -f20)
+  else
+    actual=$(LC_ALL=C TZ=UTC ps -ww -p "$pid" -o lstart= 2>/dev/null) || return 1
+    actual=$(printf '%s\\n' "$actual" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  fi
+  [ -n "$actual" ] && [ "$actual" = "$created" ]
+}
 has_owner() {
   found=0
   set +f
@@ -29,7 +44,17 @@ has_owner() {
     IFS=,
     for pid in $owners; do
       case "$pid" in ''|*[!0-9]*) continue ;; esac
-      if kill -0 "$pid" 2>/dev/null; then return 0; fi
+      created=
+      case "$line" in
+        *'"ownerCreationTimes":'*)
+          created=$(printf '%s\\n' "$line" | sed -n 's/.*"ownerCreationTimes":{[^}]*"'"$pid"'":"\\([^"]*\\)".*/\\1/p')
+          ;;
+      esac
+      if [ -n "$created" ]; then
+        if has_identity "$pid" "$created"; then return 0; fi
+      elif kill -0 "$pid" 2>/dev/null; then
+        return 0
+      fi
     done
   done
   return 1
@@ -143,7 +168,7 @@ export function startHostWatch(
 		"/bin/sh",
 		[
 			"-c",
-			WATCH,
+			HOST_WATCH_SCRIPT,
 			label(profileDir, pid),
 			String(pid),
 			profileDir,
