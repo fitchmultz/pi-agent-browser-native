@@ -3,6 +3,7 @@ import {
 	accessSync,
 	closeSync,
 	constants,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	renameSync,
@@ -10,7 +11,7 @@ import {
 	statSync,
 	writeSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface AtomicWriteHandle {
 	readonly targetPath: string;
@@ -52,12 +53,15 @@ function ensureTargetParent(targetPath: string): void {
 }
 
 function assertReplacementTarget(targetPath: string): void {
-	const stats = statSync(targetPath, { throwIfNoEntry: false });
+	const stats = lstatSync(targetPath, { throwIfNoEntry: false });
 	if (stats === undefined) {
 		return;
 	}
 	if (stats.isDirectory()) {
 		throw new Error(`Output target is a directory: ${targetPath}`);
+	}
+	if (!stats.isFile()) {
+		throw new Error(`Output target is not a regular file: ${targetPath}`);
 	}
 	accessSync(targetPath, constants.W_OK);
 }
@@ -65,21 +69,17 @@ function assertReplacementTarget(targetPath: string): void {
 export function openAtomicWrite(targetPath: string): AtomicWriteHandle {
 	ensureTargetParent(targetPath);
 	assertReplacementTarget(targetPath);
-	const tempPath = join(dirname(targetPath), `.${basename(targetPath)}.${randomUUID()}.tmp`);
+	const tempPath = join(dirname(targetPath), `.agent-browser-${randomUUID()}.tmp`);
 	const fd = openSync(tempPath, "wx", 0o600);
 	return { targetPath, tempPath, fd };
 }
 
 export function commitAtomicWrite(handle: AtomicWriteHandle): void {
-	let closed = false;
 	try {
+		// A single close attempt: POSIX may release the descriptor even when close reports an error.
 		closeSync(handle.fd);
-		closed = true;
 		renameSync(handle.tempPath, handle.targetPath);
 	} catch (error) {
-		if (!closed) {
-			closeFdQuietly(handle.fd);
-		}
 		removeFileQuietly(handle.tempPath);
 		throw error;
 	}

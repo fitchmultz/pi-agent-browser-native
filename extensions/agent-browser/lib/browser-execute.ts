@@ -50,7 +50,7 @@ import {
 	sessionKey,
 	type BrowserToolRuntime,
 } from "./managed-sessions.js";
-import { applyOutputPathOrTruncate } from "./output-save.js";
+import { applyOutputPathOrTruncate, prependWarning } from "./output-save.js";
 import {
 	daemonInventory,
 	type DaemonInventory,
@@ -119,8 +119,15 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
 	const rawText = formatSharedCloseRawText(sessionName, closed);
-	const { visibleText, savedPath } = applyOutputPathOrTruncate(rawText, ctx.outputPath, ctx.cwd);
-	const text = pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session.");
+	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
+		rawText,
+		ctx.outputPath,
+		ctx.cwd,
+	);
+	const text = prependWarning(
+		saveWarning,
+		pickNonEmpty(visibleText, closed.closed ? "OK" : "Failed to close session."),
+	);
 	const exitCode = closed.closed ? 0 : 1;
 	return {
 		isError: !closed.closed,

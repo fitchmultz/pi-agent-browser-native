@@ -13,6 +13,7 @@ import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
 	createTestToolContext,
+	expectRecord,
 	getFirstText,
 	parseJsonRecord,
 } from "../helpers.js";
@@ -327,6 +328,35 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			assert.ok(cdp.closedTargets.includes("T3"));
 			assert.ok(cdp.closedTargets.includes("T4"));
 			assert.ok(!cdp.closedTargets.includes("T_OTHER"), "shutdown must never close unowned tabs");
+
+			const reopen = await tool.execute(
+				"s10",
+				{ args: ["tab", "new", "https://second.example"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(reopen.isError, false);
+			const closeSaveFail = await tool.execute(
+				"s11",
+				{ args: ["close"], outputPath: dir },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(closeSaveFail.isError, false);
+			assert.equal(closeSaveFail.details.exitCode, 0);
+			assert.equal(closeSaveFail.details.outputPath, undefined);
+			const closeSaveFailText = getFirstText(closeSaveFail.content);
+			assert.match(
+				closeSaveFailText,
+				/Warning: Failed to save output to .*after command execution/u,
+			);
+			assert.match(closeSaveFailText, /Closed session tab/u);
+			assert.equal(
+				expectRecord(closeSaveFail.structuredContent, "closeSaveFail.structuredContent").outputPath,
+				undefined,
+			);
 		},
 	);
 

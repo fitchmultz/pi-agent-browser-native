@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, {
 	chmodSync,
 	closeSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -1620,7 +1623,9 @@ console.log(JSON.stringify({
 		writeFileSync(savedPath, "existing caller artifact");
 		const fd = openSync(file, "r");
 		const originalClose = fs.closeSync;
+		const closedFds: number[] = [];
 		t.mock.method(fs, "closeSync", (targetFd: number) => {
+			closedFds.push(targetFd);
 			originalClose(targetFd);
 			throw new Error("deferred close failure");
 		});
@@ -1656,8 +1661,42 @@ console.log(JSON.stringify({
 		assert.equal(spill.head, "close failure preview");
 		assert.equal(existsSync(savedPath), true);
 		assert.equal(readFileSync(savedPath, "utf8"), "existing caller artifact");
+		assert.equal(closedFds.length, 1, "failed closeSync must not be retried");
 		assert.deepEqual(
 			readdirSync(dir).filter((name) => name.includes(".tmp")),
+			[],
+		);
+	});
+
+	nodeIt("writes NAME_MAX targets and rejects existing non-regular output targets", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-atomic-edge-"));
+		tempDirs.push(dir);
+		const longTarget = join(dir, "a".repeat(255));
+		const applied = applyOutputPathOrTruncate("long target output", longTarget, dir);
+		assert.equal(applied.saveWarning, undefined);
+		assert.equal(applied.savedPath, longTarget);
+		assert.equal(readFileSync(longTarget, "utf8"), "long target output");
+
+		const victim = join(dir, "victim.txt");
+		writeFileSync(victim, "victim bytes");
+		const link = join(dir, "link.txt");
+		symlinkSync(victim, link);
+		const symlinkResult = applyOutputPathOrTruncate("replacement", link, dir);
+		assert.equal(symlinkResult.savedPath, undefined);
+		assert.match(symlinkResult.saveWarning ?? "", /not a regular file/u);
+		assert.equal(lstatSync(link).isSymbolicLink(), true);
+		assert.equal(readFileSync(victim, "utf8"), "victim bytes");
+
+		if (process.platform !== "win32") {
+			const fifo = join(dir, "pipe");
+			execFileSync("mkfifo", [fifo]);
+			const fifoResult = applyOutputPathOrTruncate("replacement", fifo, dir);
+			assert.equal(fifoResult.savedPath, undefined);
+			assert.match(fifoResult.saveWarning ?? "", /not a regular file/u);
+			assert.equal(lstatSync(fifo).isFIFO(), true);
+		}
+		assert.deepEqual(
+			readdirSync(dir).filter((name) => name.includes(".agent-browser-")),
 			[],
 		);
 	});
