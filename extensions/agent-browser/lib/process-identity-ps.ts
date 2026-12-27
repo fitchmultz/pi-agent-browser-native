@@ -59,7 +59,11 @@ function isRetryableBatchError(error: unknown): boolean {
 	if ("signal" in error && typeof error.signal === "string" && error.signal.length > 0) {
 		return false;
 	}
-	return "code" in error && (typeof error.code === "number" || error.code === "E2BIG");
+	return "code" in error && typeof error.code === "number";
+}
+
+function isArgListTooLongError(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "E2BIG";
 }
 
 async function readPsCreationTimesPerPid(
@@ -79,6 +83,21 @@ async function readPsCreationTimesPerPid(
 	};
 	const workerCount = Math.min(PS_FALLBACK_CONCURRENCY, pids.length);
 	await Promise.all(Array.from({ length: workerCount }, () => worker()));
+	return values;
+}
+
+async function readSplitPsCreationTimesAsync(
+	pids: readonly number[],
+	env: NodeJS.ProcessEnv,
+): Promise<Map<number, string | undefined>> {
+	const middle = Math.ceil(pids.length / 2);
+	const values = new Map<number, string | undefined>();
+	for (const half of [pids.slice(0, middle), pids.slice(middle)]) {
+		const halfValues = await readPsCreationTimesAsync(half, env);
+		for (const [pid, creationTime] of halfValues) {
+			values.set(pid, creationTime);
+		}
+	}
 	return values;
 }
 
@@ -105,6 +124,9 @@ export async function readPsCreationTimesAsync(
 			values.set(pid, found.get(pid));
 		}
 	} catch (error) {
+		if (isArgListTooLongError(error)) {
+			return readSplitPsCreationTimesAsync(pids, env);
+		}
 		if (!isRetryableBatchError(error)) {
 			// Missing ps executables and timed-out batches will fail the same way per PID.
 			return values;
