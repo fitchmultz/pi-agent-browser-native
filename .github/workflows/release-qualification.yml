@@ -78,10 +78,19 @@ jobs:
           HOST: ${{ matrix.host }}
         run: |
           set -euo pipefail
-          out=$(mktemp -d /tmp/piab-release.XXXXXX)
+          out="$(mktemp -d /tmp/piab-release.XXXXXX)"
+          child_pid=""
+          trap 'rc=$?; if [[ -n "$child_pid" ]]; then kill "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; rm -rf "$out"; exit "$rc"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           node extension/scripts/release-host.mjs \
             --artifact "$RUNNER_TEMP/npm-candidate" --fork-artifact "$RUNNER_TEMP/fork-package" \
             --automation "$GITHUB_WORKSPACE/automation" --repository "$GITHUB_REPOSITORY" \
             --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
             --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" --host "$HOST" \
-            --output "$out"
+            --output "$out" &
+          child_pid=$!
+          status=0
+          wait "$child_pid" || status=$?
+          child_pid=""
+          exit "$status"

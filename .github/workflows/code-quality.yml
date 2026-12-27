@@ -73,11 +73,13 @@ jobs:
           8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $actionlint_archive
           28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $shellcheck_archive
           EOF
+          shellcheck_bin="$tmp/shellcheck-v0.12.0/shellcheck"
           tar -xzf "$actionlint_archive" -C "$tmp" actionlint
           tar -xJf "$shellcheck_archive" -C "$tmp" shellcheck-v0.12.0/shellcheck
+          "$shellcheck_bin" --version >/dev/null
           # actionlint 1.7.12 rejects GitHub's concurrency.queue key (rhysd/actionlint#657).
           "$tmp/actionlint" \
-            -shellcheck "$tmp/shellcheck-v0.12.0/shellcheck" \
+            -shellcheck "$shellcheck_bin" \
             -ignore 'unexpected key "queue" for "concurrency" section' \
             .github/workflows/*.yml
       - name: Check formatting on docs-only pull request
