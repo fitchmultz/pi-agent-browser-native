@@ -3,6 +3,11 @@ import type { FileOutput } from "./process.js";
 import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
 
 export type Span = { start: number; end: number };
+export interface PreRenderedMember {
+	readonly key: string;
+	readonly span: Span;
+	readonly chunks: Iterable<string>;
+}
 export const SPILL_BLOCK_BYTES = 32 * 1024;
 const SMALL_STRING_BYTES = 4096;
 const MAX_INDEX_MEMBERS = 64;
@@ -140,6 +145,23 @@ export function readRedactedCommandSummary(
 		return undefined;
 	}
 	return truncated ? `${parts.join(" ")} …` : parts.join(" ");
+}
+
+function matchesPreRenderedMember(
+	pending: PreRenderedMember | undefined,
+	key: string | undefined,
+	value: Span,
+	cookieArray: boolean,
+	cookie: boolean,
+): pending is PreRenderedMember {
+	return (
+		pending !== undefined &&
+		!cookieArray &&
+		!cookie &&
+		key === pending.key &&
+		value.start === pending.span.start &&
+		value.end === pending.span.end
+	);
 }
 
 /** Indexed reads let us select envelope fields without loading their values, regardless of field order. */
@@ -456,7 +478,12 @@ export class JsonDocument {
 		value: Span,
 		cookieArray: boolean,
 		cookie: boolean,
+		preRendered?: Iterable<string>,
 	): Generator<string> {
+		if (preRendered !== undefined) {
+			yield* preRendered;
+			return;
+		}
 		const valueByte = this.byte(value.start);
 		if (key === "command" && valueByte === 91) {
 			yield* this.jsonCommandArray(value);
@@ -474,7 +501,9 @@ export class JsonDocument {
 		type: number,
 		cookieArray: boolean,
 		cookie: boolean,
+		preRendered?: PreRenderedMember,
 	): Generator<string> {
+		let pending = preRendered;
 		yield type === 123 ? "{" : "[";
 		let first = true;
 		for (const { key, keySpan, value } of this.members(span)) {
@@ -493,7 +522,12 @@ export class JsonDocument {
 				}
 				yield ":";
 			}
-			yield* this.jsonMemberValue(key, value, cookieArray, cookie);
+			let memberChunks: Iterable<string> | undefined;
+			if (matchesPreRenderedMember(pending, key, value, cookieArray, cookie)) {
+				memberChunks = pending.chunks;
+				pending = undefined;
+			}
+			yield* this.jsonMemberValue(key, value, cookieArray, cookie, memberChunks);
 		}
 		yield type === 123 ? "}" : "]";
 	}
@@ -512,7 +546,12 @@ export class JsonDocument {
 		}
 		return JSON.stringify(redacted);
 	}
-	*json(span: Span, cookieArray = false, cookie = false): Generator<string> {
+	*json(
+		span: Span,
+		cookieArray = false,
+		cookie = false,
+		preRendered?: PreRenderedMember,
+	): Generator<string> {
 		const type = this.byte(span.start);
 		if (type === 34) {
 			if (span.end - span.start <= SMALL_STRING_BYTES) {
@@ -525,7 +564,7 @@ export class JsonDocument {
 			}
 			yield '"';
 		} else if (type === 123 || type === 91) {
-			yield* this.jsonContainer(span, type, cookieArray, cookie);
+			yield* this.jsonContainer(span, type, cookieArray, cookie, preRendered);
 		} else if (span.end - span.start <= SPILL_BLOCK_BYTES) {
 			yield this.readBlock(span);
 		} else {

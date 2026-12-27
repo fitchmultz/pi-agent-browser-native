@@ -674,3 +674,53 @@ export async function maybeStopUnusedSharedHost(options: {
 	}
 	return stoppedAny;
 }
+
+const WARM_ENSURE_REAP_TTL_MS = 20_000;
+const lastEnsureReapAt = new Map<string, number>();
+
+function isWithinReapTtl(last: number | undefined, now: number): boolean {
+	return last !== undefined && now >= last && now - last < WARM_ENSURE_REAP_TTL_MS;
+}
+
+function pruneExpiredEnsureReaps(now: number): void {
+	if (lastEnsureReapAt.size <= 64) {
+		return;
+	}
+	for (const [key, timestamp] of lastEnsureReapAt) {
+		if (!isWithinReapTtl(timestamp, now)) {
+			lastEnsureReapAt.delete(key);
+		}
+	}
+}
+
+export async function reapDeadSessionsForEnsure(options: {
+	readonly profileDir: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly force: boolean;
+	readonly lockedPath?: string;
+}): Promise<void> {
+	const root = getSharedProfilesRoot(options.env);
+	const now = Date.now();
+	const last = lastEnsureReapAt.get(root);
+	if (!options.force && isWithinReapTtl(last, now)) {
+		return;
+	}
+	pruneExpiredEnsureReaps(now);
+	lastEnsureReapAt.set(root, now);
+	try {
+		await maybeStopUnusedSharedHost({
+			excludeProfileDir: options.profileDir,
+			...(options.lockedPath !== undefined ? { lockedPath: options.lockedPath } : {}),
+			cwd: options.cwd,
+			env: options.env,
+		});
+	} catch (error) {
+		if (last === undefined) {
+			lastEnsureReapAt.delete(root);
+		} else {
+			lastEnsureReapAt.set(root, last);
+		}
+		throw error;
+	}
+}

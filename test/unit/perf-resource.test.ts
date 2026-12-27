@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "n
 import { setTimeout as sleep } from "node:timers/promises";
 import { buildSync } from "esbuild";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
+import { resolveSharedProfileDir } from "../../extensions/agent-browser/lib/config.js";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
 import {
@@ -1183,6 +1184,84 @@ cat ${JSON.stringify(psOutputFile)}
 				2,
 				"dead PID must fail fast without spawning ps",
 			);
+		},
+	);
+
+	nodeIt(
+		"throttles warm ensureSharedHost marker reaping per profile root within 20s and still reaps across roots or after TTL",
+		async (t) => {
+			const rootA = mkdtempSync(join(tmpdir(), "piab-reap-ttl-a-"));
+			const rootB = mkdtempSync(join(tmpdir(), "piab-reap-ttl-b-"));
+			tempDirs.push(rootA, rootB);
+			let wsClosed = 0;
+			const cdp = await startCdpWithWsClose([], () => {
+				wsClosed += 1;
+			});
+			const envA = createIsolatedTestEnv({
+				HOME: rootA,
+				PI_AGENT_BROWSER_PROFILE_ROOT: rootA,
+				AGENT_BROWSER_SOCKET_DIR: rootA,
+			});
+			const envB = createIsolatedTestEnv({
+				HOME: rootB,
+				PI_AGENT_BROWSER_PROFILE_ROOT: rootB,
+				AGENT_BROWSER_SOCKET_DIR: rootB,
+			});
+			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+			const profileA = resolveSharedProfileDir(config, undefined, envA).profileDir;
+			const profileB = resolveSharedProfileDir(config, undefined, envB).profileDir;
+			for (const profileDir of [profileA, profileB]) {
+				mkdirSync(profileDir, { recursive: true });
+				writeFileSync(
+					join(profileDir, "DevToolsActivePort"),
+					`${cdp.port}\n/devtools/browser/perf-fixture\n`,
+				);
+			}
+			const plantDeadMarker = (root: string, name: string) => {
+				const tabsDir = join(root, ".pi-tabs");
+				mkdirSync(tabsDir, { recursive: true });
+				const file = join(tabsDir, `${name}.json`);
+				writeFileSync(
+					file,
+					JSON.stringify({
+						port: cdp.port,
+						browserId: "/devtools/browser/perf-fixture",
+						owners: [999_999_999],
+						targetId: name,
+						ownedTargetIds: [name],
+					}),
+				);
+				return file;
+			};
+
+			const realNow = Date.now;
+			let fakeNow = realNow();
+			Date.now = () => fakeNow;
+			t.after(() => {
+				Date.now = realNow;
+			});
+
+			// First warm call for rootA reaps immediately.
+			const deadA1 = plantDeadMarker(rootA, "dead-a1");
+			await ensureSharedHost({ config, cwd: rootA, env: envA });
+			assert.equal(existsSync(deadA1), false);
+
+			// Second warm call inside 20s skips reaping on rootA.
+			const deadA2 = plantDeadMarker(rootA, "dead-a2");
+			fakeNow += 5_000;
+			await ensureSharedHost({ config, cwd: rootA, env: envA });
+			assert.equal(existsSync(deadA2), true, "warm call within TTL must skip marker scan");
+
+			// A different profile root still reaps immediately.
+			const deadB1 = plantDeadMarker(rootB, "dead-b1");
+			await ensureSharedHost({ config, cwd: rootB, env: envB });
+			assert.equal(existsSync(deadB1), false, "different profile root must reap immediately");
+
+			// Advancing past the 20s TTL reaps rootA again.
+			fakeNow += 20_000;
+			await ensureSharedHost({ config, cwd: rootA, env: envA });
+			assert.equal(existsSync(deadA2), false, "expired TTL must trigger marker reap");
+			assert.equal(wsClosed, 0);
 		},
 	);
 });

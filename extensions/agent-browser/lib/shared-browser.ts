@@ -28,6 +28,7 @@ import {
 	type HostReference,
 	listTabMarkerFiles,
 	maybeStopUnusedSharedHost,
+	reapDeadSessionsForEnsure,
 	verifiedProfileEndpoint,
 } from "./shared-reap.js";
 import {
@@ -171,7 +172,7 @@ export async function ensureSharedHost(options: {
 
 	const existing = await verifiedProfileEndpoint(profileDir);
 	if (existing !== undefined) {
-		await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
+		await reapDeadSessionsForEnsure({ profileDir, cwd: options.cwd, env, force: false });
 		return { ...existing, profileDir, hostSession, profileLabel };
 	}
 
@@ -191,20 +192,8 @@ export async function ensureSharedHost(options: {
 		});
 		return { ...endpoint, profileDir, hostSession, profileLabel };
 	});
-	await reapDeadSessionsForEnsure(profileDir, options.cwd, env);
+	await reapDeadSessionsForEnsure({ profileDir, cwd: options.cwd, env, force: true });
 	return info;
-}
-
-async function reapDeadSessionsForEnsure(
-	profileDir: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): Promise<void> {
-	await maybeStopUnusedSharedHost({
-		excludeProfileDir: profileDir,
-		cwd,
-		env,
-	});
 }
 
 function refreshOwnersMarkerIfNeeded(
@@ -559,7 +548,7 @@ async function attachLocked(
 		existingTarget,
 		signal: options.signal,
 	});
-	return recordAttachmentAttempt({
+	const recorded = await recordAttachmentAttempt({
 		path,
 		host,
 		ownership: ownerState,
@@ -570,6 +559,14 @@ async function attachLocked(
 		cwd,
 		env,
 	});
+	await reapDeadSessionsForEnsure({
+		profileDir: host.profileDir,
+		cwd,
+		env,
+		force: true,
+		lockedPath: path,
+	});
+	return recorded;
 }
 
 /** Synchronize tab changes while holding the root session lock. */
