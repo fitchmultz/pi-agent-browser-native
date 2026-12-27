@@ -544,6 +544,21 @@ function prefetchAsyncPids(
 	return asyncPids;
 }
 
+function excludeConfirmedDeadPids(
+	pids: readonly number[],
+	pass: Map<number, string | undefined>,
+): number[] {
+	const livePids: number[] = [];
+	for (const pid of pids) {
+		if (probeProcess(pid) === "dead") {
+			pass.set(pid, undefined);
+		} else {
+			livePids.push(pid);
+		}
+	}
+	return livePids;
+}
+
 export async function prefetchProcessCreationTimes(
 	pids: Iterable<number>,
 	env: NodeJS.ProcessEnv,
@@ -567,7 +582,7 @@ export async function prefetchProcessCreationTimes(
 		prefetchLinuxCreationTimes(missing, pass);
 		return;
 	}
-	const asyncPids = prefetchAsyncPids(missing, pass, env, platform);
+	const asyncPids = excludeConfirmedDeadPids(prefetchAsyncPids(missing, pass, env, platform), pass);
 	if (asyncPids.length === 0) {
 		return;
 	}

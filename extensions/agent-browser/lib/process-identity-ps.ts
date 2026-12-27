@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const PS_FALLBACK_CONCURRENCY = 4;
 
 export function parsePsCreationTime(output: string): string {
 	const start = /^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}/u.exec(output.trim())?.[0];
@@ -48,6 +49,39 @@ async function readSinglePsCreationTimeAsync(
 	}
 }
 
+function isRetryableBatchError(error: unknown): boolean {
+	if (!(error instanceof Error)) {
+		return false;
+	}
+	if ("killed" in error && error.killed === true) {
+		return false;
+	}
+	if ("signal" in error && typeof error.signal === "string" && error.signal.length > 0) {
+		return false;
+	}
+	return "code" in error && typeof error.code === "number";
+}
+
+async function readPsCreationTimesPerPid(
+	pids: readonly number[],
+	env: NodeJS.ProcessEnv,
+): Promise<Map<number, string | undefined>> {
+	const values = new Map<number, string | undefined>();
+	let nextIndex = 0;
+	const worker = async (): Promise<void> => {
+		while (nextIndex < pids.length) {
+			const pid = pids[nextIndex];
+			nextIndex += 1;
+			if (pid !== undefined) {
+				values.set(pid, await readSinglePsCreationTimeAsync(pid, env));
+			}
+		}
+	};
+	const workerCount = Math.min(PS_FALLBACK_CONCURRENCY, pids.length);
+	await Promise.all(Array.from({ length: workerCount }, () => worker()));
+	return values;
+}
+
 export async function readPsCreationTimesAsync(
 	pids: readonly number[],
 	env: NodeJS.ProcessEnv,
@@ -70,12 +104,14 @@ export async function readPsCreationTimesAsync(
 		for (const pid of pids) {
 			values.set(pid, found.get(pid));
 		}
-	} catch {
-		const results = await Promise.all(
-			pids.map(async (pid) => [pid, await readSinglePsCreationTimeAsync(pid, env)] as const),
-		);
-		for (const [pid, creationTime] of results) {
-			values.set(pid, creationTime);
+	} catch (error) {
+		if (!isRetryableBatchError(error)) {
+			// A missing ps executable or a timed-out batch will fail the same way per PID.
+			return values;
+		}
+		const fallback = await readPsCreationTimesPerPid(pids, env);
+		for (const pid of pids) {
+			values.set(pid, fallback.get(pid));
 		}
 	}
 	return values;
