@@ -398,7 +398,7 @@ process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefi
 );
 
 nodeIt(
-	"falls back to per-PID ps lookups when batch output exceeds maxBuffer",
+	"splits ps batches in half when batch output exceeds maxBuffer",
 	{ skip: process.platform === "win32" },
 	() => {
 		const startTime = "Tue Jan  1 01:02:03 2030";
@@ -413,7 +413,13 @@ const childProcess = require("node:child_process");
 let calls = 0;
 const execFile = (_file, args, _options, callback) => {
 	calls += 1;
-	if (args.includes("pid=,lstart=")) {
+	const pidArg = args[args.indexOf("-p") + 1];
+	const pids = String(pidArg ?? "")
+		.split(",")
+		.filter((pid) => pid.length > 0)
+		.map(Number);
+	const isBatch = args.includes("pid=,lstart=");
+	if (isBatch && pids.length > 2) {
 		callback(
 			Object.assign(new RangeError("stdout maxBuffer length exceeded"), {
 				code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
@@ -421,7 +427,10 @@ const execFile = (_file, args, _options, callback) => {
 		);
 		return;
 	}
-	callback(null, ${JSON.stringify(`${startTime}\n`)}, "");
+	const stdout = isBatch
+		? pids.map((pid) => \`\${pid} ${startTime}\\n\`).join("")
+		: ${JSON.stringify(`${startTime}\n`)};
+	callback(null, stdout, "");
 };
 execFile[promisify.custom] = (_file, args, options) =>
 	new Promise((resolve, reject) => {
@@ -432,7 +441,7 @@ execFile[promisify.custom] = (_file, args, options) =>
 	});
 childProcess.execFile = execFile;
 const { readPsCreationTimesAsync } = await import(${JSON.stringify(moduleUrl)});
-const pids = [101, 102, 103];
+const pids = [101, 102, 103, 104];
 const values = await readPsCreationTimesAsync(pids, process.env);
 process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefined").join(",")}\`);
 `;
@@ -444,8 +453,8 @@ process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefi
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(
 			result.stdout,
-			`4:${[startTime, startTime, startTime].join(",")}`,
-			"maxBuffer errors must retry each PID individually",
+			`3:${[startTime, startTime, startTime, startTime].join(",")}`,
+			"maxBuffer errors must split into two half-sized ps calls",
 		);
 	},
 );

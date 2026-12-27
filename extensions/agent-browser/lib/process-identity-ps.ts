@@ -67,8 +67,12 @@ function isRetryableBatchError(error: unknown): boolean {
 	);
 }
 
-function isArgListTooLongError(error: unknown): boolean {
-	return error instanceof Error && "code" in error && error.code === "E2BIG";
+function isOversizedBatchError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		"code" in error &&
+		(error.code === "E2BIG" || error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+	);
 }
 
 async function readPsCreationTimesPerPid(
@@ -133,7 +137,7 @@ export async function readPsCreationTimesAsync(
 			// Missing ps executables and timed-out batches will fail the same way per PID.
 			return values;
 		}
-		if (isArgListTooLongError(error)) {
+		if (isOversizedBatchError(error)) {
 			return readSplitPsCreationTimesAsync(pids, env);
 		}
 		const fallback = await readPsCreationTimesPerPid(pids, env);
