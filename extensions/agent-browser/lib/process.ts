@@ -147,6 +147,7 @@ export function resolveWatchdogTimeoutMs(
 }
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
+const SIGTERM_GRACE_MS = 250;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (process.platform === "win32") {
@@ -269,6 +270,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		const stdout = new OutputCapture();
 		const stderr = new OutputCapture();
 		let settled = false;
+		let cancellationCode: 124 | 130 | undefined;
 		let exitTimer: NodeJS.Timeout | undefined;
 
 		const finish = (exitCode: number, spawnError?: string) => {
@@ -279,11 +281,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			if (exitTimer) {
 				clearTimeout(exitTimer);
 			}
-			const aborted = Boolean(options.signal?.aborted);
-			const timedOut = !aborted && Boolean(timeoutSignal?.aborted);
+			const aborted = cancellationCode === 130;
+			const timedOut = cancellationCode === 124;
 			let result: RunProcessResult;
 			try {
-				result = buildFinalResult(stdout, stderr, options, exitCode, {
+				result = buildFinalResult(stdout, stderr, options, cancellationCode ?? exitCode, {
 					aborted,
 					timedOut,
 					...(spawnError !== undefined ? { spawnError } : {}),
@@ -327,7 +329,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 
 		child.once("error", (error: NodeJS.ErrnoException) => {
 			if (error.name === "AbortError") {
-				finish(options.signal?.aborted === true ? 130 : 124);
+				// Node sent SIGTERM, but the CLI may still be running. Only signal this child.
+				cancellationCode = options.signal?.aborted === true ? 130 : 124;
+				const killTimer = setTimeout(() => child.kill("SIGKILL"), SIGTERM_GRACE_MS);
+				killTimer.unref();
+				child.once("exit", () => clearTimeout(killTimer));
 				return;
 			}
 			if (error.code === "ENOENT") {

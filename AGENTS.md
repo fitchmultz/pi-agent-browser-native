@@ -31,6 +31,7 @@ Paths below are relative to `extensions/agent-browser/` unless noted.
 
 ## Verification
 
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md).
 - Follow the [Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Run `npm run build` after a script-free install or CLI signature change: it generates the declaration consumed by `scripts/config-cli.mjs`.
 - Fast: `npm run format:check`, `npm run lint:agent`, `npm test`.
 - Required: `npm run verify` and `npm run check:compat` (includes packaged Pi smoke test). CI splits this into `check:static`, `check:runtime` on both hosts, macOS package smoke and `test:real` on Linux.

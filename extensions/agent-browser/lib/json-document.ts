@@ -144,11 +144,14 @@ export function readRedactedCommandSummary(
 
 /** Indexed reads let us select envelope fields without loading their values, regardless of field order. */
 export class JsonDocument {
+	readonly file: FileOutput;
 	private readonly block = Buffer.allocUnsafe(SPILL_BLOCK_BYTES);
 	private readonly indexes = new Map<number, Map<string, Span> | null>();
 	private offset = 0;
 	private loadedBytes = 0;
-	constructor(readonly file: FileOutput) {}
+	constructor(file: FileOutput) {
+		this.file = file;
+	}
 	private load(start: number, minBytes = 1): void {
 		this.offset = start;
 		this.loadedBytes = 0;
