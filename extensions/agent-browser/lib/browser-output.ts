@@ -5,7 +5,7 @@ import type { ImageContent, JsonValue, TextContent } from "@earendil-works/pi-ai
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import type { ParsedArgv } from "./argv.js";
-import { resolvePathSafe } from "./config.js";
+import { resolvePathWithinWorkingDirectory } from "./config.js";
 import type { RunProcessResult } from "./process.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import type { SessionRoute } from "./session.js";
@@ -123,6 +123,7 @@ function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
 	const cleaned = stripLifecycleNoise(parsed.map(sanitizeBatchStep));
 	let failed = false;
 	let firstCode: string | undefined;
+	let outcomeUnknown = false;
 	for (const step of parsed) {
 		if (!isRecord(step)) {
 			continue;
@@ -130,14 +131,18 @@ function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
 		const stepFailed = step.success === false || nonEmptyString(step.error) !== undefined;
 		if (stepFailed) {
 			failed = true;
-			firstCode ??= nonEmptyString(step.code);
+			const code = nonEmptyString(step.code);
+			if (code === "outcome_unknown") {
+				outcomeUnknown = true;
+			}
+			firstCode ??= code;
 		}
 	}
 	return {
 		ok: !failed,
 		data: cleaned,
 		error: failed ? "One or more batch steps failed." : undefined,
-		code: firstCode,
+		code: outcomeUnknown ? "outcome_unknown" : firstCode,
 		warning: undefined,
 		isBatch: true,
 	};
@@ -169,7 +174,12 @@ function resolveExistingImagePath(candidate: unknown, cwd: string): string | und
 	if (typeof candidate !== "string" || candidate.trim().length === 0) {
 		return undefined;
 	}
-	const resolved = resolvePathSafe(candidate, cwd);
+	let resolved: string;
+	try {
+		resolved = resolvePathWithinWorkingDirectory(candidate, cwd);
+	} catch {
+		return undefined;
+	}
 	if (!IMAGE_MIME_BY_EXT.has(extname(resolved).toLowerCase()) || !existsSync(resolved)) {
 		return undefined;
 	}
@@ -349,7 +359,7 @@ export function applyOutputPathOrTruncate(
 	cwd: string,
 ): { readonly visibleText: string; readonly savedPath?: string } {
 	if (outputPath !== undefined && outputPath.trim().length > 0) {
-		const resolved = resolvePathSafe(outputPath, cwd);
+		const resolved = resolvePathWithinWorkingDirectory(outputPath, cwd);
 		mkdirSync(dirname(resolved), { recursive: true });
 		writeFileSync(resolved, fullText, "utf8");
 		const preview =

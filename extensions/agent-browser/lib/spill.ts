@@ -5,11 +5,12 @@ import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./pi-host.js";
 import { parseArgv } from "./argv.js";
-import { resolvePathSafe } from "./config.js";
+import { resolvePathWithinWorkingDirectory } from "./config.js";
 import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
 	type Span,
+	isStructuredJsonEnvelopeText,
 	readRedactedCommandSummary,
 	readRedactedStringPrefix,
 	readSmallStringArray,
@@ -41,21 +42,6 @@ interface OverflowOptions {
 	readonly maxScreenshots: number;
 }
 
-function hasJsonEnvelopeError(stdout: string): boolean {
-	try {
-		const envelope: unknown = JSON.parse(stdout);
-		return (
-			typeof envelope === "object" &&
-			envelope !== null &&
-			"error" in envelope &&
-			typeof envelope.error === "string" &&
-			envelope.error.length > 0
-		);
-	} catch {
-		return false;
-	}
-}
-
 function selectOverflowSource(
 	stdout: string | FileOutput,
 	stderr: string | FileOutput,
@@ -70,8 +56,8 @@ function selectOverflowSource(
 		hasOutput(stderr) &&
 		typeof stdout === "string"
 	) {
-		// A normal-sized JSON error envelope still takes precedence over diagnostic stderr.
-		if (hasJsonEnvelopeError(stdout)) {
+		// Intact JSON object/array envelopes take precedence over diagnostic stderr.
+		if (isStructuredJsonEnvelopeText(stdout)) {
 			return undefined;
 		}
 		source = stderr;
@@ -425,7 +411,9 @@ function batchMetadata(
 	findings: readonly BatchStepFinding[],
 ): Pick<RenderedOverflow, "errorCode" | "unexpectedLocalBrowser" | "approval" | "tabUpdates"> {
 	const approval = findings.findLast((finding) => finding.approval !== undefined)?.approval;
-	const errorCode = findings.find((f) => f.failed && f.errorCode !== undefined)?.errorCode;
+	const errorCode =
+		findings.find((f) => f.errorCode === "outcome_unknown")?.errorCode ??
+		findings.find((f) => f.failed && f.errorCode !== undefined)?.errorCode;
 	const unexpectedLocalBrowser = findings.some((f) => f.unexpectedLocalBrowser);
 	const tabUpdates = findings.flatMap((f) => (f.tabUpdate !== undefined ? [f.tabUpdate] : []));
 	return {
@@ -704,7 +692,9 @@ function writeSpillStream(
 } {
 	const dir = join(tmpdir(), "pi-agent-browser-output");
 	const trimmedPath = outputPath?.trim();
-	const target = hasText(trimmedPath) ? resolvePathSafe(trimmedPath, cwd) : undefined;
+	const target = hasText(trimmedPath)
+		? resolvePathWithinWorkingDirectory(trimmedPath, cwd)
+		: undefined;
 	const path = target ?? join(dir, `output-${randomUUID()}.txt`);
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const fd = openSync(path, "w", 0o600);

@@ -2,6 +2,24 @@ import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
 import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
 
+export function isStructuredJsonEnvelopeText(stdout: string): boolean {
+	try {
+		const envelope: unknown = JSON.parse(stdout);
+		if (Array.isArray(envelope)) {
+			return true;
+		}
+		return (
+			typeof envelope === "object" &&
+			envelope !== null &&
+			"error" in envelope &&
+			typeof envelope.error === "string" &&
+			envelope.error.length > 0
+		);
+	} catch {
+		return false;
+	}
+}
+
 export type Span = { start: number; end: number };
 export interface PreRenderedMember {
 	readonly key: string;

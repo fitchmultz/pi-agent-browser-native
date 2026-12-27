@@ -21,11 +21,14 @@ import {
 	clearSecretCache,
 	CONFIG_KEY_SPECS,
 	detectPreferredBrowserExecutable,
+	isExistingDirectory,
 	isLiveSystemBrowserDir,
 	isSnapWrappedExecutable,
 	loadConfig,
 	resolveSecretValue,
 	resolveSecretValueAsync,
+	resolvePathWithinWorkingDirectory,
+	resolveSelectedWorkingDirectory,
 	resolveSharedProfileDir,
 	setConfigKey,
 } from "../../extensions/agent-browser/lib/config.js";
@@ -711,6 +714,63 @@ throw new Error("Should never load");
 			process.cwd = origCwd;
 		}
 	});
+
+	nodeIt("resolves symlinks before parent segments without lexical cwd fallback", () => {
+		const dir = realpathSync(makeTempDir());
+		const real = join(dir, "real");
+		const sub = join(real, "sub");
+		mkdirSync(sub, { recursive: true });
+		symlinkSync(sub, join(dir, "link"));
+
+		const viaLinkParent = `${join(dir, "link")}/..`;
+		assert.equal(resolveSelectedWorkingDirectory(viaLinkParent), real);
+		assert.equal(
+			resolvePathWithinWorkingDirectory("out.txt", viaLinkParent),
+			join(real, "out.txt"),
+		);
+		assert.equal(
+			resolvePathWithinWorkingDirectory(`${join(dir, "link")}/../out.txt`, dir),
+			join(real, "out.txt"),
+		);
+		if (process.platform !== "win32" && existsSync("/tmp")) {
+			assert.equal(resolveSelectedWorkingDirectory("/tmp/.."), realpathSync("/tmp/.."));
+		}
+	});
+
+	nodeIt(
+		"rejects parent segments after missing or non-directory prefixes and keeps POSIX backslashes literal",
+		() => {
+			const dir = realpathSync(makeTempDir());
+			const file = join(dir, "package.json");
+			writeFileSync(file, "{}");
+			const missing = join(dir, "missing");
+			for (const invalidCwd of [`${missing}/..`, `${file}/..`]) {
+				assert.equal(isExistingDirectory(resolveSelectedWorkingDirectory(invalidCwd)), false);
+				assert.throws(
+					() => resolvePathWithinWorkingDirectory("out.txt", invalidCwd),
+					/Working directory does not exist/u,
+				);
+			}
+			for (const invalidTarget of ["missing/../out.txt", "package.json/../out.txt"]) {
+				assert.throws(
+					() => resolvePathWithinWorkingDirectory(invalidTarget, dir),
+					/Path does not exist/u,
+				);
+			}
+			if (process.platform !== "win32") {
+				const work = join(dir, "work");
+				mkdirSync(work);
+				assert.equal(
+					resolvePathWithinWorkingDirectory("../screens\\foo.png", work),
+					join(dir, "screens\\foo.png"),
+				);
+				assert.equal(
+					resolveSelectedWorkingDirectory(`${work}/../screens\\foo.png`),
+					join(dir, "screens\\foo.png"),
+				);
+			}
+		},
+	);
 
 	nodeIt("identifies snap-wrapped Linux browser shims while allowing unconfined binaries", () => {
 		const dir = makeTempDir();

@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
 import {
+	batchPositionalCommands,
+	splitBatchCommand,
+} from "../../extensions/agent-browser/lib/argv-tables.js";
+import {
 	buildRootSessionName,
 	planSessionRoute,
 } from "../../extensions/agent-browser/lib/session.js";
@@ -210,6 +214,210 @@ nodeDescribe("parseArgv", () => {
 			assert.equal(parseArgv(["eval", "--timeout", "0", "1+1"]).evalTimeoutMs, undefined);
 		},
 	);
+
+	nodeIt("aligns command execution timeout with wait duration and wait --timeout", () => {
+		assert.equal(parseArgv(["wait", "90000"]).evalTimeoutMs, 90_000);
+		assert.equal(parseArgv(["wait", "--timeout", "90000"]).evalTimeoutMs, 90_000);
+		const inlineTimeout = parseArgv(["wait", "--timeout=45000", "1"]);
+		assert.equal(inlineTimeout.evalTimeoutMs, undefined);
+		assert.equal(inlineTimeout.unsupportedWaitTimeout, "--timeout=45000");
+		assert.equal(
+			parseArgv(["wait", "--url", "**/dashboard", "--timeout", "120000"]).evalTimeoutMs,
+			120_000,
+		);
+		assert.equal(parseArgv(["wait", "90000", "--timeout", "30000"]).evalTimeoutMs, 90_000);
+		assert.equal(parseArgv(["wait", "#btn", "--state", "visible"]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["wait", "0"]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["wait", "--json", "90000"]).evalTimeoutMs, 90_000);
+	});
+
+	nodeIt(
+		"does not misread wait option operands as sleep durations and uses the first --timeout",
+		() => {
+			for (const args of [
+				["wait", "--text", "999999"],
+				["wait", "-t", "999999"],
+				["wait", "--url", "123456"],
+				["wait", "-u", "123456"],
+				["wait", "--fn", "999999"],
+				["wait", "-f", "999999"],
+				["wait", "--load", "999999"],
+				["wait", "-l", "999999"],
+				["wait", "--download", "90000"],
+				["wait", "-d", "90000"],
+			]) {
+				assert.equal(parseArgv(args).evalTimeoutMs, undefined, args.join(" "));
+				assert.equal(parseArgv(args).waitPredicate, true, args.join(" "));
+			}
+			const fn = parseArgv(["wait", "--fn", "999999"]);
+			assert.equal(fn.waitHasFn, true);
+			assert.equal(parseArgv(["wait", "-f", "999999"]).waitHasFn, true);
+			assert.equal(parseArgv(["wait", "--download", "90000"]).waitHasDownload, true);
+			assert.equal(parseArgv(["wait", "-d", "90000"]).waitHasDownload, true);
+			assert.equal(
+				parseArgv(["wait", "--timeout", "90000", "--timeout", "30000"]).evalTimeoutMs,
+				90_000,
+			);
+			assert.equal(
+				parseArgv(["wait", "--timeout", "nope", "--timeout", "90000"]).evalTimeoutMs,
+				undefined,
+			);
+			assert.equal(
+				parseArgv(["wait", "--text", "999999", "--timeout", "80000"]).evalTimeoutMs,
+				80_000,
+			);
+			assert.equal(parseArgv(["wait", "90000", "--text", "foo"]).evalTimeoutMs, undefined);
+		},
+	);
+
+	nodeIt(
+		"sums cumulative waits in positional batch commands and rejects inline wait timeouts",
+		() => {
+			assert.equal(parseArgv(["batch", "wait 40000", "wait 40000"]).evalTimeoutMs, 80_000);
+			assert.equal(
+				parseArgv(["batch", "wait --timeout 120000 #btn", "wait 10"]).evalTimeoutMs,
+				120_010,
+			);
+			const unsupported = parseArgv(["batch", "wait --timeout=90000", "wait 10"]);
+			assert.equal(unsupported.unsupportedWaitTimeout, "--timeout=90000");
+		},
+	);
+
+	nodeIt(
+		"tokenizes batch shell words, scans wait flags after --, consumes wait text literally, and accepts +duration",
+		() => {
+			assert.deepEqual(splitBatchCommand(`wait --text "a\\"" --fn "mutate()"`), [
+				"wait",
+				"--text",
+				'a"',
+				"--fn",
+				"mutate()",
+			]);
+			assert.deepEqual(splitBatchCommand(`wait --"fn" "mutate()"`), ["wait", "--fn", "mutate()"]);
+			assert.deepEqual(splitBatchCommand(`wait "unterminated`), ["wait", "unterminated"]);
+			assert.deepEqual(splitBatchCommand(`wait --text 'a\\b' tail`), [
+				"wait",
+				"--text",
+				"a\\b",
+				"tail",
+			]);
+			assert.deepEqual(splitBatchCommand(`wait #spinner --fn mutate()`), [
+				"wait",
+				"#spinner",
+				"--fn",
+				"mutate()",
+			]);
+			assert.deepEqual(splitBatchCommand(`wait #submit --timeout 120000`), [
+				"wait",
+				"#submit",
+				"--timeout",
+				"120000",
+			]);
+			assert.deepEqual(splitBatchCommand(`snapshot -s #main --delta`), [
+				"snapshot",
+				"-s",
+				"#main",
+				"--delta",
+			]);
+			assert.deepEqual(splitBatchCommand(`wait\t--text\tfoo`), ["wait\t--text\tfoo"]);
+			assert.deepEqual(splitBatchCommand(`wait --text a\\ b`), ["wait", "--text", "a b"]);
+
+			const escaped = parseArgv(["wait", "--text", 'a"', "--fn", "mutate()"]);
+			assert.equal(escaped.waitHasFn, true);
+			for (const value of ["--fn", "-f"]) {
+				const parsed = parseArgv(["wait", "--", value, "mutate()"]);
+				assert.equal(parsed.waitHasFn, true, value);
+				assert.equal(parsed.waitPredicate, true, value);
+			}
+			for (const value of ["--download", "-d"]) {
+				const parsed = parseArgv(["wait", "--", value, "out.bin"]);
+				assert.equal(parsed.waitHasDownload, true, value);
+				assert.equal(parsed.waitPredicate, true, value);
+			}
+
+			const literalText = parseArgv(["wait", "--text", "--timeout=90000"]);
+			assert.equal(literalText.unsupportedWaitTimeout, undefined);
+			assert.equal(literalText.waitPredicate, true);
+			assert.equal(literalText.evalTimeoutMs, undefined);
+			assert.equal(parseArgv(["wait", "+90000"]).evalTimeoutMs, 90_000);
+			assert.equal(parseArgv(["batch", "wait +40000", "wait +40000"]).evalTimeoutMs, 80_000);
+		},
+	);
+
+	nodeIt("scans wait flags through --text and after -- without swallowing options", () => {
+		for (const args of [
+			["wait", "--text", "--fn", "mutate()"],
+			["wait", "--text", "Ready", "--fn", "mutate()"],
+		]) {
+			const parsed = parseArgv(args);
+			assert.equal(parsed.waitPredicate, true, args.join(" "));
+			assert.equal(parsed.waitHasFn, true, args.join(" "));
+		}
+		const download = parseArgv(["wait", "--text", "--download", "out.bin"]);
+		assert.equal(download.waitPredicate, true);
+		assert.equal(download.waitHasDownload, true);
+		assert.equal(parseArgv(["wait", "--text", "--timeout", "120000"]).evalTimeoutMs, 120_000);
+		const session = parseArgv(["wait", "--text", "--session", "foo"]);
+		assert.equal(session.explicitSession, "foo");
+		assert.equal(session.bypassesSharedHost, true);
+		const afterTerminator = parseArgv(["wait", "--", "--text", "Ready", "--timeout", "120000"]);
+		assert.equal(afterTerminator.waitPredicate, true);
+		assert.equal(afterTerminator.evalTimeoutMs, 120_000);
+		const literal = parseArgv(["wait", "--text", "--timeout=90000"]);
+		assert.equal(literal.unsupportedWaitTimeout, undefined);
+		assert.equal(literal.waitPredicate, true);
+		const leadingInline = parseArgv(["wait", "--timeout=90000", "--text", "--timeout=90000"]);
+		assert.equal(leadingInline.unsupportedWaitTimeout, "--timeout=90000");
+		const consumedInline = parseArgv(["wait", "--text", "--timeout=90000", "--fn", "mutate()"]);
+		assert.equal(consumedInline.unsupportedWaitTimeout, "--timeout=90000");
+		assert.equal(consumedInline.waitHasFn, true);
+	});
+
+	nodeIt("keeps nested batch wait items raw instead of stripping global-looking flags", () => {
+		const fn = parseArgv(["batch", "wait --text --session --fn mutate()"]);
+		assert.equal(fn.waitHasFn, true);
+		const timeout = parseArgv(["batch", "wait --text --session --timeout 120000"]);
+		assert.equal(timeout.evalTimeoutMs, 120_000);
+		const rawStep = parseArgv(["wait", "--text", "--session", "--fn", "mutate()"], {
+			batchItem: true,
+		});
+		assert.equal(rawStep.waitHasFn, true);
+	});
+
+	nodeIt("skips global value and optional boolean flag operands after batch", () => {
+		const args = [
+			"batch",
+			"--max-output",
+			"5000",
+			"--headers",
+			"wait --timeout=90000",
+			"--background",
+			"false",
+			"--json",
+			"true",
+			"wait +1",
+		];
+		assert.deepEqual(batchPositionalCommands(args, 0), ["wait +1"]);
+		assert.deepEqual(batchPositionalCommands(["batch", "--state", "auth.json", "snapshot"], 0), [
+			"snapshot",
+		]);
+		assert.equal(parseArgv(args).unsupportedWaitTimeout, undefined);
+	});
+
+	nodeIt("does not treat a consumed wait operand as another flag", () => {
+		const parsed = parseArgv(["wait", "--text", "--text", "--timeout=5000"]);
+		assert.equal(parsed.unsupportedWaitTimeout, "--timeout=5000");
+	});
+
+	nodeIt("matches upstream wait flag operand precedence", () => {
+		const fnWins = parseArgv(["wait", "--text", "--fn", "--timeout=90000"]);
+		assert.equal(fnWins.waitHasFn, true);
+		assert.equal(fnWins.unsupportedWaitTimeout, undefined);
+		const urlWins = parseArgv(["wait", "--url", "example", "--text", "--timeout=5000"]);
+		assert.equal(urlWins.unsupportedWaitTimeout, "--timeout=5000");
+		const textConsumes = parseArgv(["wait", "--text", "--text", "--timeout=5000"]);
+		assert.equal(textConsumes.unsupportedWaitTimeout, "--timeout=5000");
+	});
 });
 
 nodeDescribe("redaction", () => {
@@ -342,6 +550,23 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 		);
 		assert.equal(parseArgv(["eval", "--timeout=15000", "1+1"]).evalTimeoutMs, 15_000);
 		assert.equal(parseArgv(["eval", "--timeout=nope", "1+1"]).evalTimeoutMs, undefined);
+	});
+
+	nodeIt("parses inline --cdp-headers= as a bypass option without exposing it as a command", () => {
+		const args = [
+			'--cdp-headers={"Authorization":"Bearer inline-secret"}',
+			"wait",
+			"--text",
+			"Ready",
+			"--timeout",
+			"120000",
+		];
+		const parsed = parseArgv(args);
+		assert.equal(parsed.command, "wait");
+		assert.equal(parsed.bypassesSharedHost, true);
+		assert.equal(parsed.waitPredicate, true);
+		assert.equal(parsed.evalTimeoutMs, 120_000);
+		assert.deepEqual(redactArgv(args)[0], "--cdp-headers=[REDACTED]");
 	});
 
 	nodeIt(

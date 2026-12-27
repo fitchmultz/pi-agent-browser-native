@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentBrowserParams } from "./browser-tool.js";
 import { parseArgv, type ParsedArgv } from "./argv.js";
+import { batchPositionalCommands, splitBatchCommand } from "./argv-tables.js";
 import {
 	applyOutputPathOrTruncate,
 	baseDetails,
@@ -161,16 +162,204 @@ function createOverflowRenderer(
 		});
 }
 
-function shouldReattachSharedCall(proc: RunProcessResult): boolean {
-	if (proc.aborted || proc.timedOut) {
+const READ_ONLY_COMMANDS = new Set(["get", "is", "snapshot", "wait", "read"]);
+const READ_ONLY_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["tab", new Set(["list"])],
+	["cookies", new Set(["get"])],
+	["state", new Set(["list", "show"])],
+	["auth", new Set(["list", "show"])],
+	["session", new Set(["list", "info", "id"])],
+]);
+const PRE_DISPATCH_CDP_ERROR =
+	/^(?:Error:\s*)?(?:CDP connection failed:|Failed to connect to CDP:)/u;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasReadOnlyCommandFlags(parsed: ParsedArgv): boolean {
+	if (parsed.command === "wait" && (parsed.waitHasFn || parsed.waitHasDownload)) {
 		return false;
 	}
-	if (proc.exitCode !== 0 && isStaleCdpError(`${proc.stderr}\n${proc.stdout}`)) {
+	return !(parsed.command === "snapshot" && parsed.snapshotUpdatesDelta);
+}
+
+function isReadOnlySubcommand(command: string, subcommand: string | undefined): boolean {
+	const allowed = READ_ONLY_SUBCOMMANDS.get(command);
+	return allowed !== undefined && subcommand !== undefined && allowed.has(subcommand);
+}
+
+function isReadOnlyParsed(parsed: ParsedArgv): boolean {
+	const command = parsed.command;
+	if (parsed.isInspection || command === undefined || !hasReadOnlyCommandFlags(parsed)) {
+		return false;
+	}
+	if (READ_ONLY_COMMANDS.has(command)) {
 		return true;
 	}
-	return (
-		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc))
-	);
+	if (command === "cookies" && parsed.subcommand === undefined) {
+		return true;
+	}
+	return isReadOnlySubcommand(command, parsed.subcommand);
+}
+
+function batchStdinSteps(stdin: string | undefined): readonly (readonly string[])[] | undefined {
+	const trimmed = stdin?.trim();
+	if (trimmed === undefined || trimmed.length === 0) {
+		return undefined;
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (!Array.isArray(parsed)) {
+			return undefined;
+		}
+		const steps: (readonly string[])[] = [];
+		for (const step of parsed) {
+			if (!Array.isArray(step) || !step.every((item): item is string => typeof item === "string")) {
+				return undefined;
+			}
+			steps.push(step);
+		}
+		return steps;
+	} catch {
+		return undefined;
+	}
+}
+
+interface BatchStdinAnalysis {
+	readonly timeoutMs?: number;
+	readonly unsupportedWaitTimeout?: string;
+}
+
+function analyzeBatchStdin(stdin: string | undefined): BatchStdinAnalysis {
+	const steps = batchStdinSteps(stdin);
+	if (steps === undefined) {
+		return {};
+	}
+	let total = 0;
+	let foundTimeout = false;
+	let unsupportedWaitTimeout: string | undefined;
+	for (const step of steps) {
+		const parsed = parseArgv(step, { batchItem: true });
+		unsupportedWaitTimeout ??= parsed.unsupportedWaitTimeout;
+		if (parsed.evalTimeoutMs !== undefined) {
+			total += parsed.evalTimeoutMs;
+			foundTimeout = true;
+		}
+	}
+	return {
+		...(foundTimeout ? { timeoutMs: Math.min(total, Number.MAX_SAFE_INTEGER) } : {}),
+		...(unsupportedWaitTimeout !== undefined ? { unsupportedWaitTimeout } : {}),
+	};
+}
+
+function unsupportedWaitTimeoutFor(
+	parsed: ParsedArgv,
+	params: AgentBrowserParams,
+): string | undefined {
+	if (parsed.unsupportedWaitTimeout !== undefined) {
+		return parsed.unsupportedWaitTimeout;
+	}
+	return parsed.command === "batch"
+		? analyzeBatchStdin(params.stdin).unsupportedWaitTimeout
+		: undefined;
+}
+
+function isReadOnlyArgv(args: readonly string[]): boolean {
+	return isReadOnlyParsed(parseArgv(args, { batchItem: true }));
+}
+
+function isReadOnlyBatch(parsed: ParsedArgv, params: AgentBrowserParams): boolean {
+	let sawCommands = false;
+	if (params.stdin !== undefined && params.stdin.trim().length > 0) {
+		const steps = batchStdinSteps(params.stdin);
+		if (steps === undefined) {
+			return false;
+		}
+		sawCommands = true;
+		for (const command of steps) {
+			if (!isReadOnlyArgv(command)) {
+				return false;
+			}
+		}
+	}
+	const positional = batchPositionalCommands(params.args, parsed.commandIndex);
+	if (positional.length > 0) {
+		sawCommands = true;
+		for (const command of positional) {
+			const tokens = splitBatchCommand(command);
+			if (!isReadOnlyArgv(tokens)) {
+				return false;
+			}
+		}
+	}
+	return sawCommands;
+}
+
+function isReadOnlyInvocation(ctx: CallContext): boolean {
+	return ctx.parsed.command === "batch"
+		? isReadOnlyBatch(ctx.parsed, ctx.params)
+		: isReadOnlyParsed(ctx.parsed);
+}
+
+function matchesPreDispatchError(text: string): boolean {
+	return PRE_DISPATCH_CDP_ERROR.test(text.trimStart());
+}
+
+function hasOutcomeUnknown(proc: RunProcessResult): boolean {
+	if (proc.spill?.errorCode === "outcome_unknown") {
+		return true;
+	}
+	const parsed = parseProcessJson(proc);
+	if (Array.isArray(parsed)) {
+		return parsed.some((step) => isRecord(step) && step.code === "outcome_unknown");
+	}
+	if (isRecord(parsed) && parsed.code === "outcome_unknown") {
+		return true;
+	}
+	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
+}
+
+function isPreDispatchFailure(proc: RunProcessResult): boolean {
+	if (proc.exitCode === 0 || proc.spill !== undefined) {
+		return false;
+	}
+	const parsed = parseProcessJson(proc);
+	if (Array.isArray(parsed)) {
+		const first: unknown = parsed[0];
+		if (!isRecord(first) || first.success === true) {
+			return false;
+		}
+		const error = typeof first.error === "string" ? first.error : "";
+		return matchesPreDispatchError(error);
+	}
+	if (isRecord(parsed)) {
+		const error = typeof parsed.error === "string" ? parsed.error : "";
+		return matchesPreDispatchError(error);
+	}
+	return matchesPreDispatchError(`${proc.stderr}\n${proc.stdout}`);
+}
+
+function failureAllowsReplay(ctx: CallContext, proc: RunProcessResult): boolean {
+	if (isPreDispatchFailure(proc)) {
+		return ctx.parsed.command !== "batch" || isReadOnlyInvocation(ctx);
+	}
+	return isStaleCdpError(`${proc.stderr}\n${proc.stdout}`) && isReadOnlyInvocation(ctx);
+}
+
+function shouldReattachSharedCall(ctx: CallContext, proc: RunProcessResult): boolean {
+	if (proc.aborted || proc.timedOut || hasOutcomeUnknown(proc)) {
+		return false;
+	}
+	const unexpectedLaunch =
+		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc));
+	if (unexpectedLaunch) {
+		return isReadOnlyInvocation(ctx);
+	}
+	if (proc.exitCode === 0) {
+		return false;
+	}
+	return failureAllowsReplay(ctx, proc);
 }
 
 function syncSharedTabsAfterRun(
@@ -251,7 +440,7 @@ async function runWithSharedTab(
 		return approvalResult(parked);
 	}
 	const result = await run();
-	if (result.parked || !shouldReattachSharedCall(result.proc)) {
+	if (result.parked || !shouldReattachSharedCall(ctx, result.proc)) {
 		return result;
 	}
 	if (hasText(result.proc.spill?.path) && !hasText(ctx.params.outputPath)) {
@@ -385,6 +574,9 @@ function buildCallContext(options: {
 		...(managedFreshSession !== undefined ? { freshSessionName: managedFreshSession } : {}),
 		...(hasText(params.profile) ? { profileOverride: params.profile } : {}),
 	});
+	const stdinTimeoutMs =
+		parsed.command === "batch" ? analyzeBatchStdin(params.stdin).timeoutMs : undefined;
+	const derivedTimeoutMs = Math.max(parsed.evalTimeoutMs ?? 0, stdinTimeoutMs ?? 0);
 	return {
 		parsed,
 		route,
@@ -399,7 +591,10 @@ function buildCallContext(options: {
 		inventory,
 		freshKey,
 		redactedArgs: redactArgv(params.args),
-		timeoutMs: resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
+		timeoutMs: resolveWatchdogTimeoutMs(
+			params.timeoutMs,
+			derivedTimeoutMs > 0 ? derivedTimeoutMs : undefined,
+		),
 		...(hasText(params.outputPath) ? { outputPath: params.outputPath } : {}),
 		...(signal ? { signal } : {}),
 	};
@@ -511,14 +706,84 @@ function dispatchManaged(
 	);
 }
 
-export async function executeBrowser(options: {
+interface ExecuteBrowserOptions {
 	readonly pi: Pick<ExtensionAPI, "events">;
 	readonly runtime: BrowserToolRuntime;
 	readonly env: NodeJS.ProcessEnv;
 	readonly params: AgentBrowserParams;
 	readonly signal: AbortSignal | undefined;
 	readonly ctx: ExtensionToolContext;
-}): Promise<AgentToolResult<AgentBrowserDetails>> {
+}
+
+export function executeBrowser(
+	options: ExecuteBrowserOptions,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
+	return executeBrowserInPass(options);
+}
+
+function errorToolResult(
+	message: string,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	return {
+		isError: true,
+		content: [{ type: "text", text: redactText(message) }],
+		details: baseDetails(callCtx, 1),
+	};
+}
+
+function unsupportedWaitResult(
+	callCtx: CallContext,
+	params: AgentBrowserParams,
+): AgentToolResult<AgentBrowserDetails> | undefined {
+	const option = unsupportedWaitTimeoutFor(callCtx.parsed, params);
+	return option === undefined
+		? undefined
+		: {
+				isError: true,
+				content: [
+					{
+						type: "text",
+						text: `Unsupported wait option ${option}. Use "--timeout <ms>" instead.`,
+					},
+				],
+				details: baseDetails(callCtx, 1),
+			};
+}
+
+function dispatchFailureResult(
+	error: unknown,
+	signal: AbortSignal | undefined,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	if (signal?.aborted === true) {
+		return buildAbortedOrTimedOutResult(
+			{ stdout: "", stderr: "", exitCode: 130, aborted: true, timedOut: false },
+			callCtx,
+		);
+	}
+	return errorToolResult(error instanceof Error ? error.message : String(error), callCtx);
+}
+
+function finalizeRoutedResult(
+	routed: RoutedRunResult,
+	callCtx: CallContext,
+): AgentToolResult<AgentBrowserDetails> {
+	try {
+		return finalizeProcessResult(
+			routed.proc,
+			callCtx,
+			routed.useJsonEnvelope,
+			routed.tabSyncWarning,
+		);
+	} catch (error) {
+		return errorToolResult(error instanceof Error ? error.message : String(error), callCtx);
+	}
+}
+
+async function executeBrowserInPass(
+	options: ExecuteBrowserOptions,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
 	const { pi, runtime, env, params, signal, ctx } = options;
 	const cwd = resolveExecutionCwd(pi, ctx);
 	if (!isExistingDirectory(cwd)) {
@@ -537,6 +802,10 @@ export async function executeBrowser(options: {
 		env,
 		signal,
 	});
+	const unsupported = unsupportedWaitResult(callCtx, params);
+	if (unsupported !== undefined) {
+		return unsupported;
+	}
 
 	const useJsonEnvelope =
 		!callCtx.parsed.isInspection &&
@@ -549,19 +818,7 @@ export async function executeBrowser(options: {
 		}
 		routed = await dispatchManaged(runtime, callCtx, useJsonEnvelope);
 	} catch (error) {
-		if (signal?.aborted === true) {
-			return buildAbortedOrTimedOutResult(
-				{ stdout: "", stderr: "", exitCode: 130, aborted: true, timedOut: false },
-				callCtx,
-			);
-		}
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			isError: true,
-			content: [{ type: "text", text: redactText(message) }],
-			details: baseDetails(callCtx, 1),
-		};
+		return dispatchFailureResult(error, signal, callCtx);
 	}
-
-	return finalizeProcessResult(routed.proc, callCtx, routed.useJsonEnvelope, routed.tabSyncWarning);
+	return finalizeRoutedResult(routed, callCtx);
 }

@@ -15,13 +15,18 @@ import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import {
+	applyOutputPathOrTruncate,
+	buildJsonEnvelopeResult,
+	collectScreenshotPaths,
+} from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	JsonDocument,
 	SPILL_BLOCK_BYTES,
 } from "../../extensions/agent-browser/lib/json-document.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
-import { redactChunks, redactText } from "../../extensions/agent-browser/lib/redact.js";
+import { redactArgv, redactChunks, redactText } from "../../extensions/agent-browser/lib/redact.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import { renderOverflow } from "../../extensions/agent-browser/lib/spill.js";
 import {
@@ -863,7 +868,7 @@ console.log(JSON.stringify({ success: true, data: { tabs: [{ targetId: "T1", tit
 	);
 
 	nodeIt(
-		"preserves <=50 KiB structured payloads on >256 KiB spills, enforces JSON-escaped 50 KiB caps, and survives deleted cwd",
+		"preserves <=50 KiB structured payloads on >256 KiB spills, enforces JSON-escaped 50 KiB caps, and fails explicitly on deleted cwd",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-spill-json-cwd-"));
 			tempDirs.push(dir);
@@ -992,7 +997,7 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 					createdSpills.push(heavySc.outputPath);
 				}
 
-				// 4. Deleted ctx.cwd does not cause spawn ENOENT or relative outputPath resolution crash.
+				// 4. Deleted selected cwd fails explicitly instead of writing artifacts to the launch cwd.
 				const vanishingDir = join(dir, "vanished-worktree");
 				mkdirSync(vanishingDir);
 				const deadCtx = await createTestToolContext(vanishingDir);
@@ -1005,9 +1010,10 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 					undefined,
 					deadCtx,
 				);
-				assert.equal(deadCwdRes.isError, false);
-				const deadSc = expectRecord(deadCwdRes.structuredContent, "deadCwdRes.structuredContent");
-				assert.deepEqual(deadSc.data, { cwdOk: true });
+				assert.equal(deadCwdRes.isError, true);
+				assert.match(getFirstText(deadCwdRes.content), /Execution directory does not exist/u);
+				assert.ok(getFirstText(deadCwdRes.content).includes(vanishingDir));
+				assert.equal(deadCwdRes.structuredContent, undefined);
 			} finally {
 				for (const spillFile of createdSpills) {
 					rmSync(spillFile, { force: true });
@@ -1145,6 +1151,338 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 					assert.equal(parsed.password, "[REDACTED]");
 					assert.equal(parsed.extra, 42);
 				}
+			}
+		},
+	);
+
+	nodeIt("derives cumulative batch wait watchdogs for positional and stdin batches", async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-batch-timeout-"));
+		tempDirs.push(dir);
+		const bin = makeFakeBinary(dir, join(dir, "calls.jsonl"));
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_BIN: bin,
+			PI_AGENT_BROWSER_MODE: "ephemeral",
+		});
+		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const ctx = await createTestToolContext(dir);
+		const timeouts: number[] = [];
+		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+		t.mock.method(AbortSignal, "timeout", (ms: number) => {
+			timeouts.push(ms);
+			return originalTimeout(ms);
+		});
+
+		await tool.execute(
+			"batch-stdin-timeout",
+			{ args: ["batch"], stdin: '[["wait","40000"],["wait","40000"]]' },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(timeouts, [95_000]);
+		timeouts.length = 0;
+
+		await tool.execute(
+			"batch-positional-timeout",
+			{ args: ["batch", "wait 40000", "wait 40000"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(timeouts, [95_000]);
+		timeouts.length = 0;
+
+		await tool.execute(
+			"batch-plus-timeout",
+			{ args: ["batch", "wait +40000", "wait +40000"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(timeouts, [95_000]);
+		timeouts.length = 0;
+
+		await tool.execute(
+			"batch-stdin-raw-session-timeout",
+			{
+				args: ["batch"],
+				stdin: '[["wait","--text","--session","--timeout","120000"]]',
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.deepEqual(timeouts, [135_000]);
+	});
+
+	nodeIt("redacts inline --cdp-headers= and keeps wait metadata in JSON output", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-inline-cdp-headers-"));
+		tempDirs.push(dir);
+		const args = [
+			'--cdp-headers={"Authorization":"Bearer inline-secret"}',
+			"wait",
+			"--text",
+			"Ready",
+		];
+		const parsed = parseArgv(args);
+		const result = buildJsonEnvelopeResult(
+			{
+				stdout: '{"success":true,"data":{"ok":true},"error":null}',
+				stderr: "",
+				exitCode: 0,
+				timedOut: false,
+				aborted: false,
+			},
+			{
+				parsed,
+				route: {
+					kind: "shared",
+					sessionName: "inline-cdp-headers",
+					isFresh: false,
+					effectiveMode: "shared",
+					injectedFlags: [],
+				},
+				cwd: dir,
+				redactedArgs: redactArgv(args),
+				timeoutMs: 60_000,
+			},
+		);
+		const serialized = JSON.stringify(result);
+		assert.ok(!serialized.includes("inline-secret"));
+		assert.equal(result.details.command, "wait");
+		assert.deepEqual(result.details.args[0], "--cdp-headers=[REDACTED]");
+	});
+
+	nodeIt(
+		"promotes outcome_unknown after an earlier batch error for inline and >256 KiB spilled batches",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-batch-outcome-"));
+			tempDirs.push(dir);
+			const steps = [
+				{
+					command: ["click", "#first"],
+					success: false,
+					code: "ELEMENT_NOT_FOUND",
+					error: "Earlier step failed",
+					result: null,
+				},
+				{
+					command: ["click", "#second"],
+					success: false,
+					code: "outcome_unknown",
+					error: "WebSocket closed while reading daemon response",
+					result: null,
+				},
+			];
+			const parsed = parseArgv(["batch"]);
+			const outputCtx = {
+				parsed,
+				route: {
+					kind: "shared" as const,
+					sessionName: "batch-outcome",
+					isFresh: false,
+					effectiveMode: "shared" as const,
+					injectedFlags: [],
+				},
+				cwd: dir,
+				redactedArgs: ["batch"],
+				timeoutMs: 60_000,
+			};
+			const inline = buildJsonEnvelopeResult(
+				{
+					stdout: JSON.stringify(steps),
+					stderr: "",
+					exitCode: 1,
+					timedOut: false,
+					aborted: false,
+				},
+				outputCtx,
+			);
+			assert.equal(inline.isError, true);
+			assert.equal(inline.details.errorCode, "outcome_unknown");
+
+			const spilledPayload = JSON.stringify([
+				{
+					...steps[0],
+					result: { snapshot: "X".repeat(270 * 1024) },
+				},
+				steps[1],
+			]);
+			assert.ok(Buffer.byteLength(spilledPayload, "utf8") > 256 * 1024);
+			const file = join(dir, "batch-spill.json");
+			writeFileSync(file, spilledPayload);
+			const fd = openSync(file, "r");
+			let spill: ReturnType<typeof renderOverflow>;
+			try {
+				spill = renderOverflow(
+					{
+						fd,
+						bytes: Buffer.byteLength(spilledPayload, "utf8"),
+						lines: spilledPayload.split("\n").length,
+					},
+					"",
+					1,
+					{ json: true, explicitJson: false, cwd: dir, maxScreenshots: 4 },
+				);
+			} finally {
+				closeSync(fd);
+			}
+			assert.ok(spill !== undefined);
+			if (spill.path !== undefined) {
+				rmSync(spill.path, { force: true });
+			}
+			assert.equal(spill.ok, false);
+			assert.equal(spill.errorCode, "outcome_unknown");
+
+			const stderrText = `${"diagnostic stderr ".repeat(16_000)}\n`;
+			const stderrFile = join(dir, "batch-stderr.txt");
+			writeFileSync(stderrFile, stderrText);
+			const stderrFd = openSync(stderrFile, "r");
+			let displaced: ReturnType<typeof renderOverflow>;
+			try {
+				displaced = renderOverflow(
+					JSON.stringify(steps),
+					{
+						fd: stderrFd,
+						bytes: Buffer.byteLength(stderrText, "utf8"),
+						lines: 1,
+					},
+					1,
+					{ json: true, explicitJson: false, cwd: dir, maxScreenshots: 4 },
+				);
+			} finally {
+				closeSync(stderrFd);
+			}
+			assert.equal(
+				displaced,
+				undefined,
+				"intact batch stdout JSON must not be displaced by >256 KiB stderr",
+			);
+		},
+	);
+
+	nodeIt("resolves screenshot paths strictly against the selected working directory", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-screenshot-cwd-"));
+		tempDirs.push(dir);
+		const launchDir = join(dir, "launch");
+		const selectedDir = join(dir, "selected");
+		mkdirSync(launchDir);
+		mkdirSync(selectedDir);
+		writeFileSync(join(launchDir, "shot.png"), TINY_PNG);
+		rmSync(selectedDir, { recursive: true, force: true });
+		const originalCwd = process.cwd.bind(process);
+		process.cwd = () => launchDir;
+		try {
+			assert.deepEqual(
+				collectScreenshotPaths("screenshot", "shot.png", undefined, selectedDir),
+				[],
+			);
+			assert.deepEqual(
+				collectScreenshotPaths(
+					"batch",
+					undefined,
+					{
+						ok: true,
+						data: [{ result: { path: "shot.png" } }],
+						error: undefined,
+						code: undefined,
+						warning: undefined,
+						isBatch: true,
+					},
+					selectedDir,
+				),
+				[],
+			);
+			assert.deepEqual(
+				collectScreenshotPaths("screenshot", "missing/../shot.png", undefined, dir),
+				[],
+			);
+			assert.deepEqual(
+				collectScreenshotPaths(
+					"batch",
+					undefined,
+					{
+						ok: true,
+						data: [{ result: { path: "missing/../shot.png" } }],
+						error: undefined,
+						code: undefined,
+						warning: undefined,
+						isBatch: true,
+					},
+					dir,
+				),
+				[],
+			);
+			assert.deepEqual(
+				collectScreenshotPaths(
+					"screenshot",
+					undefined,
+					{
+						ok: true,
+						data: { path: "missing/../shot.png" },
+						error: undefined,
+						code: undefined,
+						warning: undefined,
+						isBatch: false,
+					},
+					dir,
+				),
+				[],
+			);
+		} finally {
+			process.cwd = originalCwd;
+		}
+	});
+
+	nodeIt(
+		"fails relative output and spill writes when the selected working directory vanished",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-output-cwd-"));
+			tempDirs.push(dir);
+			const launchDir = join(dir, "launch");
+			const vanishedDir = join(dir, "vanished");
+			mkdirSync(launchDir);
+			mkdirSync(vanishedDir);
+			rmSync(vanishedDir, { recursive: true, force: true });
+			const payload = JSON.stringify({ success: true, data: { ok: true } });
+			const file = join(dir, "output.json");
+			writeFileSync(file, payload);
+			const originalCwd = process.cwd.bind(process);
+			process.cwd = () => launchDir;
+			try {
+				assert.throws(
+					() => applyOutputPathOrTruncate("saved text", "artifact.txt", vanishedDir),
+					/Working directory does not exist/u,
+				);
+				const fd = openSync(file, "r");
+				try {
+					assert.throws(
+						() =>
+							renderOverflow(
+								{
+									fd,
+									bytes: Buffer.byteLength(payload, "utf8"),
+									lines: payload.split("\n").length,
+								},
+								"",
+								0,
+								{
+									json: true,
+									explicitJson: false,
+									cwd: vanishedDir,
+									outputPath: "spill.txt",
+									maxScreenshots: 0,
+								},
+							),
+						/Working directory does not exist/u,
+					);
+				} finally {
+					closeSync(fd);
+				}
+				assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
+				assert.equal(existsSync(join(launchDir, "spill.txt")), false);
+			} finally {
+				process.cwd = originalCwd;
 			}
 		},
 	);

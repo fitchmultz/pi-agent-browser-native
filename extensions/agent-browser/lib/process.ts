@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
-import { isExistingDirectory, resolveWorkingDirectory } from "./config.js";
+import { isExistingDirectory, resolveSelectedWorkingDirectory } from "./config.js";
 import type { Approval, TabSyncUpdate } from "./tab-sync.js";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
@@ -237,6 +237,17 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 	}
 
+	const spawnCwd = resolveSelectedWorkingDirectory(options.cwd);
+	if (!isExistingDirectory(spawnCwd)) {
+		return Promise.resolve({
+			stdout: "",
+			stderr: "",
+			exitCode: 1,
+			timedOut: false,
+			aborted: false,
+			spawnError: `Working directory does not exist: ${spawnCwd}`,
+		});
+	}
 	const env = options.env ?? process.env;
 	const binary = getAgentBrowserBinary(env);
 	if (binary === undefined) {
@@ -259,7 +270,6 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 	if (timeoutMs > 0) {
 		signals.push(AbortSignal.timeout(timeoutMs));
 	}
-	const spawnCwd = resolveWorkingDirectory(options.cwd);
 
 	return new Promise<RunProcessResult>((resolvePromise) => {
 		const child = spawn(binary, [...options.args], {

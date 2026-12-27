@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, parse, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
 	DEFAULT_IDLE_TIMEOUT_MS,
 	VALID_BROWSER_MODES,
@@ -81,6 +81,9 @@ export function isExistingDirectory(dirPath: string): boolean {
 	if (dirPath.length === 0 || dirPath.includes("\0")) {
 		return false;
 	}
+	if (!isAbsolute(dirPath) && rawProcessCwd() === undefined) {
+		return false;
+	}
 	try {
 		return statSync(dirPath).isDirectory();
 	} catch {
@@ -88,14 +91,18 @@ export function isExistingDirectory(dirPath: string): boolean {
 	}
 }
 
-/** Return `process.cwd()` when the current working directory still exists, or `undefined` on `ENOENT`. */
-export function safeProcessCwd(): string | undefined {
+function rawProcessCwd(): string | undefined {
 	try {
-		const cwd = process.cwd();
-		return isExistingDirectory(cwd) ? cwd : undefined;
+		return process.cwd();
 	} catch {
 		return undefined;
 	}
+}
+
+/** Return `process.cwd()` when the current working directory still exists, or `undefined` on `ENOENT`. */
+export function safeProcessCwd(): string | undefined {
+	const cwd = rawProcessCwd();
+	return cwd !== undefined && isExistingDirectory(cwd) ? cwd : undefined;
 }
 
 /** Resolve a live working directory for subprocess spawns and path resolution when `cwd` was deleted. */
@@ -124,6 +131,112 @@ export function resolvePathSafe(targetPath: string, baseDir?: string): string {
 		return resolve(targetPath);
 	}
 	return resolve(resolveWorkingDirectory(baseDir), targetPath);
+}
+
+/**
+ * Resolve a selected working directory without falling back to another directory when it is
+ * missing. A relative path is anchored to the live process cwd only; a deleted process cwd leaves
+ * the relative path unresolved so callers fail explicitly.
+ */
+export function resolveSelectedWorkingDirectory(cwd: string): string {
+	if (cwd.length === 0) {
+		return cwd;
+	}
+	if (isAbsolute(cwd)) {
+		if (!hasParentSegment(cwd)) {
+			return resolve(cwd);
+		}
+		return resolvePhysicalParentPath(cwd) ?? cwd;
+	}
+	const current = safeProcessCwd();
+	if (current === undefined) {
+		return cwd;
+	}
+	if (!hasParentSegment(cwd)) {
+		return resolve(current, cwd);
+	}
+	const targetPath = joinRawPath(current, cwd);
+	return resolvePhysicalParentPath(targetPath) ?? targetPath;
+}
+
+/** Resolve a relative artifact path against the selected working directory, failing if it vanished. */
+export function resolvePathWithinWorkingDirectory(targetPath: string, cwd: string): string {
+	if (isAbsolute(targetPath)) {
+		if (!hasParentSegment(targetPath)) {
+			return resolve(targetPath);
+		}
+		const resolved = resolvePhysicalParentPath(targetPath);
+		if (resolved === undefined) {
+			throw new Error(`Path does not exist: ${targetPath}`);
+		}
+		return resolved;
+	}
+	const base = resolveSelectedWorkingDirectory(cwd);
+	if (!isExistingDirectory(base)) {
+		throw new Error(`Working directory does not exist: ${base}`);
+	}
+	if (!hasParentSegment(targetPath)) {
+		return resolve(base, targetPath);
+	}
+	const inputPath = joinRawPath(base, targetPath);
+	const resolved = resolvePhysicalParentPath(inputPath);
+	if (resolved === undefined) {
+		throw new Error(`Path does not exist: ${inputPath}`);
+	}
+	return resolved;
+}
+
+const PATH_SEPARATOR_PATTERN = process.platform === "win32" ? /[\\/]+/u : /\/+/u;
+const TRAILING_SEPARATOR_PATTERN = process.platform === "win32" ? /[\\/]$/u : /\/$/u;
+
+function hasParentSegment(targetPath: string): boolean {
+	return targetPath.split(PATH_SEPARATOR_PATTERN).includes("..");
+}
+
+function joinRawPath(base: string, relativePath: string): string {
+	const trimmed = base.replace(TRAILING_SEPARATOR_PATTERN, "");
+	return `${trimmed}${sep}${relativePath}`;
+}
+
+/** Resolve `..` after resolving any symlinks in the existing prefix, preserving physical paths. */
+function resolvePhysicalParentPath(inputPath: string): string | undefined {
+	const root = parse(inputPath).root;
+	if (root === "") {
+		return resolve(inputPath);
+	}
+	const components = inputPath
+		.slice(root.length)
+		.split(PATH_SEPARATOR_PATTERN)
+		.filter((component) => component.length > 0);
+	let current = root;
+	for (const component of components) {
+		if (component === ".") {
+			continue;
+		}
+		if (component === "..") {
+			const parent = resolvePhysicalParent(current);
+			if (parent === undefined) {
+				return undefined;
+			}
+			current = parent;
+			continue;
+		}
+		current = joinRawPath(current, component);
+	}
+	return current;
+}
+
+function resolvePhysicalParent(prefix: string): string | undefined {
+	try {
+		const physical = realpathSync(prefix);
+		if (!statSync(physical).isDirectory()) {
+			return undefined;
+		}
+		const parent = dirname(physical);
+		return parent.length > 0 ? parent : physical;
+	} catch {
+		return undefined;
+	}
 }
 
 /** Use the CLI's working directory without normalizing symlinks followed by `..` in its paths. */
