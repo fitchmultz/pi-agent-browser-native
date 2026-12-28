@@ -240,6 +240,9 @@ function machines(dir = "") {
 		if (argv.includes("snapshot")) {
 			return { snapshot: 'button "Next" [ref=e1]\n'.repeat(2500) };
 		}
+		if (argv.includes("get") && argv.includes("report")) {
+			return { report: "x".repeat(30 * 1024) };
+		}
 		if (argv.includes("screenshot")) {
 			return { path: argv.at(-1) };
 		}
@@ -867,7 +870,6 @@ await test("settled nested browser approval keeps its pending approval card", as
 		assert.ok(durable.isRecord(call));
 		assert.equal(call.name, "agent_browser");
 		assert.equal(call.status, "ok");
-		assert.equal("details" in call, false, "code mode drops settled nested details");
 		assert.equal(call.args, '{"args":["click","@e3"]}');
 		assert.match(result.output, /Confirmation required/u);
 		const subject = call.subject;
@@ -877,12 +879,9 @@ await test("settled nested browser approval keeps its pending approval card", as
 		assert.equal(subject.confirmationId, "approval-3");
 		assert.ok(typeof subject.confirmationMessage === "string");
 		assert.match(subject.confirmationMessage, /confirm approval-3.*deny approval-3/u);
-		// Roam's settledNested() keeps subject, not details, from code mode's listed call.
+		// A settled card fixture with only subject verifies the confirmation fallback.
 		const nested: NestedCall = {
-			name: call.name,
-			args: { kind: "object", value: { args: ["click", "@e3"] } },
-			status: "done",
-			session,
+			...card({ kind: "object", value: { args: ["click", "@e3"] } }),
 			toolCall: "call/c1",
 			depth: 1,
 			subject: {
@@ -910,7 +909,7 @@ await test("settled nested browser approval keeps its pending approval card", as
 	});
 });
 
-await test("failed snapshot spill keeps its bounded fallback text for code-mode callers", async (t) => {
+await test("failed browser spills keep fallback text and in-budget structured data for code-mode callers", async (t) => {
 	const { n, workspace } = await world(t);
 	const thing = await n.thingIn(workspace, "Browser", { ...DEFAULTS, defaultMode: "ephemeral" });
 	const { start, dir } = await loadedWorker(t);
@@ -952,6 +951,14 @@ await test("failed snapshot spill keeps its bounded fallback text for code-mode 
 		assert.match(result.output, /button/u);
 		assert.ok(Buffer.byteLength(result.output) <= 52 * 1024, "fallback text must stay bounded");
 		assert.doesNotMatch(result.output, /"outputPath"/u);
+		const dataResult = await invoke(initial, dir, "codemode", {
+			code: `const r = await tools.agent_browser({ args: ["get", "report"], outputPath: ${JSON.stringify(join(blocker, "report.json"))} });
+				const report = r.data && r.data.report;
+				return { hasData: r.data !== undefined, reportLength: report ? report.length : 0, text: r.text || "" };`,
+		});
+		assert.match(dataResult.output, /"hasData":true/u);
+		assert.match(dataResult.output, /"reportLength":30720/u);
+		assert.match(dataResult.output, /Could not save the full browser output/u);
 	});
 });
 

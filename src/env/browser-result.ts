@@ -80,24 +80,33 @@ function fallbackStructured(
 	structured: JsonObject,
 	{ prefix, notice }: DisplayFailure,
 ): JsonObject {
+	const fits = (value: JsonObject) => Buffer.byteLength(stringify(value)) <= DEFAULT_MAX_BYTES;
 	const candidate = { ...structured, text: prefix + notice };
-	if (Buffer.byteLength(stringify(candidate)) <= DEFAULT_MAX_BYTES) {
+	if (fits(candidate)) {
 		return candidate;
+	}
+	if (
+		structured.text === undefined &&
+		(structured.data !== undefined || structured.error !== undefined)
+	) {
+		const withNotice = { ...structured, text: notice };
+		if (fits(withNotice)) {
+			return withNotice;
+		}
 	}
 	const { data: _data, error: _error, text: _text, ...base } = structured;
 	const withText = (text: string): JsonObject => ({ ...base, text });
-	if (Buffer.byteLength(stringify(withText(notice))) > DEFAULT_MAX_BYTES) {
+	if (!fits(withText(notice))) {
 		return bound(base);
 	}
-	const fits = (text: string) => Buffer.byteLength(stringify(withText(text))) <= DEFAULT_MAX_BYTES;
-	if (fits(prefix + notice)) {
+	if (fits(withText(prefix + notice))) {
 		return withText(prefix + notice);
 	}
 	let low = 0;
 	let high = Buffer.byteLength(prefix);
 	while (low < high) {
 		const mid = Math.ceil((low + high) / 2);
-		if (fits(sliceUtf8Head(prefix, mid) + notice)) {
+		if (fits(withText(sliceUtf8Head(prefix, mid) + notice))) {
 			low = mid;
 		} else {
 			high = mid - 1;
