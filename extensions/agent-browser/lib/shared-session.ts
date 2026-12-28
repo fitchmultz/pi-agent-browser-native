@@ -5,7 +5,7 @@ import { sep } from "node:path";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
-import { withTabProfileLock } from "./profile-lock.js";
+import { withSessionLock, withTabProfileLock } from "./profile-lock.js";
 import type { RunProcessResult } from "./process.js";
 import {
 	getLocalMachineId,
@@ -18,6 +18,8 @@ import {
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import { hasText } from "../../../src/portable/text.js";
 import {
 	applyTabUpdates,
 	type AttachedSessionRecord,
@@ -38,20 +40,14 @@ import {
 	withoutOwnerPidCreationTimesWhenUnreadable,
 	writeSessionMarker,
 } from "./tab-sync.js";
+import { approvalFromResult } from "../../../src/portable/approval.js";
 import {
-	batchSteps,
-	batchTabAction,
-	classifyTabAction,
 	parseJsonSafe,
 	type Approval,
 	parseProcessJson,
 	readApproval,
 	readResponseData,
 } from "../../../src/portable/tab-sync.js";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function daemonHome(env: NodeJS.ProcessEnv): string {
 	if (process.platform === "win32") {
@@ -133,6 +129,34 @@ export function scopedMarkerPath(
 /** The lock and marker must be selected before observing any concurrently written state. */
 export function sessionPath(sessionName: string, cwd: string, env: NodeJS.ProcessEnv): string {
 	return scopedMarkerPath(sessionName, daemonInventory(cwd, env), env);
+}
+
+export async function setSharedProfileSelection(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	sharedProfile: string | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	const path = sessionPath(sessionName, cwd, env);
+	await withSessionLock(
+		`${path}.lock`,
+		async () => {
+			const record = readSessionMarker(path);
+			if (record === undefined) {
+				return;
+			}
+			if (sharedProfile === undefined && record.sharedProfile === undefined) {
+				return;
+			}
+			if (sharedProfile !== undefined && record.sharedProfile === sharedProfile) {
+				return;
+			}
+			const { sharedProfile: _previous, ...base } = record;
+			writeSessionMarker(path, sharedProfile === undefined ? base : { ...base, sharedProfile });
+		},
+		signal,
+	);
 }
 
 export function matchesLegacyInventory(
@@ -631,6 +655,8 @@ interface AttachmentMarkerOptions {
 	};
 	readonly ownership: Ownership;
 	readonly sessionName: string;
+	readonly sharedProfile?: string;
+	readonly commandSummary?: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 }
@@ -652,6 +678,7 @@ async function persistAttachedMarker(
 		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
 		...options.ownership,
 		machineId: getLocalMachineId(),
+		...(hasText(options.sharedProfile) ? { sharedProfile: options.sharedProfile } : {}),
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
 	};
@@ -674,20 +701,6 @@ export type AttachmentAttempt =
 	| { readonly targetId: string }
 	| { readonly approval: Approval; readonly proc: RunProcessResult };
 
-export function replayApproval(approval: Approval): RunProcessResult {
-	return {
-		stdout: JSON.stringify({
-			success: true,
-			data: { confirmation_required: true, confirmation_id: approval.id, action: approval.action },
-			error: null,
-		}),
-		stderr: "",
-		exitCode: 0,
-		timedOut: false,
-		aborted: false,
-	};
-}
-
 function clearPendingApproval(record: SharedSessionRecord): SharedSessionRecord {
 	const { pendingApproval: _pending, ...base } = record;
 	return base;
@@ -708,21 +721,39 @@ async function matchesApprovalDaemon(
 	if (daemon.status === "unknown") {
 		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
 	}
-	if (
-		daemon.status !== "live" ||
-		daemon.pid !== pending.daemonPid ||
-		pending.daemonCreationTime === undefined
-	) {
+	if (daemon.status !== "live") {
+		return false;
+	}
+	if (pending.daemonPid === undefined) {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	if (pending.daemonPid !== daemon.pid) {
+		return false;
+	}
+	if (pending.daemonCreationTime === undefined) {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	let currentPid: number | undefined;
+	try {
+		currentPid = readDaemonPidFile(sessionName, cwd, env);
+	} catch {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	if (currentPid !== daemon.pid || probeProcess(daemon.pid) === "dead") {
 		return false;
 	}
 	const created = await readProcessCreationTime(daemon.pid, env);
-	if (
-		readDaemonPidFile(sessionName, cwd, env) !== daemon.pid ||
-		probeProcess(daemon.pid) === "dead"
-	) {
-		return false;
-	}
 	if (created === undefined) {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	try {
+		if (
+			readDaemonPidFile(sessionName, cwd, env) !== daemon.pid ||
+			probeProcess(daemon.pid) === "dead"
+		) {
+			return false;
+		}
+	} catch {
 		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
 	}
 	return created === pending.daemonCreationTime;
@@ -768,12 +799,17 @@ export async function recordAttachmentAttempt(
 			...(host.hostSession !== undefined ? { hostSession: host.hostSession } : {}),
 			...(existingTarget !== undefined ? { existingTarget } : {}),
 		};
-		const record: SharedSessionRecord = prev ?? { daemonOnly: true, ...ownerState };
+		const record: SharedSessionRecord = prev ?? {
+			daemonOnly: true,
+			...(hasText(options.sharedProfile) ? { sharedProfile: options.sharedProfile } : {}),
+			...ownerState,
+		};
 		await recordPendingApproval({
 			...options,
 			record: { ...omitOwnerCreationTimesRecord(record), ...ownerState },
 			approval: attempt.approval,
 			attachment,
+			...(hasText(options.commandSummary) ? { commandSummary: options.commandSummary } : {}),
 		});
 		return attempt.proc;
 	}
@@ -790,40 +826,26 @@ async function recordPendingApproval(
 		readonly record: SharedSessionRecord;
 		readonly approval: Approval;
 		readonly attachment?: ApprovalAttachment;
+		readonly commandSummary?: string;
 	},
 ): Promise<void> {
-	const { path, record, approval, attachment, sessionName, cwd, env } = options;
-	const pid = await readActiveDaemonPid(sessionName, cwd, env);
+	const { path, record, approval, attachment, commandSummary, sessionName, cwd, env } = options;
+	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
+	const pid = daemon.status === "dead" ? undefined : daemon.pid;
 	const daemonCreationTime =
 		pid === undefined ? undefined : await readProcessCreationTime(pid, env);
 	writeSessionMarker(path, {
-		...record,
 		...daemonInventory(cwd, env),
+		...record,
 		sessionName,
 		pendingApproval: {
 			...approval,
 			...(pid !== undefined ? { daemonPid: pid } : {}),
 			...(daemonCreationTime !== undefined ? { daemonCreationTime } : {}),
+			...(hasText(commandSummary) ? { commandSummary } : {}),
 			...(attachment !== undefined ? { attachment } : {}),
 		},
 	});
-}
-
-function approvalFromResult(response: unknown): Approval | undefined {
-	const steps = batchSteps(response);
-	if (steps === undefined) {
-		return readApproval(readResponseData(response));
-	}
-	// A native batch returns each step, but only the last parked step remains in the slot.
-	for (const step of steps.toReversed()) {
-		const approval =
-			isRecord(step) && step.success === true ? readApproval(step.result ?? step.data) : undefined;
-		if (approval !== undefined) {
-			const tabAction = isRecord(step) ? batchTabAction(step.command) : undefined;
-			return tabAction === undefined ? approval : { ...approval, tabAction };
-		}
-	}
-	return undefined;
 }
 
 /** Record the daemon's single pending command before allowing another dispatch. */
@@ -831,45 +853,24 @@ export async function recordCommandApproval(
 	options: RootCommandContext & {
 		readonly parsed?: ParsedArgv;
 		readonly proc: RunProcessResult;
+		readonly commandSummary?: string;
 	},
 ): Promise<boolean> {
 	const { path, proc } = options;
-	const approval = proc.spill?.approval ?? approvalFromResult(parseProcessJson(proc));
+	const approval =
+		proc.spill?.approval ?? approvalFromResult(parseProcessJson(proc), options.parsed);
 	const record = approval === undefined ? undefined : readSessionMarker(path);
 	if (approval === undefined || record === undefined) {
 		return false;
 	}
-	const tabAction = classifyTabAction(options.parsed?.command, options.parsed?.subcommand);
-	await recordPendingApproval({
-		...options,
-		record,
-		approval: tabAction === undefined ? approval : { ...approval, tabAction },
-	});
+	await recordPendingApproval({ ...options, record, approval });
 	return true;
-}
-
-function readConfirmationData(
-	proc: RunProcessResult,
-	response: unknown,
-): Record<string, unknown> | undefined {
-	return proc.spill?.confirmation ?? readResponseData(response);
 }
 
 function isNoPendingConfirmation(response: unknown): boolean {
 	return (
 		isRecord(response) && response.success === false && response.error === "No pending confirmation"
 	);
-}
-
-function readConfirmedReplay(
-	data: Record<string, unknown>,
-	pending: PendingApproval,
-): Record<string, unknown> | undefined {
-	const replay = data.result;
-	// Native confirm replays the original command ID, independent of the ID in its argv.
-	return data.confirmed === true && isRecord(replay) && replay.id === pending.id
-		? replay
-		: undefined;
 }
 
 async function settleSharedApproval(
@@ -887,7 +888,7 @@ async function settleSharedApproval(
 		writeSessionMarker(path, base);
 		return;
 	}
-	const data = readConfirmationData(proc, response);
+	const data = proc.spill?.confirmation ?? readResponseData(response);
 	if (proc.exitCode !== 0 || proc.aborted || proc.timedOut || data?.action !== pending.action) {
 		return;
 	}
@@ -896,36 +897,28 @@ async function settleSharedApproval(
 		options.onDenied?.();
 		return;
 	}
-	const replay = readConfirmedReplay(data, pending);
-	if (replay !== undefined) {
+	// Native confirm replays the original command ID, independent of the ID in its argv.
+	const replay = data.result;
+	if (data.confirmed === true && isRecord(replay) && replay.id === pending.id) {
 		await settleApprovedReplay({ ...options, record: base, replayData: readResponseData(replay) });
 	}
 }
 
-async function settleApprovedReplay(
+async function persistReplayTarget(
 	options: RootCommandContext & {
 		readonly record: SharedSessionRecord;
 		readonly pending: PendingApproval;
-		readonly replayData: Record<string, unknown> | undefined;
 	},
-): Promise<void> {
-	const { path, record, pending, replayData, sessionName, cwd, env } = options;
-	const next = readApproval(replayData);
-	if (next !== undefined) {
-		writeSessionMarker(path, { ...record, pendingApproval: { ...pending, ...next } });
-		return;
-	}
-	writeSessionMarker(path, record);
+	targetId: string,
+): Promise<SharedSessionRecord> {
+	const { path, record, pending, sessionName, cwd, env } = options;
 	const { attachment } = pending;
-	const targetId = replayData?.targetId;
-	if (typeof targetId !== "string" || targetId.length === 0) {
-		return;
-	}
 	if (attachment === undefined) {
 		if (record.port !== undefined && pending.tabAction !== undefined) {
 			applyTabUpdates(path, record, [{ action: pending.tabAction, targetId }]);
+			return readSessionMarker(path) ?? record;
 		}
-		return;
+		return record;
 	}
 	if ((await verifyBrowserEndpoint(attachment)) !== "match") {
 		throw new Error("Shared browser endpoint changed while tab attachment was awaiting approval.");
@@ -956,7 +949,56 @@ async function settleApprovedReplay(
 		sessionName,
 		cwd,
 		env,
+		...(hasText(record.sharedProfile) ? { sharedProfile: record.sharedProfile } : {}),
 	});
+	return readSessionMarker(path) ?? record;
+}
+
+async function settleApprovedReplay(
+	options: RootCommandContext & {
+		readonly record: SharedSessionRecord;
+		readonly pending: PendingApproval;
+		readonly replayData: Record<string, unknown> | undefined;
+	},
+): Promise<void> {
+	const { path, record, pending, replayData } = options;
+	const next = readApproval(replayData);
+	writeSessionMarker(path, record);
+	const targetId = replayData?.targetId;
+	const appliedTarget = typeof targetId === "string" && targetId.length > 0;
+	const settledRecord = appliedTarget ? await persistReplayTarget(options, targetId) : record;
+	if (next === undefined) {
+		return;
+	}
+	// A single tab command can require both tab_new and navigate before it returns a target.
+	const {
+		tabAction: _action,
+		attachment: _attachment,
+		commandSummary: _summary,
+		...daemon
+	} = pending;
+	const carried = appliedTarget ? daemon : pending;
+	writeSessionMarker(path, { ...settledRecord, pendingApproval: { ...carried, ...next } });
+}
+
+async function assertExpiredApprovalResolution(
+	options: RootCommandContext & { readonly command?: string },
+	pending: PendingApproval | undefined,
+	confirmationId: string | undefined,
+): Promise<void> {
+	let liveSlot = false;
+	if (pending !== undefined && pending.id === confirmationId) {
+		liveSlot = await matchesApprovalDaemon(options, pending);
+	}
+	if (liveSlot && options.command !== "deny") {
+		const denyId = pending?.id ?? confirmationId ?? "";
+		throw new Error(
+			`The browser approval expired in session state, but its browser slot is still live. Run "deny ${denyId}" before retrying the original command.`,
+		);
+	}
+	if (!(liveSlot && options.command === "deny")) {
+		throw new Error("The shared browser approval expired. Retry the browser command.");
+	}
 }
 
 /** Resolve a native approval under the root lock, applying attachment ownership only when present. */
@@ -965,6 +1007,7 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 		readonly record: SharedSessionRecord;
 		readonly expired: boolean;
 		readonly confirmationId: string | undefined;
+		readonly command?: string;
 		readonly onDenied?: () => void;
 		readonly run: () => Promise<T>;
 	},
@@ -972,7 +1015,7 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 	const { record, expired, confirmationId, run } = options;
 	const pending = record.pendingApproval;
 	if (expired) {
-		throw new Error("The shared browser approval expired. Retry the browser command.");
+		await assertExpiredApprovalResolution(options, pending, confirmationId);
 	}
 	if (pending === undefined) {
 		throw new Error("No pending confirmation");

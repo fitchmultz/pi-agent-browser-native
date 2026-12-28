@@ -1,6 +1,9 @@
 import { stripVTControlCharacters } from "node:util";
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export const DEFAULT_MAX_LINES = 2000;
+export function hasText(value: string | undefined): value is string {
+	return value !== undefined && value.length > 0;
+}
 export function formatSize(bytes: number): string {
 	if (bytes < 1024) {
 		return `${bytes}B`;
@@ -65,6 +68,35 @@ export function truncateHead(
 		outputLines,
 		firstLineExceedsLimit: Buffer.byteLength(lines[0] ?? "") > maxBytes,
 	};
+}
+/** Slice a string to at most `maxBytes` UTF-8 bytes without splitting a code point. */
+export function sliceUtf8Head(text: string, maxBytes: number): string {
+	const limit = Math.max(0, Math.floor(maxBytes));
+	if (limit === 0 || text.length === 0) {
+		return "";
+	}
+	if (Buffer.byteLength(text, "utf8") <= limit) {
+		return text;
+	}
+	let bytes = 0;
+	let end = 0;
+	for (const char of text) {
+		const codePoint = char.codePointAt(0) ?? 0;
+		let width = 4;
+		if (codePoint <= 0x7f) {
+			width = 1;
+		} else if (codePoint <= 0x7ff) {
+			width = 2;
+		} else if (codePoint <= 0xffff) {
+			width = 3;
+		}
+		if (bytes + width > limit) {
+			break;
+		}
+		bytes += width;
+		end += char.length;
+	}
+	return text.slice(0, end);
 }
 export function stripTerminalSequences(text: string): string {
 	return stripVTControlCharacters(

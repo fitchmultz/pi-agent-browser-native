@@ -29,7 +29,6 @@ export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	"restore-save": { type: "string" },
 	"restore-check-url": { type: "string" },
 	"restore-check-text": { type: "string" },
-	"restore-check-selector": { type: "string" },
 	"restore-check-fn": { type: "string" },
 	headers: { type: "string" },
 	"max-output": { type: "string" },
@@ -49,10 +48,8 @@ export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	llms: { type: "string" },
 	// Screenshot-local value flags so positional output path extraction skips option values.
 	selector: { type: "string", short: "s" },
-	format: { type: "string" },
-	quality: { type: "string" },
-	clip: { type: "string" },
-	// Per-command timeout flag (e.g. `eval --timeout <ms>`) so its value stays paired with the option.
+	threshold: { type: "string" },
+	// `wait --timeout <ms>` keeps its value paired with the option for wait analysis.
 	timeout: { type: "string" },
 	// Boolean flags inspected by the wrapper.
 	help: { type: "boolean", short: "h" },
@@ -124,11 +121,25 @@ const WAIT_LOCAL_VALUE_OPTION_NAMES = new Set([
 	"filter",
 	"llms",
 	"selector",
-	"format",
-	"quality",
-	"clip",
-	"restore-check-selector",
+	"threshold",
 ]);
+/** Canonical long and short value-taking option names derived from `PARSE_OPTIONS`. */
+function collectOptionFlags(type: "string" | "boolean"): ReadonlySet<string> {
+	const flags = new Set<string>();
+	for (const [name, option] of Object.entries(PARSE_OPTIONS)) {
+		if (option.type !== type) {
+			continue;
+		}
+		flags.add(`--${name}`);
+		if (option.short !== undefined) {
+			flags.add(`-${option.short}`);
+		}
+	}
+	return flags;
+}
+export const VALUE_TAKING_OPTIONS = collectOptionFlags("string");
+/** Canonical long and short boolean option names derived from `PARSE_OPTIONS`. */
+export const BOOLEAN_OPTIONS = collectOptionFlags("boolean");
 export const GLOBAL_WAIT_VALUE_FLAGS = new Set<string>();
 export const GLOBAL_WAIT_BOOL_FLAGS = new Set<string>();
 for (const [name, option] of Object.entries(PARSE_OPTIONS)) {
@@ -252,7 +263,6 @@ export const TOP_LEVEL_COMMANDS = new Set([
 	"navigate",
 	"back",
 	"forward",
-	"bringtofront",
 	"reload",
 	"read",
 	"click",

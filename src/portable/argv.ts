@@ -48,7 +48,17 @@ const SHARED_HOST_BYPASS_FLAGS = new Set([
 ]);
 
 const CLOSE_COMMANDS = new Set(["close", "quit", "exit"]);
-const STATELESS_ROOT_COMMANDS = new Set(["skills", "install"]);
+const STATELESS_ROOT_COMMANDS = new Set([
+	"skills",
+	"install",
+	"upgrade",
+	"doctor",
+	"dashboard",
+	"profiles",
+	"plugin",
+	"plugins",
+	"mcp",
+]);
 const STATELESS_SUBCOMMANDS = new Map<string, ReadonlySet<string>>([
 	["session", new Set(["list", "id"])],
 	["auth", new Set(["list", "show", "save", "delete"])],
@@ -81,6 +91,8 @@ export interface ParsedArgv {
 	readonly snapshotUpdatesDelta: boolean;
 	readonly isReadOnly: boolean;
 	readonly unsupportedWaitTimeout?: string;
+	/** Original zero-based command order for native `batch --omit-command` results. */
+	readonly batchCommands?: readonly ParsedArgv[];
 }
 
 function isStatelessLocalCommand(
@@ -139,9 +151,8 @@ interface ScanState {
 	explicitCloseAll: boolean;
 	bypassesFromOtherFlags: boolean;
 	bypassEntries: string[];
-	screenshotPath: string | undefined;
+	screenshotPositionals: string[];
 	evalTimeoutMs: number | undefined;
-	sawOptionTerminator: boolean;
 	waitPredicate: boolean;
 	waitHasFn: boolean;
 	waitHasDownload: boolean;
@@ -165,9 +176,8 @@ function createScanState(): ScanState {
 		explicitCloseAll: false,
 		bypassesFromOtherFlags: false,
 		bypassEntries: [],
-		screenshotPath: undefined,
+		screenshotPositionals: [],
 		evalTimeoutMs: undefined,
-		sawOptionTerminator: false,
 		waitPredicate: false,
 		waitHasFn: false,
 		waitHasDownload: false,
@@ -186,15 +196,15 @@ function patchPositional(
 	const commandIndex = state.command === undefined ? index : state.commandIndex;
 	const subcommand =
 		state.command !== undefined && state.subcommand === undefined ? value : state.subcommand;
-	let screenshotPath = state.screenshotPath;
-	if (command === "screenshot" && index > commandIndex && screenshotPath === undefined) {
-		screenshotPath = value.length > 0 ? value : undefined;
-	}
+	const screenshotPositionals =
+		command === "screenshot" && index > commandIndex
+			? [...state.screenshotPositionals, value]
+			: state.screenshotPositionals;
 	return {
 		command,
 		commandIndex,
 		subcommand,
-		screenshotPath,
+		screenshotPositionals,
 	};
 }
 
@@ -223,11 +233,13 @@ function patchBoolOption(
 						bypassEntries: appendBypassEntry(state, "auto-connect=false"),
 					};
 		case "no-auto-connect":
-			return {
-				explicitAutoConnect: !enabled,
-				bypassesFromOtherFlags: true,
-				bypassEntries: appendBypassEntry(state, `no-auto-connect=${enabled}`),
-			};
+			return enabled
+				? {
+						explicitAutoConnect: false,
+						bypassesFromOtherFlags: true,
+						bypassEntries: appendBypassEntry(state, "no-auto-connect=true"),
+					}
+				: {};
 		default:
 			return undefined;
 	}
@@ -263,6 +275,9 @@ function patchValueOrBypassOption(
 	if (name === "state" && state.command === "wait") {
 		return {};
 	}
+	if (name === "relaunch" && !enabled) {
+		return {};
+	}
 	return patchBypass(state, name, value, enabled);
 }
 
@@ -283,24 +298,6 @@ function patchBypass(
 	};
 }
 
-function parseCommandTimeout(
-	state: Readonly<ScanState>,
-	value: string | undefined,
-): number | undefined {
-	if (state.sawOptionTerminator || value === undefined) {
-		return state.evalTimeoutMs;
-	}
-	if (state.command === "eval") {
-		if (state.subcommand !== undefined) {
-			return state.evalTimeoutMs;
-		}
-	} else if (state.command !== "eval") {
-		return state.evalTimeoutMs;
-	}
-	const ms = Number(value);
-	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
-}
-
 function parseWaitDurationMs(state: Readonly<ScanState>): number | undefined {
 	if (state.command !== "wait" || state.waitPredicate || state.subcommand === undefined) {
 		return undefined;
@@ -313,21 +310,15 @@ function parseWaitDurationMs(state: Readonly<ScanState>): number | undefined {
 }
 
 function resolveCommandTimeout(state: Readonly<ScanState>): number | undefined {
-	if (state.command === "wait") {
-		const waitDurationMs = parseWaitDurationMs(state);
-		const waitTimeoutMs = state.waitTimeoutSeen ? state.evalTimeoutMs : undefined;
-		if (waitDurationMs === undefined) {
-			return waitTimeoutMs;
-		}
-		return waitTimeoutMs === undefined ? waitDurationMs : Math.max(waitTimeoutMs, waitDurationMs);
-	}
-	const waitDurationMs = parseWaitDurationMs(state);
-	if (waitDurationMs === undefined) {
+	if (state.command !== "wait") {
 		return state.evalTimeoutMs;
 	}
-	return state.evalTimeoutMs === undefined
-		? waitDurationMs
-		: Math.max(state.evalTimeoutMs, waitDurationMs);
+	const waitDurationMs = parseWaitDurationMs(state);
+	const waitTimeoutMs = state.waitTimeoutSeen ? state.evalTimeoutMs : undefined;
+	if (waitDurationMs === undefined) {
+		return waitTimeoutMs;
+	}
+	return waitTimeoutMs === undefined ? waitDurationMs : Math.max(waitTimeoutMs, waitDurationMs);
 }
 
 function patchRestoreOption(
@@ -383,7 +374,7 @@ function patchKnownInlineOption(
 		return { explicitBackground: value === "true" };
 	}
 	if (name === "timeout") {
-		return { evalTimeoutMs: parseCommandTimeout(state, value) };
+		return patchCommandTimeout(state, value);
 	}
 	return undefined;
 }
@@ -406,16 +397,6 @@ function patchCommandSpecificOption(
 		return { patch: { snapshotUpdatesDelta: true }, consumedNext: false };
 	}
 	return undefined;
-}
-
-function patchTimeoutOption(
-	state: Readonly<ScanState>,
-	value: string | undefined,
-): { readonly patch: Partial<ScanState>; readonly consumedNext: boolean } {
-	return {
-		patch: { evalTimeoutMs: parseCommandTimeout(state, value) },
-		consumedNext: false,
-	};
 }
 
 function patchOption(
@@ -443,7 +424,7 @@ function patchOption(
 		return { patch: { explicitCloseAll: true }, consumedNext: false };
 	}
 	if (name === "timeout") {
-		return patchTimeoutOption(state, value);
+		return { patch: patchCommandTimeout(state, value), consumedNext: false };
 	}
 	const { enabled, consumedNext } = resolveOptionalBoolFlag(name, nextToken);
 	const patch =
@@ -508,12 +489,34 @@ function cleanWaitRest(args: readonly string[], commandIndex: number): string[] 
 	return cleaned;
 }
 
-function parseWaitTimeoutMs(raw: string | undefined): number | undefined {
+function parseTimeoutMs(raw: string | undefined): number | undefined {
 	if (raw === undefined || !/^\+?\d+$/u.test(raw)) {
 		return undefined;
 	}
 	const ms = Number(raw);
 	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+}
+
+function supportsCommandTimeout(state: Readonly<ScanState>): boolean {
+	if (state.command === "read") {
+		return true;
+	}
+	if (state.command === "flow") {
+		return state.subcommand === "save" || state.subcommand === "run";
+	}
+	return (
+		state.command === "webmcp" && (state.subcommand === "invoke" || state.subcommand === "result")
+	);
+}
+
+function patchCommandTimeout(
+	state: Readonly<ScanState>,
+	value: string | undefined,
+): Partial<ScanState> {
+	if (!supportsCommandTimeout(state)) {
+		return {};
+	}
+	return { evalTimeoutMs: parseTimeoutMs(value) };
 }
 
 function findWaitFlag(tokens: readonly string[], names: readonly string[]): number {
@@ -531,7 +534,7 @@ function analyzeWaitRest(rest: readonly string[]) {
 	const timeoutIndex = tokens.indexOf("--timeout");
 	if (timeoutIndex !== -1) {
 		timeoutSeen = true;
-		timeoutMs = parseWaitTimeoutMs(tokens[timeoutIndex + 1]);
+		timeoutMs = parseTimeoutMs(tokens[timeoutIndex + 1]);
 		tokens.splice(timeoutIndex, timeoutIndex + 1 < tokens.length ? 2 : 1);
 	}
 	const stateIndex = tokens.indexOf("--state");
@@ -573,11 +576,9 @@ function scanArgvTokens(args: readonly string[], batchItem: boolean): ScanState 
 		if (!token) {
 			continue;
 		}
-		if (token.kind === "option-terminator") {
-			state.sawOptionTerminator = true;
-		} else if (token.kind === "positional") {
+		if (token.kind === "positional") {
 			Object.assign(state, patchPositional(state, token.value, token.index));
-		} else {
+		} else if (token.kind === "option") {
 			const updated = patchOption(state, token, args, tokens[i + 1]);
 			Object.assign(state, updated.patch);
 			if (updated.consumedNext) {
@@ -703,6 +704,8 @@ function analyzeBatchSteps(
 		summarizeBatchDurations(stdinParsed),
 	);
 	return {
+		// Native batch uses positional commands in preference to stdin.
+		batchCommands: positionalParsed.length > 0 ? positionalParsed : stdinParsed,
 		...(timeoutMs !== undefined ? { timeoutMs } : {}),
 		...(summary.unsupportedWaitTimeout !== undefined
 			? { unsupportedWaitTimeout: summary.unsupportedWaitTimeout }
@@ -732,6 +735,7 @@ function resolveParsedTimeouts(
 	readonly waitHasFn: boolean;
 	readonly waitHasDownload: boolean;
 	readonly batchReadOnly: boolean | undefined;
+	readonly batchCommands?: readonly ParsedArgv[];
 } {
 	if (state.command === "batch" && options.batchItem !== true) {
 		const analysis = analyzeBatchSteps(args, state.commandIndex, options.batchStdin);
@@ -741,6 +745,7 @@ function resolveParsedTimeouts(
 			waitHasFn: state.waitHasFn || analysis.waitHasFn,
 			waitHasDownload: state.waitHasDownload || analysis.waitHasDownload,
 			batchReadOnly: analysis.allReadOnly,
+			batchCommands: analysis.batchCommands,
 		};
 	}
 	return {
@@ -776,14 +781,49 @@ interface ParseOptions {
 	readonly batchItem?: boolean;
 	readonly batchStdin?: string;
 }
+
+const SCREENSHOT_IMAGE_EXTENSION = /\.(?:png|jpe?g|webp)$/iu;
+const SCREENSHOT_SELECTOR_PREFIX = /^[.#@[>+~*:]/u;
+const WINDOWS_PATH_PREFIX = /^(?:[A-Za-z]:[\\/]|\\\\)/u;
+
+function looksLikeScreenshotPath(value: string): boolean {
+	if (value.length === 0) {
+		return false;
+	}
+	if (value.startsWith("./") || value.startsWith("../") || value.startsWith("~/")) {
+		return true;
+	}
+	if (WINDOWS_PATH_PREFIX.test(value)) {
+		return true;
+	}
+	if (SCREENSHOT_SELECTOR_PREFIX.test(value)) {
+		return false;
+	}
+	return value.includes("/") || value.includes("\\") || SCREENSHOT_IMAGE_EXTENSION.test(value);
+}
+
+function resolveScreenshotPath(positionals: readonly string[]): string | undefined {
+	if (positionals.length >= 2) {
+		const path = positionals[1];
+		return path !== undefined && path.length > 0 ? path : undefined;
+	}
+	const only = positionals[0];
+	return only !== undefined && looksLikeScreenshotPath(only) ? only : undefined;
+}
 /**
  * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
  * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
  */
 export function parseArgv(args: readonly string[], options: ParseOptions = {}): ParsedArgv {
 	const state = scanArgvTokens(args, options.batchItem === true);
-	const { evalTimeoutMs, unsupportedWaitTimeout, waitHasFn, waitHasDownload, batchReadOnly } =
-		resolveParsedTimeouts(args, state, options);
+	const {
+		evalTimeoutMs,
+		unsupportedWaitTimeout,
+		waitHasFn,
+		waitHasDownload,
+		batchReadOnly,
+		batchCommands,
+	} = resolveParsedTimeouts(args, state, options);
 	const bypassesSharedHost = doesStateBypassSharedHost(state);
 	const bypassSignature = resolveBypassSignature(state, bypassesSharedHost);
 	const isClose = state.command !== undefined && CLOSE_COMMANDS.has(state.command);
@@ -813,13 +853,14 @@ export function parseArgv(args: readonly string[], options: ParseOptions = {}): 
 		explicitBackground: state.explicitBackground,
 		bypassesSharedHost,
 		...(bypassSignature !== undefined ? { bypassSignature } : {}),
-		screenshotPath: state.screenshotPath,
+		screenshotPath: resolveScreenshotPath(state.screenshotPositionals),
 		evalTimeoutMs,
 		waitPredicate: state.waitPredicate,
 		waitHasFn,
 		waitHasDownload,
 		snapshotUpdatesDelta: state.snapshotUpdatesDelta,
 		isReadOnly,
+		...(batchCommands !== undefined ? { batchCommands } : {}),
 		...(unsupportedWaitTimeout !== undefined ? { unsupportedWaitTimeout } : {}),
 	};
 }

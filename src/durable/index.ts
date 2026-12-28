@@ -1,9 +1,11 @@
 import {
 	createEnvBrowserRuntime,
+	hasEnvWebSearchProvider,
 	type EnvBrowserOptions,
 	type EnvBrowserRuntime,
 } from "../env/browser-engine.js";
 import { hasConfiguredEnvSearchProvider } from "../env/config-loader.js";
+import { nonEmptyString } from "../portable/config-sources.js";
 import { parseArgv } from "../portable/argv.js";
 import { redactText } from "../portable/redact.js";
 import {
@@ -41,6 +43,7 @@ export * from "../portable/guidance.js";
 export type * from "../portable/env-types.js";
 export {
 	createEnvBrowserRuntime,
+	hasEnvWebSearchProvider,
 	type EnvBrowserOptions,
 	type EnvBrowserRuntime,
 	type BrowserExecutionContext,
@@ -161,24 +164,30 @@ export function createAgentBrowserDurableExtension(
 		],
 	};
 }
+export type AgentBrowserDurableTools = readonly DurableToolRegistration[] & {
+	readonly dispose: () => Promise<void>;
+};
+export function createAgentBrowserDurableTools(
+	options: AgentBrowserDurableOptions,
+): AgentBrowserDurableTools {
+	const extension = createAgentBrowserDurableExtension(options);
+	const tools = [...extension.tools];
+	return Object.assign(tools, { dispose: extension.dispose.bind(extension) });
+}
 export async function createAgentBrowserDurableExtensionForEnv(
 	env: DurableExecutionEnv,
 	cwd: string,
 	options: AgentBrowserDurableOptions,
 	context: DurableContext = {},
 ): Promise<AgentBrowserDurableExtension> {
-	const probe = createEnvBrowserRuntime(options);
-	const visible = await probe.hasWebSearchProvider(env, cwd, {}, context);
+	const visible = await hasEnvWebSearchProvider(env, cwd, options, undefined, context);
+	const resolvedCwd = nonEmptyString(cwd);
 	return createAgentBrowserDurableExtension({
 		...options,
+		...(resolvedCwd !== undefined ? { cwd: resolvedCwd } : {}),
 		webSearch:
 			visible && options.webSearch !== false ? { ...options.webSearch, enabled: true } : false,
 	});
-}
-export function createAgentBrowserDurableTools(
-	options: AgentBrowserDurableOptions,
-): readonly DurableToolRegistration[] {
-	return createAgentBrowserDurableExtension(options).tools;
 }
 export async function shutdownAgentBrowser(
 	target: AgentBrowserDurableExtension | EnvBrowserRuntime,

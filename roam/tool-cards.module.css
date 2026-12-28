@@ -1,10 +1,10 @@
 .detail,
 .results {
-	container-type: inline-size;
 	min-inline-size: 0;
 	max-inline-size: 100%;
 }
 .results {
+	container-type: inline-size;
 	display: grid;
 	padding: 0;
 	margin: 0;
@@ -36,7 +36,7 @@
 }
 .snippet,
 .synthesis,
-.error,
+.notice,
 .output {
 	min-inline-size: 0;
 	max-inline-size: 100%;
@@ -44,7 +44,7 @@
 }
 .snippet,
 .synthesis,
-.error {
+.notice {
 	overflow-wrap: anywhere;
 	white-space: pre-wrap;
 }
@@ -53,8 +53,19 @@
 	color: var(--semantic-color-text-secondary);
 	font: var(--semantic-typography-ui-secondary);
 }
-.error {
-	color: var(--semantic-color-text-negative);
+.notice {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+.prompt {
+	min-inline-size: 0;
+	max-inline-size: 100%;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+.output code {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
 }
 @container (inline-size < 36rem) {
 	.result {
@@ -68,7 +79,7 @@
 	.detail:has(.chip),
 	.result {
 		--target-inset: calc(
-			(var(--semantic-dimension-size-x-large) - var(--semantic-dimension-size-medium)) / 2
+			(var(--semantic-dimension-size-x-large) - var(--semantic-dimension-size-small)) / 2
 		);
 		padding-block: var(--target-inset);
 	}

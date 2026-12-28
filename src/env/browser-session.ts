@@ -1,25 +1,26 @@
-import { parseArgv } from "../portable/argv.js";
+import { approvalFromResult, compactCommandSummary, replayApproval } from "../portable/approval.js";
 import { nonEmptyString } from "../portable/config-sources.js";
 import type { BrowserProcessResult } from "../portable/env-types.js";
 import {
 	type AgentBrowserLogicalState,
-	type LogicalTabAction,
 	type LogicalStateUpdate,
 	isLogicalApprovalEligibleForMachine,
 } from "../portable/logical-state.js";
 import { isRecord } from "../portable/schemas.js";
 import {
+	MAX_DERIVED_EVAL_WATCHDOG_MS,
 	applyTabSyncUpdates,
-	batchSteps,
 	canReattach,
 	classifyTabAction,
-	extractParsedTabSyncUpdates,
-	parseJsonSafe,
+	extractParsedTabSyncEvents,
+	parseProcessJson,
 	readApproval,
 	readResponseData,
-	resolveWatchdogTimeoutMs,
-	type TabSyncUpdate,
+	reportsTabGone,
+	type TabSyncEvent,
 } from "../portable/tab-sync.js";
+import { redactArgv } from "../portable/redact.js";
+import { resolveMachinePath } from "./files.js";
 import type { BrowserConfig } from "./config-loader.js";
 import { invoke, run, synthetic, withLockMachine, type BrowserCall } from "./browser-process.js";
 import {
@@ -38,14 +39,14 @@ import {
 	type Pending,
 	type SessionLease,
 } from "./markers.js";
+import { assertIsolatedProfilePath, hostFor, type Host } from "./host-profile.js";
 import {
 	cleanupOrphanedHost,
 	ensureHost,
 	daemonIdentity,
+	daemonLiveStamp,
 	targets,
-	hostFor,
 	closeDaemon,
-	sessionActive,
 	type HostLaunchTracker,
 	type LaunchedHost,
 } from "./shared-host.js";
@@ -56,55 +57,47 @@ export interface Plan {
 	readonly idle: boolean;
 	readonly shared: boolean;
 	readonly profile?: string;
+	readonly configPath?: string;
 }
-async function freshSession(call: BrowserCall, saved: string | undefined): Promise<string> {
-	if (saved !== undefined) {
-		if (call.parsed.isClose) {
-			return saved;
-		}
-		const active = await sessionActive(call.machine, saved);
-		if (active === undefined) {
-			throw new Error("Fresh browser check was inconclusive. Retry the command.");
-		}
-		if (active) {
-			return saved;
-		}
-	}
+function freshSession(call: BrowserCall): string {
 	return "pi-fresh-" + call.rootId.replace(/^pi-root-/u, "");
 }
-export async function plan(
-	call: BrowserCall,
-	config: BrowserConfig,
-	state: AgentBrowserLogicalState,
-	profile?: string,
-): Promise<Plan> {
+export function plan(call: BrowserCall, config: BrowserConfig, profile?: string): Plan {
 	const { parsed, params, rootId } = call;
+	const named = nonEmptyString(params.profile) !== undefined;
 	const fresh =
-		params.sessionMode === "fresh" && !parsed.bypassesSharedHost && parsed.namespace === undefined;
-	const shared =
-		!fresh &&
+		(params.sessionMode === "fresh" || (config.mode === "ephemeral" && !named)) &&
 		!parsed.bypassesSharedHost &&
-		(config.mode === "shared" || nonEmptyString(params.profile) !== undefined);
+		parsed.namespace === undefined;
+	const shared = !fresh && !parsed.bypassesSharedHost && (config.mode === "shared" || named);
 	const short = rootId.slice(8, 16);
 	let session = rootId;
 	if (fresh) {
-		session = await freshSession(call, state.activeFreshSession);
+		session = freshSession(call);
 	} else if (parsed.bypassesSharedHost) {
 		session = "pi-bypass-" + short + "-" + hash(parsed.bypassSignature ?? "bypass").slice(0, 12);
 	}
 	const flags = ["--session", session];
 	const idle = fresh || parsed.bypassesSharedHost;
-	if (!idle && !shared) {
-		addModeFlags(flags, config, rootId);
-	}
 	return { session, flags, fresh, idle, shared, ...(profile !== undefined ? { profile } : {}) };
 }
-function addModeFlags(flags: string[], config: BrowserConfig, rootId: string): void {
+export async function addModeFlags(
+	{ flags, shared }: Plan,
+	{ machine, rootId, parsed, params }: BrowserCall,
+	config: BrowserConfig,
+): Promise<void> {
+	if (shared || parsed.bypassesSharedHost || params.sessionMode === "fresh") {
+		return;
+	}
 	if (config.mode === "auto-connect") {
 		flags.push("--auto-connect", "--pin-tab");
 	}
 	if (config.mode === "profile" && config.defaultProfile?.policy === "always") {
-		const profileTarget = config.defaultProfile.name ?? config.defaultProfile.path;
+		let profileTarget = config.defaultProfile.name;
+		if (profileTarget === undefined && config.defaultProfile.path !== undefined) {
+			profileTarget = await resolveMachinePath(machine, config.defaultProfile.path);
+			await assertIsolatedProfilePath(machine, profileTarget);
+		}
 		if (profileTarget !== undefined) {
 			flags.push("--profile", profileTarget, "--restore", rootId);
 		}
@@ -120,44 +113,39 @@ export interface Session extends BrowserCall {
 	readonly config: BrowserConfig;
 	readonly plan: Plan;
 	readonly profileRoot: string;
+	readonly host?: Host;
 }
-function capture(raw: unknown, action?: LogicalTabAction): Pending | undefined {
-	if (!Array.isArray(raw)) {
-		const approval = readApproval(readResponseData(raw));
-		return approval
-			? { ...approval, ...(action !== undefined ? { tabAction: action } : {}) }
-			: undefined;
-	}
-	for (const step of raw.toReversed()) {
-		if (!isRecord(step) || step.success !== true || !Array.isArray(step.command)) {
-			continue;
-		}
-		const approval = readApproval(step.result ?? step.data);
-		if (!approval) {
-			continue;
-		}
-		const parsed = parseArgv(
-			step.command.filter((v: unknown): v is string => typeof v === "string"),
-			{ batchItem: true },
-		);
-		const tabAction = classifyTabAction(parsed.command, parsed.subcommand);
-		return { ...approval, ...(tabAction !== undefined ? { tabAction } : {}) };
-	}
-	return undefined;
-}
-function sync(marker: Marker, updates: TabSyncUpdate[]): void {
+function sync(marker: Marker, updates: readonly TabSyncEvent[]): void {
 	const last = updates.at(-1);
 	if (!last) {
 		return;
 	}
 	const next = applyTabSyncUpdates(marker, updates);
 	marker.ownedTargetIds = next.ownedTargetIds;
-	marker.tabAction = last.action;
+	if (last.action !== "gone") {
+		marker.tabAction = last.action;
+	} else {
+		delete marker.tabAction;
+	}
 	if (next.targetId === undefined) {
 		delete marker.targetId;
 	} else {
 		marker.targetId = next.targetId;
 	}
+}
+function tabEvents(call: Session, proc: BrowserProcessResult): TabSyncEvent[] {
+	const raw = parseProcessJson(proc);
+	const events = extractParsedTabSyncEvents(call.parsed, raw);
+	if (
+		reportsTabGone(proc, call.parsed.command) &&
+		!events.some((event) => event.action === "gone")
+	) {
+		return [...events, { action: "gone" }];
+	}
+	return events;
+}
+function commandSummary(call: BrowserCall): string | undefined {
+	return compactCommandSummary(redactArgv(call.params.args));
 }
 async function record(
 	call: Session,
@@ -168,20 +156,23 @@ async function record(
 	if (interrupted(proc)) {
 		return;
 	}
-	const raw = parseJsonSafe(proc.stdout);
+	const raw = parseProcessJson(proc);
 	if (attachment === undefined) {
-		sync(marker, extractParsedTabSyncUpdates(call.parsed, raw));
+		sync(marker, tabEvents(call, proc));
 	}
-	const action = attachment ?? classifyTabAction(call.parsed.command, call.parsed.subcommand);
-	const steps =
-		attachment === undefined && call.parsed.command === "batch" ? batchSteps(raw) : undefined;
-	const pending = capture(steps ?? raw, action);
+	const pending = approvalFromResult(raw, call.parsed, attachment);
 	if (pending) {
 		const identity = await daemonIdentity(call.machine, marker);
 		if (!identity) {
 			throw new Error("Browser confirmation expired. Retry the original command.");
 		}
-		marker.pendingApproval = { ...pending, machineId: marker.machineId, ...identity };
+		const command = commandSummary(call);
+		marker.pendingApproval = {
+			...pending,
+			...(command !== undefined ? { commandSummary: command } : {}),
+			machineId: marker.machineId,
+			...identity,
+		};
 	} else if (attachment === "new") {
 		const targetId = readResponseData(raw)?.targetId;
 		if (typeof targetId !== "string" || targetId.length === 0) {
@@ -193,11 +184,12 @@ async function record(
 	}
 }
 async function liveStamp(call: Session, marker: Marker): Promise<string | undefined> {
-	const identity = await daemonIdentity(call.machine, marker).catch(() => undefined);
-	if (identity?.daemonPid === undefined || identity.daemonStamp === undefined) {
-		return undefined;
-	}
-	return String(identity.daemonPid) + ":" + identity.daemonStamp;
+	return daemonLiveStamp(
+		call.machine,
+		marker.sessionName,
+		marker.namespace,
+		marker.configPath,
+	).catch(() => undefined);
 }
 async function stillAttached(call: Session, marker: Marker): Promise<boolean> {
 	return (
@@ -233,10 +225,12 @@ async function attach(
 	tracker?: HostLaunchTracker,
 ): Promise<BrowserProcessResult | undefined> {
 	const { machine, profileRoot, config, plan: route } = call;
-	const host = await hostFor(machine, profileRoot, config, route.profile ?? config.sharedProfile);
+	const host =
+		call.host ??
+		(await hostFor(machine, profileRoot, config, route.profile ?? config.sharedProfile));
 	const endpoint = await ensureHost(call.address, host, marker, inventory, sessionLock, tracker);
 	if (retry) {
-		await closeDaemon(machine, route.session, marker.namespace);
+		await closeDaemon(machine, route.session, marker.namespace, marker.configPath);
 	}
 	const live = await targets(machine, endpoint);
 	marker.ownedTargetIds = marker.ownedTargetIds.filter((id) => live.has(id));
@@ -279,7 +273,7 @@ async function finishAttachment(
 	proc: BrowserProcessResult,
 	reuse: string | undefined,
 ): Promise<BrowserProcessResult | undefined> {
-	const envelope = parseJsonSafe(proc.stdout);
+	const envelope = parseProcessJson(proc);
 	if (
 		interrupted(proc) ||
 		proc.exitCode !== 0 ||
@@ -308,7 +302,7 @@ function settle(marker: Marker, pending: Pending, proc: BrowserProcessResult): v
 	if (interrupted(proc)) {
 		return;
 	}
-	const raw = parseJsonSafe(proc.stdout);
+	const raw = parseProcessJson(proc);
 	if (isRecord(raw) && raw.error === "No pending confirmation") {
 		delete marker.pendingApproval;
 		return;
@@ -334,15 +328,16 @@ function settleReplay(
 ): void {
 	const next = readApproval(data);
 	const targetId = data?.targetId;
-	if (pending.tabAction !== undefined && typeof targetId === "string") {
-		if (pending.tabAction === "new") {
+	const { tabAction, ...slot } = pending;
+	if (tabAction !== undefined && typeof targetId === "string") {
+		if (tabAction === "new") {
 			bindApprovedRoot(marker, targetId);
 		}
-		sync(marker, [{ action: pending.tabAction, targetId }]);
+		sync(marker, [{ action: tabAction, targetId }]);
 	}
 	if (next) {
-		const { tabAction: _previousAction, ...slot } = pending;
-		marker.pendingApproval = { ...slot, ...next };
+		// A second policy check can park the same tab command before it creates a target.
+		marker.pendingApproval = { ...(typeof targetId === "string" ? slot : pending), ...next };
 	} else {
 		delete marker.pendingApproval;
 	}
@@ -377,7 +372,8 @@ export async function routeApproval(
 ): Promise<{ route: Plan; address: MarkerAddress }> {
 	const { command, subcommand: id } = call.parsed;
 	if (
-		route.session !== call.rootId ||
+		call.parsed.bypassesSharedHost ||
+		call.params.sessionMode === "fresh" ||
 		(command !== "confirm" && command !== "deny") ||
 		id === undefined
 	) {
@@ -412,16 +408,31 @@ export async function routeApproval(
 			return { route, address };
 		}
 		for (const { path, marker } of await otherMarkers(scopedAddress)) {
+			// A bare follow-up may target a bypass daemon, never the signed-in root in fresh mode.
+			if (route.fresh && marker.sessionName === call.rootId) {
+				continue;
+			}
 			if (!(await verified(marker))) {
 				continue;
 			}
 			const { sessionName, namespace } = marker;
-			const flags = ["--session", sessionName];
+			const flags =
+				marker.configPath !== undefined
+					? ["--config", marker.configPath, "--session", sessionName]
+					: ["--session", sessionName];
 			if (namespace !== undefined) {
 				flags.push("--namespace", namespace);
 			}
 			return {
-				route: { ...route, session: sessionName, flags, shared: false, idle: true },
+				route: {
+					...route,
+					session: sessionName,
+					flags,
+					fresh: sessionName === freshSession(call),
+					shared: false,
+					idle: true,
+					...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
+				},
 				address: {
 					...address,
 					path,
@@ -455,14 +466,14 @@ async function handleApproval(
 	const confirming = call.parsed.command === "confirm" || call.parsed.command === "deny";
 	if (pending && (await eligible(call, marker, pending))) {
 		if (!confirming) {
-			return synthetic({
-				confirmation_required: true,
-				confirmation_id: pending.id,
-				action: pending.action,
-			});
+			return replayApproval(
+				pending,
+				pending.commandSummary ?? pending.command,
+				commandSummary(call),
+			);
 		}
 		if (call.parsed.subcommand !== pending.id) {
-			throw new Error("Confirmation ID does not match this browser session.");
+			throw new Error(`Resolve the outstanding browser approval using ID "${pending.id}".`);
 		}
 		if (
 			call.parsed.command === "confirm" &&
@@ -518,13 +529,24 @@ async function prepare(
 			throwIfLockLost(sessionLock, inventoryLock);
 			const scoped = withLockSession(call, inventoryLock.signal);
 			const marker = await acquire(scoped.address, inventoryLock, sessionLock);
+			const snapshot = JSON.stringify(marker);
 			scoped.onLeaseAcquired();
+			if (scoped.parsed.configPath !== undefined) {
+				marker.configPath = await resolveMachinePath(scoped.machine, scoped.parsed.configPath);
+			} else if (
+				scoped.parsed.command !== "confirm" &&
+				scoped.parsed.command !== "deny" &&
+				scoped.plan.configPath === undefined &&
+				!scoped.plan.flags.includes("--config")
+			) {
+				delete marker.configPath;
+			}
 			try {
-				const previousApproval = marker.pendingApproval;
+				const previous = marker.pendingApproval ? { previousApproval: marker.pendingApproval } : {};
 				const approval = await handleApproval(scoped, marker);
 				throwIfLockLost(sessionLock, inventoryLock);
 				if (approval || !scoped.plan.shared || scoped.parsed.readsExplicitUrl) {
-					return { proc: approval, marker, ...(previousApproval ? { previousApproval } : {}) };
+					return { proc: approval, marker, ...previous };
 				}
 				const proc = await attach(scoped, marker, retry, inventoryLock, sessionLock, tracker);
 				throwIfLockLost(sessionLock, inventoryLock);
@@ -533,12 +555,14 @@ async function prepare(
 					const mutation = await invoke(scoped, scoped.plan.flags, scoped.plan.idle);
 					throwIfLockLost(sessionLock, inventoryLock);
 					await record(scoped, marker, mutation);
-					return { proc: mutation, marker };
+					return { proc: mutation, marker, ...previous };
 				}
-				return { proc, marker };
+				return { proc, marker, ...previous };
 			} finally {
 				if (!inventoryLock.signal.aborted && !sessionLock.signal.aborted) {
-					await saveMarker(scoped.address, marker, inventoryLock, sessionLock);
+					if (JSON.stringify(marker) !== snapshot) {
+						await saveMarker(scoped.address, marker, inventoryLock, sessionLock);
+					}
 					launchedHost = undefined;
 				}
 			}
@@ -551,12 +575,24 @@ async function prepare(
 	}
 }
 export async function runSession(call: Session): Promise<SessionResult> {
-	const timeout = resolveWatchdogTimeoutMs(call.params.timeoutMs, call.parsed.evalTimeoutMs);
 	return withSessionLock(
 		call.address,
 		(sessionLock) => dispatchSession(withLockSession(call, sessionLock.signal), sessionLock),
-		timeout,
+		MAX_DERIVED_EVAL_WATCHDOG_MS,
 	);
+}
+function recordChanges(call: Session, proc: BrowserProcessResult): boolean {
+	if (interrupted(proc)) {
+		return false;
+	}
+	const raw = parseProcessJson(proc);
+	if (
+		extractParsedTabSyncEvents(call.parsed, raw).length > 0 ||
+		reportsTabGone(proc, call.parsed.command)
+	) {
+		return true;
+	}
+	return approvalFromResult(raw, call.parsed) !== undefined;
 }
 async function dispatchSession(call: Session, sessionLock: SessionLease): Promise<SessionResult> {
 	const { address, plan: route } = call;
@@ -579,7 +615,7 @@ async function dispatchSession(call: Session, sessionLock: SessionLease): Promis
 		proc = await invoke(call, route.flags, route.idle);
 		throwIfLockLost(sessionLock);
 	}
-	if (proc.aborted || proc.timedOut) {
+	if (proc.aborted || proc.timedOut || !recordChanges(call, proc)) {
 		return { ...initial, proc };
 	}
 	return withInventory(address, async (inventoryLock) => {
@@ -589,42 +625,82 @@ async function dispatchSession(call: Session, sessionLock: SessionLease): Promis
 		if (!live || !live.leases.some((lease) => lease.id === scoped.address.ownerInstanceId)) {
 			throw new Error("Browser lease was released.");
 		}
+		const snapshot = JSON.stringify(live);
 		await record(scoped, live, proc);
 		throwIfLockLost(sessionLock, inventoryLock);
-		await saveMarker(scoped.address, live, inventoryLock, sessionLock);
+		if (JSON.stringify(live) !== snapshot) {
+			await saveMarker(scoped.address, live, inventoryLock, sessionLock);
+		}
 		return { ...initial, proc, marker: live };
 	});
 }
+function foreignApprovalUpdate(
+	update: LogicalStateUpdate,
+	state: AgentBrowserLogicalState,
+	marker: Marker,
+	shared: boolean,
+): LogicalStateUpdate | undefined {
+	if (update.approval !== null) {
+		return undefined;
+	}
+	if ((state.approval?.sessionName ?? state.rootId) === marker.sessionName) {
+		return undefined;
+	}
+	const { approval: _approval, ...rest } = update;
+	if (shared) {
+		return rest;
+	}
+	return update.expiredApprovalId === null ? { expiredApprovalId: null } : {};
+}
 export function logicalMarker(
-	{ marker, proc, previousApproval }: SessionResult,
+	result: SessionResult,
 	state: AgentBrowserLogicalState,
 	parsed: Session["parsed"],
 	shared: boolean,
 ): LogicalStateUpdate {
-	const update = markerUpdate(marker, state, parsed, proc);
-	const clearedExpiry = update.expiredApprovalId === null ? { expiredApprovalId: null } : {};
-	if (
-		update.approval === null &&
-		(state.approval?.sessionName ?? state.rootId) !== marker.sessionName
-	) {
-		const { approval: _approval, ...rest } = update;
-		return shared ? rest : clearedExpiry;
-	}
+	const { marker, previousApproval } = result;
+	const update = markerUpdate(result, state, parsed);
+	const foreign = foreignApprovalUpdate(update, state, marker, shared);
 	if (shared) {
-		return update;
+		return foreign ?? update;
 	}
+	if (foreign !== undefined) {
+		return foreign;
+	}
+	const clearedExpiry = update.expiredApprovalId === null ? { expiredApprovalId: null } : {};
 	const { tabMarker: _tab, ...approval } = update;
 	if (marker.pendingApproval) {
 		return marker.pendingApproval === previousApproval ? {} : approval;
 	}
-	return previousApproval && previousApproval.id === state.approval?.id ? approval : clearedExpiry;
+	const approvalBelongsHere = (state.approval?.sessionName ?? state.rootId) === marker.sessionName;
+	const previousMatches =
+		previousApproval !== undefined && previousApproval.id === state.approval?.id;
+	return previousMatches || approvalBelongsHere ? { ...approval, ...clearedExpiry } : clearedExpiry;
+}
+function clearsExpiry(
+	{ marker, previousApproval, proc }: SessionResult,
+	expiredId: string | undefined,
+	parsed: Session["parsed"],
+): boolean {
+	if (expiredId === undefined) {
+		return false;
+	}
+	return (
+		marker.pendingApproval !== undefined ||
+		previousApproval?.id === expiredId ||
+		(parsed.command === "deny" &&
+			parsed.subcommand === expiredId &&
+			!interrupted(proc) &&
+			proc.exitCode === 0 &&
+			readResponseData(parseProcessJson(proc))?.denied === true)
+	);
 }
 function markerUpdate(
-	marker: Marker,
+	result: SessionResult,
 	state: AgentBrowserLogicalState,
 	parsed: Session["parsed"],
-	proc: BrowserProcessResult,
 ): LogicalStateUpdate {
+	const { marker, previousApproval } = result;
 	const pending = marker.pendingApproval;
 	const tabMarker = {
 		sessionName: marker.sessionName,
@@ -632,18 +708,11 @@ function markerUpdate(
 		tabCount: marker.ownedTargetIds.length,
 		...(marker.tabAction !== undefined ? { tabAction: marker.tabAction } : {}),
 	};
-	if (pending && expiredApproval(state, pending, marker.machineId)) {
+	// Only a validated live confirm can replace its own slot with a different action.
+	const chained =
+		parsed.command === "confirm" && previousApproval !== undefined && previousApproval !== pending;
+	if (pending && !chained && expiredApproval(state, pending, marker.machineId)) {
 		return { tabMarker, expiredApprovalId: pending.id };
-	}
-	if (
-		!pending &&
-		parsed.command === "deny" &&
-		parsed.subcommand === state.expiredApprovalId &&
-		!interrupted(proc) &&
-		proc.exitCode === 0 &&
-		readResponseData(parseJsonSafe(proc.stdout))?.denied === true
-	) {
-		return { tabMarker, approval: null, expiredApprovalId: null };
 	}
 	return {
 		tabMarker,
@@ -656,5 +725,6 @@ function markerUpdate(
 					...(pending.tabAction !== undefined ? { tabAction: pending.tabAction } : {}),
 				}
 			: null,
+		...(clearsExpiry(result, state.expiredApprovalId, parsed) ? { expiredApprovalId: null } : {}),
 	};
 }

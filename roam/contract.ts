@@ -25,7 +25,8 @@ export const Disabled = arr(BrowserSwitch);
 export const BrowserMode = oneOf("shared", "ephemeral");
 export const SearchProviderPref = oneOf("auto", "exa", "brave", "off");
 export const PROFILE_LIMIT = 128;
-export const PROFILE_PATTERN = /^\s*(?:[\w-][\w.-]*)?\s*$/u;
+// Matches src/portable/config-shared.ts:isValidProfileName while allowing the empty default profile.
+export const PROFILE_PATTERN = /^(?!\s*\.{1,2}\s*$)(?![\s\S]*[\p{Cc}\\/])[\s\S]*$/u;
 const Profile = str({ max: PROFILE_LIMIT, pattern: PROFILE_PATTERN.source });
 const state = {
 	disabled: Disabled,
@@ -52,6 +53,12 @@ export const FIELDS = ["disabled", "defaultMode", "sharedProfile", "searchProvid
 
 export function profileName(value: string): string {
 	return value.trim();
+}
+
+export function webSearchEnabled(
+	input: Pick<BrowserInput, "disabled" | "searchProvider">,
+): boolean {
+	return !input.disabled.includes("web_search") && input.searchProvider !== "off";
 }
 
 export const AgentBrowserKind = agentBrowserPlugin.thing("browser", {

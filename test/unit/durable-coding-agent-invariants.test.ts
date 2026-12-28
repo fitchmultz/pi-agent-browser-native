@@ -149,12 +149,12 @@ async function worker(
 		);
 		assert.equal(result.isError, false);
 	};
-	const fresh = async () => {
+	const fresh = async (args = ["get", "title"]) => {
 		const result = expectRecord(
 			await invoke(
 				"agent_browser",
 				"fresh",
-				{ sessionMode: "fresh", args: ["get", "title"] },
+				{ sessionMode: "fresh", args },
 				undefined,
 				undefined,
 				ctx,
@@ -236,6 +236,12 @@ await it("reuses only verified live fresh sessions in the original machine and r
 	await moved.emit("session_start", { reason: "resume" });
 	assert.notEqual(await moved.fresh(), name);
 	rmSync(join(f.cwd, name + ".pid"));
+	const closing = await worker(f, { branch: [...saved] });
+	await closing.emit("session_start", { reason: "resume" });
+	const before = readFileSync(f.log, "utf8");
+	await closing.fresh(["close"]);
+	assert.equal(closing.latest().activeFreshSession, undefined);
+	assert.equal(readFileSync(f.log, "utf8"), before);
 	const third = await worker(f, { branch: saved });
 	await third.emit("session_start", { reason: "resume" });
 	const replacement = await third.fresh();
@@ -546,14 +552,15 @@ await it("updates tab ownership on approved replay including spills, but never o
   }
   if(args.includes("confirm")||args.includes("deny")){
    const kind=process.env.REPLAY;
-   const data=kind==="nested"?{confirmation_required:true,confirmation_id:"p",action:"tab_new"}:{targetId:"T3"};
+   const action=kind==="spill"?"navigate":"tab_new";
+   const data=kind==="nested"?{confirmation_required:true,confirmation_id:"p",action:"navigate"}:{targetId:"T3"};
    const result={id:"p",success:kind!=="failed",data};
    const response=args.includes("deny")?{denied:true}:{confirmed:true,result};
-   process.stdout.write(JSON.stringify({success:true,data:{action:"tab_new",...response}})+(kind==="spill"?" ".repeat(280000):""));return;
+   process.stdout.write(JSON.stringify({success:true,data:{action,...response}})+(kind==="spill"?" ".repeat(280000):""));return;
   }`,
 	);
-	for (const kind of ["deny", "failed", "nested", "spill"]) {
-		await a.run(["tab", "new", "about:blank"]);
+	for (const kind of ["deny", "failed", "nested"]) {
+		await a.run(["tab", "new", "https://example.org"]);
 		const state = a.latest();
 		assert.deepEqual(state.approval, {
 			id: "p",
@@ -565,9 +572,20 @@ await it("updates tab ownership on approved replay including spills, but never o
 		await a.run([kind === "deny" ? "deny" : "confirm", "p"]);
 		const record = readSessionMarker(f.marker);
 		assert.ok(record?.port !== undefined);
-		assert.deepEqual(record.ownedTargetIds, kind === "spill" ? ["T2", "T3"] : ["T2"]);
-		assert.equal(record.targetId, kind === "spill" ? "T3" : "T2");
+		assert.deepEqual(record.ownedTargetIds, ["T2"]);
+		assert.equal(record.targetId, "T2");
 	}
+	const chained = a.latest();
+	assert.equal(chained.approval?.action, "navigate");
+	assert.equal(chained.approval.id, "p");
+	assert.equal(chained.approval.tabAction, "new");
+	assert.equal(chained.expiredApprovalId, undefined);
+	f.env.REPLAY = "spill";
+	assert.equal((await a.run(["confirm", "p"])).isError, false);
+	const settled = readSessionMarker(f.marker);
+	assert.ok(settled?.port !== undefined);
+	assert.deepEqual(settled.ownedTargetIds, ["T2", "T3"]);
+	assert.equal(settled.targetId, "T3");
 	assert.equal(a.latest().approval, undefined);
 	assert.equal(a.latest().tabMarker?.tabCount, 2);
 });

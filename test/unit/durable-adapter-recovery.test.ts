@@ -258,7 +258,7 @@ await test("machine movement detaches with the old capability, forgets fresh and
 	const moved = r.getLogicalState();
 	assert.ok(moved);
 	assert.deepEqual(adapter.parseLogicalState(moved), moved);
-	assert.equal(moved.routeGeneration, 1);
+	assert.equal(moved.routeGeneration, 2);
 	assert.equal(moved.lastMachineId, "machine:b");
 	assert.equal(moved.activeFreshSession, undefined);
 	assert.equal(moved.surfaceGating?.projectTrusted, false);
@@ -469,17 +469,61 @@ await test("clearing the profile setting stops reusing a persisted per-call prof
 		env.calls.some(({ argv }) => argv.includes(join(env.profileRoot, "profiles", "machine"))),
 	);
 });
-await test("approval replay is daemon-bound and uncertain confirmation preserves the pending command", async (t) => {
+await test("a failed --omit-command batch still tracks opened tabs, screenshots, and parked approvals", async (t) => {
 	const env = new Remote(await temp(t));
 	const r = runtime(t);
+	await writeFile(join(env.cwd, (await r.resolveRootId(1)) + ".pid"), "1234");
+	await writeFile(join(env.cwd, "shot.png"), new Uint8Array([1, 2, 3]));
+	env.response = () =>
+		result(
+			[
+				{ index: 0, success: false, error: "No such element" },
+				{ index: 1, success: true, result: { targetId: "new-tab" } },
+				{ index: 2, success: true, result: { path: "shot.png" } },
+				{
+					index: 3,
+					success: true,
+					result: { confirmation_required: true, confirmation_id: "p", action: "tab_close" },
+				},
+			],
+			1,
+		);
+	const batch = await r.executeBrowser(
+		{
+			args: [
+				"batch",
+				"--omit-command",
+				"get text #missing",
+				"tab new",
+				"screenshot shot.png",
+				"tab close",
+			],
+		},
+		env.context,
+	);
+	assert.equal(batch.isError, true);
+	assert.deepEqual(batch.output.slice(1), [{ type: "image", data: "AQID", mimeType: "image/png" }]);
+	assert.ok(adapter.isRecord(batch.details));
+	assert.equal(batch.details.confirmationRequired, true);
+	assert.equal(batch.details.confirmationId, "p");
+	assert.equal(batch.details.confirmationAction, "tab_close");
+	assert.ok(typeof batch.details.confirmationMessage === "string");
+	assert.match(batch.details.confirmationMessage, /confirm p.*deny p/u);
+	assert.equal(r.getLogicalState()?.tabMarker?.tabCount, 2);
+	assert.equal(r.getLogicalState()?.approval?.tabAction, "close");
+});
+
+await test("approval replay is daemon-bound and uncertain confirmation preserves the pending command", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t, { env: { AGENT_BROWSER_SOCKET_DIR: env.cwd } });
 	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
 	const pidPath = join(env.cwd, (await r.resolveRootId(1)) + ".pid");
 	await writeFile(pidPath, "1234");
-	const parked = ok({ confirmation_required: true, confirmation_id: "abc", action: "tabnew" });
+	const parked = ok({ confirmation_required: true, confirmation_id: "abc", action: "tab_new" });
 	env.response = () => parked;
-	success(await r.executeBrowser({ args: ["tab", "new"] }, env.context));
+	success(await r.executeBrowser({ args: ["tab", "new", "https://example.org"] }, env.context));
 	assert.deepEqual(r.getLogicalState()?.approval, {
-		action: "tabnew",
+		action: "tab_new",
 		id: "abc",
 		machineId: env.id,
 		tabAction: "new",
@@ -487,20 +531,39 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 	const replay = success(await r.executeBrowser({ args: ["click", "@e1"] }, env.context));
 	assert.ok(adapter.isRecord(replay.data) && replay.data.confirmation_id === "abc");
 	assert.equal(env.calls.filter((c) => c.argv.includes("click")).length, 0);
-	const answer = ok({
-		action: "tabnew",
+	const nested = ok({
+		action: "tab_new",
 		confirmed: true,
-		result: { id: "abc", success: true, data: { targetId: "approved" } },
+		result: {
+			id: "abc",
+			success: true,
+			data: { confirmation_required: true, confirmation_id: "abc", action: "navigate" },
+		},
 	});
 	const confirm = () => r.executeBrowser({ args: ["confirm", "abc"] }, env.context);
 	env.refuse = true;
 	assert.match(plain(await confirm()), /inconclusive/iu);
 	env.refuse = false;
-	env.response = () => ({ ...answer, timedOut: true });
+	env.response = () => ({ ...nested, timedOut: true });
 	assert.ok((await confirm()).isError);
 	assert.equal(r.getLogicalState()?.approval?.id, "abc");
+	env.response = () => nested;
+	success(await confirm());
+	assert.deepEqual(r.getLogicalState()?.approval, {
+		id: "abc",
+		action: "navigate",
+		machineId: env.id,
+		tabAction: "new",
+	});
+	assert.equal(r.getLogicalState()?.expiredApprovalId, undefined);
+	assert.equal(r.getLogicalState()?.tabMarker?.tabCount, 1);
 	env.tabs.add("approved");
-	env.response = () => answer;
+	env.response = () =>
+		ok({
+			action: "navigate",
+			confirmed: true,
+			result: { id: "abc", success: true, data: { targetId: "approved" } },
+		});
 	success(await confirm());
 	assert.equal(r.getLogicalState()?.approval, undefined);
 	assert.equal(r.getLogicalState()?.tabMarker?.tabCount, 2);
@@ -510,17 +573,20 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 	await utimes(pidPath, new Date(0), new Date(0));
 	assert.match(plain(await confirm()), /No pending confirmation/u);
 	assert.equal(r.getLogicalState()?.approval, undefined);
-	assert.equal(env.calls.filter((c) => c.argv.includes("confirm")).length, 2);
+	assert.equal(env.calls.filter((c) => c.argv.includes("confirm")).length, 3);
 });
 
 await test("fresh approval cleanup survives a machine move and a dead daemon", async (t) => {
 	const env = new Remote(await temp(t));
 	const other = new Remote(await temp(t), "other");
-	const r = runtime(t);
+	const socketEnv = { env: { AGENT_BROWSER_SOCKET_DIR: env.cwd } };
+	const r = runtime(t, socketEnv);
 	const fresh = (args: string[]) => r.executeBrowser({ args, sessionMode: "fresh" }, env.context);
 	const title = ["get", "title"];
 	success(await fresh(title));
-	success(await runtime(t).executeBrowser({ args: title, sessionMode: "fresh" }, env.context));
+	success(
+		await runtime(t, socketEnv).executeBrowser({ args: title, sessionMode: "fresh" }, env.context),
+	);
 	const session = r.getLogicalState()?.activeFreshSession;
 	assert.ok(session !== undefined);
 	const pid = join(env.cwd, session + ".pid");
@@ -735,8 +801,9 @@ await test("a failed initial probe and a confirmed dead browser both release the
 });
 await test("root dispatch serializes across runtimes and preserves a newly parked approval", async (t) => {
 	const env = new Remote(await temp(t));
-	const a = runtime(t),
-		b = runtime(t);
+	const socketEnv = { env: { AGENT_BROWSER_SOCKET_DIR: env.cwd } };
+	const a = runtime(t, socketEnv),
+		b = runtime(t, socketEnv);
 	const entered = Promise.withResolvers<boolean>();
 	const unblock = Promise.withResolvers<boolean>();
 	const processRunner: adapter.BrowserProcessRunner = {

@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
 import {
+	assertIsolatedProfileDir,
+	expandHome,
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
 	type BrowserConfig,
@@ -91,14 +93,22 @@ export function buildBypassSessionName(rootId: string, bypassSignature?: string)
 	return `pi-bypass-${prefix}-${sigHash}`;
 }
 
-function extractEventExecutionCwd(reply: unknown): string | undefined {
-	if (typeof reply !== "object" || reply === null || Array.isArray(reply) || !("cwd" in reply)) {
+function extractEventExecutionCwd(
+	reply: unknown,
+): { readonly cwd?: string; readonly error?: string } | undefined {
+	if (typeof reply !== "object" || reply === null || Array.isArray(reply)) {
 		return undefined;
 	}
-	const candidate = reply.cwd;
-	return typeof candidate === "string" && candidate.length > 0 && isAbsolute(candidate)
-		? candidate
-		: undefined;
+	if ("error" in reply && typeof reply.error === "string" && reply.error.trim().length > 0) {
+		return { error: reply.error };
+	}
+	if ("cwd" in reply) {
+		const candidate = reply.cwd;
+		if (typeof candidate === "string" && candidate.length > 0 && isAbsolute(candidate)) {
+			return { cwd: candidate };
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -118,8 +128,11 @@ export function resolveExecutionCwd(
 	};
 	pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);
 	const fromEvent = extractEventExecutionCwd(request.result);
-	if (fromEvent !== undefined) {
-		return fromEvent;
+	if (fromEvent?.error !== undefined) {
+		throw new Error(fromEvent.error);
+	}
+	if (fromEvent?.cwd !== undefined) {
+		return fromEvent.cwd;
 	}
 	if (ctx.cwd.length > 0) {
 		return resolveSelectedWorkingDirectory(ctx.cwd);
@@ -131,13 +144,19 @@ function buildProfileOrEphemeralRoute(
 	mode: "profile" | "ephemeral",
 	rootName: string,
 	config: BrowserConfig,
+	cwd?: string,
 ): SessionRoute {
 	const flags = ["--session", rootName];
 	const executablePath = nonEmpty(config.executablePath);
 	if (mode === "profile" && config.defaultProfile?.policy === "always") {
-		const profileName = nonEmpty(config.defaultProfile.name);
-		if (profileName !== undefined) {
-			flags.push("--profile", profileName, "--restore", rootName);
+		let profileTarget = nonEmpty(config.defaultProfile.name);
+		const path = nonEmpty(config.defaultProfile.path);
+		if (profileTarget === undefined && path !== undefined) {
+			profileTarget = resolve(cwd ?? "", expandHome(path));
+			assertIsolatedProfileDir(profileTarget);
+		}
+		if (profileTarget !== undefined) {
+			flags.push("--profile", profileTarget, "--restore", rootName);
 		}
 	}
 	if (executablePath !== undefined) {
@@ -156,6 +175,7 @@ function planConfiguredModeRoute(
 	mode: BrowserMode,
 	rootName: string,
 	config: BrowserConfig,
+	cwd?: string,
 ): SessionRoute {
 	if (mode === "shared") {
 		return {
@@ -175,7 +195,7 @@ function planConfiguredModeRoute(
 			injectedFlags: ["--session", rootName, "--auto-connect", "--pin-tab"],
 		};
 	}
-	return buildProfileOrEphemeralRoute(mode, rootName, config);
+	return buildProfileOrEphemeralRoute(mode, rootName, config, cwd);
 }
 
 const EPHEMERAL_IDLE_TIMEOUT_MS = "300000";
@@ -218,6 +238,7 @@ export function planSessionRoute(options: {
 	readonly parsed: ParsedArgv;
 	readonly config: BrowserConfig;
 	readonly rootSessionId: string;
+	readonly cwd?: string;
 	readonly freshSessionName?: string;
 	readonly profileOverride?: string;
 }): SessionRoute {
@@ -262,5 +283,5 @@ export function planSessionRoute(options: {
 	}
 
 	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
-	return planConfiguredModeRoute(mode, buildRootSessionName(rootSessionId), config);
+	return planConfiguredModeRoute(mode, buildRootSessionName(rootSessionId), config, options.cwd);
 }

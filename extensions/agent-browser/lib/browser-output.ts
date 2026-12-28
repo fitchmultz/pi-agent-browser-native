@@ -25,7 +25,11 @@ import {
 	type StructuredResolution,
 } from "./structured-output.js";
 import { isRecord } from "../../../src/portable/schemas.js";
+import { sliceUtf8Head } from "../../../src/portable/text.js";
 import {
+	IMAGE_MIME_BY_EXT,
+	MAX_BATCH_IMAGES,
+	MAX_IMAGE_BYTES,
 	canCompactSnapshots,
 	hasText,
 	inlineSnapshotText,
@@ -33,18 +37,11 @@ import {
 	pickNonEmpty,
 	type ParsedEnvelope,
 } from "../../../src/portable/browser-output.js";
-
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-export const MAX_BATCH_IMAGES = 4;
-
-const IMAGE_MIME_BY_EXT = new Map<string, string>([
-	[".png", "image/png"],
-	[".jpg", "image/jpeg"],
-	[".jpeg", "image/jpeg"],
-	[".webp", "image/webp"],
-	[".gif", "image/gif"],
-	[".bmp", "image/bmp"],
-]);
+import {
+	approvalGuidanceFields,
+	type ApprovalGuidanceOptions,
+	type PresentedApproval,
+} from "../../../src/portable/approval.js";
 
 export interface AgentBrowserDetails {
 	readonly command?: string;
@@ -68,6 +65,13 @@ export interface BrowserOutputContext {
 	readonly outputPath?: string;
 	readonly redactedArgs: readonly string[];
 	readonly timeoutMs: number;
+}
+
+function approvalOptions(ctx: BrowserOutputContext): ApprovalGuidanceOptions {
+	const sessionArg =
+		ctx.parsed.explicitSession ??
+		(ctx.route.effectiveMode === "bypass" ? ctx.route.sessionName : undefined);
+	return hasText(sessionArg) ? { sessionArg } : {};
 }
 
 export function baseDetails(
@@ -189,11 +193,21 @@ export function buildAbortedOrTimedOutResult(
 	const reason = proc.aborted
 		? "Browser command aborted."
 		: `Browser wrapper timed out after ${ctx.timeoutMs}ms (CLI terminated; the command may still have run in the daemon).`;
-	const spillPath = proc.spill?.path;
-	const extra = hasText(spillPath)
-		? `Full output saved to ${spillPath}.`
-		: redactText(pickNonEmpty(proc.stderr, proc.stdout).trim());
-	const text = extra.length > 0 ? `${reason}\n${extra}` : reason;
+	const spill = proc.spill;
+	const spillPath = spill?.path;
+	let output: string;
+	if (spill !== undefined) {
+		const preview = formatSpillPreviewText(spill, spillPath);
+		output =
+			hasText(spillPath) && !preview.includes(spillPath)
+				? `${preview}\nFull output saved to ${spillPath}.`
+				: preview;
+	} else {
+		output = redactText(pickNonEmpty(proc.stderr, proc.stdout).trim());
+	}
+	const warning = spill === undefined ? undefined : spillSaveWarning(spill);
+	const body = output.length > 0 ? `${reason}\n${output}` : reason;
+	const text = prependWarning(warning, body);
 	return {
 		isError: true,
 		content: [{ type: "text", text }],
@@ -235,6 +249,7 @@ function formatSpillText(
 	spill: NonNullable<RunProcessResult["spill"]>,
 	ctx: BrowserOutputContext,
 	effectivePath: string | undefined,
+	approval: PresentedApproval | undefined,
 ): string {
 	if (ctx.parsed.explicitJson === true) {
 		if (!hasText(effectivePath)) {
@@ -245,10 +260,16 @@ function formatSpillText(
 			outputPath: effectivePath,
 			bytes: spill.bytes,
 			lines: spill.lines,
+			approval,
 		});
 	}
 	if (hasText(ctx.outputPath) && hasText(effectivePath)) {
-		return `Saved output (${formatSize(spill.bytes)}) to ${effectivePath}\n\n${spill.head.slice(0, 800)}`;
+		const head = sliceUtf8Head(spill.head, 800);
+		const preview =
+			head.length < spill.head.length
+				? `${head}\n... (${formatSize(spill.bytes)} total)`
+				: spill.head;
+		return `Saved output (${formatSize(spill.bytes)}) to ${effectivePath}\n\n${preview}`;
 	}
 	return formatSpillPreviewText(spill, effectivePath);
 }
@@ -265,12 +286,17 @@ function resolveSpillStructured(
 	ctx: BrowserOutputContext,
 	paths: readonly string[],
 	saveWarning: string | undefined,
+	approval: PresentedApproval | undefined,
 ): StructuredResolution | undefined {
-	if (!spill.ok) {
+	if (!spill.ok && approval === undefined) {
 		return undefined;
 	}
 	return finalizeBoundedStructured(
-		buildStructuredBase(ctx, proc.exitCode, true, paths[0]),
+		{
+			...buildStructuredBase(ctx, proc.exitCode, true, paths[0]),
+			ok: spill.ok,
+			...(approval ? { approval: { ...approval } } : {}),
+		},
 		extractSpillInlinePayload(spill),
 		spill.path,
 		saveWarning === undefined ? () => writeSpillFile(spill.head) : undefined,
@@ -300,13 +326,27 @@ export function buildSpillResult(
 ): AgentToolResult<AgentBrowserDetails> {
 	const paths = spill.screenshots ?? [];
 	const saveWarning = spillSaveWarning(spill);
-	const resolvedStructured = resolveSpillStructured(proc, spill, ctx, paths, saveWarning);
+	const pending = spill.approval;
+	const approval =
+		pending === undefined
+			? undefined
+			: { ...pending, ...approvalGuidanceFields(pending, approvalOptions(ctx)) };
+	const resolvedStructured = resolveSpillStructured(proc, spill, ctx, paths, saveWarning, approval);
 	const effectivePath = resolvedStructured?.spillPath ?? spill.path;
 	const warning = saveWarning ?? resolvedStructured?.spillWarning;
+	const text = formatSpillText(spill, ctx, effectivePath, approval);
 	return {
 		isError: !spill.ok,
 		content: [
-			{ type: "text", text: prependWarning(warning, formatSpillText(spill, ctx, effectivePath)) },
+			{
+				type: "text",
+				text: prependWarning(
+					warning,
+					approval !== undefined && ctx.parsed.explicitJson !== true
+						? `${text}\n\n${approval.message}`
+						: text,
+				),
+			},
 			...loadImageAttachments(paths),
 		],
 		...(resolvedStructured !== undefined
@@ -400,16 +440,21 @@ function formatFinalJsonEnvelopeText(
 	visibleText: string,
 	savedPath: string | undefined,
 	effectivePath: string | undefined,
+	approval: PresentedApproval | undefined,
 ): string {
 	if (explicitJson === true && hasText(effectivePath)) {
-		return JSON.stringify({ success: ok, outputPath: effectivePath });
+		return JSON.stringify({ success: ok, outputPath: effectivePath, approval });
 	}
 	const decorated = withStructuredSpillNoticeIfAdded(visibleText, savedPath, effectivePath);
+	if (approval !== undefined && hasText(effectivePath) && !decorated.includes(approval.confirm)) {
+		return `${decorated}\n\n${approval.message}`;
+	}
 	return pickNonEmpty(decorated, "(empty)");
 }
 
 interface EnvelopeStructuredInput {
 	readonly ok: boolean;
+	readonly approval: PresentedApproval | undefined;
 	readonly exitCode: number;
 	readonly redactedData: unknown;
 	readonly fullText: string;
@@ -422,11 +467,17 @@ function resolveEnvelopeStructured(
 	ctx: BrowserOutputContext,
 	input: EnvelopeStructuredInput,
 ): StructuredResolution | undefined {
-	if (!input.ok) {
+	if (!input.ok && input.approval === undefined) {
 		return undefined;
 	}
 	return finalizeBoundedStructured(
-		buildStructuredBase(ctx, input.exitCode, true, input.firstScreenshot),
+		{
+			...buildStructuredBase(ctx, input.exitCode, true, input.firstScreenshot),
+			ok: input.ok,
+			...(input.approval !== undefined && input.savedPath !== undefined
+				? { approval: { ...input.approval } }
+				: {}),
+		},
 		buildInlineStructuredPayload(input.redactedData, input.fullText),
 		input.savedPath,
 		input.allowSpill ? () => writeSpillFile(input.fullText) : undefined,
@@ -435,6 +486,7 @@ function resolveEnvelopeStructured(
 
 interface FinalEnvelopeTextInput {
 	readonly ctx: BrowserOutputContext;
+	readonly approval: PresentedApproval | undefined;
 	readonly envelope: ParsedEnvelope | undefined;
 	readonly ok: boolean;
 	readonly redactedData: unknown;
@@ -457,6 +509,7 @@ function formatFinalEnvelopeText(input: FinalEnvelopeTextInput): string {
 		compact ? inlineSnapshotText(input.envelope, input.redactedData, composedText) : composedText,
 		input.savedPath,
 		input.effectivePath,
+		input.approval,
 	);
 }
 
@@ -469,7 +522,9 @@ export function buildJsonEnvelopeResult(
 		ok,
 		data: redactedData,
 		full: fullText,
+		approval,
 	} = renderEnvelope(proc, ctx.parsed, {
+		...approvalOptions(ctx),
 		stripLifecycle: true,
 	});
 	const screenshotPaths = ok
@@ -482,6 +537,7 @@ export function buildJsonEnvelopeResult(
 	);
 	const resolvedStructured = resolveEnvelopeStructured(ctx, {
 		ok,
+		approval,
 		exitCode: proc.exitCode,
 		redactedData,
 		fullText,
@@ -493,6 +549,7 @@ export function buildJsonEnvelopeResult(
 	const warning = saveWarning ?? resolvedStructured?.spillWarning;
 	const text = formatFinalEnvelopeText({
 		ctx,
+		approval,
 		envelope,
 		ok,
 		redactedData,

@@ -25,7 +25,6 @@ import { parseArgs } from "node:util";
 const root = resolve(import.meta.dirname, "..");
 const packageName = "pi-agent-browser-native";
 const scope = "@earendil-works";
-const official = "1.12.0";
 const browser = "agent_browser";
 const search = "agent_browser_web_search";
 const query = { query: "matrix", searchType: "auto" };
@@ -35,6 +34,11 @@ const installed = join(dirname(cwd), "node_modules", packageName);
 /** @type {(actual: unknown, expected: unknown) => void} */
 const same = assert.deepStrictEqual;
 const runtimes = { "coding-agent": checkCodingAgent, durable: checkDurable, roam: checkRoam };
+
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /** @param {string} path */
 function manifest(path) {
@@ -168,6 +172,13 @@ function layouts(dir, runtime) {
 
 /** @param {string} runtime @param {boolean} fitch */
 function locate(runtime, fitch) {
+	/** @type {unknown} */
+	const packageManifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+	assert.ok(isRecord(packageManifest));
+	const devDependencies = packageManifest.devDependencies;
+	assert.ok(isRecord(devDependencies));
+	const official = devDependencies["@earendil-works/pi-coding-agent"];
+	assert.ok(typeof official === "string");
 	const name = `pi-${runtime}`;
 	const entry = runtime === "roam" ? "dist/pi-roam.js" : "dist/index.js";
 	const paths = candidates(fitch);
@@ -304,6 +315,9 @@ function matrix() {
 				host = locate(runtime, family === "fitch");
 				hostSha256s[cell] = hostDigest(host.hostPath);
 				const details = launch(directory, cell, host);
+				if (isRecord(details) && typeof details.pluginCheckSkipped === "string") {
+					console.error(`[${cell}] ${details.pluginCheckSkipped}`);
+				}
 				cells.push({
 					cell,
 					status: "passed",
@@ -779,14 +793,23 @@ async function checkWeb(src, dir) {
 /** @param {boolean} _fitch @param {string} host */
 async function checkRoam(_fitch, host) {
 	// Bound the CLI first so the worker reaps it before its own 90-second deadline.
-	const report = execFileSync(
-		process.execPath,
-		[join(host, "dist/pi-roam.js"), "plugin", "check", installed, "--json"],
-		{ encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" },
-	);
 	/** @type {unknown} */
-	const findings = JSON.parse(report);
-	assert.ok(Array.isArray(findings));
+	let findings = null;
+	/** @type {string | null} */
+	let pluginCheckSkipped = null;
+	if (process.versions.node.localeCompare("26.15.1", "en", { numeric: true }) >= 0) {
+		const report = execFileSync(
+			process.execPath,
+			[join(host, "dist/pi-roam.js"), "plugin", "check", installed, "--json"],
+			{ encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" },
+		);
+		/** @type {unknown} */
+		const parsed = JSON.parse(report);
+		assert.ok(Array.isArray(parsed));
+		findings = parsed;
+	} else {
+		pluginCheckSkipped = `pi-roam plugin check requires Node >= 26.15.1 (running ${process.versions.node})`;
+	}
 	const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
 	const { discoverPlugins } = await import("@earendil-works/chord/plugins");
 	const { testServer, testHarness, builtInPlugin, TEST_MODEL_PROVIDER, ids } =
@@ -848,7 +871,13 @@ async function checkRoam(_fitch, host) {
 			assert.match(found.text, /Matrix result/u);
 			assert.equal(calls("title").length, 1);
 			checkSearch();
-			return { kind, tools: [browser, search], facets: Object.keys(plugin.facets), findings };
+			return {
+				kind,
+				tools: [browser, search],
+				facets: Object.keys(plugin.facets),
+				findings,
+				...(pluginCheckSkipped !== null ? { pluginCheckSkipped } : {}),
+			};
 		} finally {
 			await worker.close(context);
 			assert.deepEqual(worker.errors, []);

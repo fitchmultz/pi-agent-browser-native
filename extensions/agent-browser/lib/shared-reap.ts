@@ -36,6 +36,8 @@ import {
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
 import { withProfileLock, withSessionLock, withTabProfileLock } from "./profile-lock.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import { hasText } from "../../../src/portable/text.js";
 import {
 	type ApprovalAttachment,
 	type AttachedSessionRecord,
@@ -258,14 +260,6 @@ export async function hasTarget(port: number, targetId: string): Promise<boolean
 export interface PageTargetInfo {
 	readonly id: string;
 	readonly url?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
 }
 
 export async function listPageTargets(port: number): Promise<PageTargetInfo[]> {
@@ -569,17 +563,6 @@ function countLiveOwnersInRecords(
 		}
 	}
 	return count;
-}
-
-export function countLiveOwnersReadOnly(
-	env: NodeJS.ProcessEnv,
-	profileDir: string,
-	endpoint: BrowserEndpoint | undefined,
-): number {
-	return runWithProcessIdentityPass(() => {
-		const records = listTabMarkerFiles(env).map(readSessionMarker);
-		return countLiveOwnersInRecords(records, profileDir, endpoint);
-	});
 }
 
 export async function countLiveOwnersReadOnlyAsync(

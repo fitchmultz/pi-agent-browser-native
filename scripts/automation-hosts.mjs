@@ -83,19 +83,10 @@ export function isPreparedHost(value) {
 export async function loadHostAutomation(directory) {
 	/** @type {unknown} */
 	const mod = await import(pathToFileURL(join(resolve(directory), "scripts/hosts.mjs")).href);
-	const identity = readOperation(mod, "hostIdentity");
 	const prepare = readOperation(mod, "prepareHost");
 	const select = readOperation(mod, "selectDevelopmentHost");
 
 	return {
-		/** @param {string} root
-		 * @param {Readonly<NodeJS.ProcessEnv>} [env]
-		 */
-		hostIdentity(root, env = process.env) {
-			const host = identity(root, env);
-			assert.ok(isHostIdentity(host), "Invalid host identity from shared automation.");
-			return host;
-		},
 		/** @param {string} root
 		 * @param {"official" | "fork"} flavor
 		 * @param {string} target

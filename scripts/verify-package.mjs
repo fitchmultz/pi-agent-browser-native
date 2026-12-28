@@ -9,6 +9,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
@@ -28,6 +29,7 @@ const REQUIRED_PACKED_FILES = [
 	"dist/durable/index.d.ts",
 	"dist/types/durable/index.d.ts",
 	"dist/cli/config.js",
+	"src/durable/index.ts",
 	"roam/plugin.json",
 	"roam/package.json",
 	"roam/README.md",
@@ -54,7 +56,6 @@ const FORBIDDEN_PREFIXES = [
 	"test/",
 	".github/",
 	"extensions/",
-	"src/",
 	"roam/test/",
 	"docs/",
 	"AGENTS.md",
@@ -211,6 +212,98 @@ try {
 /** @param {string} workDir
  * @param {string} tarball
  */
+function runPackagedRoamSmoke(workDir, tarball) {
+	const consumerDir = join(workDir, "roam-clean");
+	installConsumer(consumerDir, tarball);
+	const piRoamManifest = findPackageJSON("@earendil-works/pi-roam", import.meta.url);
+	assert.ok(piRoamManifest !== undefined, "Test host must have @earendil-works/pi-roam installed");
+	const chordManifest = findPackageJSON("@earendil-works/chord", import.meta.url);
+	assert.ok(chordManifest !== undefined, "Test host must have @earendil-works/chord installed");
+	const scopeDir = join(consumerDir, "node_modules", "@earendil-works");
+	mkdirSync(scopeDir, { recursive: true });
+	symlinkSync(dirname(piRoamManifest), join(scopeDir, "pi-roam"), "junction");
+	symlinkSync(dirname(chordManifest), join(scopeDir, "chord"), "junction");
+	const registerUrl = import.meta.resolve("@earendil-works/pi-roam/v1/testing/register");
+	const smokeScript = join(consumerDir, "roam-smoke.mjs");
+	writeFileSync(
+		smokeScript,
+		`import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
+import { findPackageJSON } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const contract = await import("pi-agent-browser-native/roam/contract");
+assert.equal(contract.AgentBrowserKind.name, "fitchmultz.agent-browser.browser");
+assert.deepEqual(contract.DEFAULTS, {
+	disabled: [],
+	defaultMode: "shared",
+	sharedProfile: "",
+	searchProvider: "auto",
+});
+
+const { discoverPlugins, buildFacet } = await import("@earendil-works/chord/plugins");
+const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
+const installed = realpathSync(join(process.cwd(), "node_modules", "pi-agent-browser-native"));
+const { plugins, problems } = await discoverPlugins(
+	[installed],
+	{ kinds: ["server", "worker", "web"] },
+	context,
+);
+assert.deepEqual(problems, []);
+const roamPlugin = plugins.find((entry) => entry.dir === join(installed, "roam"));
+assert.ok(roamPlugin, "Roam plugin was not discovered from the installed package");
+const piRoamManifest = findPackageJSON("@earendil-works/pi-roam", import.meta.url);
+assert.ok(piRoamManifest !== undefined);
+const piRoam = dirname(piRoamManifest);
+const { PLUGIN_API } = await import(pathToFileURL(join(piRoam, "dist/src/install.js")).href);
+const { WEB_MODULES } = await import(
+	pathToFileURL(join(piRoam, "dist/src/web/web-modules.js")).href
+);
+const hostPackages = {
+	server: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/server"],
+	worker: ["@earendil-works/pi-roam/v1", "@earendil-works/pi-roam/v1/worker"],
+	web: Object.keys(WEB_MODULES),
+};
+for (const [kind, packages] of Object.entries(hostPackages)) {
+	const built = await buildFacet(
+		roamPlugin,
+		kind,
+		{
+			hostPackages: packages,
+			platform: kind === "web" ? "browser" : "node",
+			plugins,
+			api: PLUGIN_API,
+		},
+		context,
+	);
+	assert.equal(
+		built.kind,
+		"script",
+		built.kind === "failed" ? built.errors.join("; ") : "",
+	);
+}
+console.log("✓ Packaged Roam contract loaded and server, worker, and web facets built cleanly.");
+`,
+	);
+	execFileSync(process.execPath, ["--import", registerUrl, smokeScript], {
+		cwd: consumerDir,
+		stdio: "inherit",
+		env: {
+			HOME: consumerDir,
+			USERPROFILE: consumerDir,
+			TMPDIR: consumerDir,
+			TEMP: consumerDir,
+			TMP: consumerDir,
+			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+		},
+	});
+}
+
+/** @param {string} workDir
+ * @param {string} tarball
+ */
 function runPackagedPiSmoke(workDir, tarball) {
 	const fakeBinDir = join(workDir, "fake-bin");
 	mkdirSync(fakeBinDir);
@@ -362,6 +455,7 @@ function verifyPackage(workDir) {
 	}
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
 	runPackagedDurableSmoke(workDir, tarball);
+	runPackagedRoamSmoke(workDir, tarball);
 
 	if (smokePi) {
 		runPackagedPiSmoke(workDir, tarball);

@@ -156,6 +156,7 @@ export interface WebSearchToolOptions {
 	readonly braveRateLimitMs?: number;
 	readonly timeoutMs?: number;
 	readonly env?: NodeJS.ProcessEnv;
+	readonly fetch?: typeof fetch;
 }
 
 export function createWebSearchTool(

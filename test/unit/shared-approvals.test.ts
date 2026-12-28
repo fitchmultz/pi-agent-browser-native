@@ -127,7 +127,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		});
 		const rootId = "approval-root";
 		const ctx = await createTestToolContext(cwd, rootId);
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const run = (args: string[], signal?: AbortSignal) =>
 			tool.execute("approval", { args }, signal, undefined, ctx);
 		const sessionName = buildRootSessionName(rootId);
@@ -156,6 +156,22 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
 	}
 
+	nodeIt("routes approval instructions back to bypass and explicitly named daemons", async () => {
+		const { run } = await setupTabApproval("click");
+		for (const flags of [["--headed"], ["--session", "named"]]) {
+			const parked = await run([...flags, "--confirm-actions", "click", "click", "@e1"]);
+			const data = expectRecord(expectRecord(parked.structuredContent).data);
+			const name = parked.details.session;
+			assert.ok(name !== undefined);
+			assert.match(name, flags.includes("--headed") ? /^pi-bypass-/u : /^named$/u);
+			const id = data.confirmation_id;
+			assert.ok(typeof id === "string");
+			assert.equal(data.confirm, `--session ${name} confirm ${id}`);
+			assert.equal(data.deny, `--session ${name} deny ${id}`);
+			assert.equal((await run(data.deny.split(" "))).isError, false);
+		}
+	});
+
 	nodeIt("never replaces a read approval with a policy-gated daemon info probe", async () => {
 		const { cdp, log, run } = await setupTabApproval("read,session_info");
 		const url = `http://127.0.0.1:${cdp.port}/original-read`;
@@ -163,10 +179,17 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		const data = expectRecord(expectRecord(read.structuredContent).data);
 		assert.equal(data.action, "read");
 		const approval = String(data.confirmation_id);
-		assert.deepEqual(
+		const replacement = expectRecord(
 			expectRecord((await run(["read", `${url}/replacement`])).structuredContent).data,
-			data,
 		);
+		assert.equal(replacement.action, "read");
+		assert.equal(replacement.confirmation_id, approval);
+		assert.equal(
+			replacement.message,
+			`Previous command pending (read ${url}); this command did not run. Run "confirm ${approval}" to execute it or "deny ${approval}" to cancel.`,
+		);
+		assert.equal(replacement.confirm, `confirm ${approval}`);
+		assert.equal(replacement.deny, `deny ${approval}`);
 		const confirmed = await run(["confirm", approval]);
 		assert.equal(confirmed.isError, false);
 		const result = expectRecord(expectRecord(confirmed.structuredContent).data);
@@ -203,14 +226,25 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		const first = await read(firstUrl);
 		assert.equal(first.action, "read");
 		assert.equal(first.confirmation_required, true);
-		assert.deepEqual(await read(secondUrl), first);
-		assert.deepEqual(parseJsonRecord(getFirstText((await run(["get", "title"])).content)), first);
+		const firstId = String(first.confirmation_id);
+		const expectedReplay = {
+			confirmation_required: true,
+			confirmation_id: firstId,
+			action: "read",
+			message: `Previous command pending (--json read ${firstUrl}); this command did not run. Run "confirm ${firstId}" to execute it or "deny ${firstId}" to cancel.`,
+			confirm: `confirm ${firstId}`,
+			deny: `deny ${firstId}`,
+		};
+		assert.deepEqual(await read(secondUrl), expectedReplay);
+		assert.deepEqual(
+			parseJsonRecord(getFirstText((await run(["get", "title"])).content)),
+			expectedReplay,
+		);
 		assert.equal(readFileSync(log, "utf8").includes(secondUrl), false);
 		assert.doesNotMatch(readFileSync(log, "utf8"), /"--cdp"|"get","title"/u);
 		assert.equal((await run(["confirm", "wrong-read-id"])).isError, true);
 		assert.equal((await run(["deny", "wrong-read-id"])).isError, true);
 		assert.doesNotMatch(readFileSync(log, "utf8"), /"wrong-read-id"/u);
-		const firstId = String(first.confirmation_id);
 		const resolution = await run(["--json", "confirm", firstId]);
 		assert.equal(resolution.isError, false);
 		const confirmed = expectRecord(parseJsonRecord(getFirstText(resolution.content)).data);
@@ -276,7 +310,15 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		assert.equal(approval.action, "click");
 		assert.equal(approval.confirmation_required, true);
 		assert.equal(record().targetId, "T2");
-		assert.deepEqual(parseJsonRecord(getFirstText((await run(["read", url])).content)), approval);
+		const approvalId = String(approval.confirmation_id);
+		assert.deepEqual(parseJsonRecord(getFirstText((await run(["read", url])).content)), {
+			confirmation_required: true,
+			confirmation_id: approvalId,
+			action: "click",
+			message: `Previous command pending (click -- #control); this command did not run. Run "confirm ${approvalId}" to execute it or "deny ${approvalId}" to cancel.`,
+			confirm: `confirm ${approvalId}`,
+			deny: `deny ${approvalId}`,
+		});
 		assert.equal((await run(["confirm", String(approval.confirmation_id)])).isError, false);
 		assert.equal((await run(["get", "title"])).isError, false);
 		assert.equal(record().targetId, "T2");
@@ -414,6 +456,9 @@ nodeDescribe("shared session approvals & native inventory", () => {
 					confirmation_required: true,
 					confirmation_id: id,
 					action: "tab_new",
+					message: `Previous command pending (--json get title); this command did not run. Run "confirm ${id}" to execute it or "deny ${id}" to cancel.`,
+					confirm: `confirm ${id}`,
+					deny: `deny ${id}`,
 				});
 			}
 			assert.equal(readFileSync(log, "utf8").includes(url), false);
@@ -448,7 +493,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 		});
 		const rootId = "policy-root";
 		const ctx = await createTestToolContext(cwd, rootId);
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const policy = join(cwd, "policy.json");
 		writeFileSync(policy, JSON.stringify({ default: "allow", deny: ["read"] }));
 		const setPolicy = await tool.execute(
@@ -489,7 +534,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
 			});
 			const ctx = await createTestToolContext(cwd, "cold-root");
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const run = (args: string[]) => tool.execute("read", { args }, undefined, undefined, ctx);
 			const url = "https://example.com/docs";
 			for (const resolution of ["confirm", "deny"]) {

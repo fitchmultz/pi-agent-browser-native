@@ -41,13 +41,10 @@ interface ManagedSession extends DaemonInventory {
 	readonly sessionName: string;
 	readonly freshKey?: string;
 	readonly generation: number;
-	readonly bypass: boolean;
 }
 
 export interface BrowserToolRuntime {
 	readonly ledger?: LogicalLedger;
-	readonly freshSessions: Set<string>;
-	readonly bypassSessions?: Set<string>;
 	readonly activeFreshSessions?: Map<string, string>;
 	readonly managed?: Map<string, ManagedSession>;
 	readonly instance?: string;
@@ -56,7 +53,6 @@ export interface BrowserToolRuntime {
 export function initRuntime(runtime: BrowserToolRuntime): Runtime {
 	return Object.assign(runtime, {
 		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
-		bypassSessions: runtime.bypassSessions ?? new Set<string>(),
 		managed: runtime.managed ?? new Map<string, ManagedSession>(),
 		instance: runtime.instance ?? randomUUID(),
 	});
@@ -76,13 +72,9 @@ function forget(runtime: Runtime, key: string): void {
 	runtime.managed.delete(key);
 	const { sessionName, freshKey } = session;
 	if (freshKey !== undefined) {
-		runtime.freshSessions.delete(sessionName);
 		if (runtime.activeFreshSessions.get(freshKey) === sessionName) {
 			runtime.activeFreshSessions.delete(freshKey);
 		}
-	}
-	if (session.bypass) {
-		runtime.bypassSessions.delete(sessionName);
 	}
 }
 
@@ -150,7 +142,6 @@ interface TrackingRequest extends LeaseOwner {
 	readonly sessionName: string;
 	readonly freshKey?: string;
 	readonly isClose: boolean;
-	readonly bypass: boolean;
 	readonly root: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
@@ -160,21 +151,16 @@ let nextGeneration = 0;
 
 /** Publish a generation before waiting on the file lock: even a queued open supersedes a close. */
 function track(request: TrackingRequest, path: string): ManagedSession {
-	const { runtime, sessionName, inventory, freshKey, bypass } = request;
+	const { runtime, sessionName, inventory, freshKey } = request;
 	const session: ManagedSession = {
 		...inventory,
 		sessionName,
-		bypass,
 		generation: ++nextGeneration,
 		...(freshKey !== undefined ? { freshKey } : {}),
 	};
 	runtime.managed.set(path, session);
 	if (freshKey !== undefined) {
 		runtime.activeFreshSessions.set(freshKey, sessionName);
-		runtime.freshSessions.add(sessionName);
-	}
-	if (bypass) {
-		runtime.bypassSessions.add(sessionName);
 	}
 	return session;
 }
@@ -266,6 +252,30 @@ export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	const { inventory, sessionName, env } = request;
 	const path = scopedMarkerPath(sessionName, inventory, env);
 	const session = track(request, path);
+	if (request.freshKey !== undefined) {
+		return withSessionLock(
+			`${path}.lock`,
+			async () => {
+				const current = readSessionMarker(path);
+				await runWithProcessIdentityPassAsync(
+					collectSharedRecordPids(current, [request.ownerPid]),
+					() => registerLease(request, path),
+					env,
+				);
+				const result = await run();
+				if (request.isClose && closeSucceeded(result.proc)) {
+					const latest = readSessionMarker(path);
+					await runWithProcessIdentityPassAsync(
+						collectSharedRecordPids(latest, [request.ownerPid]),
+						() => finishClose(request, path, session),
+						env,
+					);
+				}
+				return result;
+			},
+			request.signal,
+		);
+	}
 	await withSessionLock(
 		`${path}.lock`,
 		async () => {
@@ -332,9 +342,7 @@ interface Shutdown extends LeaseOwner {
 }
 
 function keepSession(record: SharedSessionRecord, event: ShutdownEvent): boolean {
-	return record.sessionName === record.managedRoot
-		? keepsRootAttachment(event)
-		: isHandoff(event) && record.sessionName?.startsWith("pi-bypass-") === true;
+	return record.sessionName === record.managedRoot ? keepsRootAttachment(event) : isHandoff(event);
 }
 
 async function releaseLocked(path: string, options: Shutdown): Promise<void> {
@@ -371,7 +379,7 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 				return { kind: "keep", record: handoffRecord };
 			}
 			const others = leases.filter((entry) => !own(entry));
-			if (others.length > 0 || hasSharedState(record)) {
+			if (others.length > 0 || (record.fresh === undefined && hasSharedState(record))) {
 				return { kind: "others", record: withLeases(record, others, options.ownerPid) };
 			}
 			return { kind: "close", handoffRecord };

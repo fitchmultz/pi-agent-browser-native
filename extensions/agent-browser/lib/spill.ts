@@ -1,5 +1,6 @@
 import { DEFAULT_MAX_BYTES } from "./pi-host.js";
-import { parseArgv } from "../../../src/portable/argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
+import { approvalFromResult } from "../../../src/portable/approval.js";
 import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
@@ -11,6 +12,7 @@ import {
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
 import { redactChunks } from "../../../src/portable/redact.js";
+import { UNWRAP_TEXT_KEYS, hasText } from "../../../src/portable/browser-output.js";
 import { type SpillWriteResult, writeSpillStream } from "./spill-write.js";
 import {
 	type Approval,
@@ -18,16 +20,12 @@ import {
 	classifyTabAction,
 	hasTabGoneText,
 	readApproval,
+	type TabSyncAction,
 	type TabSyncEvent,
 } from "../../../src/portable/tab-sync.js";
 
-const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 const MAX_BATCH_FAILURE_SUMMARIES = 20;
 const MAX_BATCH_ERROR_SUMMARY_CHARS = 500;
-
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
 
 function hasOutput(value: string | FileOutput): boolean {
 	return typeof value === "string" ? value.length > 0 : value.bytes > 0;
@@ -39,6 +37,7 @@ interface OverflowOptions {
 	readonly cwd: string;
 	readonly command?: string;
 	readonly subcommand?: string;
+	readonly batchCommands?: readonly ParsedArgv[];
 	readonly outputPath?: string;
 	readonly screenshot?: (path: string | undefined, batch: boolean) => string | undefined;
 	readonly maxScreenshots: number;
@@ -111,10 +110,56 @@ function unwrapSingleTextField(doc: Document, data: Span | undefined): Span | un
 	return single ?? data;
 }
 
+function lifecycleStripPredicate(
+	doc: Document,
+	data: Span | undefined,
+	command: string | undefined,
+	root?: Span,
+): ((span: Span) => boolean) | undefined {
+	if (data === undefined && root === undefined) {
+		return undefined;
+	}
+	const boundaries = new Set<string>();
+	const add = (span: Span | undefined): void => {
+		if (span !== undefined && doc.byte(span.start) === 123) {
+			boundaries.add(`${span.start}:${span.end}`);
+		}
+	};
+	add(root);
+	const addStep = (step: Span): void => {
+		add(step);
+		const result = doc.field(step, "result");
+		if (result !== undefined && doc.byte(result.start) === 123) {
+			add(result);
+			add(doc.field(result, "data"));
+		}
+		add(doc.field(step, "data"));
+	};
+	add(data);
+	if (data !== undefined && command === "batch") {
+		if (doc.byte(data.start) === 91) {
+			for (const { value } of doc.members(data)) {
+				addStep(value);
+			}
+		} else if (doc.byte(data.start) === 123) {
+			const results = doc.field(data, "results");
+			if (results !== undefined && doc.byte(results.start) === 91) {
+				for (const { value } of doc.members(results)) {
+					addStep(value);
+				}
+			}
+		}
+	}
+	return boundaries.size > 0
+		? (span: Span) => boundaries.has(`${span.start}:${span.end}`)
+		: undefined;
+}
+
 function renderValueBody(
 	doc: Document,
 	rendered: Span | undefined,
 	preRendered?: Iterable<string>,
+	stripLifecycle?: (span: Span) => boolean,
 ): Iterable<string> {
 	if (!rendered || doc.byte(rendered.start) === 110) {
 		return ["OK"];
@@ -124,7 +169,7 @@ function renderValueBody(
 			? ["(empty)"]
 			: redactChunks(doc.chunks(rendered, true));
 	}
-	return preRendered ?? doc.json(rendered);
+	return preRendered ?? doc.json(rendered, false, false, undefined, stripLifecycle);
 }
 
 function withWarningPrefix(
@@ -162,8 +207,23 @@ function readSmallJsonString(
 	return doc.readString(span);
 }
 
-function readSmallCommandTokens(doc: Document, step: Span): string[] | undefined {
-	return readSmallStringArray(doc, doc.field(step, "command"));
+function spilledBatchTabAction(
+	doc: Document,
+	step: Span,
+	options: OverflowOptions,
+): TabSyncAction | undefined {
+	const command = readSmallStringArray(doc, doc.field(step, "command"));
+	const index = doc.field(step, "index");
+	return batchTabAction(
+		{
+			command,
+			index:
+				index !== undefined && index.end - index.start <= BLOCK
+					? Number(doc.readBlock(index))
+					: undefined,
+		},
+		options.batchCommands,
+	);
 }
 
 function isUnexpectedLocalBrowserInData(doc: Document, data: Span | undefined): boolean {
@@ -197,31 +257,13 @@ function formatBatchStepFailureSummary(doc: Document, step: Span, stepNumber: nu
 function extractTabUpdateFromDataSpan(
 	doc: Document,
 	dataSpan: Span | undefined,
-	command: string | undefined,
-	subcommand: string | undefined,
+	action: TabSyncAction | undefined,
 ): TabSyncEvent | undefined {
-	const action = classifyTabAction(command, subcommand);
 	if (action === undefined || !dataSpan || doc.byte(dataSpan.start) !== 123) {
 		return undefined;
 	}
 	const targetId = readSmallJsonString(doc, doc.field(dataSpan, "targetId"));
 	return targetId !== undefined ? { action, targetId } : undefined;
-}
-
-function extractBatchStepTabUpdateFromDoc(
-	doc: Document,
-	step: Span,
-	resultSpan: Span | undefined,
-): TabSyncEvent | undefined {
-	if (!resultSpan || doc.byte(resultSpan.start) !== 123) {
-		return undefined;
-	}
-	const cmdTokens = readSmallCommandTokens(doc, step);
-	if (cmdTokens === undefined) {
-		return undefined;
-	}
-	const parsedStep = parseArgv(cmdTokens);
-	return extractTabUpdateFromDataSpan(doc, resultSpan, parsedStep.command, parsedStep.subcommand);
 }
 
 function withBatchFailureHeader(
@@ -249,8 +291,9 @@ function readBoundedJsonData(
 	span: Span,
 	maxBytes: number,
 	retainChunks: boolean,
+	stripLifecycle?: (span: Span) => boolean,
 ): { readonly spec: OverflowStructuredSpec; readonly chunks?: Iterable<string> } {
-	const iter = doc.json(span);
+	const iter = doc.json(span, false, false, undefined, stripLifecycle);
 	let bytes = 0;
 	const parts: string[] = [];
 	// Use manual iteration so early return does not invoke iter.return() and truncate the stream.
@@ -304,15 +347,20 @@ interface BatchStepFinding {
 	readonly screenshot?: string;
 }
 
-function readSpilledApproval(doc: Document, data: Span | undefined): Approval | undefined {
+function readSpilledApproval(
+	doc: Document,
+	data: Span | undefined,
+	tabAction?: TabSyncAction,
+): Approval | undefined {
 	if (data === undefined || !isJsonBool(doc, doc.field(data, "confirmation_required"), true)) {
 		return undefined;
 	}
-	return readApproval({
+	const approval = readApproval({
 		confirmation_required: true,
 		confirmation_id: readSmallJsonString(doc, doc.field(data, "confirmation_id")),
 		action: readSmallJsonString(doc, doc.field(data, "action")),
 	});
+	return approval !== undefined && tabAction !== undefined ? { ...approval, tabAction } : approval;
 }
 
 function readSpilledConfirmation(
@@ -339,15 +387,15 @@ function readSpilledConfirmation(
 		result: {
 			id: readSmallJsonString(doc, doc.field(result, "id")),
 			success: isJsonBool(doc, doc.field(result, "success"), true),
-			data:
-				approval !== undefined
+			data: {
+				...(approval !== undefined
 					? { confirmation_required: true, confirmation_id: approval.id, action: approval.action }
-					: {
-							targetId:
-								replayData === undefined
-									? undefined
-									: readSmallJsonString(doc, doc.field(replayData, "targetId")),
-						},
+					: {}),
+				targetId:
+					replayData === undefined
+						? undefined
+						: readSmallJsonString(doc, doc.field(replayData, "targetId")),
+			},
 		},
 	};
 }
@@ -400,18 +448,16 @@ function inspectBatchStep(
 				: {}),
 		};
 	}
-	const tabUpdate = extractBatchStepTabUpdateFromDoc(doc, step, result);
-	const approval = readSpilledApproval(doc, result);
-	const tabAction =
-		approval === undefined ? undefined : batchTabAction(readSmallCommandTokens(doc, step));
+	const tabAction = spilledBatchTabAction(doc, step, options);
+	const tabUpdate = extractTabUpdateFromDataSpan(doc, result, tabAction);
+	const approval =
+		readSpilledApproval(doc, result, tabAction) ?? readSpilledApproval(doc, step, tabAction);
 	const screenshot = result ? resolveScreenshotFromSpan(doc, result, true, options) : undefined;
 	return {
 		failed: false,
 		unexpectedLocalBrowser,
 		...(tabUpdate !== undefined ? { tabUpdate } : {}),
-		...(approval !== undefined
-			? { approval: tabAction === undefined ? approval : { ...approval, tabAction } }
-			: {}),
+		...(approval !== undefined ? { approval } : {}),
 		...(hasText(screenshot) ? { screenshot } : {}),
 	};
 }
@@ -479,10 +525,14 @@ function renderBatchOverflow(
 				...new Set(findings.flatMap((f) => (f.screenshot !== undefined ? [f.screenshot] : []))),
 			].slice(0, options.maxScreenshots)
 		: [];
+	const stripLifecycle = lifecycleStripPredicate(doc, root, options.command);
 	const content =
 		!ok && !options.explicitJson
-			? withBatchFailureHeader(failureLines, doc.json(root))
-			: doc.json(root);
+			? withBatchFailureHeader(
+					failureLines,
+					doc.json(root, false, false, undefined, stripLifecycle),
+				)
+			: doc.json(root, false, false, undefined, stripLifecycle);
 	return {
 		ok,
 		content,
@@ -503,23 +553,30 @@ function selectObjectOverflowContent(
 		readonly data: Span | undefined;
 		readonly unwrapped: Span | undefined;
 		readonly preRenderedData: Iterable<string> | undefined;
+		readonly stripLifecycle: ((span: Span) => boolean) | undefined;
 	},
 ): Iterable<string> {
 	if (options.explicitJson) {
 		return state.data !== undefined && state.preRenderedData !== undefined
-			? doc.json(root, false, false, {
-					key: "data",
-					span: state.data,
-					chunks: state.preRenderedData,
-				})
-			: doc.json(root);
+			? doc.json(
+					root,
+					false,
+					false,
+					{
+						key: "data",
+						span: state.data,
+						chunks: state.preRenderedData,
+					},
+					state.stripLifecycle,
+				)
+			: doc.json(root, false, false, undefined, state.stripLifecycle);
 	}
 	const error = doc.field(root, "error");
 	if (!state.ok && error && doc.byte(error.start) === 34) {
 		return redactChunks(doc.chunks(error, true));
 	}
 	if (state.ok || !state.hasStderr) {
-		const body = renderValueBody(doc, state.unwrapped, state.preRenderedData);
+		const body = renderValueBody(doc, state.unwrapped, state.preRenderedData, state.stripLifecycle);
 		return withWarningPrefix(doc, doc.field(root, "warning"), body);
 	}
 	return state.fallback;
@@ -543,6 +600,7 @@ function resolveObjectStructuredData(
 	data: Span | undefined,
 	ok: boolean,
 	retainChunks: boolean,
+	stripLifecycle?: (span: Span) => boolean,
 ): { readonly spec?: OverflowStructuredSpec; readonly chunks?: Iterable<string> } {
 	if (!ok) {
 		return {};
@@ -550,7 +608,7 @@ function resolveObjectStructuredData(
 	if (data === undefined) {
 		return { spec: { kind: "textFromHead" } };
 	}
-	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES, retainChunks);
+	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES, retainChunks, stripLifecycle);
 }
 
 function buildNonEnvelopeOverflow(initial: {
@@ -568,9 +626,13 @@ function buildNonEnvelopeOverflow(initial: {
 function readSpilledApprovalFields(
 	doc: Document,
 	data: Span | undefined,
+	tabAction: TabSyncAction | undefined,
+	command: string | undefined,
 ): Pick<RenderedOverflow, "approval" | "confirmation"> {
-	const approval = readSpilledApproval(doc, data);
-	const confirmation = readSpilledConfirmation(doc, data);
+	const confirmation =
+		command === "confirm" || command === "deny" ? readSpilledConfirmation(doc, data) : undefined;
+	const approval =
+		readSpilledApproval(doc, data, tabAction) ?? approvalFromResult(confirmation?.result);
 	return {
 		...(approval !== undefined ? { approval } : {}),
 		...(confirmation !== undefined ? { confirmation } : {}),
@@ -606,34 +668,106 @@ function buildObjectContentAndStructured(
 			? unwrapSingleTextField(doc, data)
 			: undefined;
 	const retainChunks = shouldRetainDataChunks(doc, data, unwrapped, state.ok, options.explicitJson);
+	const stripLifecycle = lifecycleStripPredicate(doc, data, options.command, root);
 	const { spec: structured, chunks: dataChunks } = resolveObjectStructuredData(
 		doc,
 		data,
 		state.ok,
 		retainChunks,
+		stripLifecycle,
 	);
 	const content = selectObjectOverflowContent(doc, root, options, {
 		...state,
 		data,
 		unwrapped,
 		preRenderedData: dataChunks,
+		stripLifecycle,
 	});
 	return { content, ...(structured !== undefined ? { structured } : {}) };
 }
 
-function wrappedBatchMetadata(
+function renderObjectBatchOverflow(
 	doc: Document,
+	root: Span,
+	data: Span | undefined,
+	batchResults: Span,
+	options: OverflowOptions,
+	initial: { readonly ok: boolean; readonly content: Iterable<string> },
+	success: Span,
+): RenderedOverflow {
+	const findings = collectBatchFindings(doc, batchResults, options);
+	const ok =
+		initial.ok && doc.byte(success.start) === 116 && findings.every((finding) => !finding.failed);
+	const failureLines = findings.flatMap((finding) =>
+		finding.failureLine !== undefined ? [finding.failureLine] : [],
+	);
+	const screenshots = ok
+		? [
+				...new Set(
+					findings.flatMap((finding) =>
+						finding.screenshot !== undefined ? [finding.screenshot] : [],
+					),
+				),
+			].slice(0, options.maxScreenshots)
+		: [];
+	const stripLifecycle = lifecycleStripPredicate(doc, data, options.command, root);
+	const body = options.explicitJson
+		? doc.json(root, false, false, undefined, stripLifecycle)
+		: doc.json(data !== undefined ? data : root, false, false, undefined, stripLifecycle);
+	const envelopeErrorSpan = ok ? undefined : doc.field(root, "error");
+	const envelopeError = isNonEmptyJsonString(doc, envelopeErrorSpan)
+		? readRedactedStringPrefix(doc, envelopeErrorSpan, MAX_BATCH_ERROR_SUMMARY_CHARS)
+		: undefined;
+	const content =
+		!ok && !options.explicitJson
+			? (function* (): Generator<string> {
+					if (hasText(envelopeError)) {
+						yield `Error: ${envelopeError}\n\n`;
+					}
+					yield* withBatchFailureHeader(failureLines, body);
+				})()
+			: body;
+	return {
+		ok,
+		content,
+		screenshots,
+		...batchMetadata(findings),
+		...failureMetadata(doc, envelopeErrorSpan, readSmallJsonString(doc, doc.field(root, "code"))),
+		...(ok ? { structured: { kind: "batchFromHead" } } : {}),
+	};
+}
+
+function renderObjectSingleOverflow(
+	doc: Document,
+	root: Span,
 	data: Span | undefined,
 	options: OverflowOptions,
-): ReturnType<typeof batchMetadata> {
-	if (options.command !== "batch" || data === undefined) {
-		return {};
-	}
-	const results = doc.field(data, "results");
-	if (results === undefined || doc.byte(results.start) !== 91) {
-		return {};
-	}
-	return batchMetadata(collectBatchFindings(doc, results, options));
+	initial: { readonly ok: boolean; readonly content: Iterable<string> },
+	success: Span,
+	hasStderr: boolean,
+): RenderedOverflow {
+	const ok = initial.ok && doc.byte(success.start) === 116;
+	const errorCode = readSmallJsonString(doc, doc.field(root, "code"));
+	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, data);
+	const tabAction = classifyTabAction(options.command, options.subcommand);
+	const tabUpdate =
+		ok && data !== undefined ? extractTabUpdateFromDataSpan(doc, data, tabAction) : undefined;
+	const screenshots = collectObjectScreenshot(doc, data, ok, options);
+	const { content, structured } = buildObjectContentAndStructured(doc, root, data, options, {
+		ok,
+		hasStderr,
+		fallback: initial.content,
+	});
+	return {
+		ok,
+		content,
+		screenshots,
+		...readSpilledApprovalFields(doc, data, tabAction, options.command),
+		...failureMetadata(doc, ok ? undefined : doc.field(root, "error"), errorCode),
+		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
+		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
+		...(structured !== undefined ? { structured } : {}),
+	};
 }
 
 function renderObjectOverflow(
@@ -647,31 +781,13 @@ function renderObjectOverflow(
 	if (!success || ![116, 102].includes(doc.byte(success.start))) {
 		return buildNonEnvelopeOverflow(initial);
 	}
-	const ok = initial.ok && doc.byte(success.start) === 116;
 	const data = doc.field(root, "data");
-	const errorCode = readSmallJsonString(doc, doc.field(root, "code"));
-	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, data);
-	const tabUpdate =
-		ok && data !== undefined
-			? extractTabUpdateFromDataSpan(doc, data, options.command, options.subcommand)
-			: undefined;
-	const screenshots = collectObjectScreenshot(doc, data, ok, options);
-	const { content, structured } = buildObjectContentAndStructured(doc, root, data, options, {
-		ok,
-		hasStderr,
-		fallback: initial.content,
-	});
-	return {
-		ok,
-		content,
-		screenshots,
-		...readSpilledApprovalFields(doc, data),
-		...failureMetadata(doc, ok ? undefined : doc.field(root, "error"), errorCode),
-		...wrappedBatchMetadata(doc, data, options),
-		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
-		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
-		...(structured !== undefined ? { structured } : {}),
-	};
+	const batchResults =
+		options.command === "batch" && data !== undefined ? doc.field(data, "results") : undefined;
+	if (batchResults !== undefined && doc.byte(batchResults.start) === 91) {
+		return renderObjectBatchOverflow(doc, root, data, batchResults, options, initial, success);
+	}
+	return renderObjectSingleOverflow(doc, root, data, options, initial, success, hasStderr);
 }
 
 function resolveInitialOverflowContent(

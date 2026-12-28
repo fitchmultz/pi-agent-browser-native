@@ -120,39 +120,59 @@ function toolCall(args: string[]) {
 	return fauxAssistantMessage(fauxToolCall("agent_browser", { args }), { stopReason: "toolUse" });
 }
 
-await test("requires a stable store namespace; exposes configured tools, bounded subjects, and active guidance", () => {
+await test("requires a stable store namespace; exposes configured tools, bounded subjects, and active guidance", async () => {
 	for (const sessionId of ["", "  "]) {
 		assert.throws(() => adapter.createAgentBrowserDurableExtension({ sessionId }), /sessionId/u);
 	}
 	const options = { sessionId: "a", env: { EXA_API_KEY: "example" } };
-	const tools = adapter.createAgentBrowserDurableTools({ sessionId: "a" });
-	assert.equal(tools.length, 1);
-	assert.equal(tools[0]?.name, "agent_browser");
+	const baseTools = adapter.createAgentBrowserDurableTools({ sessionId: "a" });
+	try {
+		assert.equal(Array.isArray(baseTools), true);
+		assert.equal(baseTools.length, 1);
+		assert.equal(baseTools[0]?.name, "agent_browser");
+	} finally {
+		await baseTools.dispose();
+	}
 	const ext = adapter.createAgentBrowserDurableExtension(options);
-	assert.equal(ext.tools[0]?.executionMode, "sequential");
-	assert.equal(ext.tools[1]?.executionMode, "parallel");
-	assert.deepEqual(
-		ext.tools.map((tool) => tool.replay),
-		["unsafe", "unsafe"],
-	);
-	const disabled = adapter.createAgentBrowserDurableTools({ ...options, webSearch: false });
-	assert.equal(disabled.length, 1);
-	const enabled = adapter.createAgentBrowserDurableTools({
-		sessionId: "x",
-		webSearch: { enabled: true },
-	});
-	assert.equal(enabled.length, 2);
-	assert.equal(ext.sections[0]?.render({ agent: { tools: [] } }, context), undefined);
-	assert.match(
-		ext.sections[0]?.render({ agent: { tools: ext.tools } }, context) ?? "",
-		/snapshot/u,
-	);
-	const long = "\u0000".repeat(2000);
-	for (const subject of [
-		ext.tools[0].subject({ args: ["open", long], profile: long }),
-		ext.tools[1].subject({ query: long }),
-	]) {
-		assert.ok(JSON.stringify(subject).length <= 1024);
+	try {
+		assert.equal(ext.tools[0]?.executionMode, "sequential");
+		assert.equal(ext.tools[1]?.executionMode, "parallel");
+		assert.deepEqual(
+			ext.tools.map((tool) => tool.replay),
+			["unsafe", "unsafe"],
+		);
+		const disabled = adapter.createAgentBrowserDurableTools({
+			...options,
+			webSearch: false,
+		});
+		try {
+			assert.equal(disabled.length, 1);
+		} finally {
+			await disabled.dispose();
+		}
+		const enabled = adapter.createAgentBrowserDurableTools({
+			sessionId: "x",
+			webSearch: { enabled: true },
+		});
+		try {
+			assert.equal(enabled.length, 2);
+		} finally {
+			await enabled.dispose();
+		}
+		assert.equal(ext.sections[0]?.render({ agent: { tools: [] } }, context), undefined);
+		assert.match(
+			ext.sections[0]?.render({ agent: { tools: ext.tools } }, context) ?? "",
+			/snapshot/u,
+		);
+		const long = "\u0000".repeat(2000);
+		for (const subject of [
+			ext.tools[0].subject({ args: ["open", long], profile: long }),
+			ext.tools[1].subject({ query: long }),
+		]) {
+			assert.ok(JSON.stringify(subject).length <= 1024);
+		}
+	} finally {
+		await ext.dispose();
 	}
 });
 
@@ -209,9 +229,9 @@ await test("task-owned children share the owner, an ownerless history fork is in
 		assert.equal(sessions.length, 3);
 		assert.equal(sessions[0], sessions[1]);
 		assert.notEqual(sessions[0], sessions[2]);
-		assert.equal(sessions[0], "pi-root-" + hash(JSON.stringify(["store", "hint", "1"])));
+		assert.equal(sessions[0], "pi-fresh-" + hash(JSON.stringify(["store", "hint", "1"])));
 		const other = runtime(t, { sessionId: "store:hint" });
-		assert.notEqual(sessions[0], await other.resolveRootId(1));
+		assert.notEqual(await ext.runtime.resolveRootId(1), await other.resolveRootId(1));
 	} finally {
 		await harness.close(context);
 		await ext.dispose();
@@ -323,6 +343,38 @@ await test("raw CLI preserves inspection and stateless args, derives batch timeo
 			.map(({ argv }) => argument(argv, "--namespace")),
 		namespaces,
 	);
+});
+
+await test("profile paths use the target HOME and agent cwd without entering portable state", async (t) => {
+	const env = new Local(await temp(t));
+	const home = join(env.cwd, "home");
+	const cwd = join(env.cwd, "project");
+	const file = join(env.cwd, "config.json");
+	const r = runtime(t, { env: { HOME: home, PI_AGENT_BROWSER_CONFIG: file } });
+	const run = async (path: string) => {
+		await writeFile(
+			file,
+			JSON.stringify({ browser: { mode: "profile", defaultProfile: { path } } }),
+		);
+		return r.executeBrowser({ args: ["get", "title"] }, { ...env.context, cwd });
+	};
+	for (const [path, base] of [
+		["~/private-profile", home],
+		["private-profile", cwd],
+	] as const) {
+		success(await run(path));
+		const call = env.calls.findLast(({ argv }) => argv.includes("title"));
+		assert.ok(call);
+		assert.equal(argument(call.argv, "--profile"), join(base, "private-profile"));
+		assert.equal(r.getLogicalState()?.mode, "profile");
+		assert.equal(r.getLogicalState()?.profile, undefined);
+		assert.doesNotMatch(JSON.stringify(r.getLogicalState()), /private-profile/u);
+	}
+	const before = env.calls.length;
+	const rejected = await run("~/.config/google-chrome/Default");
+	assert.equal(rejected.isError, true);
+	assert.match(plain(rejected), /live system browser profile/u);
+	assert.equal(env.calls.length, before);
 });
 
 await test("shared read of an explicit URL needs no CDP fetcher or persistent host", async (t) => {
@@ -513,11 +565,27 @@ await test("daemon stdin rechecks the live connection and probes the client once
 await test("daemon info propagates connection failures and cancellation instead of reporting missing stdin", async (t) => {
 	const { env, run, commands } = await pipingEnv(t);
 	const controller = new AbortController();
+	let infoCalls = 0;
+	let forwarded: AbortSignal | undefined;
 	Object.assign(env, {
 		connection: {
-			async info(signal?: AbortSignal) {
-				if (signal === controller.signal) {
+			async info(ctx?: AbortSignal) {
+				infoCalls++;
+				forwarded = ctx;
+				assert.ok(ctx !== undefined);
+				if (infoCalls > 1) {
+					assert.notEqual(ctx, controller.signal);
+					let observedAbort = false;
+					ctx.addEventListener(
+						"abort",
+						() => {
+							observedAbort = true;
+						},
+						{ once: true },
+					);
 					controller.abort(new Error("cancelled discovery"));
+					assert.equal(ctx.aborted, true);
+					assert.equal(observedAbort, true);
 				}
 				throw new Error("connection lost");
 			},
@@ -528,6 +596,7 @@ await test("daemon info propagates connection failures and cancellation instead 
 		plain(await run(evalStdin, { abortSignal: controller.signal })),
 		"cancelled discovery",
 	);
+	assert.equal(forwarded?.aborted, true);
 	assert.deepEqual(commands(), []);
 });
 
@@ -923,11 +992,32 @@ await test("live search checks only the trusted directory, validates parameters,
 		await configured.runtime.hasWebSearchProvider(
 			env,
 			env.cwd,
-			{ envVars: { BRAVE: undefined, PI_AGENT_BROWSER_CONFIG: undefined } },
+			{ envVars: { SECRET: "test-exa", BRAVE: undefined, PI_AGENT_BROWSER_CONFIG: undefined } },
 			context,
 		),
 		true,
 	);
+});
+
+await test("auto search falls back to Brave before dispatch when Exa's key command returns blank", async () => {
+	const commands: string[] = [];
+	const search = await adapter.executeEnvWebSearch(
+		{ query: "fixture", provider: "auto" },
+		{
+			config: { exaApiKey: "!get-exa", braveApiKey: "test-brave", preferredProvider: "exa" },
+			runSecretCommand: async (command) => {
+				commands.push(command);
+				return "  \n";
+			},
+			fetcher: async (input, init) => {
+				assert.equal(new URL(requestUrl(input)).hostname, "api.search.brave.com");
+				assert.equal(new Headers(init?.headers).get("x-subscription-token"), "test-brave");
+				return Response.json({ web: { results: [] } });
+			},
+		},
+	);
+	assert.equal(success(search).provider, "brave");
+	assert.deepEqual(commands, ["get-exa"]);
 });
 
 await test("Brave throttles only Brave; HTTP errors never retry another provider or expose response bodies", async () => {

@@ -121,7 +121,7 @@ nodeDescribe("shared persistent browser lifecycle", () => {
 			});
 			const root = "direct-first",
 				sessionName = buildRootSessionName(root);
-			const runtime = initRuntime({ freshSessions: new Set() });
+			const runtime = initRuntime({});
 			const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
 			const ctx = await createTestToolContext(cwd, root);
 			const result = await tool.execute(
@@ -1192,7 +1192,7 @@ cat ${JSON.stringify(startFile)}
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
 			});
-			const runtime = initRuntime({ freshSessions: new Set() });
+			const runtime = initRuntime({});
 			await runManaged(
 				{
 					runtime,
@@ -1201,7 +1201,6 @@ cat ${JSON.stringify(startFile)}
 					ownerPid,
 					sessionId: "root",
 					isClose: false,
-					bypass: false,
 					root: "root",
 					env,
 				},
@@ -1339,7 +1338,7 @@ cat ${JSON.stringify(startFile)}
 				ownerCreationTimes: { [String(ownerPid)]: "stale-start-time" },
 				sharedClaims: [{ pid: ownerPid, sessionId: "root", creationTime: "stale-start-time" }],
 			});
-			const runtime = initRuntime({ freshSessions: new Set() });
+			const runtime = initRuntime({});
 			await runManaged(
 				{
 					runtime,
@@ -1348,7 +1347,6 @@ cat ${JSON.stringify(startFile)}
 					ownerPid,
 					sessionId: "root",
 					isClose: false,
-					bypass: false,
 					root,
 					env,
 				},
@@ -1377,7 +1375,7 @@ cat ${JSON.stringify(startFile)}
 					root: reloadRoot,
 					env,
 					cwd: dir,
-					runtime: initRuntime({ freshSessions: new Set() }),
+					runtime: initRuntime({}),
 					ownerPid,
 					event: { type: "session_shutdown", reason: "reload" },
 				}),
@@ -1581,7 +1579,7 @@ cat ${JSON.stringify(startFile)}
 					{ pid: thirdPid, sessionId: "root", creationTime: thirdStart },
 				],
 			});
-			const runtime = initRuntime({ freshSessions: new Set() });
+			const runtime = initRuntime({});
 			await runManaged(
 				{
 					runtime,
@@ -1590,7 +1588,6 @@ cat ${JSON.stringify(startFile)}
 					ownerPid,
 					sessionId: "root",
 					isClose: false,
-					bypass: false,
 					root,
 					env,
 				},
@@ -1632,7 +1629,7 @@ cat ${JSON.stringify(startFile)}
 					root: reloadRoot,
 					env,
 					cwd: dir,
-					runtime: initRuntime({ freshSessions: new Set() }),
+					runtime: initRuntime({}),
 					ownerPid,
 					event: { type: "session_shutdown", reason: "reload" },
 				}),
@@ -1704,13 +1701,12 @@ cat ${JSON.stringify(startFile)}
 				});
 				await runManaged(
 					{
-						runtime: initRuntime({ freshSessions: new Set() }),
+						runtime: initRuntime({}),
 						inventory: daemonInventory(dir, env),
 						sessionName: sessionA,
 						ownerPid,
 						sessionId: "new-root",
 						isClose: false,
-						bypass: false,
 						root,
 						env,
 					},
@@ -1741,13 +1737,12 @@ cat ${JSON.stringify(startFile)}
 				});
 				await runManaged(
 					{
-						runtime: initRuntime({ freshSessions: new Set() }),
+						runtime: initRuntime({}),
 						inventory: daemonInventory(dir, env),
 						sessionName: sessionB,
 						ownerPid,
 						sessionId: "new-root",
 						isClose: false,
-						bypass: false,
 						root,
 						env,
 					},
@@ -2025,13 +2020,12 @@ cat ${JSON.stringify(startFile)}
 			assert.ok(fresh !== undefined);
 			await runManaged(
 				{
-					runtime: initRuntime({ freshSessions: new Set() }),
+					runtime: initRuntime({}),
 					inventory: daemonInventory(dir, env),
 					sessionName,
 					ownerPid,
 					sessionId: "root",
 					isClose: false,
-					bypass: false,
 					root,
 					env,
 				},

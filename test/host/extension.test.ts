@@ -513,15 +513,14 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const overrideLines: string[] = [];
 			assert.equal(
 				checkBrowserBinary({
-					env: { ...cleanEnv, AGENT_BROWSER_EXECUTABLE_PATH: "/custom/google-chrome" },
+					env: { ...cleanEnv, AGENT_BROWSER_EXECUTABLE_PATH: process.execPath },
 					cwd: dir,
 					log: (line) => overrideLines.push(line),
 				}),
 				true,
 			);
-			assert.match(
-				overrideLines.join("\n"),
-				/AGENT_BROWSER_EXECUTABLE_PATH set: \/custom\/google-chrome/u,
+			assert.ok(
+				overrideLines.join("\n").includes(`AGENT_BROWSER_EXECUTABLE_PATH set: ${process.execPath}`),
 			);
 
 			const helpRes = runCapturedDoctor(cleanEnv, ["--help"]);
@@ -532,8 +531,11 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const fakeBin = join(dir, "fake-ab");
 			writeFileSync(fakeBin, '#!/bin/sh\necho "agent-browser $AB_TEST_VERSION"\n');
 			chmodSync(fakeBin, 0o755);
-			const fakeBrowser = join(dir, "fake-chrome");
-			writeFileSync(fakeBrowser, "#!/bin/sh\n");
+			const fakeBrowser =
+				process.platform === "win32" ? process.execPath : join(dir, "fake-chrome");
+			if (process.platform !== "win32") {
+				writeFileSync(fakeBrowser, "#!/bin/sh\n", { mode: 0o755 });
+			}
 			const cfgPath = join(dir, "cfg.json");
 			writeFileSync(cfgPath, JSON.stringify({ browser: { executablePath: fakeBrowser } }));
 			const fakePi = join(dir, "pi");

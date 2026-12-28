@@ -4,6 +4,7 @@ import { writeStringAtomically } from "./atomic-write.js";
 import { resolvePathWithinWorkingDirectory } from "./config.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import { redactText } from "../../../src/portable/redact.js";
+import { sliceUtf8Head } from "../../../src/portable/text.js";
 
 export interface OutputApplication {
 	readonly visibleText: string;
@@ -18,25 +19,6 @@ export interface BoundedPreview {
 	readonly totalBytes: number;
 	readonly totalLines: number;
 	readonly truncated: boolean;
-}
-
-function sliceUtf8Head(
-	text: string,
-	maxBytes: number,
-): { readonly content: string; readonly bytes: number } {
-	const buffer = Buffer.from(text, "utf8");
-	if (buffer.length <= maxBytes) {
-		return { content: text, bytes: buffer.length };
-	}
-	let end = maxBytes;
-	while (end > 0) {
-		const byte = buffer[end];
-		if (byte === undefined || (byte & 0xc0) !== 0x80) {
-			break;
-		}
-		end -= 1;
-	}
-	return { content: buffer.subarray(0, end).toString("utf8"), bytes: end };
 }
 
 export function boundedPreviewFromText(text: string): BoundedPreview {
@@ -55,7 +37,8 @@ export function boundedPreviewFromText(text: string): BoundedPreview {
 		};
 	}
 	if (truncated.firstLineExceedsLimit) {
-		const { content, bytes } = sliceUtf8Head(text, DEFAULT_MAX_BYTES);
+		const content = sliceUtf8Head(text, DEFAULT_MAX_BYTES);
+		const bytes = Buffer.byteLength(content, "utf8");
 		return {
 			content,
 			bytes,
@@ -113,10 +96,9 @@ function saveOutputPath(fullText: string, outputPath: string, cwd: string): Outp
 		};
 	}
 	const bytes = Buffer.byteLength(fullText, "utf8");
+	const head = sliceUtf8Head(fullText, 800);
 	const preview =
-		fullText.length > 800
-			? `${fullText.slice(0, 800)}\n... (${formatSize(bytes)} total)`
-			: fullText;
+		head.length < fullText.length ? `${head}\n... (${formatSize(bytes)} total)` : fullText;
 	return {
 		visibleText: `Saved output (${formatSize(bytes)}) to ${resolved}\n\n${preview}`,
 		savedPath: resolved,
@@ -124,11 +106,8 @@ function saveOutputPath(fullText: string, outputPath: string, cwd: string): Outp
 }
 
 function truncateOrSpill(fullText: string): OutputApplication {
-	const truncated = truncateHead(fullText, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: DEFAULT_MAX_LINES,
-	});
-	if (!truncated.truncated) {
+	const preview = boundedPreviewFromText(fullText);
+	if (!preview.truncated) {
 		return { visibleText: fullText };
 	}
 	let spillPath: string;
@@ -141,7 +120,7 @@ function truncateOrSpill(fullText: string): OutputApplication {
 		};
 	}
 	return {
-		visibleText: `${truncated.content}\n\n[Output truncated: showing ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)}); full output saved to ${spillPath}]`,
+		visibleText: `${preview.content}\n\n[Output truncated: showing ${preview.lines} of ${preview.totalLines} lines (${formatSize(preview.bytes)} of ${formatSize(preview.totalBytes)}); full output saved to ${spillPath}]`,
 		savedPath: spillPath,
 	};
 }

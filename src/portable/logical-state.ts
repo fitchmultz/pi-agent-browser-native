@@ -1,3 +1,5 @@
+import { VALID_BROWSER_MODES } from "./config-keys.js";
+
 export const LOGICAL_STATE_VERSION = 1;
 export const LOGICAL_STATE_CUSTOM_TYPE = "pi-agent-browser:state";
 export const LOGICAL_STATE_DOC_KIND = "pi.agent-browser.state";
@@ -54,6 +56,7 @@ export interface AgentBrowserLogicalState {
 	readonly rootId: string;
 	readonly mode: LogicalBrowserMode;
 	readonly profile?: string;
+	readonly profileOverride?: string;
 	readonly routeGeneration: number;
 	readonly activeFreshSession?: string;
 	readonly expiredApprovalId?: string;
@@ -69,6 +72,7 @@ export interface LogicalStateUpdate {
 	readonly rootId?: string;
 	readonly mode?: LogicalBrowserMode;
 	readonly profile?: string | null;
+	readonly profileOverride?: string | null;
 	readonly incrementGeneration?: boolean;
 	readonly activeFreshSession?: string | null;
 	readonly expiredApprovalId?: string | null;
@@ -79,7 +83,6 @@ export interface LogicalStateUpdate {
 	readonly lastMachineId?: string | null;
 }
 
-const VALID_MODES = new Set<string>(["shared", "profile", "ephemeral", "auto-connect"]);
 const VALID_TAB_ACTIONS = new Set<string>(["new", "switch", "close"]);
 
 const FORBIDDEN_EPHEMERAL_KEYS = new Set<string>([
@@ -112,7 +115,7 @@ function readOptionalNonEmptyString(value: unknown): string | undefined {
 }
 
 function isLogicalBrowserMode(value: unknown): value is LogicalBrowserMode {
-	return typeof value === "string" && VALID_MODES.has(value);
+	return typeof value === "string" && VALID_BROWSER_MODES.some((mode) => mode === value);
 }
 
 function isLogicalTabAction(value: unknown): value is LogicalTabAction {
@@ -270,6 +273,7 @@ function parseOptionalNested(
 
 interface ParsedOptionalScalars {
 	readonly profile?: string;
+	readonly profileOverride?: string;
 	readonly activeFreshSession?: string;
 	readonly expiredApprovalId?: string;
 	readonly pendingCleanup?: boolean;
@@ -280,18 +284,27 @@ function parseOptionalScalars(
 	record: Record<string, unknown>,
 ): { readonly ok: true; readonly fields: ParsedOptionalScalars } | { readonly ok: false } {
 	const profile = parseOptionalStringField(record.profile);
+	const profileOverride = parseOptionalStringField(record.profileOverride);
 	const fresh = parseOptionalStringField(record.activeFreshSession);
 	const expired = parseOptionalStringField(record.expiredApprovalId);
 	const machine = parseOptionalStringField(record.lastMachineId);
 	const validCleanup =
 		record.pendingCleanup === undefined || typeof record.pendingCleanup === "boolean";
-	if (!profile.ok || !fresh.ok || !expired.ok || !machine.ok || !validCleanup) {
+	if (
+		!profile.ok ||
+		!profileOverride.ok ||
+		!fresh.ok ||
+		!expired.ok ||
+		!machine.ok ||
+		!validCleanup
+	) {
 		return { ok: false };
 	}
 	return {
 		ok: true,
 		fields: {
 			...(profile.value !== undefined ? { profile: profile.value } : {}),
+			...(profileOverride.value !== undefined ? { profileOverride: profileOverride.value } : {}),
 			...(fresh.value !== undefined ? { activeFreshSession: fresh.value } : {}),
 			...(expired.value !== undefined ? { expiredApprovalId: expired.value } : {}),
 			...(record.pendingCleanup === true ? { pendingCleanup: true } : {}),
@@ -369,6 +382,10 @@ export function reduceLogicalState(
 	update: LogicalStateUpdate,
 ): AgentBrowserLogicalState {
 	const nextProfile = resolveUpdatedOptionalString(update.profile, current.profile);
+	const nextProfileOverride = resolveUpdatedOptionalString(
+		update.profileOverride,
+		current.profileOverride,
+	);
 	const nextFresh = resolveUpdatedOptionalString(
 		update.activeFreshSession,
 		current.activeFreshSession,
@@ -393,6 +410,7 @@ export function reduceLogicalState(
 		rootId: resolveUpdatedRequiredString(update.rootId, current.rootId),
 		mode: update.mode ?? current.mode,
 		...(nextProfile !== undefined ? { profile: nextProfile } : {}),
+		...(nextProfileOverride !== undefined ? { profileOverride: nextProfileOverride } : {}),
 		routeGeneration: nextGeneration,
 		...(nextFresh !== undefined ? { activeFreshSession: nextFresh } : {}),
 		...(nextExpired !== undefined ? { expiredApprovalId: nextExpired } : {}),
@@ -454,6 +472,20 @@ function surfaceGatingEqual(
 	return left.projectTrusted === right.projectTrusted && left.searchVisible === right.searchVisible;
 }
 
+function logicalStateIdentityEqual(
+	left: AgentBrowserLogicalState,
+	right: AgentBrowserLogicalState,
+): boolean {
+	return (
+		left.sessionNamespace === right.sessionNamespace &&
+		left.rootId === right.rootId &&
+		left.mode === right.mode &&
+		left.profile === right.profile &&
+		left.profileOverride === right.profileOverride &&
+		left.routeGeneration === right.routeGeneration
+	);
+}
+
 export function logicalStateEqual(
 	left: AgentBrowserLogicalState | undefined,
 	right: AgentBrowserLogicalState | undefined,
@@ -465,11 +497,7 @@ export function logicalStateEqual(
 		return false;
 	}
 	return (
-		left.sessionNamespace === right.sessionNamespace &&
-		left.rootId === right.rootId &&
-		left.mode === right.mode &&
-		left.profile === right.profile &&
-		left.routeGeneration === right.routeGeneration &&
+		logicalStateIdentityEqual(left, right) &&
 		left.activeFreshSession === right.activeFreshSession &&
 		left.expiredApprovalId === right.expiredApprovalId &&
 		tabMarkerEqual(left.tabMarker, right.tabMarker) &&

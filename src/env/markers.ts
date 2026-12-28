@@ -41,6 +41,9 @@ export interface MarkerAddress {
 	readonly machineId: string;
 }
 export interface Pending extends LogicalApprovalState {
+	readonly commandSummary?: string;
+	/** Older markers stored the summary under this key. */
+	readonly command?: string;
 	readonly daemonPid?: number;
 	readonly daemonStamp?: string;
 	readonly port?: number;
@@ -63,6 +66,8 @@ export interface Marker {
 	pendingApproval?: Pending;
 	hostSession?: string;
 	profileKey?: string;
+	profileDir?: string;
+	configPath?: string;
 	endpoint?: string;
 	pendingCleanup?: boolean;
 }
@@ -123,6 +128,8 @@ function validPending(raw: unknown): raw is Pending {
 		typeof raw.id === "string" &&
 		typeof raw.action === "string" &&
 		typeof raw.machineId === "string" &&
+		optionalString(raw.commandSummary) &&
+		optionalString(raw.command) &&
 		(raw.daemonPid === undefined || typeof raw.daemonPid === "number") &&
 		validAction(raw.tabAction)
 	);
@@ -143,15 +150,20 @@ function validLeases(value: unknown): value is BrowserLease[] {
 		)
 	);
 }
+function optionalString(value: unknown): boolean {
+	return value === undefined || typeof value === "string";
+}
 function validHost(raw: Record<string, unknown>): boolean {
-	return (
-		(raw.namespace === undefined || typeof raw.namespace === "string") &&
-		(raw.endpoint === undefined || typeof raw.endpoint === "string") &&
-		(raw.targetId === undefined || typeof raw.targetId === "string") &&
-		(raw.rootTargetId === undefined || typeof raw.rootTargetId === "string") &&
-		(raw.hostSession === undefined || typeof raw.hostSession === "string") &&
-		(raw.profileKey === undefined || typeof raw.profileKey === "string")
-	);
+	return [
+		raw.namespace,
+		raw.endpoint,
+		raw.profileDir,
+		raw.configPath,
+		raw.targetId,
+		raw.rootTargetId,
+		raw.hostSession,
+		raw.profileKey,
+	].every(optionalString);
 }
 function validMarker(raw: unknown): raw is Marker {
 	if (
@@ -352,6 +364,33 @@ export function peerAddress(address: MarkerAddress, peer: Peer): MarkerAddress {
 		sessionName: peer.marker.sessionName,
 		...(peer.marker.namespace !== undefined ? { namespace: peer.marker.namespace } : {}),
 	};
+}
+export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[]> {
+	const {
+		machine: { env, context },
+		directory,
+		machineId,
+	} = address;
+	const entries = await listMarkerEntries(address.machine, directory, machineId);
+	const sessions = new Set<string>();
+	for (const entry of entries) {
+		sessions.add(entry.sessionName);
+	}
+	const found: Peer[] = [];
+	const suffix = "." + hash(machineId) + ".json";
+	for (const sessionName of sessions) {
+		const marker = await readLatestMarker(address, sessionName, entries);
+		if (
+			marker &&
+			marker.rootId === address.rootId &&
+			marker.sessionName === sessionName &&
+			marker.pendingCleanup === true
+		) {
+			const path = await join(env, context, directory, sessionName + suffix);
+			found.push({ path, marker });
+		}
+	}
+	return found;
 }
 export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
 	const {
@@ -611,7 +650,6 @@ export async function acquire(
 		ownedTargetIds: [],
 		...(address.namespace !== undefined ? { namespace: address.namespace } : {}),
 	};
-	delete marker.pendingCleanup;
 	if (marker.leases.length === 0) {
 		marker.ownerInstanceId = ownerInstanceId;
 	}
@@ -670,7 +708,6 @@ export async function withInventory<T>(
 	return withLock(
 		address.machine,
 		address.directory,
-		address.machineId,
 		hash(address.machineId),
 		(lease) => update({ ...lease, kind: "inventory" }),
 		MAX_TIMEOUT_MS,
@@ -687,7 +724,6 @@ export async function withSessionLock<T>(
 	return withLock(
 		address.machine,
 		address.directory,
-		address.machineId,
 		sessionLockName(address.machineId, address.sessionName),
 		(lease) => update({ ...lease, kind: "session" }),
 		timeoutMs,

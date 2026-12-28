@@ -337,6 +337,7 @@ interface SessionOwners {
 	readonly pid?: number;
 	readonly owners: number[];
 	readonly attachingProfileDir?: string;
+	readonly sharedProfile?: string;
 	readonly pendingApproval?: PendingApproval;
 }
 
@@ -349,6 +350,7 @@ export interface ApprovalAttachment extends BrowserEndpoint {
 export interface PendingApproval extends Approval {
 	readonly daemonPid?: number;
 	readonly daemonCreationTime?: string;
+	readonly commandSummary?: string;
 	readonly attachment?: ApprovalAttachment;
 }
 
@@ -419,6 +421,7 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 	const action = nonEmptyString(raw.action);
 	const attachment = parseApprovalAttachment(raw.attachment);
 	const daemonCreationTime = nonEmptyString(raw.daemonCreationTime);
+	const commandSummary = nonEmptyString(raw.commandSummary);
 	return id !== undefined && action !== undefined
 		? {
 				id,
@@ -428,6 +431,7 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 					: {}),
 				...(typeof raw.daemonPid === "number" ? { daemonPid: raw.daemonPid } : {}),
 				...(daemonCreationTime !== undefined ? { daemonCreationTime } : {}),
+				...(commandSummary !== undefined ? { commandSummary } : {}),
 				...(attachment !== undefined ? { attachment } : {}),
 			}
 		: undefined;
@@ -514,6 +518,7 @@ function parseOwnership(record: Record<string, unknown>): SessionOwners {
 
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 	const attachingProfileDir = nonEmptyString(record.attachingProfileDir);
+	const sharedProfile = nonEmptyString(record.sharedProfile);
 	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
 		...parseOwnership(record),
@@ -523,6 +528,7 @@ function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
 		...(typeof record.pid === "number" ? { pid: record.pid } : {}),
 		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
+		...(sharedProfile !== undefined ? { sharedProfile } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),
 	};
 }

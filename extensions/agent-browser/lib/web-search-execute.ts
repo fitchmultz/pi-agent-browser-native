@@ -1,30 +1,29 @@
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import type { WebSearchDetails, WebSearchParams, WebSearchToolOptions } from "./web-search-tool.js";
+import { DEFAULT_BRAVE_ENDPOINT } from "../../../src/portable/brave.js";
+import { DEFAULT_EXA_ENDPOINT, type WebSearchResponse } from "../../../src/portable/exa.js";
 import {
-	DEFAULT_BRAVE_ENDPOINT,
-	normalizeBraveSearchLang,
-	searchBrave,
-} from "../../../src/portable/brave.js";
+	dispatchProviderSearch,
+	parseSearchInputs,
+	validateProviderParams,
+	type ValidatedSearchInputs,
+} from "../../../src/portable/search-common.js";
 import {
+	getSecretSourceState,
 	isUncachedCommandSecret,
 	loadConfig,
 	resolveSecretValueAsync,
+	type SecretSourceState,
 	type WebSearchConfig,
 	type WebSearchProvider,
 } from "./config.js";
-import {
-	DEFAULT_EXA_ENDPOINT,
-	searchExa,
-	type WebSearchResponse,
-} from "../../../src/portable/exa.js";
+import { hasText } from "../../../src/portable/text.js";
 import {
 	dedupeResults,
 	formatWebSearchText,
 	sanitizeResponse,
 } from "../../../src/portable/web-search-format.js";
-
-import { sanitizeDisplayText } from "../../../src/portable/text.js";
 import { buildStructuredWithSpill } from "./web-search-format.js";
 
 const DEFAULT_COUNT = 5;
@@ -33,59 +32,13 @@ const DEFAULT_SEARCH_ENDPOINTS: Record<WebSearchProvider, string> = {
 	brave: DEFAULT_BRAVE_ENDPOINT,
 };
 
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
-
-function hasNonEmptyTrimmed(value: string | undefined): value is string {
-	return value !== undefined && value.trim().length > 0;
-}
-
-function hasItems(value: readonly unknown[] | undefined): boolean {
-	return value !== undefined && value.length > 0;
-}
-
-function getSuppliedExaOnlyParams(params: WebSearchParams): string[] {
-	const supplied: string[] = [];
-	if (hasItems(params.includeDomains)) {
-		supplied.push("includeDomains");
-	}
-	if (hasItems(params.excludeDomains)) {
-		supplied.push("excludeDomains");
-	}
-	if (hasItems(params.additionalQueries)) {
-		supplied.push("additionalQueries");
-	}
-	if (hasNonEmptyTrimmed(params.objective)) {
-		supplied.push("objective");
-	}
-	if (params.searchType !== undefined) {
-		supplied.push("searchType");
-	}
-	if (params.synthesize !== undefined) {
-		supplied.push("synthesize");
-	}
-	return supplied;
-}
-
-function getSuppliedBraveOnlyParams(params: WebSearchParams): string[] {
-	const supplied: string[] = [];
-	if (params.offset !== undefined) {
-		supplied.push("offset");
-	}
-	if (hasNonEmptyTrimmed(params.searchLang)) {
-		supplied.push("searchLang");
-	}
-	return supplied;
-}
-
 interface SelectProviderOptions {
 	readonly requested: "auto" | "exa" | "brave";
 	readonly toolOptions: WebSearchToolOptions;
 	readonly config: WebSearchConfig;
 	readonly env: NodeJS.ProcessEnv;
-	readonly requiresExa: boolean;
-	readonly requiresBrave: boolean;
+	readonly exaOnlyParams: readonly string[];
+	readonly braveOnlyParams: readonly string[];
 	readonly signal?: AbortSignal;
 }
 
@@ -93,10 +46,10 @@ function resolvePrimaryProvider(options: SelectProviderOptions): WebSearchProvid
 	if (options.requested !== "auto") {
 		return options.requested;
 	}
-	if (options.requiresExa) {
+	if (options.exaOnlyParams.length > 0) {
 		return "exa";
 	}
-	if (options.requiresBrave) {
+	if (options.braveOnlyParams.length > 0) {
 		return "brave";
 	}
 	return options.config.preferredProvider === "brave" ? "brave" : "exa";
@@ -118,7 +71,7 @@ function supportsPreconnect(candidate: unknown): candidate is PreconnectDispatch
 
 function preconnectSearch(provider: WebSearchProvider, options: WebSearchToolOptions): void {
 	try {
-		if ("fetch" in options && options.fetch !== undefined) {
+		if (options.fetch !== undefined) {
 			return;
 		}
 		const endpoint = provider === "exa" ? options.exaEndpoint : options.braveEndpoint;
@@ -142,25 +95,60 @@ function preconnectSearch(provider: WebSearchProvider, options: WebSearchToolOpt
 	}
 }
 
+function secretFailureMessage(
+	provider: WebSearchProvider,
+	state: SecretSourceState,
+): string | undefined {
+	if (!state.configured || state.resolved || state.problem === undefined) {
+		return undefined;
+	}
+	const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
+	const configKey = provider === "exa" ? "webSearch.exaApiKey" : "webSearch.braveApiKey";
+	if (state.source === "command") {
+		return `Could not resolve ${envName} with the configured secret command (${state.problem}).`;
+	}
+	if (state.source === "env" && state.problem.startsWith("environment variable")) {
+		return `Could not resolve ${envName}: ${state.problem}.`;
+	}
+	return `Could not resolve ${envName} (${configKey}): ${state.problem}.`;
+}
+
 async function selectProviderLazy(
 	options: SelectProviderOptions,
 ): Promise<{ readonly provider: WebSearchProvider; readonly apiKey: string }> {
 	const { requested, config, env, signal } = options;
 	const primary = resolvePrimaryProvider(options);
-	const resolveOne = (provider: WebSearchProvider): Promise<string | undefined> => {
+	const resolveOne = async (
+		provider: WebSearchProvider,
+	): Promise<{ readonly apiKey: string | undefined; readonly state: SecretSourceState }> => {
 		const raw = provider === "exa" ? config.exaApiKey : config.braveApiKey;
 		const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
-		if (provider === primary && signal?.aborted !== true && isUncachedCommandSecret(raw, env)) {
+		if (signal?.aborted !== true && isUncachedCommandSecret(raw, env)) {
 			preconnectSearch(provider, options.toolOptions);
 		}
-		return resolveSecretValueAsync(raw, envName, env, signal);
+		const apiKey = await resolveSecretValueAsync(raw, envName, env, signal);
+		return {
+			apiKey: hasText(apiKey) ? apiKey : undefined,
+			state: getSecretSourceState(raw, envName, env),
+		};
+	};
+	const missingConfiguredError = (
+		provider: WebSearchProvider,
+		state: SecretSourceState,
+	): Error | undefined => {
+		const failure = secretFailureMessage(provider, state);
+		return failure === undefined ? undefined : new Error(failure);
 	};
 
-	const primaryKey = await resolveOne(primary);
-	if (hasText(primaryKey)) {
-		return { provider: primary, apiKey: primaryKey };
+	const primaryResult = await resolveOne(primary);
+	if (primaryResult.apiKey !== undefined) {
+		return { provider: primary, apiKey: primaryResult.apiKey };
 	}
+	const primaryError = missingConfiguredError(primary, primaryResult.state);
 	if (requested !== "auto") {
+		if (primaryError !== undefined) {
+			throw primaryError;
+		}
 		const label = requested === "exa" ? "Exa" : "Brave";
 		const envName =
 			requested === "exa"
@@ -169,13 +157,28 @@ async function selectProviderLazy(
 		throw new Error(`${label} search requested, but ${envName} is not configured.`);
 	}
 	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
-	const fallbackKey = await resolveOne(fallback);
-	if (hasText(fallbackKey)) {
-		return { provider: fallback, apiKey: fallbackKey };
+	const compatError = validateProviderParams(
+		fallback,
+		options.exaOnlyParams,
+		options.braveOnlyParams,
+		false,
+	);
+	if (compatError !== undefined) {
+		throw primaryError ?? new Error(compatError.message);
 	}
-
+	const fallbackResult = await resolveOne(fallback);
+	if (fallbackResult.apiKey !== undefined) {
+		return { provider: fallback, apiKey: fallbackResult.apiKey };
+	}
+	const fallbackError = missingConfiguredError(fallback, fallbackResult.state);
+	if (primaryError !== undefined) {
+		throw primaryError;
+	}
+	if (fallbackError !== undefined) {
+		throw fallbackError;
+	}
 	throw new Error(
-		"No web search API key configured. Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via `pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'`.",
+		`No web search API key configured (preferred provider: ${config.preferredProvider}). Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via \`npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'\`.`,
 	);
 }
 
@@ -193,87 +196,6 @@ function searchErrorResult(
 	};
 }
 
-function validateProviderParams(
-	provider: "auto" | WebSearchProvider,
-	exaOnlyParams: readonly string[],
-	braveOnlyParams: readonly string[],
-	explicit: boolean,
-): AgentToolResult<WebSearchDetails> | undefined {
-	if (provider === "brave" && exaOnlyParams.length > 0) {
-		const hint = explicit ? 'use provider: "exa"' : "configure EXA_API_KEY / webSearch.exaApiKey";
-		return searchErrorResult(
-			`These options are Exa-only: omit ${exaOnlyParams.join(", ")} for Brave or ${hint}.`,
-			"brave",
-		);
-	}
-	if (provider === "exa" && braveOnlyParams.length > 0) {
-		const hint = explicit
-			? 'use provider: "brave"'
-			: "configure BRAVE_API_KEY / webSearch.braveApiKey";
-		return searchErrorResult(
-			`These options are Brave-only: omit ${braveOnlyParams.join(", ")} for Exa or ${hint}.`,
-			"exa",
-		);
-	}
-	return undefined;
-}
-
-interface ValidatedSearchInputs {
-	readonly query: string;
-	readonly requestedProvider: "auto" | WebSearchProvider;
-	readonly exaOnlyParams: readonly string[];
-	readonly braveOnlyParams: readonly string[];
-	readonly normalizedSearchLang: string | undefined;
-}
-
-function parseSearchInputs(
-	params: WebSearchParams,
-):
-	| { readonly ok: true; readonly inputs: ValidatedSearchInputs }
-	| { readonly ok: false; readonly error: AgentToolResult<WebSearchDetails> } {
-	const query = params.query.trim();
-	if (query.length === 0) {
-		return { ok: false, error: searchErrorResult("Search query must not be empty.") };
-	}
-	const exaOnlyParams = getSuppliedExaOnlyParams(params);
-	const braveOnlyParams = getSuppliedBraveOnlyParams(params);
-	if (exaOnlyParams.length > 0 && braveOnlyParams.length > 0) {
-		return {
-			ok: false,
-			error: searchErrorResult(
-				`Cannot combine Exa-only parameter(s) (${exaOnlyParams.join(", ")}) with Brave-only parameter(s) (${braveOnlyParams.join(", ")}) in one search call.`,
-			),
-		};
-	}
-	const trimmedSearchLang = params.searchLang?.trim();
-	const normalizedSearchLang = hasText(trimmedSearchLang)
-		? normalizeBraveSearchLang(trimmedSearchLang)
-		: undefined;
-	if (hasText(trimmedSearchLang) && normalizedSearchLang === undefined) {
-		const safeLang = sanitizeDisplayText(trimmedSearchLang, true);
-		return {
-			ok: false,
-			error: searchErrorResult(
-				`Unsupported Brave searchLang "${safeLang}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
-			),
-		};
-	}
-	const requestedProvider = params.provider ?? "auto";
-	const providerError = validateProviderParams(
-		requestedProvider,
-		exaOnlyParams,
-		braveOnlyParams,
-		true,
-	);
-	if (providerError !== undefined) {
-		return { ok: false, error: providerError };
-	}
-	return {
-		ok: true,
-		inputs: { query, requestedProvider, exaOnlyParams, braveOnlyParams, normalizedSearchLang },
-	};
-}
-
 interface DispatchSearchContext {
 	readonly provider: WebSearchProvider;
 	readonly apiKey: string;
@@ -286,46 +208,6 @@ interface DispatchSearchContext {
 	readonly signal?: AbortSignal;
 }
 
-function buildSharedSearchFilters(ctx: DispatchSearchContext) {
-	const { params, options } = ctx;
-	return {
-		apiKey: ctx.apiKey,
-		fetcher: fetch,
-		query: ctx.query,
-		count: ctx.count,
-		...(params.freshness !== undefined ? { freshness: params.freshness } : {}),
-		...(hasText(params.country) ? { country: params.country } : {}),
-		...(params.safesearch !== undefined ? { safesearch: params.safesearch } : {}),
-		...(ctx.signal ? { signal: ctx.signal } : {}),
-		...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-	};
-}
-
-function dispatchExa(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
-	const { params, options } = ctx;
-	return searchExa({
-		...buildSharedSearchFilters(ctx),
-		searchType: params.searchType ?? ctx.config.defaultSearchType,
-		...(params.synthesize !== undefined ? { synthesize: params.synthesize } : {}),
-		...(hasText(params.objective) ? { objective: params.objective } : {}),
-		...(params.additionalQueries ? { additionalQueries: params.additionalQueries } : {}),
-		...(params.includeDomains ? { includeDomains: params.includeDomains } : {}),
-		...(params.excludeDomains ? { excludeDomains: params.excludeDomains } : {}),
-		...(hasText(options.exaEndpoint) ? { endpoint: options.exaEndpoint } : {}),
-	});
-}
-
-function dispatchBrave(ctx: DispatchSearchContext): Promise<WebSearchResponse> {
-	const { params, options } = ctx;
-	return searchBrave({
-		...buildSharedSearchFilters(ctx),
-		...(params.offset !== undefined ? { offset: params.offset } : {}),
-		...(hasText(ctx.normalizedSearchLang) ? { searchLang: ctx.normalizedSearchLang } : {}),
-		...(hasText(options.braveEndpoint) ? { endpoint: options.braveEndpoint } : {}),
-		...(options.braveRateLimitMs !== undefined ? { rateLimitMs: options.braveRateLimitMs } : {}),
-	});
-}
-
 function buildSearchSuccessResult(
 	query: string,
 	count: number,
@@ -335,24 +217,32 @@ function buildSearchSuccessResult(
 		...rawResponse,
 		results: dedupeResults(rawResponse.results).slice(0, count),
 	});
-	const fullText = formatWebSearchText(query, sanitized);
+	const fullText = formatWebSearchText(query, sanitized, "full", { alreadySanitized: true });
 	const truncated = truncateHead(fullText, {
 		maxBytes: DEFAULT_MAX_BYTES,
 		maxLines: DEFAULT_MAX_LINES,
 	});
-	const structuredResult = buildStructuredWithSpill(sanitized, fullText, truncated.truncated);
-	let renderedText = truncated.content;
-	if (truncated.truncated && structuredResult.spillPath !== undefined) {
-		const savedPath = structuredResult.spillPath;
-		renderedText += `\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}). Full search output saved to: ${savedPath}]`;
+	const { structured: structuredResult, spillFailed } = buildStructuredWithSpill(
+		sanitized,
+		fullText,
+		truncated.truncated,
+	);
+	const savedPath = structuredResult.spillPath;
+	let notice = "";
+	if (hasText(savedPath)) {
+		notice = ` Full search output saved to: ${savedPath}`;
+	} else if (spillFailed) {
+		notice = " Could not save the full search output.";
 	}
-
-	// Never point to a result that may be cut off, or change a saved output.
-	if (structuredResult.spillPath === undefined) {
-		renderedText = formatWebSearchText(query, sanitized, "inline");
-	}
-	if (structuredResult.truncated && !truncated.truncated && hasText(structuredResult.spillPath)) {
-		renderedText += `\n\n[Structured output truncated to fit context budget. Full search output saved to: ${structuredResult.spillPath}]`;
+	let renderedText: string;
+	if (truncated.truncated) {
+		renderedText =
+			truncated.content +
+			`\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}).${notice}]`;
+	} else if (structuredResult.truncated) {
+		renderedText = `${fullText}\n\n[Structured output truncated to fit context budget.${notice}]`;
+	} else {
+		renderedText = formatWebSearchText(query, sanitized, "inline", { alreadySanitized: true });
 	}
 
 	return {
@@ -364,7 +254,7 @@ function buildSearchSuccessResult(
 			...(sanitized.searchType !== undefined ? { searchType: sanitized.searchType } : {}),
 			resultCount: sanitized.results.length,
 			...(sanitized.costUsd !== undefined ? { costUsd: sanitized.costUsd } : {}),
-			...(hasText(structuredResult.spillPath) ? { outputPath: structuredResult.spillPath } : {}),
+			...(hasText(savedPath) ? { outputPath: savedPath } : {}),
 		},
 	};
 }
@@ -387,8 +277,8 @@ async function selectAndValidateProvider(options: {
 			toolOptions: options.toolOptions,
 			config: options.config,
 			env: options.env,
-			requiresExa: inputs.exaOnlyParams.length > 0,
-			requiresBrave: inputs.braveOnlyParams.length > 0,
+			exaOnlyParams: inputs.exaOnlyParams,
+			braveOnlyParams: inputs.braveOnlyParams,
 			...(options.signal ? { signal: options.signal } : {}),
 		});
 	} catch (error) {
@@ -404,7 +294,7 @@ async function selectAndValidateProvider(options: {
 		false,
 	);
 	if (compatError !== undefined) {
-		return { ok: false, error: compatError };
+		return { ok: false, error: searchErrorResult(compatError.message, compatError.provider) };
 	}
 	return { ok: true, provider: selected.provider, apiKey: selected.apiKey };
 }
@@ -434,7 +324,10 @@ async function resolveSearchDispatchContext(
 	}
 	const parsed = parseSearchInputs(params);
 	if (!parsed.ok) {
-		return parsed;
+		return {
+			ok: false,
+			error: searchErrorResult(parsed.error.message, parsed.error.provider),
+		};
 	}
 	const { inputs } = parsed;
 	const selected = await selectAndValidateProvider({
@@ -474,16 +367,38 @@ export async function executeSearch(
 	if (!resolved.ok) {
 		return resolved.error;
 	}
+	const { dispatch } = resolved;
 	try {
-		const rawResponse =
-			resolved.dispatch.provider === "exa"
-				? await dispatchExa(resolved.dispatch)
-				: await dispatchBrave(resolved.dispatch);
-		return buildSearchSuccessResult(resolved.dispatch.query, resolved.dispatch.count, rawResponse);
+		const rawResponse = await dispatchProviderSearch({
+			provider: dispatch.provider,
+			apiKey: dispatch.apiKey,
+			fetcher: dispatch.options.fetch ?? fetch,
+			query: dispatch.query,
+			count: dispatch.count,
+			params: dispatch.params,
+			defaultSearchType: dispatch.config.defaultSearchType,
+			...(dispatch.normalizedSearchLang !== undefined
+				? { normalizedSearchLang: dispatch.normalizedSearchLang }
+				: {}),
+			...(dispatch.signal ? { signal: dispatch.signal } : {}),
+			...(dispatch.options.timeoutMs !== undefined
+				? { timeoutMs: dispatch.options.timeoutMs }
+				: {}),
+			...(hasText(dispatch.options.exaEndpoint)
+				? { exaEndpoint: dispatch.options.exaEndpoint }
+				: {}),
+			...(hasText(dispatch.options.braveEndpoint)
+				? { braveEndpoint: dispatch.options.braveEndpoint }
+				: {}),
+			...(dispatch.options.braveRateLimitMs !== undefined
+				? { braveRateLimitMs: dispatch.options.braveRateLimitMs }
+				: {}),
+		});
+		return buildSearchSuccessResult(dispatch.query, dispatch.count, rawResponse);
 	} catch (error) {
 		return searchErrorResult(
 			error instanceof Error ? error.message : String(error),
-			resolved.dispatch.provider,
+			dispatch.provider,
 		);
 	}
 }
