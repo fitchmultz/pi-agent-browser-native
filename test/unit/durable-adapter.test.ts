@@ -576,18 +576,19 @@ await test("stdin probe inherits the caller watchdog timeout and isolates shorte
 		return shared.pipe(...args);
 	});
 	const machine = { env: shared.env, cwd: shared.env.cwd, context };
-	const shortWait = requireStdin(machine, "short", 25);
-	await entered.promise;
 	const abortController = new AbortController();
+	const abortReason = new Error("caller aborted before deadline");
 	const abortWithShortDeadline = requireStdin(
 		{ ...machine, context: { abortSignal: abortController.signal } },
 		"aborted-first",
 		5_000,
 	);
-	abortController.abort(new Error("caller aborted before deadline"));
-	await assert.rejects(abortWithShortDeadline, /caller aborted before deadline/u);
-	assert.equal(getEventListeners(abortController.signal, "abort").length, 0);
+	await entered.promise;
+	const shortWait = requireStdin(machine, "short", 25);
 	const defaultWait = requireStdin(machine, "default");
+	abortController.abort(abortReason);
+	await assert.rejects(abortWithShortDeadline, (error) => error === abortReason);
+	assert.equal(getEventListeners(abortController.signal, "abort").length, 0);
 	await assert.rejects(shortWait, /timed out.*supportsStdin/u);
 	resume.resolve(true);
 	await defaultWait;
