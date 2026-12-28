@@ -127,12 +127,7 @@ function webSearchOption(preference: BrowserAccess["searchProvider"]) {
 	return preference === "auto" ? {} : { preferredProvider: preference };
 }
 
-function guarded(
-	tool: Tool,
-	held: Held,
-	check: () => void,
-	execute: DirectTool["execute"],
-): DirectTool {
+function guarded(tool: Tool, held: Held, execute: DirectTool["execute"]): DirectTool {
 	return {
 		...(tool === "browser" ? browser : search),
 		direct: true,
@@ -145,7 +140,6 @@ function guarded(
 					context.abortSignal?.throwIfAborted();
 				}
 			}
-			check();
 			return execute(args, api, context);
 		},
 	};
@@ -470,8 +464,8 @@ export default defineFacet((host, facet) => {
 			function add(tool: Tool, source: Held) {
 				const check = () => checkAccess(tool, source, nearest?.thing === source.thing);
 				tools.push(
-					guarded(tool, source, check, async (args, api, context) => {
-						const admitted = check();
+					guarded(tool, source, async (args, api, context) => {
+						check();
 						const env = api.env;
 						if (!env) {
 							throw new Error("Choose a machine to use the browser.");
@@ -484,6 +478,7 @@ export default defineFacet((host, facet) => {
 							"cwd" in api && typeof api.cwd === "string" && api.cwd.length > 0
 								? api.cwd
 								: ((await api.agent(context)).cwd ?? env.cwd);
+						const admitted = check();
 						return calls.run({ ...admitted, env, cwd, context }, async () => {
 							const execution = { api, context, capabilities, cwd };
 							if (tool === "browser") {

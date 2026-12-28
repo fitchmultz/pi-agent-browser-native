@@ -48,7 +48,7 @@ async function canonicalMachinePath(machine: Machine, absolute: string): Promise
 	}
 	const suffix: string[] = [];
 	let candidate = absolute;
-	for (let depth = 0; depth < 64; depth++) {
+	while (true) {
 		const canonical = await env.canonicalPath(candidate, context);
 		if (canonical.ok && canonical.value.length > 0) {
 			if (suffix.length === 0) {
