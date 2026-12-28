@@ -1,15 +1,27 @@
 import {
+	arr,
+	checkValue,
 	type Context,
 	defineFacet,
 	eq,
+	evolveTable,
 	json,
 	method,
 	obj,
+	oneOf,
 	queries,
 	query,
+	str,
+	type Static,
 	type Tx,
+	type JsonValue,
 } from "@earendil-works/pi-roam/v1";
-import { checkLocks, policySnapshot, thingServer } from "@earendil-works/pi-roam/v1/server";
+import {
+	checkLocks,
+	policySnapshot,
+	ServerRuntime,
+	thingServer,
+} from "@earendil-works/pi-roam/v1/server";
 import {
 	AgentBrowserKind,
 	AgentBrowserId,
@@ -25,11 +37,85 @@ import {
 } from "./contract.ts";
 import { agentBrowserPlugin } from "./plugin.ts";
 
-const Rows = agentBrowserPlugin.table("settings", {
+// Version-1 settings schemas shipped with the Roam plugin. Table fingerprints include these json schemas and their
+// patterns, so the historical shapes stay frozen here; validation changes belong to the wire schema or a new version.
+const PROFILE_PATTERN_V1_LEGACY = /^\s*(?:[\w-][\w.-]*)?\s*$/u;
+const PROFILE_PATTERN_V1_WIDE = /^(?!\s*\.{1,2}\s*$)(?![\s\S]*[\p{Cc}\\/])[\s\S]*$/u;
+const StoredInputV1Legacy = obj({
+	disabled: arr(oneOf("browser", "web_search", "manage")),
+	defaultMode: oneOf("shared", "ephemeral"),
+	sharedProfile: str({ max: 128, pattern: PROFILE_PATTERN_V1_LEGACY.source }),
+	searchProvider: oneOf("auto", "exa", "brave", "off"),
+});
+const StoredInputV1Wide = obj({
+	disabled: arr(oneOf("browser", "web_search", "manage")),
+	defaultMode: oneOf("shared", "ephemeral"),
+	sharedProfile: str({ max: 128, pattern: PROFILE_PATTERN_V1_WIDE.source }),
+	searchProvider: oneOf("auto", "exa", "brave", "off"),
+});
+// Stored settings keep shape only: the wire schema checks profile names, so future rule changes need no migration.
+const StoredInput = obj({
+	disabled: arr(oneOf("browser", "web_search", "manage")),
+	defaultMode: oneOf("shared", "ephemeral"),
+	sharedProfile: str(),
+	searchProvider: oneOf("auto", "exa", "brave", "off"),
+});
+type StoredInput = Static<typeof StoredInput>;
+
+function isStoredInput(value: JsonValue): value is StoredInput {
+	return checkValue(StoredInput, value) === undefined;
+}
+
+function migrateStoredInput(old: JsonValue, from: number): StoredInput {
+	if (from !== 1) {
+		throw new Error(`fitchmultz.agent-browser.settings.input: no migration from version ${from}`);
+	}
+	if (!isStoredInput(old)) {
+		throw new Error(
+			"fitchmultz.agent-browser.settings.input: version 1 value has an unsupported shape",
+		);
+	}
+	return { ...old, sharedProfile: profileName(old.sharedProfile) };
+}
+
+const RowsV1Legacy = agentBrowserPlugin.table("settings", {
 	version: 1,
-	columns: { thing: AgentBrowserId, input: json(BrowserInput, { version: 1 }) },
+	columns: { thing: AgentBrowserId, input: json(StoredInputV1Legacy, { version: 1 }) },
 	key: ["thing"],
 });
+const RowsV1Wide = agentBrowserPlugin.table("settings", {
+	version: 1,
+	columns: { thing: AgentBrowserId, input: json(StoredInputV1Wide, { version: 1 }) },
+	key: ["thing"],
+});
+const RowsLegacy = evolveTable(RowsV1Legacy, (t) =>
+	t.json("input", json(StoredInput, { version: 2, migrate: migrateStoredInput })),
+);
+const RowsWide = evolveTable(RowsV1Wide, (t) =>
+	t.json("input", json(StoredInput, { version: 2, migrate: migrateStoredInput })),
+);
+type RecordedTable = { readonly version: number; readonly fingerprint: string };
+
+function isTableCatalog(value: unknown): value is { readonly table: (name: string) => unknown } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"table" in value &&
+		typeof value.table === "function"
+	);
+}
+
+function isRecordedTable(value: unknown): value is RecordedTable {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"version" in value &&
+		typeof value.version === "number" &&
+		"fingerprint" in value &&
+		typeof value.fingerprint === "string"
+	);
+}
+
 const Key = obj({ thing: AgentBrowserId });
 export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 	version: 1,
@@ -45,6 +131,16 @@ export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 
 export default defineFacet((host) => {
 	host.serve(AgentBrowserStore, (_params, self) => {
+		const catalog: unknown = self.registry(ServerRuntime).value.store;
+		const recorded = isTableCatalog(catalog)
+			? catalog.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`)
+			: undefined;
+		const Rows =
+			isRecordedTable(recorded) &&
+			recorded.version === 1 &&
+			recorded.fingerprint === RowsV1Wide.fingerprint
+				? RowsWide
+				: RowsLegacy;
 		const rows = self.table(Rows);
 		const policy = policySnapshot(self);
 
