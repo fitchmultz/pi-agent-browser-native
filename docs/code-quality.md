@@ -1,6 +1,6 @@
 # Code Quality Record
 
-[Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md) and [Strict Oxlint and Oxfmt v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md) apply to the Pi extension, both CLIs, and repository tooling. See [package.json](../package.json) for the Node 24/26+ ranges, npm pin, tool versions, and commands.
+[Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md) and [Strict Oxlint and Oxfmt v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md) apply to the Pi extension, both CLIs, and repository tooling. See [package.json](../package.json) for the Node 24/26+ ranges, npm pin, tool versions, and commands. CI qualifies Node 26; Node 24 remains within the declared engine range but is not CI-qualified.
 
 ## Ownership
 

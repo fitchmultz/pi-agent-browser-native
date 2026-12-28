@@ -75,7 +75,7 @@ jobs:
   official:
     needs: [scope, resolve]
     if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
-    name: Official Pi / Node 24
+    name: Official Pi / Node 26
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -98,7 +98,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
           cache-dependency-path: extension/package-lock.json
@@ -153,7 +153,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
           cache-dependency-path: pi-host/package-lock.json
@@ -190,7 +190,7 @@ jobs:
   fork:
     needs: [scope, resolve, fork-package]
     if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && (needs.fork-package.result == 'success' || inputs.fork-artifact != ''))) }}
-    name: Fork Pi / Node 24
+    name: Fork Pi / Node 26
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -213,7 +213,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
           cache-dependency-path: extension/package-lock.json
@@ -276,7 +276,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.scope.outputs.docs-only != 'true'
         with:
-          node-version: "24"
+          node-version: "26"
           check-latest: true
           cache: npm
           cache-dependency-path: extension/package-lock.json
@@ -330,9 +330,9 @@ jobs:
             forkRef: env.FORK_REF,
             automationRef: env.AUTOMATION_REF,
             lanes: [
-              { os: "ubuntu-26.04", host: "official", node: "24" },
-              { os: "ubuntu-26.04", host: "fork", node: "24" },
-              { os: "macos-latest", host: "official", node: "24" }
+              { os: "ubuntu-26.04", host: "official", node: "26" },
+              { os: "ubuntu-26.04", host: "fork", node: "26" },
+              { os: "macos-latest", host: "official", node: "26" }
             ],
             extra: {}
           }' > qualification-receipt.json

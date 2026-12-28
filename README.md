@@ -6,7 +6,7 @@ Ask [Pi](https://github.com/earendil-works/pi) to test a form, inspect a page or
 
 ## Install and start
 
-Use Official Pi or Fitch Pi 1.9.0+, Node.js 24.22.3 or later in the 24.x series or 26.13.1+, and `agent-browser` 0.45.0+. Install the browser CLI separately:
+Use Official Pi or Fitch Pi 1.9.0+, Node.js 24.22.3 or later in the 24.x series or 26.13.1+, and `agent-browser` 0.45.0+. CI qualifies Node 26; Node 24 remains within the declared range but is not CI-qualified. Install the browser CLI separately:
 
 ```bash
 npm install -g agent-browser
