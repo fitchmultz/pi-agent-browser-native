@@ -72,7 +72,7 @@ const NO_STDIN = "This ExecutionEnv does not support ShellExecOptions.stdin. " +
 const PROBE_TIMEOUT = "ExecutionEnv stdin probe timed out. " + RUNNER_HINT;
 const STDIN_PROBE_TOKEN = "pi-agent-browser-stdin-probe";
 const stdinSupportCache = new WeakMap<DurableExecutionEnv, boolean>();
-const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Promise<boolean>>();
+const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Map<number, Promise<boolean>>>();
 
 function hasDaemonInfo(
 	env: unknown,
@@ -169,16 +169,25 @@ async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<bo
 		return cached;
 	}
 	const probeTimeoutMs = Math.max(DEFAULT_TIMEOUT_MS, timeoutMs);
-	let pending = stdinProbeInFlight.get(env);
+	let inFlight = stdinProbeInFlight.get(env);
+	let pending = inFlight?.get(probeTimeoutMs);
 	if (!pending) {
-		// Callers cancel or time out their own wait without cutting short another runtime's probe.
+		if (!inFlight) {
+			inFlight = new Map();
+			stdinProbeInFlight.set(env, inFlight);
+		}
+		const bucket = inFlight;
+		// Coalesce probes per (env, normalized budget) so callers never inherit a longer or shorter watchdog.
 		pending = Promise.resolve()
 			.then(() => probeStdin(withSignal(machine, undefined), probeTimeoutMs))
 			.finally(() => {
-				stdinProbeInFlight.delete(env);
+				bucket.delete(probeTimeoutMs);
+				if (bucket.size === 0) {
+					stdinProbeInFlight.delete(env);
+				}
 			});
 		void pending.catch(() => undefined);
-		stdinProbeInFlight.set(env, pending);
+		bucket.set(probeTimeoutMs, pending);
 	}
 	const shortTimeout = timeoutMs < probeTimeoutMs;
 	if (!signal && !shortTimeout) {

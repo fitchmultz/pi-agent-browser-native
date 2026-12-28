@@ -578,6 +578,43 @@ await test("stdin probe inherits the caller watchdog timeout and isolates shorte
 	resume.resolve(true);
 	await defaultWait;
 	assert.deepEqual(shared.commands(), [probeCommand]);
+
+	// Different watchdog budgets (135s vs 60s) must stay isolated in both arrival orders.
+	for (const budgets of [
+		[135_000, 60_000],
+		[60_000, 135_000],
+	] as const) {
+		const isolated = await pipingEnv(t);
+		const seenTimeouts: number[] = [];
+		const gates = [Promise.withResolvers<boolean>(), Promise.withResolvers<boolean>()];
+		const enteredGates = [Promise.withResolvers<boolean>(), Promise.withResolvers<boolean>()];
+		let callIndex = 0;
+		isolated.exec.mock.mockImplementation(async (...args) => {
+			const idx = callIndex++;
+			seenTimeouts.push(args[1].timeout);
+			enteredGates[idx]?.resolve(true);
+			await gates[idx]?.promise;
+			return args[1].timeout === 60
+				? { ok: false, error: { code: "timeout", message: "timed out" } }
+				: isolated.pipe(...args);
+		});
+		const m = { env: isolated.env, cwd: isolated.env.cwd, context };
+		const first = requireStdin(m, "a", budgets[0]);
+		await enteredGates[0]?.promise;
+		const second = requireStdin(m, "b", budgets[1]);
+		await enteredGates[1]?.promise;
+		assert.deepEqual(
+			seenTimeouts,
+			budgets.map((ms) => ms / 1000),
+		);
+		// Resolve the 60s probe as timed out first; the 135s probe must still succeed independently.
+		const shortIdx = budgets[0] === 60_000 ? 0 : 1;
+		const longIdx = 1 - shortIdx;
+		gates[shortIdx]?.resolve(true);
+		await assert.rejects(shortIdx === 0 ? first : second, /timed out.*supportsStdin/u);
+		gates[longIdx]?.resolve(true);
+		await (longIdx === 0 ? first : second);
+	}
 });
 
 await test("aborts, timeouts, and a daemon rejecting stdin leave the probe retryable", async (t) => {
