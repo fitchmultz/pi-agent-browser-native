@@ -12,16 +12,18 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
+import { isLiveSystemBrowserDir as isLiveSystemBrowserDirPath } from "../../../src/portable/config-shared.js";
 import {
 	expandHome,
-	hasText,
-	isRecord,
 	resolvePathSafe,
 	resolveWorkingDirectory,
+	sanitizeProfileName,
 	type BrowserConfig,
 	type ResolvedConfig,
 } from "./config-layers.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import { hasText } from "../../../src/portable/text.js";
 export {
 	expandHome,
 	getGlobalConfigPath,
@@ -34,8 +36,10 @@ export {
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
 	safeProcessCwd,
+	sanitizeProfileName,
 	type BrowserConfig,
 	type BrowserProfileConfig,
+	type ConfigLayerError,
 	type LoadConfigOptions,
 	type ResolvedConfig,
 	type WebSearchConfig,
@@ -65,10 +69,18 @@ import {
 	type WebSearchProvider,
 } from "../../../src/portable/config-keys.js";
 import { resolveCommandSecret, resolveCommandSecretAsync } from "./config-secrets.js";
-import { resolveSecretDescriptor } from "../../../src/portable/config-sources.js";
+import {
+	resolveSecretDescriptor,
+	validateSecretSourceSyntax,
+} from "../../../src/portable/config-sources.js";
 
 export { hasConfiguredSecretSource } from "../../../src/portable/config-sources.js";
-export { clearSecretCache, isUncachedCommandSecret } from "./config-secrets.js";
+export {
+	clearSecretCache,
+	getSecretSourceState,
+	isUncachedCommandSecret,
+	type SecretSourceState,
+} from "./config-secrets.js";
 
 export {
 	CONFIG_KEY_SPECS,
@@ -127,24 +139,6 @@ export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): str
 	return join(homedir(), ".pi", "agent-browser");
 }
 
-export function sanitizeProfileName(name: string): string {
-	const trimmed = name.trim();
-	if (trimmed.length === 0) {
-		return "default";
-	}
-	const cleaned = trimmed
-		.toLowerCase()
-		.replace(/[^a-z0-9_-]+/gu, "-")
-		.replace(/^-+|-+$/gu, "");
-	if (cleaned === trimmed && cleaned.length > 0 && cleaned.length <= 48) {
-		return cleaned;
-	}
-	const base = (cleaned.length > 0 ? cleaned : "profile").slice(0, 39).replace(/-+$/gu, "");
-	const prefix = base.length > 0 ? base : "profile";
-	const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
-	return `${prefix}-${suffix}`;
-}
-
 /**
  * Guard against ever opening a live personal Brave or Chrome user-data directory in-place.
  * Opening a live browser directory concurrently from another process corrupts SQLite/Keychain DBs.
@@ -169,30 +163,22 @@ function canonicalizeExistingAncestor(path: string): string {
 
 export function isLiveSystemBrowserDir(dirPath: string): boolean {
 	const absolute = resolvePathSafe(dirPath);
-	const paths = [absolute, canonicalizeExistingAncestor(absolute)].map((path) =>
-		path.split(sep).join("/").toLowerCase(),
-	);
-	const forbiddenFragments = [
-		"/library/application support/bravesoftware/brave-browser",
-		"/library/application support/google/chrome",
-		"/library/application support/chromium",
-		"/.config/bravesoftware/brave-browser",
-		"/.config/google-chrome",
-		"/.config/chromium",
-		"/bravesoftware/brave-browser/user data",
-		"/google/chrome/user data",
-		"/chromium/user data",
-		"/library/application support/microsoft edge",
-		"/.config/microsoft-edge",
-		"/microsoft/edge/user data",
-	];
-	return paths.some((path) =>
-		forbiddenFragments.some((fragment) => path.endsWith(fragment) || path.includes(`${fragment}/`)),
+	return (
+		isLiveSystemBrowserDirPath(dirPath) ||
+		isLiveSystemBrowserDirPath(absolute) ||
+		isLiveSystemBrowserDirPath(canonicalizeExistingAncestor(absolute))
 	);
 }
 
-function assertIsolatedProfileDir(dir: string, defaultDir: string): void {
-	if (isLiveSystemBrowserDir(dir)) {
+export function assertIsolatedProfileDir(
+	dir: string,
+	defaultDir = join(getSharedProfilesRoot(), "profile"),
+): void {
+	const absolute = resolvePathSafe(dir);
+	if (
+		isLiveSystemBrowserDirPath(absolute) ||
+		isLiveSystemBrowserDirPath(canonicalizeExistingAncestor(absolute))
+	) {
 		throw new Error(
 			`Refusing to open live system browser profile directory in-place (${dir}). ` +
 				`Use an isolated directory (default: ${defaultDir}) so your desktop browser is never corrupted.`,
@@ -417,32 +403,67 @@ export async function resolveSecretValueAsync(
 	);
 }
 
-function readOrInitConfigRoot(filePath: string): Record<string, unknown> {
-	let root: Record<string, unknown> = { version: 1 };
-	if (existsSync(filePath)) {
-		try {
-			const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-			if (isRecord(parsed)) {
-				root = { ...parsed };
-			}
-		} catch {
-			// Overwrite malformed config cleanly when user explicitly writes a setting.
-		}
+type ConfigRootReadResult =
+	| { readonly ok: true; readonly root: Record<string, unknown> }
+	| { readonly ok: false; readonly error: string };
+
+function readOrInitConfigRoot(filePath: string): ConfigRootReadResult {
+	if (!existsSync(filePath)) {
+		return { ok: true, root: { version: 1 } };
 	}
+	let raw: string;
+	try {
+		raw = readFileSync(filePath, "utf8");
+	} catch (error) {
+		return {
+			ok: false,
+			error: `Cannot read config file ${filePath}: ${error instanceof Error ? error.message : String(error)}.`,
+		};
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return {
+			ok: false,
+			error: `Malformed config file ${filePath}: invalid JSON. Fix or remove the file before writing config.`,
+		};
+	}
+	if (!isRecord(parsed)) {
+		return {
+			ok: false,
+			error: `Malformed config file ${filePath}: expected a JSON object. Fix or remove the file before writing config.`,
+		};
+	}
+	const root = { ...parsed };
 	if (root.version === undefined) {
 		root.version = 1;
 	}
-	return root;
+	return { ok: true, root };
 }
 
 /** Mutate a single dotted config key (e.g. `browser.mode` or `webSearch.defaultSearchType`). */
 export function setConfigKey(filePath: string, dottedKey: string, value: unknown): void {
 	validateConfigValue(dottedKey, value);
-	if (dottedKey === "browser.sharedProfileDir" && typeof value === "string") {
-		assertIsolatedProfileDir(expandHome(value), join(getSharedProfilesRoot(), "profile"));
+	const spec = getConfigKeySpec(dottedKey);
+	if (value !== undefined && spec.kind === "secret" && typeof value === "string") {
+		const problem = validateSecretSourceSyntax(value);
+		if (problem !== undefined) {
+			throw new Error(problem);
+		}
+	}
+	if (
+		(dottedKey === "browser.sharedProfileDir" || dottedKey === "browser.defaultProfile.path") &&
+		typeof value === "string"
+	) {
+		assertIsolatedProfileDir(expandHome(value));
 	}
 	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-	const root = readOrInitConfigRoot(filePath);
+	const read = readOrInitConfigRoot(filePath);
+	if (!read.ok) {
+		throw new Error(read.error);
+	}
+	const root = read.root;
 	const segments = dottedKey.split(".").filter((s) => s.length > 0);
 	let cursor: Record<string, unknown> = root;
 	for (const seg of segments.slice(0, -1)) {
@@ -467,9 +488,14 @@ export function setConfigKey(filePath: string, dottedKey: string, value: unknown
 	writeFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
 }
 
+export function unsetConfigKey(filePath: string, dottedKey: string): void {
+	setConfigKey(filePath, dottedKey, undefined);
+}
+
 export function formatRedactedConfig(config: ResolvedConfig): Record<string, unknown> {
 	return {
 		sources: config.sources,
+		configErrors: config.errors,
 		browser: config.browser,
 		webSearch: {
 			enabled: config.webSearch.enabled,

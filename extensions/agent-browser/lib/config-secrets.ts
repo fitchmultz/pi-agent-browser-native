@@ -1,10 +1,22 @@
 import { addAbortListener } from "node:events";
-import { nonEmptyString, parseCommand } from "../../../src/portable/config-sources.js";
+import {
+	nonEmptyString,
+	parseCommand,
+	resolveSecretDescriptor,
+	validateSecretSourceSyntax,
+} from "../../../src/portable/config-sources.js";
 
 interface PendingSecretLookup {
 	readonly controller: AbortController;
 	readonly subscribers: Set<() => void>;
 	readonly result: Promise<string | undefined>;
+}
+
+export interface SecretSourceState {
+	readonly configured: boolean;
+	readonly resolved: boolean;
+	readonly source?: "env" | "literal" | "command";
+	readonly problem?: string;
 }
 
 let commandSecretCache = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
@@ -50,8 +62,12 @@ export function resolveCommandSecret(
 	run: () => string,
 ): string | undefined {
 	const cache = getEnvSecretCache(commandSecretCache, env);
+	const cached = cache.get(command);
+	if (cached !== undefined) {
+		return cached;
+	}
 	try {
-		return cache.get(command) ?? cacheSecret(cache, command, run());
+		return cacheSecret(cache, command, run());
 	} catch {
 		return undefined;
 	}
@@ -120,6 +136,51 @@ export function resolveCommandSecretAsync(
 			? current
 			: startSecretLookup(command, cache, pending, run);
 	return subscribeToSecret(lookup, signal);
+}
+
+export function getSecretSourceState(
+	configured: string | undefined,
+	fallbackEnvName: string,
+	env: NodeJS.ProcessEnv,
+): SecretSourceState {
+	const trimmed = configured?.trim() ?? "";
+	const descriptor = resolveSecretDescriptor(trimmed, fallbackEnvName, env);
+	if (descriptor.kind === "command") {
+		return commandSecretCache.get(env)?.has(descriptor.command) === true
+			? { configured: true, resolved: true, source: "command" }
+			: {
+					configured: true,
+					resolved: false,
+					source: "command",
+					problem: "secret command failed or returned empty output",
+				};
+	}
+	if (trimmed.length === 0) {
+		return descriptor.value !== undefined
+			? { configured: true, resolved: true, source: "env" }
+			: { configured: false, resolved: false };
+	}
+	const problem = validateSecretSourceSyntax(trimmed);
+	if (problem !== undefined) {
+		return {
+			configured: true,
+			resolved: false,
+			source: trimmed.startsWith("$") ? "env" : "command",
+			problem,
+		};
+	}
+	if (trimmed.startsWith("$")) {
+		const name = (trimmed.startsWith("${") ? trimmed.slice(2, -1) : trimmed.slice(1)).trim();
+		return descriptor.value !== undefined
+			? { configured: true, resolved: true, source: "env" }
+			: {
+					configured: true,
+					resolved: false,
+					source: "env",
+					problem: `environment variable ${name} is not set`,
+				};
+	}
+	return { configured: true, resolved: true, source: "literal" };
 }
 
 export function clearSecretCache(): void {

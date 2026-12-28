@@ -484,7 +484,7 @@ nodeIt(
 		}
 
 		symlinkSync(`${hostname()}-${pid}`, join(profile, "SingletonLock"));
-		symlinkSync(`${hostname()}-${pid + 1}`, join(prefix, "SingletonLock"));
+		symlinkSync(`${hostname()}-${process.ppid}`, join(prefix, "SingletonLock"));
 		assert.equal(matches([title]), false, "a stale lock does not identify a bare browser title");
 		assert.equal(matches([title, "--headless"]), false);
 		assert.equal(matches(["/usr/bin/node", `--user-data-dir=${profile}`]), false);

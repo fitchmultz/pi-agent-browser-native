@@ -112,7 +112,7 @@ console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confi
 	const root = "managed-root";
 	const ctx = await createTestToolContext(dir, root);
 	function worker() {
-		const runtime = initRuntime({ freshSessions: new Set() });
+		const runtime = initRuntime({});
 		const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
 		const run = (args: string[], fresh = false, signal?: AbortSignal) =>
 			tool.execute(
@@ -162,7 +162,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				const { run, quit, runtime } = worker();
 				env.AGENT_BROWSER_NAMESPACE = "isolated";
 				await run(["get", "title"], true);
-				const [name] = runtime.freshSessions;
+				const [name] = runtime.activeFreshSessions.values();
 				const [marker] = runtime.managed.keys();
 				assert.ok(name !== undefined && marker !== undefined);
 				const base = join(dir, "run", "namespaces", "isolated", "run", name);
@@ -219,7 +219,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				const { run, runtime, quit } = worker();
 				const reap = () => maybeStopUnusedSharedHost({ cwd: dir, env });
 				assert.equal((await run(["get", "title"], true)).isError, false);
-				const [name] = runtime.freshSessions;
+				const [name] = runtime.activeFreshSessions.values();
 				const [marker] = runtime.managed.keys();
 				const [daemon] = fixtures.spawnedDaemons;
 				assert.ok(name !== undefined && marker !== undefined && daemon !== undefined);
@@ -233,7 +233,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				assert.deepEqual(await quit(), []);
 				assert.ok(existsSync(base + ".pid"));
 				assert.equal(runtime.managed.size, 0);
-				assert.equal(runtime.freshSessions.size, 0);
+				assert.equal(runtime.activeFreshSessions.size, 0);
 				const retained = existsSync(marker);
 				if (legacy) {
 					writeSessionMarker(marker, {
@@ -267,7 +267,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		const { run, runtime } = worker();
 		for (const suffix of [".sock", ".port", ".restart"]) {
 			await run(["get", "title"], true);
-			const [name] = runtime.freshSessions;
+			const [name] = runtime.activeFreshSessions.values();
 			const [marker] = runtime.managed.keys();
 			assert.ok(name !== undefined && marker !== undefined);
 			const base = join(dir, "run", name);
@@ -358,7 +358,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		}
 		assert.equal((await closing).isError, false);
 		assert.equal(runtime.managed.size, 1);
-		assert.equal(runtime.freshSessions.size, 1);
+		assert.equal(runtime.activeFreshSessions.size, 1);
 		assert.ok([...runtime.managed.keys()].every((path) => existsSync(path)));
 		delete env.DELAY_CLOSE;
 		await quit();
@@ -394,7 +394,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		env.FAIL = "plain";
 		const parked = await run(["--json", "false", "close"], true);
 		assert.match(getFirstText(parked.content), /Confirmation required:/u);
-		assert.equal(runtime.freshSessions.size, 1);
+		assert.equal(runtime.activeFreshSessions.size, 1);
 		delete env.FAIL;
 		await quit();
 		assert.equal(calls().length, 3);
@@ -406,6 +406,9 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 			const { worker, env, dir, calls } = await managedFixture();
 			writeFileSync(join(dir, "other.json"), JSON.stringify({ namespace: "configured" }));
 			const { run, quit } = worker();
+			const missing = await run(["--config", "missing.json", "get", "title"]);
+			assert.equal(missing.isError, true);
+			assert.match(getFirstText(missing.content), /config not found: .*missing\.json/u);
 			const command = ["--config", "other.json", "get", "title"];
 			await run(command, true);
 			env.AGENT_BROWSER_NAMESPACE = "environment";
@@ -461,7 +464,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 			const { env, worker, bin } = await managedFixture();
 			const { run, quit, runtime } = worker();
 			await run(["open", "about:blank"], true);
-			const [name] = runtime.freshSessions;
+			const [name] = runtime.activeFreshSessions.values();
 			for (const fail of ["exit", "abort", "missing", "hang", "confirm"]) {
 				env.FAIL = fail;
 				env.PI_AGENT_BROWSER_BIN = fail === "missing" ? bin + "-missing" : bin;
@@ -476,7 +479,7 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 				if (fail === "abort") {
 					assert.equal(result.details.aborted, true);
 				}
-				assert.deepEqual([...runtime.freshSessions], [name]);
+				assert.deepEqual([...runtime.activeFreshSessions.values()], [name]);
 			}
 			await run(["--headed", "close"]);
 			await run(["close"]);
@@ -716,7 +719,7 @@ nodeDescribe("agent_browser tool execution", () => {
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const res = await tool.execute("c1", { args: ["get", "title"] }, undefined, undefined, ctx);
 
@@ -753,7 +756,7 @@ nodeDescribe("agent_browser tool execution", () => {
 			const originalCwd = process.cwd.bind(process);
 			process.cwd = () => launchDir;
 			try {
-				const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+				const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 				const res = await tool.execute(
 					"vanished",
 					{ args: ["get", "title"], outputPath: "artifact.txt" },
@@ -789,7 +792,7 @@ nodeDescribe("agent_browser tool execution", () => {
 			pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
 				expectRecord(request, "working-dir request").result = { cwd: vanishedDir };
 			});
-			const tool = createBrowserTool(pi, { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(pi, {}, { env });
 			const ctx = await createTestToolContext(launchDir);
 			const res = await tool.execute(
 				"selected-vanished",
@@ -851,7 +854,7 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 			const originalCwd = process.cwd.bind(process);
 			process.cwd = () => launchDir;
 			try {
-				const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+				const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 				const ctx = await createTestToolContext(outputDir);
 				const result = await tool.execute(
 					"output-vanished",
@@ -941,7 +944,7 @@ console.log(JSON.stringify({
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const unwritableDir = join(dir, "existing-dir");
 			mkdirSync(unwritableDir);
@@ -1000,7 +1003,7 @@ console.log(JSON.stringify({
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
 
-		const runtime = { freshSessions: new Set<string>() };
+		const runtime = initRuntime({});
 		const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
 		const ctx = await createTestToolContext(dir);
 		const runFresh = async (args: string[]) => {
@@ -1029,17 +1032,17 @@ console.log(JSON.stringify({
 		assert.ok(opened !== null);
 		assert.equal(await runFresh(["get", "title"]), opened);
 		assert.equal(await runFresh(["read", "https://example.com/docs"]), opened);
-		assert.deepEqual([...runtime.freshSessions], [opened]);
+		assert.deepEqual([...runtime.activeFreshSessions.values()], [opened]);
 
 		assert.equal(await runFresh(["close"]), opened);
-		assert.equal(runtime.freshSessions.size, 0);
+		assert.equal(runtime.activeFreshSessions.size, 0);
 		const reopened = await runFresh(["read", "https://example.com/docs"]);
 		assert.ok(reopened !== null);
 		assert.notEqual(reopened, opened);
-		assert.deepEqual([...runtime.freshSessions], [reopened]);
+		assert.deepEqual([...runtime.activeFreshSessions.values()], [reopened]);
 
 		assert.equal(await runFresh(["close", "--all"]), null);
-		assert.equal(runtime.freshSessions.size, 0);
+		assert.equal(runtime.activeFreshSessions.size, 0);
 	});
 
 	nodeIt("keeps the URL read JSON contract on the root daemon", async () => {
@@ -1049,7 +1052,7 @@ console.log(JSON.stringify({
 		const bin = makeFakeBinary(dir, logPath);
 		const configPath = join(dir, "config.json");
 		writeFileSync(configPath, JSON.stringify({ browser: { executablePath: bin } }));
-		const runtime = { freshSessions: new Set<string>(), bypassSessions: new Set<string>() };
+		const runtime = initRuntime({});
 		const tool = createBrowserTool(createTestEventsPi(), runtime, {
 			env: createIsolatedTestEnv({
 				PI_AGENT_BROWSER_BIN: bin,
@@ -1091,7 +1094,7 @@ console.log(JSON.stringify({
 				["--session", session, "--json", "read", url],
 			],
 		);
-		assert.equal(runtime.bypassSessions.size, 0);
+		assert.equal(runtime.managed.size, 0);
 	});
 
 	nodeIt(
@@ -1105,7 +1108,7 @@ console.log(JSON.stringify({
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const sentinel = join(dir, "shell-expanded-sentinel");
 			const payloads = [
 				"|",
@@ -1143,7 +1146,7 @@ console.log(JSON.stringify({
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
 
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const ctx = await createTestToolContext(dir);
 		const shotPath = join(dir, "page.png");
 		const res = await tool.execute(
@@ -1181,7 +1184,7 @@ console.log(JSON.stringify({
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
 
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const ctx = await createTestToolContext(dir);
 		const jsonRes = await tool.execute(
 			"c8",
@@ -1212,7 +1215,7 @@ console.log(JSON.stringify({
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 
 			await tool.execute(
@@ -1274,7 +1277,7 @@ process.stdin.on("end", () => {
 			PI_AGENT_BROWSER_BIN: bin,
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const ctx = await createTestToolContext(dir);
 		const stdin = '[["get","title"],["wait","40000"]]';
 		const parse = t.mock.method(JSON, "parse");
@@ -1320,7 +1323,7 @@ if (args.includes("sleep-long")) {
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 
 			const jsonErr = await tool.execute(

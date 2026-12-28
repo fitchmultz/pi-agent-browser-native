@@ -1,13 +1,20 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+	agentKind,
+	agentTool,
+	BACKGROUND_CONTEXT,
 	type Context,
 	contribute,
 	defineFacet,
+	described,
 	forbidden,
 	obj,
 	until,
+	Workspace,
+	withAbortSignal,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import {
 	chord,
 	defineDoc,
@@ -24,6 +31,7 @@ import {
 	type DirectTool,
 	getThingWith,
 	type HeldThing,
+	type InterfaceHeld,
 	managedPart,
 	managedTools,
 	SessionHarness,
@@ -43,12 +51,12 @@ import {
 	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
 	createEnvBrowserRuntime,
 	createAgentBrowserStateDoc,
-	hasConfiguredEnvSearchProvider,
 	isRecord,
+	type DurableContext,
 	type DurableToolResult,
 	type EnvBrowserRuntime,
 	type EnvVars,
-} from "../dist/durable/index.js";
+} from "../src/durable/index.ts";
 import {
 	AgentBrowserKind,
 	AgentBrowserId,
@@ -63,7 +71,12 @@ import { machineCapabilities } from "./machine.ts";
 import { agentBrowserPlugin } from "./plugin.ts";
 
 type Held = HeldThing<typeof AgentBrowserKind>;
+type HeldMachine = InterfaceHeld<typeof Machine>;
 type Tool = "browser" | "web_search";
+type MachineReadiness = {
+	readonly key: string;
+	readonly offline: readonly string[];
+};
 const BROWSER_NAMESPACE = {
 	name: "fitchmultz__agent_browser",
 	description: "Control a browser with `tools.agent_browser()`.",
@@ -90,6 +103,8 @@ const search = {
 	structuredOutputSchema: WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
 	executionMode: "parallel",
 } as const;
+const browserThingFrom = `\`thing\` from ${agentTool(Workspace.name, "things")}({ kind: "${agentKind(AgentBrowserKind.name)}" })`;
+const BrowserThing = described(AgentBrowserId, `The browser thing's id: ${browserThingFrom}.`);
 
 function allowed(held: Held, tool: Tool): boolean {
 	const use = withTicks(held.ref, "use");
@@ -121,6 +136,15 @@ function codeModeReply(result: DurableToolResult): DurableToolResult {
 	return images.length > 0 && isRecord(result.structuredOutput)
 		? { ...result, structuredOutput: { ...result.structuredOutput, images } }
 		: result;
+}
+
+type BrowserAccess = ReturnType<typeof checkAccess>;
+
+function webSearchOption(preference: BrowserAccess["searchProvider"]) {
+	if (preference === "off") {
+		return false;
+	}
+	return preference === "auto" ? {} : { preferredProvider: preference };
 }
 
 function guarded(
@@ -156,23 +180,21 @@ export function forTranscript(result: DurableToolResult): DurableToolResult {
 	const details = isRecord(result.details) ? result.details : {};
 	if (Array.isArray(output.results)) {
 		// Durable already bounded the synthesis and results together to its structured payload budget.
-		const synthesis = typeof output.synthesis === "string" ? { synthesis: output.synthesis } : {};
-		return { ...result, details: { ...details, ...synthesis, results: output.results } };
-	}
-	const requiresApproval = (value: unknown) =>
-		isRecord(value) && value.confirmation_required === true;
-	const { data } = output;
-	const steps = isRecord(data) ? data.results : data;
-	if (
-		requiresApproval(data) ||
-		(output.command === "batch" &&
-			Array.isArray(steps) &&
-			steps.some(
-				(step: unknown) =>
-					isRecord(step) && (requiresApproval(step.result) || requiresApproval(step.data)),
-			))
-	) {
-		return { ...result, details: { ...details, confirmationRequired: true } };
+		const notices = Array.isArray(output.notices)
+			? output.notices.filter((notice): notice is string => typeof notice === "string")
+			: [];
+		return {
+			...result,
+			details: {
+				...details,
+				...(typeof output.synthesis === "string" ? { synthesis: output.synthesis } : {}),
+				...(notices.length > 0 ? { notices } : {}),
+				...(typeof output.outputPath === "string" && output.outputPath.length > 0
+					? { outputPath: output.outputPath }
+					: {}),
+				results: output.results,
+			},
+		};
 	}
 	return result;
 }
@@ -192,6 +214,18 @@ function searchEnv(env?: ExecutionEnv): EnvVars {
 	);
 }
 
+function readinessOf(things: readonly HeldMachine[]): MachineReadiness {
+	const working = things.filter((held) => held.granted.has("work"));
+	const key = working
+		.map((held) => `${held.thing}:${held.ref.state.value.kind}:${held.ref.status.value}`)
+		.sort((a, b) => a.localeCompare(b))
+		.join("\n");
+	const offline = working
+		.filter((held) => held.ref.state.value.kind !== "live" || held.ref.status.value !== "ready")
+		.map((held) => held.thing);
+	return { key, offline };
+}
+
 export async function searchAvailable(
 	runtime: Pick<EnvBrowserRuntime, "hasWebSearchProvider">,
 	locations: readonly Location[],
@@ -199,7 +233,7 @@ export async function searchAvailable(
 	context: Context,
 ): Promise<boolean> {
 	if (locations.length === 0) {
-		return hasConfiguredEnvSearchProvider(undefined, searchEnv());
+		return false;
 	}
 	for (const location of locations) {
 		try {
@@ -227,7 +261,23 @@ export async function searchAvailable(
 }
 
 // A configured secret command belongs to the target machine. Only its stdout is a credential.
-async function secretOn({ env, cwd, context }: Call, command: string) {
+type SecretCall = {
+	env: ExecutionEnv;
+	cwd: string;
+	context: Context;
+};
+
+async function secretOn(
+	{ env, cwd, context }: SecretCall,
+	command: string,
+	commandContext: DurableContext,
+) {
+	commandContext.abortSignal?.throwIfAborted();
+	context.abortSignal?.throwIfAborted();
+	const hostContext =
+		commandContext.abortSignal === undefined
+			? context
+			: withAbortSignal(commandContext.abortSignal, context);
 	let value = "";
 	const result = await env.exec(
 		command,
@@ -240,12 +290,27 @@ async function secretOn({ env, cwd, context }: Call, command: string) {
 				}
 			},
 		},
-		context,
+		hostContext,
 	);
-	return result.ok && result.value.exitCode === 0 ? value.trim() : undefined;
+	commandContext.abortSignal?.throwIfAborted();
+	context.abortSignal?.throwIfAborted();
+	if (!result.ok) {
+		if (result.error.code === "timeout") {
+			throw new Error("The secret command timed out.");
+		}
+		if (result.error.code === "aborted") {
+			throw new Error("The secret command was aborted.");
+		}
+		throw new Error("The secret command failed.");
+	}
+	if (result.value.exitCode !== 0) {
+		throw new Error(`The secret command exited with code ${result.value.exitCode}.`);
+	}
+	const secret = value.trim();
+	return secret.length > 0 ? secret : undefined;
 }
 
-type Call = ReturnType<typeof checkAccess> & { env: ExecutionEnv; cwd: string; context: Context };
+type Call = BrowserAccess & { env: ExecutionEnv; cwd: string; context: Context };
 
 export default defineFacet((host, facet) => {
 	thingTools(facet, AgentBrowserKind, {
@@ -254,8 +319,8 @@ export default defineFacet((host, facet) => {
 			managedTools(here, AgentBrowserKind, [
 				defineTool({
 					name: "config",
-					description: "Read the settings and disabled tools of a browser.",
-					parameters: obj({ thing: AgentBrowserId }),
+					description: `Read the settings and disabled tools of a browser (${browserThingFrom}).`,
+					parameters: obj({ thing: BrowserThing }),
 					structuredOutputSchema: BrowserInput,
 					replay: "safe",
 					execute: async ({ thing }, _api, context) =>
@@ -271,8 +336,8 @@ export default defineFacet((host, facet) => {
 				}),
 				defineTool({
 					name: "switch",
-					description: "Turn one browser tool on or off without changing the others.",
-					parameters: obj({ thing: AgentBrowserId, change: SwitchChange }),
+					description: `Turn one browser tool on or off without changing the others (${browserThingFrom}).`,
+					parameters: obj({ thing: BrowserThing, change: SwitchChange }),
 					structuredOutputSchema: Disabled,
 					execute: async ({ thing, change }, _api, context) =>
 						answered(
@@ -288,9 +353,8 @@ export default defineFacet((host, facet) => {
 				}),
 				defineTool({
 					name: "configure",
-					description:
-						"Change the default session mode, shared profile, or preferred search provider.",
-					parameters: obj({ thing: AgentBrowserId, change: SettingsChange }),
+					description: `Change the default session mode, shared profile, or preferred search provider (${browserThingFrom}).`,
+					parameters: obj({ thing: BrowserThing, change: SettingsChange }),
 					structuredOutputSchema: obj({ thing: AgentBrowserId }),
 					execute: async ({ thing, change }, _api, context) => {
 						await chord(
@@ -312,7 +376,17 @@ export default defineFacet((host, facet) => {
 		const current = () =>
 			nearest?.ref.state.value.kind === "live" ? withTicks(nearest.ref, "use") : undefined;
 		const calls = new AsyncLocalStorage<Call>();
-		const available = self.writable(hasConfiguredEnvSearchProvider(undefined, searchEnv()));
+		const available = self.writable(false);
+		const machineReadiness = self.writable<MachineReadiness>({ key: "", offline: [] });
+		let machineKey = "";
+		const machineState = (things: readonly HeldMachine[]) => {
+			const readiness = readinessOf(things);
+			if (readiness.key === machineKey) {
+				return;
+			}
+			machineKey = readiness.key;
+			machineReadiness.set(readiness);
+		};
 		const opened = self.open(
 			async () => {
 				const owner = worker.value;
@@ -326,28 +400,36 @@ export default defineFacet((host, facet) => {
 				const runtime = createEnvBrowserRuntime({
 					sessionId: owner.session,
 					stateDoc: createAgentBrowserStateDoc(defineDoc),
-					runSecretCommand: async (command) => {
+					runSecretCommand: async (command, context) => {
 						const call = calls.getStore();
-						return call ? secretOn(call, command) : undefined;
+						if (!call) {
+							throw new Error("The secret command is unavailable outside a browser call.");
+						}
+						return secretOn(call, command, context);
 					},
 					get mode() {
-						return current() === undefined ? "ephemeral" : (calls.getStore()?.mode ?? "ephemeral");
+						const call = calls.getStore();
+						if (call) {
+							return call.mode;
+						}
+						return current()?.defaultMode.value ?? "ephemeral";
 					},
 					get profile() {
 						// Empty explicitly selects this machine's configured or unnamed profile,
 						// including after a named profile was previously saved in the conversation.
-						return current() === undefined ? "" : (calls.getStore()?.profile ?? "");
+						const call = calls.getStore();
+						if (call) {
+							return call.profile;
+						}
+						return profileName(current()?.sharedProfile.value ?? "");
 					},
 					get webSearch() {
+						const call = calls.getStore();
+						if (call) {
+							return webSearchOption(call.searchProvider);
+						}
 						const use = current();
-						if (!use || use.searchProvider.value === "off") {
-							return false;
-						}
-						const preference = calls.getStore()?.searchProvider ?? use.searchProvider.value;
-						if (preference === "off") {
-							return false;
-						}
-						return preference === "auto" ? {} : { preferredProvider: preference };
+						return use ? webSearchOption(use.searchProvider.value) : false;
 					},
 				});
 				active.runtime = runtime;
@@ -358,6 +440,43 @@ export default defineFacet((host, facet) => {
 				unregister();
 			},
 		);
+		let probeSequence = 0;
+		async function probeSearch(context: Context): Promise<void> {
+			const sequence = ++probeSequence;
+			const held = nearest;
+			const use = current();
+			if (!held || !use || !held.granted.has("use") || !allowed(held, "web_search")) {
+				if (sequence === probeSequence) {
+					available.set(false);
+				}
+				return;
+			}
+			const open = harness.value;
+			const locations = Object.values(open?.locations.value ?? {});
+			const offline = new Set(machineReadiness.value.offline);
+			const visible = await searchAvailable(
+				opened.value.runtime,
+				locations.filter((location) => !offline.has(location.machine)),
+				(location) => open?.env(location, context),
+				context,
+			);
+			context.abortSignal?.throwIfAborted();
+			if (sequence === probeSequence && held === nearest) {
+				available.set(visible);
+			}
+		}
+		thingHarness(self, Machine, (things) => {
+			machineState(things);
+			const working = things.filter((held) => held.granted.has("work"));
+			return {
+				again: againAll(
+					...working.flatMap((held) => [
+						againWhen([held.ref.state], (state) => state.kind),
+						againWhen([held.ref.status], (status) => status),
+					]),
+				),
+			};
+		});
 		thingHarness(self, AgentBrowserKind, (things) => {
 			const held = things.at(-1);
 			nearest = held;
@@ -372,36 +491,29 @@ export default defineFacet((host, facet) => {
 				const check = () => checkAccess(tool, source, nearest?.thing === source.thing);
 				tools.push(
 					guarded(tool, source, check, async (args, api, context) => {
+						const admitted = check();
 						const env = api.env;
 						if (!env) {
 							throw new Error("Choose a machine to use the browser.");
 						}
-						const capabilities = await machineCapabilities(
-							env,
-							context,
-							processes.value,
-							fetches.value,
-						);
-						if (tool === "browser") {
-							return calls.run({ ...check(), env, cwd: env.cwd, context }, async () =>
-								codeModeReply(
-									forTranscript(await runtime.executeBrowser(args, { api, context, capabilities })),
-								),
-							);
-						}
-						const target = { ...capabilities, envVars: searchEnv(env) };
+						const capabilities = {
+							...(await machineCapabilities(env, context, processes.value, fetches.value)),
+							envVars: searchEnv(env),
+						};
 						const cwd =
-							"cwd" in api && typeof api.cwd === "string"
+							"cwd" in api && typeof api.cwd === "string" && api.cwd.length > 0
 								? api.cwd
 								: ((await api.agent(context)).cwd ?? env.cwd);
-						if (!(await runtime.hasWebSearchProvider(env, cwd, target, context))) {
-							throw forbidden("Web search isn’t set up on this machine.");
-						}
-						return calls.run({ ...check(), env, cwd, context }, async () =>
-							forTranscript(
-								await runtime.executeWebSearch(args, { api, context, capabilities: target }),
-							),
-						);
+						return calls.run({ ...admitted, env, cwd, context }, async () => {
+							const execution = { api, context, capabilities, cwd };
+							if (tool === "browser") {
+								return codeModeReply(forTranscript(await runtime.executeBrowser(args, execution)));
+							}
+							if (!(await runtime.hasWebSearchProvider(env, cwd, capabilities, context))) {
+								throw forbidden("Web search isn’t set up on this machine.");
+							}
+							return forTranscript(await runtime.executeWebSearch(args, execution));
+						});
 					}),
 				);
 			}
@@ -413,6 +525,18 @@ export default defineFacet((host, facet) => {
 				add("web_search", held);
 			}
 			const open = harness.value;
+			const watch = againAll(
+				againWhen<BrowserInput[keyof BrowserInput], string>(
+					[use.disabled, use.defaultMode, use.sharedProfile, use.searchProvider],
+					(value) =>
+						typeof value === "string"
+							? value
+							: BROWSER_SWITCHES.filter((name) => value.includes(name)).join(","),
+				),
+				againWhen([harness], (value) => value),
+				...(!open ? [] : [againWhen([open.locations], (value) => value)]),
+				againWhen([machineReadiness], (value) => value.key),
+			);
 			return {
 				tools,
 				...managedPart(disabled),
@@ -425,33 +549,19 @@ export default defineFacet((host, facet) => {
 								: undefined,
 					},
 				],
-				again: againAll(
-					againWhen<BrowserInput[keyof BrowserInput], string>(
-						[use.disabled, use.defaultMode, use.sharedProfile, use.searchProvider],
-						(value) =>
-							typeof value === "string"
-								? value
-								: BROWSER_SWITCHES.filter((name) => value.includes(name)).join(","),
-					),
-					againWhen([available], (value) => value),
-					againWhen([harness], (value) => value),
-					...(!open ? [] : [againWhen([open.locations], (value) => value)]),
-				),
+				again: (refresh) => {
+					const stopWatches = watch(() => {
+						void probeSearch(BACKGROUND_CONTEXT).catch(() => undefined);
+						refresh();
+					});
+					const stopAvailable = againWhen([available], (value) => value)(refresh);
+					return () => {
+						stopWatches();
+						stopAvailable();
+					};
+				},
 				ready: async (context: Context) => {
-					if (!searches) {
-						return;
-					}
-					const locations = Object.values(open?.locations.value ?? {});
-					const visible = await searchAvailable(
-						opened.value.runtime,
-						locations,
-						(location) => open?.env(location, context),
-						context,
-					);
-					context.abortSignal?.throwIfAborted();
-					if (held === nearest) {
-						available.set(visible);
-					}
+					await probeSearch(context);
 				},
 			};
 		});

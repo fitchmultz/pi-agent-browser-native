@@ -4,10 +4,16 @@ export const BROWSER_TOOL_DESCRIPTION =
 export const BROWSER_PROMPT_SNIPPET =
 	"Control a real browser via native `agent-browser` commands (shared logins, native screenshots, batch via stdin).";
 
+export const HOST_NEUTRAL_LOGIN_GUIDELINE =
+	"For login/MFA/SSO/passkeys/Turnstile, reuse a signed-in shared profile. `pi-agent-browser auth` opens it on the target machine.";
+
+export const CODING_AGENT_LOGIN_GUIDELINE =
+	"For login/MFA/SSO/passkeys/Turnstile, reuse a signed-in macOS tab (`macuse`, `allowFocus: false`) if suitable. `/browser-auth <url>` opens the shared profile.";
+
 export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
 	"Use `agent_browser` instead of shelling out; prefer `snapshot -i` for `@eN` refs, `batch --bail` (JSON argv array in `stdin`) for multi-step flows, and `eval --stdin` for JS.",
 	"Omit `--session` and `--profile` from `args` to keep shared logins (use the `profile` parameter for named shared profiles and `tab new` for extra tabs).",
-	"For login/MFA/SSO/passkeys/Turnstile, reuse a signed-in macOS tab (`macuse`, `allowFocus: false`) if suitable; else ask the user to run `/browser-auth <url>` once.",
+	HOST_NEUTRAL_LOGIN_GUIDELINE,
 ];
 
 export const WEB_SEARCH_TOOL_DESCRIPTION =

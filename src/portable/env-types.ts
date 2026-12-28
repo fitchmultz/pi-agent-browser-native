@@ -4,6 +4,10 @@ export type EnvResult<T, E> = { ok: true; value: T } | { ok: false; error: E };
 export interface DurableContext {
 	readonly abortSignal?: AbortSignal | undefined;
 }
+export type SecretCommand = Call<
+	[command: string, context: DurableContext],
+	Promise<string | undefined>
+>;
 export type EnvVars = Readonly<Record<string, string | undefined>>;
 interface EnvError {
 	readonly code?: string;
@@ -76,11 +80,10 @@ export interface BrowserProcessResult {
 }
 export interface BrowserProcessRunner {
 	readonly supportsStdin?: boolean;
-	readonly run: (
-		env: DurableExecutionEnv,
-		options: BrowserProcessRunOptions,
-		context: DurableContext,
-	) => Promise<BrowserProcessResult>;
+	readonly run: Call<
+		[env: DurableExecutionEnv, options: BrowserProcessRunOptions, context: DurableContext],
+		Promise<BrowserProcessResult>
+	>;
 }
 export type BrowserFetcher = (
 	input: string | URL | Request,

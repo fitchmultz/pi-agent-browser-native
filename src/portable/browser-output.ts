@@ -1,4 +1,9 @@
 import type { ParsedArgv } from "./argv.js";
+import {
+	presentApprovals,
+	type ApprovalGuidanceOptions,
+	type PresentedApproval,
+} from "./approval.js";
 import type {
 	BrowserProcessResult as RunProcessResult,
 	JsonObject,
@@ -6,8 +11,28 @@ import type {
 } from "./env-types.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import { isRecord } from "./schemas.js";
-import { batchSteps, parseProcessJson } from "./tab-sync.js";
-const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
+import { batchResults, batchSteps, parseProcessJson } from "./tab-sync.js";
+import { hasText } from "./text.js";
+
+export { hasText } from "./text.js";
+
+export const UNWRAP_TEXT_KEYS: ReadonlySet<string> = new Set([
+	"snapshot",
+	"text",
+	"html",
+	"url",
+	"title",
+]);
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_BATCH_IMAGES = 4;
+export const IMAGE_MIME_BY_EXT: ReadonlyMap<string, string> = new Map([
+	[".png", "image/png"],
+	[".jpg", "image/jpeg"],
+	[".jpeg", "image/jpeg"],
+	[".webp", "image/webp"],
+	[".gif", "image/gif"],
+	[".bmp", "image/bmp"],
+]);
 
 export interface ParsedEnvelope {
 	readonly ok: boolean;
@@ -16,10 +41,6 @@ export interface ParsedEnvelope {
 	readonly code: string | undefined;
 	readonly warning: string | undefined;
 	readonly isBatch: boolean;
-}
-
-export function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
 }
 
 export function pickNonEmpty(primary: string, fallback: string): string {
@@ -181,13 +202,90 @@ function inlineBatchStep(step: unknown): unknown {
 	return isRecord(step.data) ? { ...step, data: inlineSnapshot(step.data) } : step;
 }
 
-function batchResults(data: unknown): readonly unknown[] | undefined {
-	const steps = isRecord(data) ? data.results : data;
-	return Array.isArray(steps) ? steps : undefined;
-}
-
 function withEnvelopeWarning(rendered: string, warning: string | undefined): string {
 	return hasText(warning) ? `Warning: ${redactText(warning)}\n${rendered}` : rendered;
+}
+
+function omitDirectLifecycle(value: unknown): unknown {
+	if (!isRecord(value) || !Object.hasOwn(value, "lifecycle")) {
+		return value;
+	}
+	const { lifecycle: _lifecycle, ...rest } = value;
+	return rest;
+}
+
+function omitStepResultLifecycle(result: Record<string, unknown>): unknown {
+	let next: unknown = omitDirectLifecycle(result);
+	if (isRecord(result.data)) {
+		const cleanedData = omitDirectLifecycle(result.data);
+		if (cleanedData !== result.data) {
+			const base = isRecord(next) ? next : result;
+			next = { ...base, data: cleanedData };
+		}
+	}
+	return next;
+}
+
+function omitBatchStepLifecycle(step: unknown): unknown {
+	if (!isRecord(step)) {
+		return step;
+	}
+	const next = omitDirectLifecycle(step);
+	const result = isRecord(step.result) ? omitStepResultLifecycle(step.result) : step.result;
+	const data = omitDirectLifecycle(step.data);
+	if (next === step && result === step.result && data === step.data) {
+		return step;
+	}
+	const base = next === step ? step : next;
+	return {
+		...(isRecord(base) ? base : step),
+		...(result !== step.result ? { result } : {}),
+		...(data !== step.data ? { data } : {}),
+	};
+}
+
+function omitBatchStepsLifecycle(steps: readonly unknown[]): readonly unknown[] {
+	const cleaned: unknown[] = [];
+	let changed = false;
+	for (const step of steps) {
+		const next = omitBatchStepLifecycle(step);
+		if (next !== step) {
+			changed = true;
+		}
+		cleaned.push(next);
+	}
+	return changed ? cleaned : steps;
+}
+
+function stripBoundaryLifecycle(data: unknown, batch: boolean): unknown {
+	if (!batch) {
+		return omitDirectLifecycle(data);
+	}
+	if (Array.isArray(data)) {
+		return omitBatchStepsLifecycle(data);
+	}
+	if (!isRecord(data)) {
+		return data;
+	}
+	const withoutLifecycle = omitDirectLifecycle(data);
+	const results = data.results;
+	if (!Array.isArray(results)) {
+		return withoutLifecycle;
+	}
+	const cleanedResults = omitBatchStepsLifecycle(results);
+	if (cleanedResults === results) {
+		return withoutLifecycle;
+	}
+	const base = isRecord(withoutLifecycle) ? withoutLifecycle : data;
+	return { ...base, results: cleanedResults };
+}
+
+function stripWrappedBatchLifecycle(packet: Record<string, unknown>): Record<string, unknown> {
+	if (!isRecord(packet.data)) {
+		return packet;
+	}
+	const cleanedData = stripBoundaryLifecycle(packet.data, true);
+	return cleanedData === packet.data ? packet : { ...packet, data: cleanedData };
 }
 
 export function inlineSnapshotText(
@@ -345,6 +443,7 @@ export function stringify(value: unknown, pretty = false): string {
 	return output.join("");
 }
 export interface BrowserRender {
+	readonly approval: PresentedApproval | undefined;
 	readonly attachmentData: unknown;
 	readonly full: string;
 	readonly inline: string;
@@ -371,11 +470,40 @@ export function canCompactSnapshots(
 	);
 }
 
+function redactWrappedBatchEnvelope(
+	proc: RunProcessResult,
+	envelope: ParsedEnvelope,
+	stripLifecycle: boolean,
+): Record<string, unknown> | undefined {
+	const wrapped = parseProcessJson(proc);
+	if (!isRecord(wrapped) || !isRecord(wrapped.data)) {
+		return undefined;
+	}
+	const data = { ...wrapped.data, results: envelope.data };
+	const packet = { ...wrapped, data };
+	const safe = redactValue(stripLifecycle ? stripWrappedBatchLifecycle(packet) : packet);
+	return isRecord(safe) ? safe : undefined;
+}
+
+function redactEnvelopeData(
+	envelope: ParsedEnvelope | undefined,
+	stripLifecycle: boolean,
+): unknown {
+	if (envelope === undefined) {
+		return undefined;
+	}
+	const envelopeData = stripLifecycle
+		? stripBoundaryLifecycle(envelope.data, envelope.isBatch)
+		: envelope.data;
+	return redactValue(envelopeData);
+}
+
 export function renderEnvelope(
 	proc: RunProcessResult,
 	parsed: ParsedArgv,
-	options?: { readonly stripLifecycle: boolean },
+	options?: ApprovalGuidanceOptions & { readonly stripLifecycle: boolean },
 ): {
+	readonly approval: PresentedApproval | undefined;
 	readonly envelope: ParsedEnvelope | undefined;
 	readonly data: unknown;
 	readonly ok: boolean;
@@ -384,34 +512,33 @@ export function renderEnvelope(
 	const error = failure(proc);
 	const envelope = parseUpstreamJson(proc, parsed.command);
 	const ok = proc.exitCode === 0 && error === undefined && envelope?.ok !== false;
-	if (error === undefined && envelope?.isBatch === true) {
-		const wrapped = parseProcessJson(proc);
-		if (isRecord(wrapped) && isRecord(wrapped.data)) {
-			const data = { ...wrapped.data, results: envelope.data };
-			const safe = redactValue({ ...wrapped, data }, options);
-			if (isRecord(safe)) {
-				const full =
-					parsed.explicitJson === true
-						? stringify(safe, true)
-						: formatJsonEnvelopeText(proc, parsed, envelope, ok, safe.data);
-				return { envelope, data: safe.data, ok, full };
-			}
-		}
+	const stripLifecycle = options?.stripLifecycle === true;
+	const wrapped =
+		envelope?.isBatch === true
+			? redactWrappedBatchEnvelope(proc, envelope, stripLifecycle)
+			: undefined;
+	const data = wrapped?.data ?? redactEnvelopeData(envelope, stripLifecycle);
+	if (error !== undefined) {
+		return { envelope, data, ok, full: redactText(error), approval: undefined };
 	}
-	const data = redactValue(envelope?.data, options);
+	const approval = presentApprovals(data, parsed, options);
 	const full =
-		error === undefined
-			? formatJsonEnvelopeText(proc, parsed, envelope, ok, data)
-			: redactText(error);
-	return { envelope, data, ok, full };
+		wrapped !== undefined && parsed.explicitJson === true
+			? stringify(wrapped, true)
+			: formatJsonEnvelopeText(proc, parsed, envelope, ok, data);
+	return { envelope, data, ok, full, approval };
 }
 
 export function renderBrowser(
 	proc: RunProcessResult,
 	parsed: ParsedArgv,
 	session?: string,
+	options?: ApprovalGuidanceOptions,
 ): BrowserRender {
-	const { envelope, data, ok, full } = renderEnvelope(proc, parsed);
+	const { envelope, data, ok, full, approval } = renderEnvelope(proc, parsed, {
+		...options,
+		stripLifecycle: true,
+	});
 	const inline =
 		ok && canCompactSnapshots(parsed, envelope) ? inlineSnapshotText(envelope, data, full) : full;
 	const structured: JsonObject = { ok, exitCode: proc.exitCode ?? 1 };
@@ -423,12 +550,14 @@ export function renderBrowser(
 	}
 	if (!ok) {
 		structured.error = full;
-	} else if (isJson(data)) {
+	}
+	if ((ok || approval !== undefined) && isJson(data)) {
 		structured.data = data;
-	} else {
+	} else if (ok) {
 		structured.text = full;
 	}
 	return {
+		approval,
 		full,
 		inline,
 		ok,

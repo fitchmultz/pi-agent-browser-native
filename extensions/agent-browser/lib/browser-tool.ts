@@ -7,6 +7,8 @@ import {
 	BROWSER_PROMPT_GUIDELINES,
 	BROWSER_PROMPT_SNIPPET,
 	BROWSER_TOOL_DESCRIPTION,
+	CODING_AGENT_LOGIN_GUIDELINE,
+	HOST_NEUTRAL_LOGIN_GUIDELINE,
 } from "../../../src/portable/guidance.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
@@ -86,7 +88,9 @@ export function createBrowserTool(
 		label: "Browser",
 		description: BROWSER_TOOL_DESCRIPTION,
 		promptSnippet: BROWSER_PROMPT_SNIPPET,
-		promptGuidelines: [...BROWSER_PROMPT_GUIDELINES],
+		promptGuidelines: BROWSER_PROMPT_GUIDELINES.map((guideline) =>
+			guideline === HOST_NEUTRAL_LOGIN_GUIDELINE ? CODING_AGENT_LOGIN_GUIDELINE : guideline,
+		),
 		parameters: AgentBrowserParamsSchema,
 		outputSchema: AgentBrowserOutputSchema,
 

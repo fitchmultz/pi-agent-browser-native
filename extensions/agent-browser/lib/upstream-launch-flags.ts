@@ -7,8 +7,9 @@
  *   fallback, bypass precedence, trailing-slash normalization, and credential stripping.
  */
 import { existsSync, readFileSync, statfsSync } from "node:fs";
-import { join, sep } from "node:path";
-import { resolveNativePath } from "./config.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { expandHome, resolveNativePath, resolveWorkingDirectory } from "./config.js";
 
 export interface UpstreamLaunchFlagsResult {
 	readonly flags: string[];
@@ -22,6 +23,12 @@ interface UpstreamLaunchConfig {
 	readonly userAgent?: string;
 	readonly ignoreHttpsErrors?: boolean;
 	readonly namespace?: string;
+	readonly executablePath?: string;
+}
+
+interface LoadedUpstreamConfig {
+	readonly config: UpstreamLaunchConfig;
+	readonly requiresAgentBrowser: boolean;
 }
 
 const MIN_DEV_SHM_AVAILABLE_BYTES = 256 * 1024 * 1024;
@@ -201,7 +208,9 @@ function readTrustedConfigFields(parsed: Record<string, unknown>): UpstreamLaunc
 	const parsedArgs = parseJsonArgsField(parsed.args);
 	const proxy = readTrimmedStringField(parsed, "proxy");
 	const proxyBypass = readTrimmedStringField(parsed, "proxyBypass");
+	const executablePath = readTrimmedStringField(parsed, "executablePath");
 	return {
+		...(executablePath !== undefined ? { executablePath } : {}),
 		...(parsedArgs !== undefined ? { args: parsedArgs } : {}),
 		...(proxy !== undefined ? { proxy } : {}),
 		...(proxyBypass !== undefined ? { proxyBypass } : {}),
@@ -211,49 +220,106 @@ function readTrustedConfigFields(parsed: Record<string, unknown>): UpstreamLaunc
 	};
 }
 
+function upstreamHome(env: NodeJS.ProcessEnv): string {
+	return firstNonEmpty(env.HOME, env.USERPROFILE) ?? homedir();
+}
+
+function configHasDirectUnsupportedOptions(parsed: Record<string, unknown>): boolean {
+	const hasNonEmptyValue = (value: unknown): boolean => {
+		if (value === undefined || value === null || value === false) {
+			return false;
+		}
+		if (typeof value === "string") {
+			return value.trim().length > 0;
+		}
+		if (Array.isArray(value)) {
+			return value.length > 0;
+		}
+		if (isRecord(value)) {
+			return Object.keys(value).length > 0;
+		}
+		return true;
+	};
+	return [
+		"caCert",
+		"webgpu",
+		"extensions",
+		"initScripts",
+		"enable",
+		"allowFileAccess",
+		"executablePath",
+	].some((key) => hasNonEmptyValue(parsed[key]));
+}
+
 function readAgentBrowserJsonConfig(
 	path: string,
 	projectAllowlistOnly: boolean,
-): UpstreamLaunchConfig {
+	strict = false,
+): LoadedUpstreamConfig {
 	if (!existsSync(path)) {
-		return {};
+		if (strict) {
+			throw new Error(`Agent-browser config not found: ${path}`);
+		}
+		return { config: {}, requiresAgentBrowser: false };
 	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(readFileSync(path, "utf8"));
-	} catch {
-		return {};
+	} catch (error) {
+		if (strict) {
+			if (error instanceof SyntaxError) {
+				throw new Error(`Invalid JSON in agent-browser config ${path}`, { cause: error });
+			}
+			const message = error instanceof Error ? error.message : String(error);
+			throw new Error(`Failed to read agent-browser config ${path}: ${message}`, { cause: error });
+		}
+		return { config: {}, requiresAgentBrowser: false };
 	}
 	if (!isRecord(parsed)) {
-		return {};
+		if (strict) {
+			throw new Error(`Agent-browser config ${path} must contain a JSON object.`);
+		}
+		return { config: {}, requiresAgentBrowser: false };
 	}
 	const userAgent = readTrimmedStringField(parsed, "userAgent");
 	return {
-		...(userAgent !== undefined ? { userAgent } : {}),
-		...(projectAllowlistOnly
-			? {}
-			: {
-					...readTrustedConfigFields(parsed),
-					...(typeof parsed.namespace === "string" ? { namespace: parsed.namespace } : {}),
-				}),
+		config: {
+			...(userAgent !== undefined ? { userAgent } : {}),
+			...(projectAllowlistOnly
+				? {}
+				: {
+						...readTrustedConfigFields(parsed),
+						...(typeof parsed.namespace === "string" ? { namespace: parsed.namespace } : {}),
+					}),
+		},
+		requiresAgentBrowser: !projectAllowlistOnly && configHasDirectUnsupportedOptions(parsed),
 	};
 }
 
 function mergeUpstreamConfigLayers(
 	env: NodeJS.ProcessEnv,
 	cwd: string | undefined,
-): UpstreamLaunchConfig {
+): LoadedUpstreamConfig {
 	const explicitConfig = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
 	if (explicitConfig !== undefined) {
-		return readAgentBrowserJsonConfig(explicitConfig, false);
+		const path = resolveNativePath(expandHome(explicitConfig), cwd ?? resolveWorkingDirectory());
+		return readAgentBrowserJsonConfig(path, false, true);
 	}
-	const homeLayer = hasText(env.HOME)
-		? readAgentBrowserJsonConfig(join(env.HOME, ".agent-browser", "config.json"), false)
-		: {};
+	const homeLayer = readAgentBrowserJsonConfig(
+		join(upstreamHome(env), ".agent-browser", "config.json"),
+		false,
+	);
 	const projectLayer = hasText(cwd)
 		? readAgentBrowserJsonConfig(join(cwd, "agent-browser.json"), true)
-		: {};
-	return { ...homeLayer, ...projectLayer };
+		: { config: {}, requiresAgentBrowser: false };
+	return {
+		config: { ...homeLayer.config, ...projectLayer.config },
+		requiresAgentBrowser: homeLayer.requiresAgentBrowser,
+	};
+}
+
+export function upstreamExecutablePath(env: NodeJS.ProcessEnv, cwd: string): string | undefined {
+	return mergeUpstreamConfigLayers(env, cwd).config.executablePath;
 }
 
 export function resolveUpstreamNamespace(
@@ -264,15 +330,13 @@ export function resolveUpstreamNamespace(
 	if (env.AGENT_BROWSER_NAMESPACE !== undefined) {
 		return env.AGENT_BROWSER_NAMESPACE;
 	}
-	const explicit = env.AGENT_BROWSER_CONFIG;
-	if (explicit === undefined && home.length === 0) {
-		return "";
+	const explicit = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
+	if (explicit !== undefined) {
+		const path = resolveNativePath(expandHome(explicit), cwd);
+		return readAgentBrowserJsonConfig(path, false, true).config.namespace ?? "";
 	}
-	const path = resolveNativePath(
-		explicit ?? [home, ".agent-browser", "config.json"].join(sep),
-		cwd,
-	);
-	return readAgentBrowserJsonConfig(path, false).namespace ?? "";
+	const path = join(home.length > 0 ? home : upstreamHome(env), ".agent-browser", "config.json");
+	return readAgentBrowserJsonConfig(path, false).config.namespace ?? "";
 }
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
@@ -295,12 +359,13 @@ function sanitizeProxyServer(rawProxy: string): {
 	const schemeIdx = rawProxy.indexOf("://");
 	const scheme = schemeIdx >= 0 ? rawProxy.slice(0, schemeIdx + 3) : "";
 	const afterScheme = schemeIdx >= 0 ? rawProxy.slice(schemeIdx + 3) : rawProxy;
-	const slashIdx = afterScheme.indexOf("/");
-	const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
-	const atIdx = authority.lastIndexOf("@");
+	const atIdx = afterScheme.lastIndexOf("@");
 	if (atIdx >= 0) {
+		const authorityAndPath = afterScheme.slice(atIdx + 1);
+		const slashIdx = authorityAndPath.indexOf("/");
+		const authority = slashIdx >= 0 ? authorityAndPath.slice(0, slashIdx) : authorityAndPath;
 		return {
-			server: trimProxyTrailingSlashes(`${scheme}${afterScheme.slice(atIdx + 1)}`),
+			server: trimProxyTrailingSlashes(`${scheme}${authority}`),
 			hasCredentials: true,
 		};
 	}
@@ -352,7 +417,7 @@ export function resolveUpstreamLaunchFlags(
 	env: NodeJS.ProcessEnv = process.env,
 	cwd?: string,
 ): UpstreamLaunchFlagsResult {
-	const merged = mergeUpstreamConfigLayers(env, cwd);
+	const { config: merged } = mergeUpstreamConfigLayers(env, cwd);
 	const proxyResult = resolveProxyLaunchFlags(env, merged);
 	const flags = [...proxyResult.flags];
 	const userAgent = firstNonEmpty(env.AGENT_BROWSER_USER_AGENT, merged.userAgent);
@@ -369,6 +434,25 @@ export function resolveUpstreamLaunchFlags(
 	const envArgs = firstNonEmpty(env.AGENT_BROWSER_ARGS);
 	flags.push(...(envArgs !== undefined ? splitAgentBrowserArgs(envArgs) : (merged.args ?? [])));
 	return { flags, hasProxyAuth: proxyResult.hasProxyAuth };
+}
+
+export function upstreamLaunchRequiresAgentBrowser(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd?: string,
+): boolean {
+	if (
+		isTruthyEnvFlag(env.AGENT_BROWSER_WEBGPU) ||
+		isTruthyEnvFlag(env.AGENT_BROWSER_ALLOW_FILE_ACCESS) ||
+		[
+			"AGENT_BROWSER_CA_CERT",
+			"AGENT_BROWSER_EXTENSIONS",
+			"AGENT_BROWSER_INIT_SCRIPTS",
+			"AGENT_BROWSER_ENABLE",
+		].some((key) => hasText(env[key]))
+	) {
+		return true;
+	}
+	return mergeUpstreamConfigLayers(env, cwd).requiresAgentBrowser;
 }
 
 export function buildUpstreamLaunchFlags(

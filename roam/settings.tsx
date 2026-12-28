@@ -45,6 +45,7 @@ import {
 	type SettingsChange,
 	type SwitchChange,
 	switched,
+	webSearchEnabled,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
 
@@ -56,10 +57,13 @@ type Update = (change: Change) => void;
 type ProfileEditor = {
 	value: string | undefined;
 	edit: (value: string) => void;
+	started: () => void;
 	settled: (saved: boolean) => void;
 };
 
-type ProfileDraft = { readonly held: object; readonly value: string } | undefined;
+type ProfileDraft =
+	| { readonly held: object; readonly value: string; readonly base: string }
+	| undefined;
 
 export function visibleProfileValue(
 	draft: ProfileDraft,
@@ -75,7 +79,9 @@ export function editProfileDraft(
 	sharedProfile: string,
 	pending: boolean,
 ): ProfileDraft {
-	return !pending && next === sharedProfile ? undefined : { held, value: next };
+	return !pending && next === sharedProfile
+		? undefined
+		: { held, value: next, base: sharedProfile };
 }
 
 export function settleProfileDraft(
@@ -87,6 +93,22 @@ export function settleProfileDraft(
 ): ProfileDraft {
 	const match = saved ? submitted : live;
 	return current?.held === held && current.value === match ? undefined : current;
+}
+
+function staleProfileDraft(
+	draft: ProfileDraft,
+	held: object,
+	sharedProfile: string | undefined,
+	pending: boolean,
+): boolean {
+	return (
+		draft !== undefined &&
+		draft.held === held &&
+		!pending &&
+		sharedProfile !== undefined &&
+		draft.base !== sharedProfile &&
+		profileName(draft.value) === sharedProfile
+	);
 }
 
 export function BrowserMake({ overrides, ...props }: Make): ReactNode {
@@ -109,14 +131,20 @@ function FromThing({ thing, ...props }: Make & { thing: ThingId }) {
 	return start === undefined ? null : <MakeForm {...props} start={start} />;
 }
 
-function changed(input: BrowserInput, change: Change): BrowserInput {
-	return "tool" in change
-		? { ...input, disabled: switched(input.disabled, change.tool, change.on) }
-		: { ...input, ...change };
+export function applyChange(input: BrowserInput, change: Change): BrowserInput {
+	if ("tool" in change) {
+		const disabled = switched(input.disabled, change.tool, change.on);
+		const searchProvider =
+			change.tool === "web_search" && change.on && input.searchProvider === "off"
+				? "auto"
+				: input.searchProvider;
+		return { ...input, disabled, searchProvider };
+	}
+	return { ...input, ...change };
 }
 
 function profileProblem(name: string): "profileLength" | "profileCharacters" | undefined {
-	if (name.length > PROFILE_LIMIT) {
+	if (Array.from(name).length > PROFILE_LIMIT) {
 		return "profileLength";
 	}
 	if (!PROFILE_PATTERN.test(name)) {
@@ -141,7 +169,7 @@ function MakeForm({ blocked, onState, prefill, start }: Make & { start: BrowserI
 		if (problem === undefined) {
 			remember(draft);
 		}
-		set((before) => changed(before, change));
+		set((before) => applyChange(before, change));
 	}
 	useMakeState(
 		onState,
@@ -182,6 +210,11 @@ function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">
 		sharedProfile: useAction(held),
 		searchProvider: useAction(held),
 	};
+	const profileAction = actions.sharedProfile;
+	const [dismissedProfileError, setDismissedProfileError] = useState<string>();
+	if (staleProfileDraft(draft, held, sharedProfile, profileAction.pending)) {
+		setDraft(undefined);
+	}
 	if (
 		!disabled ||
 		defaultMode === undefined ||
@@ -190,14 +223,27 @@ function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">
 	) {
 		return null;
 	}
+	const profileError =
+		profileAction.error !== undefined && profileAction.error === dismissedProfileError
+			? undefined
+			: profileAction.error;
+	const shownActions: Actions =
+		profileError === profileAction.error
+			? actions
+			: { ...actions, sharedProfile: { ...profileAction, error: profileError } };
 	return (
 		<LiveRows
-			actions={actions}
+			actions={shownActions}
 			edit={edit}
 			draft={{
 				value: visibleProfileValue(draft, held, sharedProfile),
-				edit: (next) =>
-					setDraft(editProfileDraft(held, next, sharedProfile, actions.sharedProfile.pending)),
+				edit: (next) => {
+					if (profileAction.error !== undefined) {
+						setDismissedProfileError(profileAction.error);
+					}
+					setDraft(editProfileDraft(held, next, sharedProfile, profileAction.pending));
+				},
+				started: () => setDismissedProfileError(undefined),
 				settled: (saved) => {
 					const live = latestProfile.current;
 					setDraft((current) => settleProfileDraft(current, held, saved, draft?.value, live));
@@ -219,7 +265,7 @@ function LiveRows({
 	edit: Settings["held"]["can"]["edit"];
 	draft: ProfileEditor;
 }) {
-	const [shown, guess] = useOptimistic(input, changed);
+	const [shown, guess] = useOptimistic(input, applyChange);
 	function update(change: Change) {
 		if (!edit) {
 			return;
@@ -233,6 +279,9 @@ function LiveRows({
 				await actions[change.tool].run((ctx) => edit.switchTool(change, ctx));
 			} else {
 				const key = setting(change);
+				if (key === "sharedProfile") {
+					draft.started();
+				}
 				const result = await actions[key].run((ctx) => edit.setSettings(change, ctx));
 				if (key === "sharedProfile" && result.kind !== "busy") {
 					draft.settled(result.kind === "done");
@@ -272,7 +321,8 @@ const labels = {
 	browser: ["browser", "browserNote"],
 	web_search: ["webSearch", "searchNote"],
 } as const;
-function Tools({ input, actions, update }: Rows) {
+function Tools(props: Rows) {
+	const { input, actions, update } = props;
 	const { t } = useMessages(messages);
 	const Row = actions ? SwitchRow : CheckRow;
 	return (
@@ -284,12 +334,33 @@ function Tools({ input, actions, update }: Rows) {
 						<Row
 							label={t(labels[tool][0])}
 							description={t(labels[tool][1])}
-							checked={!input.disabled.includes(tool)}
+							checked={
+								tool === "web_search" ? webSearchEnabled(input) : !input.disabled.includes(tool)
+							}
 							data={{ "data-switch": tool }}
 							disabled={actions?.[tool].pending === true}
 							{...(update ? { onChange: (on: boolean) => update({ tool, on }) } : {})}
 						/>
 						<RowError action={actions?.[tool]} />
+						{tool === "web_search" && webSearchEnabled(input) ? (
+							<Fragment>
+								<PickRow<BrowserInput["searchProvider"]>
+									presentation="dropdown"
+									label={t("provider")}
+									description={t("providerNote")}
+									pending={actions?.searchProvider.pending === true}
+									value={input.searchProvider}
+									options={PROVIDERS.map((value) => ({ value, label: t(value) }))}
+									{...(update
+										? {
+												onPick: (searchProvider: BrowserInput["searchProvider"]) =>
+													update({ searchProvider }),
+											}
+										: {})}
+								/>
+								<RowError action={actions?.searchProvider} />
+							</Fragment>
+						) : null}
 					</Fragment>
 				))}
 				<ManageRow
@@ -344,7 +415,7 @@ function Choices<V extends string>({
 	);
 }
 
-function BrowserRows(props: Rows) {
+function BrowserRows(props: Rows): ReactNode {
 	const { input, actions, busy, update } = props;
 	const { t } = useMessages(messages);
 	return (
@@ -352,40 +423,23 @@ function BrowserRows(props: Rows) {
 			<RowNote>{t("toolsNote")}</RowNote>
 			<Tools {...props} />
 			<RowHeading>{t("mode")}</RowHeading>
-			<Choices<BrowserInput["defaultMode"]>
-				value={input.defaultMode}
-				pending={actions?.defaultMode.pending === true}
-				options={[
-					{ value: "shared", name: t("shared"), note: t("sharedNote") },
-					{ value: "ephemeral", name: t("ephemeral"), note: t("ephemeralNote") },
-				]}
-				pick={update ? (defaultMode) => update({ defaultMode }) : undefined}
-			/>
-			<Problem text={actions?.defaultMode.error} />
-			{input.defaultMode === "shared" ? <Profile {...props} /> : null}
-			{input.disabled.includes("web_search") ? null : (
-				<RowList>
-					<PickRow<BrowserInput["searchProvider"]>
-						label={t("provider")}
-						value={input.searchProvider}
-						options={PROVIDERS.map((value) => ({ value, label: t(value) }))}
-						{...(update && actions?.searchProvider.pending !== true
-							? {
-									onPick: (searchProvider: BrowserInput["searchProvider"]) =>
-										update({ searchProvider }),
-								}
-							: {})}
-					/>
-				</RowList>
-			)}
-			<Problem text={actions?.searchProvider.error} />
-			{input.searchProvider === "off" && !input.disabled.includes("web_search") ? (
-				<RowNote>{t("offNote")}</RowNote>
-			) : null}
+			<div>
+				<Choices<BrowserInput["defaultMode"]>
+					value={input.defaultMode}
+					pending={actions?.defaultMode.pending === true}
+					options={[
+						{ value: "shared", name: t("shared"), note: t("sharedNote") },
+						{ value: "ephemeral", name: t("ephemeral"), note: t("ephemeralNote") },
+					]}
+					pick={update ? (defaultMode) => update({ defaultMode }) : undefined}
+				/>
+				<Problem text={actions?.defaultMode.error} />
+				{input.defaultMode === "shared" ? <Profile {...props} /> : null}
+			</div>
 		</Stack>
 	);
 }
-const PROVIDERS = ["auto", "exa", "brave", "off"] as const;
+const PROVIDERS = ["auto", "exa", "brave"] as const;
 
 function Problem({ text }: { text: string | undefined }) {
 	return text === undefined ? null : <ErrorLine text={text} />;
@@ -417,7 +471,7 @@ export function Profile({
 			update({ sharedProfile: typed });
 		}
 	};
-	if (actions && !update) {
+	if (!update) {
 		return (
 			<RowList>
 				<ValueRow
@@ -429,31 +483,31 @@ export function Profile({
 	}
 	return (
 		<>
-			<div inert={!update}>
-				<RowList>
-					<InputRow
-						label={t("profile")}
-						value={value}
-						placeholder={t("defaultProfile")}
-						onChange={draft?.edit ?? ((sharedProfile) => update?.({ sharedProfile }))}
-						{...(actions ? { onSubmit: save } : {})}
-						end={
-							action && (action.pending || typed !== input.sharedProfile) ? (
-								<Button
-									density="compact"
-									hierarchy="secondary"
-									pending={action.pending}
-									disabled={issue !== undefined}
-									onClick={save}
-								>
-									{t("save")}
-								</Button>
-							) : null
-						}
-					/>
-				</RowList>
-			</div>
-			<Problem text={issue === undefined ? action?.error : t(issue)} />
+			<RowList>
+				<InputRow
+					label={t("profile")}
+					value={value}
+					placeholder={t("defaultProfile")}
+					onChange={draft?.edit ?? ((sharedProfile) => update({ sharedProfile }))}
+					{...(actions ? { onSubmit: save } : {})}
+					end={
+						action && (action.pending || typed !== input.sharedProfile) ? (
+							<Button
+								density="compact"
+								hierarchy="secondary"
+								pending={action.pending}
+								disabled={issue !== undefined}
+								onClick={save}
+							>
+								{t("save")}
+							</Button>
+						) : null
+					}
+				/>
+			</RowList>
+			{actions === undefined ? null : (
+				<Problem text={issue === undefined ? action?.error : t(issue)} />
+			)}
 		</>
 	);
 }

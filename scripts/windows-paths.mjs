@@ -1,4 +1,12 @@
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+	closeSync,
+	fstatSync,
+	openSync,
+	readFileSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { basename, delimiter, dirname, extname, isAbsolute, join, parse } from "node:path";
 
 /** @param {string} path */
@@ -85,6 +93,75 @@ export function* absolutePathDirectories(env) {
 	}
 }
 
+/** @param {string} candidate @returns {string | undefined} */
+function existingRealPath(candidate) {
+	try {
+		return realpathSync(candidate);
+	} catch {
+		return;
+	}
+}
+
+/**
+ * pnpm's Windows `.cmd` shim points at its global store instead of a sibling node_modules folder.
+ * Resolve the package root from that shim target only.
+ * @param {string} shimDir
+ * @returns {string | undefined}
+ */
+function pnpmShimPackageRoot(shimDir) {
+	let content;
+	try {
+		content = readFileSync(join(shimDir, "agent-browser.cmd"), "utf8");
+	} catch {
+		return;
+	}
+	const shimRoot = shimDir.replaceAll("\\", "/").replace(/\/+$/u, "");
+	/** @type {string[]} */
+	const tokens = [];
+	for (const match of content.matchAll(/"([^"\r\n]+)"/gu)) {
+		const token = match[1];
+		if (token !== undefined) {
+			tokens.push(token);
+		}
+	}
+	for (const match of content.matchAll(
+		/(?:^|\s)([^\s"']*node_modules[\\/]agent-browser[\\/][^\s"']*)/giu,
+	)) {
+		const token = match[1];
+		if (token !== undefined) {
+			tokens.push(token);
+		}
+	}
+	for (const token of tokens) {
+		const normalized = token.replaceAll("\\", "/").replace(/%~dp0|%dp0%/giu, () => `${shimRoot}/`);
+		const root = /^(.*?node_modules\/agent-browser)(?:\/|$)/iu.exec(normalized)?.[1];
+		if (root === undefined) {
+			continue;
+		}
+		const candidate =
+			/^[A-Za-z]:\//u.test(root) || root.startsWith("/") ? root : join(shimDir, root);
+		const real = existingRealPath(candidate);
+		if (real !== undefined) {
+			return real;
+		}
+	}
+	return;
+}
+
+/** @param {string} packageRoot
+ * @param {NodeJS.Architecture} arch
+ */
+function nativeExecutableInPackageRoot(packageRoot, arch) {
+	// Match the published npm layout as data. Never load the package's resolver into Pi.
+	for (const candidate of arch === "arm64" ? ["arm64", "x64"] : ["x64"]) {
+		const exe = join(packageRoot, "bin", `agent-browser-win32-${candidate}.exe`);
+		if (isWindowsExecutable(exe)) {
+			return exe;
+		}
+	}
+	return resolveHoistedNativeExecutable(packageRoot);
+}
+
 /** @param {string} shimDir
  * @param {NodeJS.Architecture} arch
  */
@@ -94,20 +171,19 @@ function resolveNpmNativeExecutable(shimDir, arch) {
 	}
 	const modules =
 		basename(shimDir).toLowerCase() === ".bin" ? dirname(shimDir) : join(shimDir, "node_modules");
-	let packageRoot;
-	try {
-		packageRoot = realpathSync(join(modules, "agent-browser"));
-	} catch {
-		return;
-	}
-	// Match the published npm layout as data. Never load the package's resolver into Pi.
-	for (const candidate of arch === "arm64" ? ["arm64", "x64"] : ["x64"]) {
-		const exe = join(packageRoot, "bin", `agent-browser-win32-${candidate}.exe`);
-		if (isWindowsExecutable(exe)) {
-			return exe;
+	for (const packageRoot of [
+		existingRealPath(join(modules, "agent-browser")),
+		pnpmShimPackageRoot(shimDir),
+	]) {
+		if (packageRoot === undefined) {
+			continue;
+		}
+		const executable = nativeExecutableInPackageRoot(packageRoot, arch);
+		if (executable !== undefined) {
+			return executable;
 		}
 	}
-	return resolveHoistedNativeExecutable(packageRoot);
+	return;
 }
 
 /** @param {string} packageRoot */

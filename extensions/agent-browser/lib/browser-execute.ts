@@ -4,8 +4,7 @@ import type {
 	ExtensionAPI,
 	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
-import { isCrossMachineMove } from "../../../src/portable/logical-state.js";
-import { getLocalMachineId } from "./machine-id.js";
+import { isRecord } from "../../../src/portable/schemas.js";
 import { withTabProfileLock } from "./profile-lock.js";
 import { publishBrowserState, restoredSharedProfile } from "./browser-state.js";
 import { isTrustedDirectory } from "./config-layers.js";
@@ -18,11 +17,15 @@ import {
 	buildPlainTextResult,
 	buildSpillResult,
 	collectScreenshotPaths,
-	MAX_BATCH_IMAGES,
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
 } from "./browser-output.js";
-import { isExistingDirectory, loadConfig, resolvePathSafe, type BrowserConfig } from "./config.js";
+import {
+	isExistingDirectory,
+	loadConfig,
+	resolveWorkingDirectory,
+	type BrowserConfig,
+} from "./config.js";
 import {
 	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
@@ -32,8 +35,7 @@ import {
 } from "./process.js";
 import { redactArgv, redactText } from "../../../src/portable/redact.js";
 import {
-	buildFreshSessionName,
-	isRootFreshSession,
+	buildRootSessionName,
 	managedHostReady,
 	planSessionRoute,
 	resolveExecutionCwd,
@@ -59,26 +61,39 @@ import {
 	daemonInventory,
 	type DaemonInventory,
 	closeSucceeded,
-	inspectActiveDaemonPid,
-	inventoryEnv,
 	invalidateTabBinding,
+	inventoryEnv,
+	readLiveAttachmentRecord,
 	recordCommandApproval,
-	replayApproval,
 	runSharedConfirmation,
+	scopedMarkerPath,
+	setSharedProfileSelection,
 } from "./shared-session.js";
+import {
+	coalesceFreshVerification,
+	isApprovalResolutionCommand,
+	resolveFreshCallState,
+} from "./fresh-session.js";
+import { compactCommandSummary, replayApproval } from "../../../src/portable/approval.js";
 import { renderOverflow } from "./spill.js";
-import { readLocalSessionMarker } from "./tab-sync.js";
-import { hasText, pickNonEmpty } from "../../../src/portable/browser-output.js";
+import {
+	readLocalSessionMarker,
+	type PendingApproval,
+	type SharedSessionRecord,
+} from "./tab-sync.js";
+import { MAX_BATCH_IMAGES, hasText, pickNonEmpty } from "../../../src/portable/browser-output.js";
 import {
 	canReattach,
 	classifyTabAction,
 	extractParsedTabSyncEvents,
 	parseProcessJson,
+	readResponseData,
 	reportsTabGone,
 } from "../../../src/portable/tab-sync.js";
 
 interface CallContext extends BrowserOutputContext {
 	readonly profileOverride: string | undefined;
+	readonly profileCleared: boolean;
 	readonly runtime: BrowserToolRuntime;
 	readonly projectTrusted: boolean;
 	readonly params: AgentBrowserParams;
@@ -88,6 +103,7 @@ interface CallContext extends BrowserOutputContext {
 	readonly sessionId: string;
 	readonly rootSessionId: string;
 	readonly managedFreshSession: string | undefined;
+	readonly freshNeedsLivenessCheck: boolean;
 	readonly inventory: DaemonInventory;
 	readonly freshKey: string;
 	readonly readOnlyInvocation: boolean;
@@ -172,6 +188,9 @@ function createOverflowRenderer(
 			cwd: ctx.cwd,
 			...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
 			...(hasText(ctx.parsed.subcommand) ? { subcommand: ctx.parsed.subcommand } : {}),
+			...(ctx.parsed.batchCommands !== undefined
+				? { batchCommands: ctx.parsed.batchCommands }
+				: {}),
 			maxScreenshots: MAX_BATCH_IMAGES,
 			...(isImageCommand
 				? {
@@ -224,6 +243,7 @@ function syncSharedTabsAfterRun(
 
 interface RoutedRunResult {
 	readonly parked?: boolean;
+	readonly approvalReplayed?: boolean;
 	readonly proc: RunProcessResult;
 	readonly useJsonEnvelope: boolean;
 	readonly tabSyncWarning?: string;
@@ -239,6 +259,15 @@ interface SharedRunRequest {
 
 function approvalResult(proc: RunProcessResult): RoutedRunResult {
 	return { proc, useJsonEnvelope: true, parked: true };
+}
+
+function replayPendingApproval(ctx: CallContext, pending: PendingApproval): RoutedRunResult {
+	const proc = replayApproval(
+		pending,
+		pending.commandSummary,
+		compactCommandSummary(ctx.redactedArgs),
+	);
+	return { ...approvalResult(proc), approvalReplayed: true };
 }
 
 async function runWithSharedTab(
@@ -258,6 +287,7 @@ async function runWithSharedTab(
 			}),
 			forceReattach ? undefined : precheckDaemonPid?.(),
 		]);
+		const summary = compactCommandSummary(ctx.redactedArgs);
 		return ensureSessionAttachedLocked({
 			ownerPid: ctx.ownerPid,
 			sessionName,
@@ -266,6 +296,7 @@ async function runWithSharedTab(
 			env: childEnv,
 			background: req.background,
 			forceReattach,
+			...(summary === undefined ? {} : { commandSummary: summary }),
 			...(precheckedDaemonPid !== undefined ? { precheckedDaemonPid } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		});
@@ -287,6 +318,105 @@ async function runWithSharedTab(
 	}
 	const reattachApproval = await attach(true);
 	return reattachApproval === undefined ? run() : approvalResult(reattachApproval);
+}
+
+interface SharedOwnerRoot {
+	readonly sessionName: string;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+}
+
+interface AttachedSharedState {
+	readonly path: string;
+	readonly record: SharedSessionRecord;
+	readonly expired: boolean;
+	readonly precheckDaemonPid?: () => Promise<number | null>;
+}
+
+async function confirmOrDenyShared(
+	ctx: CallContext,
+	root: SharedOwnerRoot,
+	state: AttachedSharedState,
+	command: "confirm" | "deny",
+	run: () => Promise<RoutedRunResult>,
+): Promise<RoutedRunResult> {
+	const id = ctx.parsed.subcommand;
+	const expiredId = ctx.runtime.ledger?.current?.expiredApprovalId;
+	const pending = state.record.pendingApproval;
+	// A colliding local action must never be approved, but the verified
+	// local slot may be cancelled so the session can continue.
+	const blocked =
+		expiredId !== undefined && id === expiredId && (command === "confirm" || pending?.id !== id);
+	let approvalDenied = false;
+	try {
+		return await runSharedConfirmation({
+			...state,
+			...root,
+			confirmationId: id,
+			command,
+			expired: state.expired || blocked,
+			onDenied: () => {
+				approvalDenied = true;
+			},
+			run,
+		});
+	} finally {
+		publishBrowserState(ctx, { path: state.path, approvalDenied });
+	}
+}
+
+async function runAttachedShared(
+	req: SharedRunRequest,
+	ctx: CallContext,
+	root: SharedOwnerRoot,
+	state: AttachedSharedState,
+	run: () => Promise<RoutedRunResult>,
+): Promise<RoutedRunResult> {
+	const { path } = state;
+	const command = ctx.parsed.command;
+	const pending = state.record.pendingApproval;
+	ctx.runtime.ledger?.checkApprovalAction(pending);
+	if (isApprovalResolutionCommand(command)) {
+		return confirmOrDenyShared(ctx, root, state, command, run);
+	}
+	if (pending !== undefined) {
+		publishBrowserState(ctx, { path });
+		return replayPendingApproval(ctx, pending);
+	}
+	const dispatchLocked = async () => {
+		const result = await run();
+		const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
+		const summary = compactCommandSummary(ctx.redactedArgs);
+		const parked = await recordCommandApproval({
+			...root,
+			path,
+			proc: result.proc,
+			parsed: ctx.parsed,
+			...(summary === undefined ? {} : { commandSummary: summary }),
+		});
+		return { ...result, parked, ...(warning === undefined ? {} : { tabSyncWarning: warning }) };
+	};
+	const dispatch = async () => {
+		if (command !== "tab" && (command !== "batch" || ctx.readOnlyInvocation)) {
+			return dispatchLocked();
+		}
+		const marker = readLocalSessionMarker(path);
+		return withTabProfileLock(
+			marker?.port === undefined ? undefined : marker.profileDir,
+			dispatchLocked,
+			ctx.signal,
+		);
+	};
+	const result = await (ctx.parsed.readsExplicitUrl
+		? dispatch()
+		: runWithSharedTab(req, dispatch, state.precheckDaemonPid));
+	const action = classifyTabAction(ctx.parsed.command, ctx.parsed.subcommand);
+	publishBrowserState(ctx, {
+		path,
+		freshApprovalRecorded: result.parked === true && result.approvalReplayed !== true,
+		...(action === undefined ? {} : { tabAction: action }),
+	});
+	return result;
 }
 
 async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResult> {
@@ -324,148 +454,101 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			...(hasText(ctx.profileOverride) ? { profileOverride: ctx.profileOverride } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		},
-		async (state) => {
-			const { path } = state;
-			const command = ctx.parsed.command;
-			const pending = state.record.pendingApproval;
-			ctx.runtime.ledger?.checkApprovalAction(pending);
-			if (command === "confirm" || command === "deny") {
-				const id = ctx.parsed.subcommand;
-				const expiredId = ctx.runtime.ledger?.current?.expiredApprovalId;
-				// A colliding local action must never be approved, but the verified
-				// local slot may be cancelled so the session can continue.
-				const blocked =
-					expiredId !== undefined &&
-					id === expiredId &&
-					(command === "confirm" || pending?.id !== id);
-				let approvalDenied = false;
-				try {
-					return await runSharedConfirmation({
-						...state,
-						...root,
-						confirmationId: id,
-						expired: state.expired || blocked,
-						onDenied: () => {
-							approvalDenied = true;
-						},
-						run,
-					});
-				} finally {
-					publishBrowserState(ctx, { path, approvalDenied });
-				}
-			}
-			if (pending !== undefined) {
-				publishBrowserState(ctx, { path });
-				return approvalResult(replayApproval(pending));
-			}
-			const dispatchLocked = async () => {
-				const result = await run();
-				const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
-				const parked = await recordCommandApproval({
-					...root,
-					path,
-					proc: result.proc,
-					parsed: ctx.parsed,
-				});
-				return { ...result, parked, ...(warning === undefined ? {} : { tabSyncWarning: warning }) };
-			};
-			const dispatch = async () => {
-				if (command !== "tab" && (command !== "batch" || ctx.readOnlyInvocation)) {
-					return dispatchLocked();
-				}
-				const marker = readLocalSessionMarker(path);
-				return withTabProfileLock(
-					marker?.port === undefined ? undefined : marker.profileDir,
-					dispatchLocked,
-					ctx.signal,
-				);
-			};
-			const result = await (ctx.parsed.readsExplicitUrl
-				? dispatch()
-				: runWithSharedTab(req, dispatch, state.precheckDaemonPid));
-			const action = classifyTabAction(ctx.parsed.command, ctx.parsed.subcommand);
-			publishBrowserState(ctx, {
-				path,
-				freshApprovalRecorded: result.parked === true,
-				...(action === undefined ? {} : { tabAction: action }),
-			});
-			return result;
-		},
+		(state) => runAttachedShared(req, ctx, root, state, run),
 	);
 }
 
-function resolveManagedFreshSession(
-	sessionMode: AgentBrowserParams["sessionMode"],
-	parsed: ParsedArgv,
+function resolveProfileSelection(
+	params: AgentBrowserParams,
+	runtime: BrowserToolRuntime,
+	sessionId: string,
 	rootSessionId: string,
-	activeFreshSessions: ReadonlyMap<string, string>,
-	freshKey: string,
-): string | undefined {
-	if (
-		sessionMode !== "fresh" ||
-		hasText(parsed.explicitSession) ||
-		parsed.isInspection ||
-		parsed.isStatelessLocal
-	) {
-		return undefined;
+	rootMarker: ReturnType<typeof readLocalSessionMarker>,
+): { readonly profileOverride: string | undefined; readonly profileCleared: boolean } {
+	// Fresh and explicit upstream routes take precedence over any profile override.
+	const hasProfileParam = params.profile !== undefined;
+	const trimmed = params.profile?.trim();
+	const explicitProfile = hasText(trimmed) ? trimmed : undefined;
+	const profileCleared = hasProfileParam && explicitProfile === undefined;
+	if (profileCleared) {
+		return { profileOverride: undefined, profileCleared: true };
 	}
-	const active = activeFreshSessions.get(freshKey);
-	return parsed.isCloseAll ? active : (active ?? buildFreshSessionName(rootSessionId));
+	const profileOverride =
+		explicitProfile ??
+		restoredSharedProfile(runtime, sessionId, rootSessionId) ??
+		rootMarker?.sharedProfile;
+	return { profileOverride, profileCleared: false };
 }
 
 function buildCallContext(options: {
 	readonly cwd: string;
 	readonly params: AgentBrowserParams;
+	readonly parsed: ParsedArgv;
 	readonly ctx: ExtensionToolContext;
 	readonly runtime: BrowserToolRuntime;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal: AbortSignal | undefined;
 }): CallContext {
-	const { cwd, params, ctx, runtime, env, signal } = options;
+	const { cwd, params, parsed, ctx, runtime, env, signal } = options;
 	const projectTrusted = isTrustedDirectory(ctx, cwd);
 	const config = loadConfig({
 		cwd,
 		isProjectTrusted: projectTrusted,
 		env,
 	});
-	const parsed: ParsedArgv = parseArgv(
-		params.args,
-		params.stdin === undefined ? {} : { batchStdin: params.stdin },
-	);
 	const ownerPid = resolveOwnerPid(ctx);
 	const sessionId = ctx.sessionManager.getSessionId();
 	const rootSessionId = resolveRootSessionId(sessionId, env, ownerPid);
-	const inventory = daemonInventory(
-		cwd,
-		parsed.configPath === undefined
-			? env
-			: { ...env, AGENT_BROWSER_CONFIG: resolvePathSafe(parsed.configPath, cwd) },
-		parsed.namespace,
-	);
+	const inventory =
+		parsed.isInspection || parsed.isStatelessLocal
+			? { socketDir: "", namespace: "" }
+			: daemonInventory(
+					cwd,
+					parsed.configPath === undefined
+						? env
+						: { ...env, AGENT_BROWSER_CONFIG: parsed.configPath },
+					parsed.namespace,
+				);
 	const freshKey = sessionKey(rootSessionId, inventory);
-	const managedFreshSession = resolveManagedFreshSession(
-		params.sessionMode,
+	const rootMarker =
+		inventory.socketDir === ""
+			? undefined
+			: readLocalSessionMarker(
+					scopedMarkerPath(buildRootSessionName(rootSessionId), inventory, env),
+				);
+	const { profileOverride, profileCleared } = resolveProfileSelection(
+		params,
+		runtime,
+		sessionId,
+		rootSessionId,
+		rootMarker,
+	);
+	const fresh = resolveFreshCallState({
+		params,
 		parsed,
 		rootSessionId,
-		runtime.activeFreshSessions ?? new Map(),
+		sessionId,
+		runtime,
 		freshKey,
-	);
-	// Fresh and explicit upstream routes take precedence over any profile override.
-	const trimmed = params.profile?.trim();
-	const profileOverride = hasText(trimmed)
-		? trimmed
-		: restoredSharedProfile(runtime, sessionId, rootSessionId);
+		inventory,
+		env,
+		rootMarker,
+	});
 	const route: SessionRoute = planSessionRoute({
+		cwd,
 		parsed,
 		config: config.browser,
 		rootSessionId,
-		...(managedFreshSession !== undefined ? { freshSessionName: managedFreshSession } : {}),
+		...(fresh.managedFreshSession !== undefined
+			? { freshSessionName: fresh.managedFreshSession }
+			: {}),
 		...(hasText(profileOverride) ? { profileOverride } : {}),
 	});
 	return {
 		runtime,
 		projectTrusted,
 		profileOverride,
+		profileCleared,
 		parsed,
 		route,
 		params,
@@ -475,7 +558,8 @@ function buildCallContext(options: {
 		ownerPid,
 		sessionId,
 		rootSessionId,
-		managedFreshSession,
+		managedFreshSession: fresh.managedFreshSession,
+		freshNeedsLivenessCheck: fresh.freshNeedsLivenessCheck,
 		inventory,
 		freshKey,
 		readOnlyInvocation: parsed.isReadOnly,
@@ -562,14 +646,81 @@ function isSharedCloseRoute(callCtx: CallContext): boolean {
 	);
 }
 
+async function recordFreshApprovalAfterRun(
+	ctx: CallContext,
+	markerPath: string,
+	sessionName: string,
+	result: RoutedRunResult,
+): Promise<RoutedRunResult> {
+	const summary = compactCommandSummary(ctx.redactedArgs);
+	const parked = await recordCommandApproval({
+		path: markerPath,
+		sessionName,
+		cwd: ctx.cwd,
+		env: inventoryEnv(ctx.inventory, ctx.env),
+		proc: result.proc,
+		parsed: ctx.parsed,
+		...(summary === undefined ? {} : { commandSummary: summary }),
+	});
+	return parked ? { ...result, parked: true } : result;
+}
+
+async function runManagedFresh(
+	ctx: CallContext,
+	baseRun: () => Promise<RoutedRunResult>,
+	managedFreshSession: string,
+): Promise<RoutedRunResult> {
+	const markerPath = scopedMarkerPath(managedFreshSession, ctx.inventory, ctx.env);
+	const invEnv = inventoryEnv(ctx.inventory, ctx.env);
+	const { record, expired } = await readLiveAttachmentRecord({
+		path: markerPath,
+		sessionName: managedFreshSession,
+		cwd: ctx.cwd,
+		env: invEnv,
+	});
+	const pending = record?.pendingApproval;
+	ctx.runtime.ledger?.checkApprovalAction(pending);
+	const command = ctx.parsed.command;
+	if (isApprovalResolutionCommand(command)) {
+		if (expired) {
+			throw new Error("The shared browser approval expired. Retry the browser command.");
+		}
+		if (record !== undefined && pending !== undefined) {
+			return runSharedConfirmation({
+				path: markerPath,
+				sessionName: managedFreshSession,
+				cwd: ctx.cwd,
+				env: invEnv,
+				record,
+				expired: ctx.runtime.ledger?.current?.expiredApprovalId === pending.id,
+				confirmationId: ctx.parsed.subcommand,
+				command,
+				run: baseRun,
+			});
+		}
+	}
+	if (record === undefined || pending === undefined || ctx.parsed.isClose) {
+		const result = await baseRun();
+		if (result.parked === true || isApprovalResolutionCommand(command)) {
+			return result;
+		}
+		return recordFreshApprovalAfterRun(ctx, markerPath, managedFreshSession, result);
+	}
+	return replayPendingApproval(ctx, pending);
+}
+
 function dispatchManaged(
 	runtime: BrowserToolRuntime,
 	ctx: CallContext,
 	useJsonEnvelope: boolean,
 ): Promise<RoutedRunResult> {
 	const { parsed, route, managedFreshSession, inventory, ownerPid, env } = ctx;
-	const run = () => runRoutedBrowserProcess(ctx, useJsonEnvelope);
 	const sessionName = managedFreshSession ?? route.sessionName;
+	const baseRun = () => runRoutedBrowserProcess(ctx, useJsonEnvelope);
+	const run = () =>
+		route.isFresh && managedFreshSession !== undefined
+			? runManagedFresh(ctx, baseRun, managedFreshSession)
+			: baseRun();
 	if (parsed.explicitSession !== undefined || sessionName === undefined) {
 		return run();
 	}
@@ -586,7 +737,6 @@ function dispatchManaged(
 			root: ctx.rootSessionId,
 			sessionId: ctx.sessionId,
 			isClose: parsed.isClose,
-			bypass: route.kind === "direct" && route.effectiveMode === "bypass",
 			...(managedFreshSession !== undefined ? { freshKey: ctx.freshKey } : {}),
 			...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 		},
@@ -601,12 +751,6 @@ interface ExecuteBrowserOptions {
 	readonly params: AgentBrowserParams;
 	readonly signal: AbortSignal | undefined;
 	readonly ctx: ExtensionToolContext;
-}
-
-export function executeBrowser(
-	options: ExecuteBrowserOptions,
-): Promise<AgentToolResult<AgentBrowserDetails>> {
-	return executeBrowserInPass(options);
 }
 
 function errorToolResult(
@@ -668,90 +812,218 @@ function finalizeRoutedResult(
 	}
 }
 
-async function resumeFreshSession(ctx: CallContext): Promise<CallContext> {
-	const { runtime, route, rootSessionId, freshKey, inventory, cwd, env } = ctx;
-	const state = runtime.ledger?.current;
-	const name = state?.activeFreshSession;
-	if (
-		!route.isFresh ||
-		runtime.activeFreshSessions?.has(freshKey) === true ||
-		state?.rootId !== rootSessionId ||
-		state.sessionNamespace !== ctx.sessionId ||
-		name === undefined ||
-		isCrossMachineMove(state, getLocalMachineId()) ||
-		!isRootFreshSession(rootSessionId, name)
-	) {
+async function resumeFreshSession(ctx: CallContext): Promise<CallContext | undefined> {
+	const { runtime, rootSessionId, freshKey, managedFreshSession } = ctx;
+	if (managedFreshSession === undefined) {
 		return ctx;
 	}
-	const daemon = await inspectActiveDaemonPid(name, cwd, inventoryEnv(inventory, env));
-	if (daemon.status !== "live") {
+	const name =
+		runtime.activeFreshSessions?.get(freshKey) ??
+		(ctx.freshNeedsLivenessCheck
+			? await coalesceFreshVerification(ctx, managedFreshSession)
+			: managedFreshSession);
+	if (name === undefined) {
+		return undefined;
+	}
+	if (name === managedFreshSession) {
 		return ctx;
 	}
-	// runManaged publishes the verified session into activeFreshSessions before dispatch.
 	return {
 		...ctx,
 		managedFreshSession: name,
+		freshNeedsLivenessCheck: false,
 		route: planSessionRoute({
 			parsed: ctx.parsed,
 			config: ctx.config,
+			cwd: ctx.cwd,
 			rootSessionId,
 			freshSessionName: name,
 		}),
 	};
 }
 
-async function executeBrowserInPass(
-	options: ExecuteBrowserOptions,
-): Promise<AgentToolResult<AgentBrowserDetails>> {
-	const { pi, runtime, env, params, signal, ctx } = options;
-	const cwd = resolveExecutionCwd(pi, ctx);
+function preparationErrorResult(
+	message: string,
+	args: readonly string[],
+): AgentToolResult<AgentBrowserDetails> {
+	return {
+		isError: true,
+		content: [{ type: "text", text: message }],
+		details: { mode: "error", exitCode: 1, args: redactArgv(args) },
+	};
+}
+
+function allowsCwdFallback(parsed: ParsedArgv): boolean {
+	return parsed.isInspection || parsed.isStatelessLocal;
+}
+
+function resolveCallCwd(
+	pi: Pick<ExtensionAPI, "events">,
+	ctx: ExtensionToolContext,
+	params: AgentBrowserParams,
+	parsed: ParsedArgv,
+): string | AgentToolResult<AgentBrowserDetails> {
+	let cwd: string;
+	try {
+		cwd = resolveExecutionCwd(pi, ctx);
+	} catch (error) {
+		if (!allowsCwdFallback(parsed)) {
+			return preparationErrorResult(
+				redactText(error instanceof Error ? error.message : String(error)),
+				params.args,
+			);
+		}
+		cwd = resolveWorkingDirectory();
+	}
 	if (!isExistingDirectory(cwd)) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: `Execution directory does not exist: ${cwd}` }],
-			details: { mode: "error", exitCode: 1, args: redactArgv(params.args) },
-		};
+		if (!allowsCwdFallback(parsed)) {
+			return preparationErrorResult(`Execution directory does not exist: ${cwd}`, params.args);
+		}
+		cwd = resolveWorkingDirectory();
 	}
+	return cwd;
+}
 
-	let callCtx = buildCallContext({
-		cwd,
-		params,
-		ctx,
-		runtime,
-		env,
-		signal,
+async function clearProfileSelection(callCtx: CallContext): Promise<void> {
+	if (
+		!callCtx.profileCleared ||
+		callCtx.route.kind === "shared" ||
+		callCtx.parsed.explicitSession !== undefined
+	) {
+		return;
+	}
+	await setSharedProfileSelection(
+		buildRootSessionName(callCtx.rootSessionId),
+		callCtx.cwd,
+		callCtx.env,
+		undefined,
+		callCtx.signal,
+	);
+}
+
+function freshApprovalOutcome(
+	callCtx: CallContext,
+	routed: RoutedRunResult,
+): { readonly recorded: boolean; readonly denied: boolean } {
+	const command = callCtx.parsed.command;
+	const recorded =
+		callCtx.route.isFresh &&
+		routed.parked === true &&
+		routed.approvalReplayed !== true &&
+		!isApprovalResolutionCommand(command);
+	if (!callCtx.route.isFresh || !isApprovalResolutionCommand(command)) {
+		return { recorded, denied: false };
+	}
+	const data = readResponseData(parseProcessJson(routed.proc));
+	return { recorded, denied: isRecord(data) && data.denied === true };
+}
+
+function publishDirectRoutedState(
+	callCtx: CallContext,
+	activeRuntime: BrowserToolRuntime,
+	routed: RoutedRunResult,
+): void {
+	if (callCtx.route.kind !== "direct") {
+		return;
+	}
+	const approval = freshApprovalOutcome(callCtx, routed);
+	const activeFresh = activeRuntime.activeFreshSessions?.get(callCtx.freshKey);
+	let path: string | undefined;
+	if (callCtx.route.isFresh && callCtx.managedFreshSession !== undefined) {
+		path = scopedMarkerPath(callCtx.managedFreshSession, callCtx.inventory, callCtx.env);
+	}
+	publishBrowserState(callCtx, {
+		closed: callCtx.parsed.isClose && closeSucceeded(routed.proc),
+		...(activeFresh === undefined ? {} : { activeFresh }),
+		...(path === undefined ? {} : { path }),
+		...(approval.recorded ? { freshApprovalRecorded: true } : {}),
+		...(approval.denied ? { approvalDenied: true } : {}),
 	});
-	const unsupported = unsupportedWaitResult(callCtx);
-	if (unsupported !== undefined) {
-		return unsupported;
-	}
+}
 
-	const useJsonEnvelope =
-		!callCtx.parsed.isInspection &&
-		!callCtx.parsed.isStatelessLocal &&
-		callCtx.parsed.explicitJson !== false;
+async function executePreparedBrowserCall(
+	callCtx: CallContext,
+	activeRuntime: BrowserToolRuntime,
+	useJsonEnvelope: boolean,
+	signal: AbortSignal | undefined,
+	ctx: ExtensionToolContext,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
 	let routed: RoutedRunResult;
+	let current = callCtx;
 	try {
 		if (!(await managedHostReady(ctx))) {
 			return errorToolResult("Browser ownership was not transferred to this worker.", callCtx);
 		}
-
-		if (isSharedCloseRoute(callCtx)) {
-			return await executeSharedClose(callCtx);
+		await clearProfileSelection(current);
+		if (isSharedCloseRoute(current)) {
+			return await executeSharedClose(current);
 		}
-		if (callCtx.route.isFresh) {
-			callCtx = await resumeFreshSession(callCtx);
+		if (current.route.isFresh) {
+			const resumed = await resumeFreshSession(current);
+			if (resumed === undefined) {
+				publishBrowserState(current, { closed: true });
+				const message = "Fresh browser session was already closed.";
+				const stdout = useJsonEnvelope ? JSON.stringify({ success: true, data: message }) : message;
+				return finalizeProcessResult(
+					{ stdout, stderr: "", exitCode: 0, aborted: false, timedOut: false },
+					current,
+					useJsonEnvelope,
+				);
+			}
+			current = resumed;
 		}
-		routed = await dispatchManaged(runtime, callCtx, useJsonEnvelope);
-		if (callCtx.route.kind === "direct") {
-			const activeFresh = runtime.activeFreshSessions?.get(callCtx.freshKey);
-			publishBrowserState(callCtx, {
-				closed: callCtx.parsed.isClose && closeSucceeded(routed.proc),
-				...(activeFresh === undefined ? {} : { activeFresh }),
-			});
+		routed = await dispatchManaged(activeRuntime, current, useJsonEnvelope);
+		publishDirectRoutedState(current, activeRuntime, routed);
+		if (
+			current.parsed.isCloseAll &&
+			current.parsed.explicitSession === undefined &&
+			closeSucceeded(routed.proc)
+		) {
+			publishBrowserState(current, { cleared: true });
 		}
 	} catch (error) {
-		return dispatchFailureResult(error, signal, callCtx);
+		return dispatchFailureResult(error, signal, current);
 	}
-	return finalizeRoutedResult(routed, callCtx);
+	return finalizeRoutedResult(routed, current);
+}
+
+export async function executeBrowser(
+	options: ExecuteBrowserOptions,
+): Promise<AgentToolResult<AgentBrowserDetails>> {
+	const { pi, runtime, env, params, signal, ctx } = options;
+	const earlyParsed = parseArgv(
+		params.args,
+		params.stdin === undefined ? {} : { batchStdin: params.stdin },
+	);
+	const cwd = resolveCallCwd(pi, ctx, params, earlyParsed);
+	if (typeof cwd !== "string") {
+		return cwd;
+	}
+	const activeRuntime = initRuntime(runtime);
+	let callCtx: CallContext;
+	try {
+		callCtx = buildCallContext({
+			cwd,
+			params,
+			parsed: earlyParsed,
+			ctx,
+			runtime: activeRuntime,
+			env,
+			signal,
+		});
+	} catch (error) {
+		return preparationErrorResult(
+			redactText(error instanceof Error ? error.message : String(error)),
+			params.args,
+		);
+	}
+	const unsupported = unsupportedWaitResult(callCtx);
+	if (unsupported !== undefined) {
+		return unsupported;
+	}
+	const useJsonEnvelope =
+		!callCtx.parsed.isInspection &&
+		!callCtx.parsed.isStatelessLocal &&
+		callCtx.parsed.explicitJson !== false;
+	return executePreparedBrowserCall(callCtx, activeRuntime, useJsonEnvelope, signal, ctx);
 }

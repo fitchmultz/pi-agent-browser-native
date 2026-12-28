@@ -372,6 +372,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 
 					NODE_OPTIONS: `--require=${preload}`,
 				});
+				writeFileSync(join(dir, "agent.json"), "{}");
 				const owner = spawn(
 					process.execPath,
 					[
@@ -527,7 +528,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 					pid: process.pid,
 				}),
 			);
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			for (const name of ["", "work"]) {
 				const result = await tool.execute(

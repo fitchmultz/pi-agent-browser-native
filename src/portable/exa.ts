@@ -3,8 +3,6 @@ import { isRecord } from "./schemas.js";
 import { nonEmptyString as nonEmptyTrimmed } from "./config-sources.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS, type ExaSearchType } from "./config-keys.js";
 
-export { EXA_MAX_DOMAINS, EXA_MAX_RESULTS };
-
 export type FreshnessWindow = "pd" | "pw" | "pm" | "py";
 export type SafeSearchLevel = "off" | "moderate" | "strict";
 
@@ -31,7 +29,7 @@ export interface WebSearchResponse {
 	readonly results: readonly WebSearchResultItem[];
 }
 
-export interface ExaSearchRequest {
+interface ExaSearchRequest {
 	readonly apiKey: string;
 	readonly fetcher: BrowserFetcher;
 	readonly query: string;
@@ -74,21 +72,119 @@ function defaultExaTimeoutMs(searchType: ExaSearchType): number {
 	return 15_000;
 }
 
-/** Deterministic, source-free HTTP error message (never echoes provider response bodies). */
-export function formatSearchHttpError(provider: "Exa" | "Brave", status: number): string {
-	if (status === 401 || status === 403) {
-		return `${provider} search failed (HTTP ${status}): API key rejected or unauthorized. Check your configured API key.`;
+const MAX_SEARCH_ERROR_BODY_BYTES = 64 * 1024;
+
+function normalizeSearchErrorCode(value: unknown): string | undefined {
+	if (typeof value !== "string") {
+		return undefined;
 	}
-	if (status === 429) {
-		return `${provider} search failed (HTTP 429): rate limit exceeded. Wait before retrying rather than retrying in a tight loop.`;
+	const trimmed = value.trim();
+	return /^[A-Za-z0-9_.-]{1,64}$/u.test(trimmed) ? trimmed.toUpperCase() : undefined;
+}
+
+function extractSearchErrorCode(rawText: string): string | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch {
+		return undefined;
 	}
-	if (status === 400 || status === 422) {
-		return `${provider} search failed (HTTP ${status}): request parameters were rejected by ${provider}.`;
+	if (!isRecord(parsed)) {
+		return undefined;
 	}
-	if (status >= 500) {
-		return `${provider} search failed (HTTP ${status}): ${provider} service error. Try again later or switch providers.`;
+	const error = isRecord(parsed.error) ? parsed.error : undefined;
+	return (
+		normalizeSearchErrorCode(error?.code) ??
+		normalizeSearchErrorCode(error?.type) ??
+		normalizeSearchErrorCode(parsed.tag) ??
+		normalizeSearchErrorCode(parsed.code) ??
+		normalizeSearchErrorCode(parsed.type)
+	);
+}
+
+/** Read only the machine-readable error code/tag from an HTTP error body without retaining text. */
+export async function readSearchHttpErrorCode(response: Response): Promise<string | undefined> {
+	if (response.body === null) {
+		return undefined;
 	}
-	return `${provider} search failed (HTTP ${status}).`;
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	let bytes = 0;
+	try {
+		while (bytes < MAX_SEARCH_ERROR_BODY_BYTES) {
+			const next = await reader.read();
+			if (next.done) {
+				text += decoder.decode();
+				break;
+			}
+			const chunk = next.value.subarray(0, MAX_SEARCH_ERROR_BODY_BYTES - bytes);
+			bytes += chunk.byteLength;
+			text += decoder.decode(chunk, { stream: true });
+		}
+	} catch {
+		return undefined;
+	} finally {
+		await reader.cancel().catch(() => undefined);
+	}
+	return extractSearchErrorCode(text);
+}
+
+// Only distinguish provider codes that change the next action. Never echo response text.
+function searchErrorHint(
+	provider: "Exa" | "Brave",
+	status: number,
+	code?: string,
+): string | undefined {
+	switch (`${provider}:${status}:${code ?? ""}`) {
+		case "Brave:400:OPTION_NOT_IN_PLAN":
+		case "Exa:403:FEATURE_DISABLED":
+			return "This search type or option isn't available on your plan.";
+		case "Brave:422:SUBSCRIPTION_TOKEN_INVALID":
+		case "Brave:422:SUBSCRIPTION_NOT_FOUND":
+			return "API key was rejected. Check BRAVE_API_KEY.";
+		case "Brave:429:QUOTA_LIMITED":
+			return "Monthly quota exceeded. Check your plan or wait for the quota to reset.";
+		case "Exa:402:NO_MORE_CREDITS":
+			return "insufficient Exa credits. Check your team balance.";
+		case "Exa:402:X402_PAYMENT_REQUIRED":
+			return "Payment required. Check EXA_API_KEY or add credits.";
+		case "Exa:403:REGION_UNAVAILABLE":
+			return "Choose an Exa endpoint for your region.";
+		case "Exa:403:TEAM_BLOCKED":
+			return "Exa team access is blocked. Check your Exa account or contact support.";
+		case "Exa:403:PROHIBITED_CONTENT":
+		case "Exa:403:CONTENT_FILTER_ERROR":
+			return "Exa content policy blocked the request. Adjust the query.";
+		case "Exa:429:CONCURRENCY_LIMIT_REACHED":
+			return "The concurrency limit was reached. Wait for in-flight searches to finish.";
+	}
+	switch (status) {
+		case 400:
+		case 422:
+			return `Search parameters were rejected by ${provider}. Check your query and options.`;
+		case 401:
+		case 403:
+			return `Check ${provider.toUpperCase()}_API_KEY and plan access.`;
+		case 402:
+			return `Check your ${provider} credits, budget, or billing.`;
+		case 429:
+			return "The rate limit was exceeded. Wait before retrying.";
+		default:
+			return status >= 500
+				? `${provider} service error. Try again later or switch providers.`
+				: undefined;
+	}
+}
+
+export function formatSearchHttpError(
+	provider: "Exa" | "Brave",
+	status: number,
+	errorCode?: string,
+): string {
+	const hint = searchErrorHint(provider, status, normalizeSearchErrorCode(errorCode));
+	const prefix = `${provider} search failed (HTTP ${status})`;
+	return hint === undefined ? `${prefix}.` : `${prefix}: ${hint}`;
 }
 
 function freshnessToStartDate(freshness: FreshnessWindow): string {
@@ -118,8 +214,8 @@ export function isSearchText(value: unknown): value is string | null | undefined
 	return value === undefined || value === null || typeof value === "string";
 }
 
-export function isSearchList(value: unknown): value is readonly unknown[] | undefined {
-	return value === undefined || Array.isArray(value);
+export function isSearchList(value: unknown): value is readonly unknown[] | null | undefined {
+	return value === undefined || value === null || Array.isArray(value);
 }
 
 function parseGroundingCitation(cite: unknown, seen: Set<string>): WebSearchGrounding | undefined {
@@ -135,7 +231,7 @@ function parseGroundingCitation(cite: unknown, seen: Set<string>): WebSearchGrou
 	return { url, ...(title !== undefined ? { title } : {}) };
 }
 
-function parseGrounding(raw: readonly unknown[] | undefined): WebSearchGrounding[] {
+function parseGrounding(raw: readonly unknown[] | null | undefined): WebSearchGrounding[] {
 	if (!raw) {
 		return [];
 	}
@@ -162,7 +258,7 @@ function parseGrounding(raw: readonly unknown[] | undefined): WebSearchGrounding
 }
 
 /** Parse Exa OpenAPI `SearchNoticeOutput` (`{ code, path, message }`) and string fallbacks. */
-export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
+function parseExaNotices(raw: readonly unknown[] | null | undefined): string[] {
 	if (!raw) {
 		return [];
 	}
@@ -293,8 +389,8 @@ async function fetchExaJson(
 	}
 
 	if (!response.ok) {
-		await response.body?.cancel().catch(() => undefined);
-		throw new Error(formatSearchHttpError("Exa", response.status));
+		const code = await readSearchHttpErrorCode(response);
+		throw new Error(formatSearchHttpError("Exa", response.status, code));
 	}
 
 	try {
@@ -334,7 +430,7 @@ function parseExaResultItem(item: unknown): WebSearchResultItem | undefined {
 	};
 }
 
-function parseExaResults(rawResults: readonly unknown[] | undefined): WebSearchResultItem[] {
+function parseExaResults(rawResults: readonly unknown[] | null | undefined): WebSearchResultItem[] {
 	const results: WebSearchResultItem[] = [];
 	for (const item of rawResults ?? []) {
 		const parsed = parseExaResultItem(item);
@@ -347,7 +443,7 @@ function parseExaResults(rawResults: readonly unknown[] | undefined): WebSearchR
 
 function isExaOutput(
 	value: unknown,
-): value is { content?: string | null; grounding?: readonly unknown[] } | null | undefined {
+): value is { content?: string | null; grounding?: readonly unknown[] | null } | null | undefined {
 	return (
 		value === undefined ||
 		value === null ||

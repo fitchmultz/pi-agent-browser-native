@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../../src/portable/argv.js";
-import { batchPositionalCommands, splitBatchCommand } from "../../src/portable/argv-tables.js";
+import {
+	BOOLEAN_OPTIONS,
+	TOP_LEVEL_COMMANDS,
+	VALUE_TAKING_OPTIONS,
+	batchPositionalCommands,
+	splitBatchCommand,
+} from "../../src/portable/argv-tables.js";
 import {
 	buildRootSessionName,
 	planSessionRoute,
@@ -101,11 +107,45 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(inlineDisabled.subcommand, "new");
 	});
 
+	nodeIt(
+		"treats --no-auto-connect false and --relaunch false as no-ops, but keeps --auto-connect false explicit",
+		() => {
+			for (const args of [
+				["--no-auto-connect", "false", "open", "https://example.com"],
+				["--relaunch", "false", "open", "https://example.com"],
+			]) {
+				const parsed = parseArgv(args);
+				assert.equal(parsed.command, "open", args.join(" "));
+				assert.equal(parsed.bypassesSharedHost, false, args.join(" "));
+				assert.equal(parsed.bypassSignature, undefined, args.join(" "));
+			}
+			const explicitOff = parseArgv(["--auto-connect", "false", "open", "https://example.com"]);
+			assert.equal(explicitOff.command, "open");
+			assert.equal(explicitOff.bypassesSharedHost, true);
+			assert.match(explicitOff.bypassSignature ?? "", /auto-connect=false/u);
+		},
+	);
+
 	nodeIt("classifies inspection, stateless local, and close commands", () => {
 		assert.equal(parseArgv(["--version"]).isInspection, true);
 		assert.equal(parseArgv(["open", "--help"]).isInspection, true);
 		assert.equal(parseArgv(["skills", "list"]).isStatelessLocal, true);
 		assert.equal(parseArgv(["session", "list"]).isStatelessLocal, true);
+		assert.equal(parseArgv(["session", "id"]).isStatelessLocal, true);
+		for (const args of [
+			["upgrade"],
+			["doctor"],
+			["dashboard", "stop"],
+			["profiles"],
+			["plugin", "list"],
+			["plugins"],
+			["mcp"],
+		]) {
+			assert.equal(parseArgv(args).isStatelessLocal, true, args.join(" "));
+		}
+		for (const args of [["session"], ["session", "info"]]) {
+			assert.equal(parseArgv(args).isStatelessLocal, false, args.join(" "));
+		}
 		assert.equal(parseArgv(["close"]).isClose, true);
 		assert.equal(parseArgv(["close", "--all"]).isCloseAll, true);
 	});
@@ -150,62 +190,49 @@ nodeDescribe("parseArgv", () => {
 			parseArgv(["screenshot", "--full", "--selector", "#main", "out/page.png"]).screenshotPath,
 			"out/page.png",
 		);
+		assert.equal(parseArgv(["screenshot", "#main", "out.png"]).screenshotPath, "out.png");
+		assert.equal(
+			parseArgv(["screenshot", "--threshold", "0.5", "#main", "out.png"]).screenshotPath,
+			"out.png",
+		);
+		assert.equal(
+			parseArgv(["screenshot", "--threshold", "0.5", "out.png"]).screenshotPath,
+			"out.png",
+		);
+		for (const path of [
+			"./out.png",
+			"../out.png",
+			"~/out.png",
+			"/tmp/out.png",
+			"shots/out.png",
+			"out.webp",
+			"C:\\shots\\out.png",
+		]) {
+			assert.equal(parseArgv(["screenshot", path]).screenshotPath, path, path);
+		}
+		for (const selector of ["#main", ".card", "[data-x]", "@e3", ".card/part", "#main/part"]) {
+			assert.equal(parseArgv(["screenshot", selector]).screenshotPath, undefined, selector);
+		}
 		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
 	});
 
-	nodeIt(
-		"extracts eval --timeout from the parsed eval command without matching earlier option values",
-		() => {
-			assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).evalTimeoutMs, 90_000);
-			assert.equal(parseArgv(["eval", "-b", "--timeout=45000", "MSsx"]).evalTimeoutMs, 45_000);
-			assert.equal(parseArgv(["eval", "--stdin", "--timeout", "75000"]).evalTimeoutMs, 75_000);
-			assert.equal(
-				parseArgv(["--session", "eval", "eval", "--timeout", "80000", "1+1"]).evalTimeoutMs,
-				80_000,
-			);
-			assert.equal(
-				parseArgv(["eval", "--json", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(
-				parseArgv(["eval", "--json", "true", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(
-				parseArgv(["eval", "--debug", "false", "--verbose", "true", "--timeout", "90000", "1+1"])
-					.evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(
-				parseArgv(["eval", "--session", "s1", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(
-				parseArgv(["eval", "--headers", '{"X":"Y"}', "--timeout", "90000", "1+1"]).evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(
-				parseArgv([
-					"eval",
-					"--max-output",
-					"1000",
-					"--action-policy",
-					"allow",
-					"--timeout",
-					"90000",
-					"1+1",
-				]).evalTimeoutMs,
-				90_000,
-			);
-			assert.equal(parseArgv(["eval", "--timeout", "90000", "1+1"]).subcommand, "1+1");
-			assert.equal(
-				parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
-				undefined,
-			);
-			assert.equal(parseArgv(["eval", "--", "--timeout", "80000"]).evalTimeoutMs, undefined);
-			assert.equal(parseArgv(["eval", "--timeout", "0", "1+1"]).evalTimeoutMs, undefined);
-		},
-	);
+	nodeIt("does not treat upstream eval --timeout as a wrapper timeout", () => {
+		for (const args of [
+			["eval", "--timeout", "90000", "1+1"],
+			["eval", "-b", "--timeout=45000", "MSsx"],
+			["eval", "--stdin", "--timeout", "75000"],
+			["--session", "eval", "eval", "--timeout", "80000", "1+1"],
+			["eval", "--json", "true", "--timeout", "90000", "1+1"],
+			["eval", "--session", "s1", "--timeout", "90000", "1+1"],
+			["eval", "--", "--timeout", "80000"],
+		]) {
+			assert.equal(parseArgv(args).evalTimeoutMs, undefined, args.join(" "));
+		}
+		assert.equal(
+			parseArgv(["--session", "eval", "open", "--timeout", "80000"]).evalTimeoutMs,
+			undefined,
+		);
+	});
 
 	nodeIt("aligns command execution timeout with wait duration and wait --timeout", () => {
 		assert.equal(parseArgv(["wait", "90000"]).evalTimeoutMs, 90_000);
@@ -221,6 +248,58 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parseArgv(["wait", "#btn", "--state", "visible"]).evalTimeoutMs, undefined);
 		assert.equal(parseArgv(["wait", "0"]).evalTimeoutMs, undefined);
 		assert.equal(parseArgv(["wait", "--json", "90000"]).evalTimeoutMs, 90_000);
+	});
+
+	nodeIt("uses inline command timeouts for read, flow, and webmcp", () => {
+		for (const args of [
+			["read", "https://example.com"],
+			["flow", "run", "login"],
+			["webmcp", "invoke", "tool"],
+		]) {
+			assert.equal(parseArgv([...args, "--timeout=5000"]).evalTimeoutMs, 5_000, args.join(" "));
+		}
+	});
+
+	nodeIt("parses --timeout for read, flow save/run, and webmcp invoke/result", () => {
+		assert.equal(
+			parseArgv(["read", "--timeout", "5000", "https://example.com"]).evalTimeoutMs,
+			5_000,
+		);
+		assert.equal(
+			parseArgv(["read", "https://example.com", "--timeout", "2500"]).evalTimeoutMs,
+			2_500,
+		);
+		assert.equal(parseArgv(["flow", "save", "login", "--timeout", "4000"]).evalTimeoutMs, 4_000);
+		assert.equal(parseArgv(["flow", "run", "login", "--timeout", "6000"]).evalTimeoutMs, 6_000);
+		assert.equal(parseArgv(["webmcp", "invoke", "tool", "--timeout", "7000"]).evalTimeoutMs, 7_000);
+		assert.equal(parseArgv(["webmcp", "result", "id", "--timeout", "8000"]).evalTimeoutMs, 8_000);
+		assert.equal(parseArgv(["flow", "list", "--timeout", "9000"]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["webmcp", "list", "--timeout", "9000"]).evalTimeoutMs, undefined);
+		assert.equal(
+			parseArgv(["read", "--timeout", "nope", "https://example.com"]).evalTimeoutMs,
+			undefined,
+		);
+		assert.equal(
+			parseArgv(["--timeout", "5000", "read", "https://example.com"]).evalTimeoutMs,
+			undefined,
+		);
+		assert.equal(
+			parseArgv([
+				"batch",
+				"read --timeout 3000 url",
+				"flow save login --timeout 4000",
+				"webmcp invoke tool --timeout 2000",
+				"wait 10",
+			]).evalTimeoutMs,
+			9_010,
+		);
+		assert.equal(
+			parseArgv(["batch"], {
+				batchStdin:
+					'[["read","--timeout","3000","url"],["webmcp","result","id","--timeout","2000"]]',
+			}).evalTimeoutMs,
+			5_000,
+		);
 	});
 
 	nodeIt(
@@ -558,7 +637,7 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 			assert.equal(parseArgv(["--restore", "screenshot", "out.png"]).screenshotPath, "out.png");
 			assert.equal(
 				parseArgv(["--restore", "eval", "--timeout", "90000", "1+1"]).evalTimeoutMs,
-				90_000,
+				undefined,
 			);
 			// Named restore key before the command IS consumed, and --restore=<key> works.
 			assert.equal(parseArgv(["--restore", "work", "open", "https://example.com"]).command, "open");
@@ -568,8 +647,7 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 				true,
 			);
 
-			// Real agent-browser only accepts = on --restore= and --background= (and eval --timeout=);
-			// --headed=false / --json=true are rejected by upstream as unknown commands, so treat as positional.
+			// Upstream treats inline values for these global flags as unknown commands.
 			const badHeaded = parseArgv(["--headed=false", "open", "https://a.com"]);
 			assert.equal(badHeaded.command, "--headed=false");
 			assert.equal(badHeaded.explicitHeaded, false);
@@ -600,22 +678,25 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 		},
 	);
 
-	nodeIt("parses screenshot --annotate/--screenshot-dir and eval --timeout=<ms>", () => {
-		assert.equal(
-			parseArgv(["screenshot", "--annotate", "--full", "out.png"]).screenshotPath,
-			"out.png",
-		);
-		assert.equal(
-			parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots"]).screenshotPath,
-			undefined,
-		);
-		assert.equal(
-			parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots", "shot.png"]).screenshotPath,
-			"shot.png",
-		);
-		assert.equal(parseArgv(["eval", "--timeout=15000", "1+1"]).evalTimeoutMs, 15_000);
-		assert.equal(parseArgv(["eval", "--timeout=nope", "1+1"]).evalTimeoutMs, undefined);
-	});
+	nodeIt(
+		"parses screenshot --annotate/--screenshot-dir and leaves eval --timeout to upstream",
+		() => {
+			assert.equal(
+				parseArgv(["screenshot", "--annotate", "--full", "out.png"]).screenshotPath,
+				"out.png",
+			);
+			assert.equal(
+				parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots"]).screenshotPath,
+				undefined,
+			);
+			assert.equal(
+				parseArgv(["screenshot", "--screenshot-dir", "/tmp/shots", "shot.png"]).screenshotPath,
+				"shot.png",
+			);
+			assert.equal(parseArgv(["eval", "--timeout=15000", "1+1"]).evalTimeoutMs, undefined);
+			assert.equal(parseArgv(["eval", "--timeout=nope", "1+1"]).evalTimeoutMs, undefined);
+		},
+	);
 
 	nodeIt("parses inline --cdp-headers= as a bypass option without exposing it as a command", () => {
 		const args = [
@@ -725,7 +806,6 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 				["--restore-save", "always", "get", "url"],
 				["--restore-check-url", "https://example.com/*", "get", "url"],
 				["--restore-check-text", "Signed in", "get", "url"],
-				["--restore-check-selector", "#app", "get", "url"],
 				["--restore-check-fn", "Boolean(window.app)", "get", "url"],
 			];
 			for (const args of inPlaceSharedCases) {
@@ -743,6 +823,17 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 			]);
 			assert.equal(explicitSess.sessionName, "custom-sec");
 			assert.deepEqual(explicitSess.injectedFlags, []);
+
+			// Canonical option sets expose long/short forms and exclude flags upstream does not have.
+			for (const flag of ["--threshold", "--selector", "-s", "--timeout", "--provider", "-p"]) {
+				assert.equal(VALUE_TAKING_OPTIONS.has(flag), true, flag);
+			}
+			for (const flag of ["--restore-check-selector", "--clip", "--format", "--quality"]) {
+				assert.equal(VALUE_TAKING_OPTIONS.has(flag), false, flag);
+			}
+			assert.equal(BOOLEAN_OPTIONS.has("--relaunch"), true);
+			assert.equal(BOOLEAN_OPTIONS.has("--json"), true);
+			assert.equal(TOP_LEVEL_COMMANDS.has("bringtofront"), false);
 		},
 	);
 });

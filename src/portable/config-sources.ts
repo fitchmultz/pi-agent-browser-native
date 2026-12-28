@@ -1,3 +1,4 @@
+/** Trim a value to a non-empty string, or return `undefined` for non-strings and whitespace-only values. */
 export function nonEmptyString(raw: unknown): string | undefined {
 	const value = typeof raw === "string" ? raw.trim() : undefined;
 	return value === "" ? undefined : value;
@@ -16,6 +17,22 @@ function parseEnvVarReference(configured: string): string | undefined {
 
 export function parseCommand(trimmed: string): string | undefined {
 	return trimmed.startsWith("!") ? trimmed.slice(1).trim() : undefined;
+}
+
+/** Check the same source syntax as resolveSecretDescriptor without reading a secret. */
+export function validateSecretSourceSyntax(value: string): string | undefined {
+	const trimmed = value.trim();
+	if (trimmed.startsWith("$") && parseEnvVarReference(trimmed) === undefined) {
+		if (trimmed.startsWith("${") && !trimmed.endsWith("}")) {
+			return trimmed.includes("}")
+				? "Malformed secret source: expected a single ${ENV_VAR} reference."
+				: 'Malformed secret source: missing closing "}" in ${ENV_VAR} reference.';
+		}
+		return "Malformed secret source: environment variable name cannot be empty in $ENV_VAR or ${ENV_VAR}.";
+	}
+	return parseCommand(trimmed) === ""
+		? 'Malformed secret source: expected a non-empty command after "!".'
+		: undefined;
 }
 
 export function resolveSecretDescriptor(

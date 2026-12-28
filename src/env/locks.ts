@@ -23,9 +23,7 @@ export interface SessionLease extends LockLease {
 	readonly kind: "session";
 }
 interface LockOwner {
-	readonly machineId: string;
 	readonly ownerId: string;
-	readonly acquiredAt: number;
 	fence: number;
 	generation: number;
 	expiresAt: number;
@@ -435,6 +433,8 @@ async function releaseLock(machine: Machine, lock: string, owner: LockOwner): Pr
 				await env.remove(filePath, { force: true }, context).catch(() => undefined);
 			}
 		}
+		await clearOwner(machine, lock).catch(() => undefined);
+		return;
 	}
 	const currentPath = await join(env, context, lock, ownerFile(owner));
 	await clearOwner(machine, lock, currentPath).catch(() => undefined);
@@ -442,7 +442,6 @@ async function releaseLock(machine: Machine, lock: string, owner: LockOwner): Pr
 export async function withLock<T>(
 	machine: Machine,
 	directory: string,
-	machineId: string,
 	name: string,
 	update: (lease: LockLease) => Promise<T>,
 	timeoutMs = MAX_TIMEOUT_MS,
@@ -452,9 +451,7 @@ export async function withLock<T>(
 	unwrap(await env.createDir(directory, { recursive: true }, context));
 	const lock = await join(env, context, directory, name + ".lock");
 	const owner: LockOwner = {
-		machineId,
 		ownerId: randomUUID(),
-		acquiredAt: Date.now(),
 		fence: 0,
 		generation: 0,
 		expiresAt: 0,

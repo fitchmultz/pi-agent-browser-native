@@ -6,7 +6,14 @@ import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import { getOwnedTargets } from "../../extensions/agent-browser/lib/tab-sync.js";
-import { applyTabSyncUpdates } from "../../src/portable/tab-sync.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import {
+	DEFAULT_TIMEOUT_MS,
+	MAX_DERIVED_EVAL_WATCHDOG_MS,
+	applyTabSyncUpdates,
+	extractParsedTabSyncEvents,
+	resolveWatchdogTimeoutMs,
+} from "../../src/portable/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -22,6 +29,25 @@ const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared tab sync & rogue launch recovery", () => {
+	nodeIt("caps derived watchdogs at the 615s ceiling and extracts gone tab events", () => {
+		assert.equal(resolveWatchdogTimeoutMs(undefined, undefined), DEFAULT_TIMEOUT_MS);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 45_000), DEFAULT_TIMEOUT_MS);
+		assert.equal(MAX_DERIVED_EVAL_WATCHDOG_MS, 615_000);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 600_000), MAX_DERIVED_EVAL_WATCHDOG_MS);
+		assert.equal(resolveWatchdogTimeoutMs(undefined, 700_000), MAX_DERIVED_EVAL_WATCHDOG_MS);
+		assert.equal(resolveWatchdogTimeoutMs(25_000, 700_000), 25_000);
+		assert.equal(
+			resolveWatchdogTimeoutMs(undefined, parseArgv(["wait", "700000"]).evalTimeoutMs),
+			MAX_DERIVED_EVAL_WATCHDOG_MS,
+		);
+
+		const events = extractParsedTabSyncEvents(parseArgv(["batch"]), [
+			{ command: ["tab", "new"], success: false, code: "tab_gone", error: "tab_gone" },
+			{ command: ["tab", "switch", "t2"], success: true, result: { targetId: "T2" } },
+		]);
+		assert.deepEqual(events, [{ action: "gone" }, { action: "switch", targetId: "T2" }]);
+	});
+
 	nodeIt(
 		"treats missing ownedTargetIds as zero owned targets instead of promoting targetId on tab sync",
 		() => {
@@ -156,7 +182,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 				PI_SUBAGENT_CHILD: "0",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir, "tab-sync-session");
 			const sessionName = buildRootSessionName("tab-sync-session");
 			const marker = sessionPath(sessionName, dir, env);
@@ -474,7 +500,7 @@ process.stdin.on("end", () => {
 				PI_INTERCOM_PARENT_SESSION_ID: "",
 				PI_SUBAGENT_CHILD: "0",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir, "tab-sync-replay-session");
 			const matchingCalls = (needle: string) =>
 				readFileSync(logPath, "utf8")

@@ -96,33 +96,44 @@ export function classifyTabAction(
 	return "switch";
 }
 
-export function batchTabAction(command: unknown): TabSyncAction | undefined {
-	if (!Array.isArray(command)) {
-		return undefined;
+/** `--omit-command` indexes the original inputs, not the rows returned after empty steps or --bail. */
+export function resolveBatchCommand(
+	step: Record<string, unknown>,
+	batchCommands?: readonly ParsedArgv[],
+): ParsedArgv | undefined {
+	if (Array.isArray(step.command)) {
+		const tokens = step.command.filter((item): item is string => typeof item === "string");
+		return parseArgv(tokens, { batchItem: true });
 	}
-	const tokens = command.filter((item): item is string => typeof item === "string");
-	if (tokens.length === 0) {
-		return undefined;
-	}
-	const parsed = parseArgv(tokens);
-	return classifyTabAction(parsed.command, parsed.subcommand);
+	return typeof step.index === "number" ? batchCommands?.[step.index] : undefined;
+}
+
+export function batchTabAction(
+	step: Record<string, unknown>,
+	batchCommands?: readonly ParsedArgv[],
+): TabSyncAction | undefined {
+	const command = resolveBatchCommand(step, batchCommands);
+	return classifyTabAction(command?.command, command?.subcommand);
 }
 
 function isStepList(value: unknown): value is readonly unknown[] {
 	return Array.isArray(value);
 }
 
-/** Only batch calls can unwrap results. An eval may legitimately return this shape. */
-export function batchSteps(value: unknown): readonly unknown[] | undefined {
-	if (isStepList(value)) {
-		return value;
-	}
-	return isRecord(value) && isRecord(value.data) && isStepList(value.data.results)
-		? value.data.results
-		: undefined;
+export function batchResults(data: unknown): readonly unknown[] | undefined {
+	const steps = isRecord(data) ? data.results : data;
+	return isStepList(steps) ? steps : undefined;
 }
 
-function extractBatchStepTabUpdate(step: unknown): TabSyncEvent | undefined {
+/** Only batch calls can unwrap results. An eval may legitimately return this shape. */
+export function batchSteps(value: unknown): readonly unknown[] | undefined {
+	return batchResults(isRecord(value) ? value.data : value);
+}
+
+function extractBatchStepTabUpdate(
+	step: unknown,
+	batchCommands: readonly ParsedArgv[] | undefined,
+): TabSyncEvent | undefined {
 	if (tabGoneFailure(step)) {
 		return { action: "gone" };
 	}
@@ -133,9 +144,12 @@ function extractBatchStepTabUpdate(step: unknown): TabSyncEvent | undefined {
 	if (!isRecord(result)) {
 		return undefined;
 	}
-	const action = batchTabAction(step.command);
 	const targetId = nonEmptyString(result.targetId);
-	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
+	if (targetId === undefined) {
+		return undefined;
+	}
+	const action = batchTabAction(step, batchCommands);
+	return action !== undefined ? { action, targetId } : undefined;
 }
 
 function extractSingleTabUpdate(parsed: ParsedArgv, envelope: unknown): TabSyncUpdate[] {
@@ -170,7 +184,7 @@ export function extractParsedTabSyncEvents(parsed: ParsedArgv, json: unknown): T
 		return [];
 	}
 	return (batchSteps(json) ?? [])
-		.map(extractBatchStepTabUpdate)
+		.map((step) => extractBatchStepTabUpdate(step, parsed.batchCommands))
 		.filter((update): update is TabSyncEvent => update !== undefined);
 }
 
@@ -423,9 +437,9 @@ function stale(raw: unknown, stderr: string): boolean {
 }
 export const DEFAULT_TIMEOUT_MS = 60_000;
 export const MAX_TIMEOUT_MS = 600_000;
-/** Headroom over `eval --timeout` (upstream IPC read margin in `cli/src/connection.rs` is +10s, plus 5s for CLI spawn/flush). */
+/** Headroom over an explicit command timeout (upstream IPC read margin in `cli/src/connection.rs` is +10s, plus 5s for CLI spawn/flush). */
 export const EVAL_WATCHDOG_MARGIN_MS = 15_000;
-/** Upper bound for derived `eval --timeout` watchdogs so even a 600s eval retains its +15s margin over upstream's +10s IPC deadline. */
+/** Upper bound for derived command watchdogs and the session/profile lock wait ceiling. */
 export const MAX_DERIVED_EVAL_WATCHDOG_MS = MAX_TIMEOUT_MS + EVAL_WATCHDOG_MARGIN_MS;
 
 export function resolveWatchdogTimeoutMs(

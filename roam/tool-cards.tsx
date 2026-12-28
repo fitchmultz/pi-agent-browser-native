@@ -4,14 +4,36 @@ import type {
 	CardCall,
 	ItemCall,
 	Label,
+	NestedCall,
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { BOOLEAN_OPTIONS, VALUE_TAKING_OPTIONS } from "../src/portable/argv-tables.ts";
 import { messages } from "./messages.ts";
 import styles from "./tool-cards.module.css";
 
+type Call = ItemCall | NestedCall | ToolCall;
+
 function record(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+function stringList(value: unknown): readonly string[] {
+	if (!Array.isArray(value)) {
+		return [];
+	}
+	const out: string[] = [];
+	for (const item of value) {
+		const text = nonEmptyString(item);
+		if (text !== undefined) {
+			out.push(text);
+		}
+	}
+	return out;
 }
 
 function argument(raw: unknown, key: string): unknown {
@@ -29,35 +51,6 @@ function safeUrl(value: unknown): URL | undefined {
 	return url.protocol === "https:" || url.protocol === "http:" ? url : undefined;
 }
 
-// Unknown options with a separate value yield a generic headline. Never search form data for verbs.
-const optionsWithValue = new Set([
-	"--session",
-	"--profile",
-	"--namespace",
-	"--state",
-	"--cdp",
-	"--cdp-headers",
-	"--timeout",
-	"--idle-timeout",
-	"--session-name",
-	"--headers",
-	"--user-agent",
-	"--proxy",
-	"--proxy-bypass",
-	"--executable-path",
-	"--config",
-	"--provider",
-	"-p",
-	"--engine",
-	"--device",
-	"--args",
-	"--extension",
-	"--action-policy",
-	"--confirm-actions",
-	"--screenshot-dir",
-	"--download-path",
-	"--color-scheme",
-]);
 function commandIndex(args: readonly string[]) {
 	let index = 0;
 	for (;;) {
@@ -69,29 +62,65 @@ function commandIndex(args: readonly string[]) {
 			return index + 1;
 		}
 		index++;
-		if (optionsWithValue.has(token) || args[index] === "true" || args[index] === "false") {
+		if (token.includes("=")) {
+			continue;
+		}
+		if (VALUE_TAKING_OPTIONS.has(token)) {
+			index++;
+			continue;
+		}
+		if (BOOLEAN_OPTIONS.has(token) && (args[index] === "true" || args[index] === "false")) {
 			index++;
 		}
 	}
 }
 
-function browserArgs(call: CardCall) {
-	const args = argument(call.args, "args");
+const URL_COMMANDS = new Set(["open", "goto", "navigate", "read"]);
+
+function parseBrowserArgs(raw: unknown) {
+	const args = argument(raw, "args");
 	if (!Array.isArray(args) || !args.every((arg: unknown) => typeof arg === "string")) {
 		return {};
 	}
 	const index = commandIndex(args);
 	const command = args[index];
-	const target = args[index + 1];
-	return { command, url: command === "open" || command === "read" ? safeUrl(target) : undefined };
+	const candidate = args[index + 1];
+	const operand =
+		typeof candidate === "string" && !candidate.startsWith("-") ? candidate : undefined;
+	return {
+		command,
+		subcommand: command === "cookies" || command === "network" ? operand : undefined,
+		url: typeof command === "string" && URL_COMMANDS.has(command) ? safeUrl(operand) : undefined,
+	};
+}
+
+function browserArgs(call: CardCall) {
+	return parseBrowserArgs(call.args);
 }
 
 const verbs = {
 	open: ["openingPage", "openedPage"],
+	goto: ["openingPage", "openedPage"],
+	navigate: ["openingPage", "openedPage"],
 	read: ["readingPage", "readPage"],
 	click: ["clicking", "clicked"],
+	hover: ["hovering", "hovered"],
+	select: ["selecting", "selected"],
+	check: ["checking", "checked"],
+	uncheck: ["unchecking", "unchecked"],
+	find: ["finding", "found"],
+	back: ["goingBack", "wentBack"],
+	forward: ["goingForward", "wentForward"],
+	reload: ["reloading", "reloaded"],
 	snapshot: ["inspecting", "inspected"],
 	screenshot: ["capturing", "captured"],
+	pdf: ["savingPdf", "savedPdf"],
+	console: ["readingConsole", "readConsole"],
+	drag: ["dragging", "dragged"],
+	upload: ["uploading", "uploaded"],
+	download: ["downloading", "downloaded"],
+	frame: ["switchingFrames", "switchedFrames"],
+	dialog: ["handlingDialog", "handledDialog"],
 	close: ["closing", "closed"],
 	confirm: ["confirming", "confirmed"],
 	deny: ["denying", "denied"],
@@ -110,8 +139,46 @@ function known(command: unknown): command is keyof typeof verbs {
 	return typeof command === "string" && Object.hasOwn(verbs, command);
 }
 
+function cookiesLabel(subcommand: string | undefined, running: boolean): Label {
+	if (subcommand === "set") {
+		return {
+			kind: "tool",
+			verb: messages.message(running ? "updatingCookies" : "updatedCookies"),
+		};
+	}
+	if (subcommand === "clear") {
+		return {
+			kind: "tool",
+			verb: messages.message(running ? "clearingCookies" : "clearedCookies"),
+		};
+	}
+	if (subcommand === undefined || subcommand === "get") {
+		return {
+			kind: "tool",
+			verb: messages.message(running ? "readingCookies" : "readCookies"),
+		};
+	}
+	return {
+		kind: "tool",
+		verb: messages.message(running ? "managingCookies" : "managedCookies"),
+	};
+}
+
+function networkLabel(subcommand: string | undefined, running: boolean): Label {
+	if (subcommand === "route" || subcommand === "unroute") {
+		return {
+			kind: "tool",
+			verb: messages.message(running ? "updatingNetworkRoutes" : "updatedNetworkRoutes"),
+		};
+	}
+	return {
+		kind: "tool",
+		verb: messages.message(running ? "inspectingNetwork" : "inspectedNetwork"),
+	};
+}
+
 function browserLabel(call: CardCall, running: boolean): Label {
-	const { command, url } = browserArgs(call);
+	const { command, subcommand, url } = browserArgs(call);
 	if (url) {
 		const verb =
 			command === "read" ? (["reading", "read"] as const) : (["opening", "opened"] as const);
@@ -120,6 +187,12 @@ function browserLabel(call: CardCall, running: boolean): Label {
 			verb: messages.message(verb[running ? 0 : 1], url.host),
 			object: url.host,
 		};
+	}
+	if (command === "cookies") {
+		return cookiesLabel(subcommand, running);
+	}
+	if (command === "network") {
+		return networkLabel(subcommand, running);
 	}
 	const keys = known(command) ? verbs[command] : (["browsing", "browsed"] as const);
 	return { kind: "tool", verb: messages.message(keys[running ? 0 : 1]) };
@@ -138,23 +211,69 @@ function searchLabel(call: CardCall, running: boolean): Label {
 	};
 }
 
-function Approval() {
-	const { t } = useMessages(messages);
+type CardWithDetails = CardCall & { readonly details?: unknown };
+
+function detailRecord(details: unknown): Record<string, unknown> | undefined {
+	return record(details) ? details : undefined;
+}
+
+function detailsOf(call: CardWithDetails): unknown {
+	return "details" in call ? call.details : undefined;
+}
+
+function pending(call: CardWithDetails): boolean {
+	const details = detailRecord(detailsOf(call));
 	return (
-		<Notice.Root semantic="warning">
+		details !== undefined &&
+		(details.confirmationRequired === true ||
+			nonEmptyString(details.confirmationAction) !== undefined ||
+			nonEmptyString(details.confirmationId) !== undefined)
+	);
+}
+
+function callErrorText(call: Call): string {
+	const direct = "error" in call && typeof call.error === "string" ? call.error.trim() : "";
+	if (direct !== "") {
+		return direct;
+	}
+	if (!("diagnostics" in call)) {
+		return "";
+	}
+	return call.diagnostics
+		.filter((each) => each.severity === "error")
+		.map((each) => each.message.trim())
+		.filter((message) => message !== "")
+		.join("\n");
+}
+
+function failed(call: Pick<Call, "status">): boolean {
+	return call.status === "error" || call.status === "interrupted";
+}
+
+function Approval({ call }: { call: Pick<ItemCall, "details"> }) {
+	const { t } = useMessages(messages);
+	const details = detailRecord(call.details);
+	const action = nonEmptyString(details?.confirmationAction);
+	const prompt = nonEmptyString(details?.confirmationMessage);
+	const hasDetail = action !== undefined || prompt !== undefined;
+	return (
+		<Notice.Root semantic="warning" live={false} {...(hasDetail ? { defaultOpen: true } : {})}>
 			<Notice.Icon />
 			<Notice.Title>{t("approval")}</Notice.Title>
+			{hasDetail ? (
+				<Notice.Detail>
+					{action === undefined ? null : <span>{t("approvalAction", action)}</span>}
+					{prompt === undefined ? null : <span className={styles.prompt}>{prompt}</span>}
+				</Notice.Detail>
+			) : null}
 		</Notice.Root>
 	);
 }
 
-function pending(call: ItemCall) {
-	return record(call.details) && call.details.confirmationRequired === true;
-}
-
-function BrowserResult({ call }: { call: ItemCall }) {
-	const { url } = browserArgs(call);
-	if (!url && !pending(call)) {
+function BrowserResult({ call }: { call: Call }) {
+	const isPending = pending(call);
+	const url = isPending ? undefined : browserArgs(call).url;
+	if (!url && !isPending) {
 		return null;
 	}
 	return (
@@ -163,7 +282,9 @@ function BrowserResult({ call }: { call: ItemCall }) {
 				<Chip.Root
 					variant="soft"
 					className={styles.chip}
-					render={<a href={url.href} rel="noopener noreferrer" target="_blank" />}
+					render={
+						<a aria-label={url.host} href={url.href} rel="noopener noreferrer" target="_blank" />
+					}
 				>
 					<Chip.Icon>
 						<PublicIcon />
@@ -177,47 +298,38 @@ function BrowserResult({ call }: { call: ItemCall }) {
 					)}
 				</Chip.Root>
 			) : null}
-			{pending(call) ? <Approval /> : null}
+			{isPending ? <Approval call={call} /> : null}
 		</Stack>
 	);
 }
 
-function Output({ call }: { call: ItemCall | ToolCall }) {
+function Output({ call }: { call: Call }) {
+	const { t } = useMessages(messages);
 	const output =
 		call.output !== undefined && call.output !== "" ? (
 			<CodeSnippet className={styles.output}>{call.output}</CodeSnippet>
 		) : null;
-	if ("error" in call && call.error !== "") {
+	const error = callErrorText(call);
+	if (error !== "" || failed(call)) {
 		return (
 			<>
-				<Notice.Root semantic="negative" role="alert">
+				<Notice.Root semantic="negative" live={false}>
 					<Notice.Icon />
-					<Notice.Title>{call.error}</Notice.Title>
+					<Notice.Title>
+						{error !== "" ? error : t(call.status === "interrupted" ? "interrupted" : "failed")}
+					</Notice.Title>
 				</Notice.Root>
 				{output}
 			</>
 		);
 	}
-	if (output) {
-		return output;
+	if (pending(call)) {
+		return null;
 	}
-	if ("diagnostics" in call && (call.status === "error" || call.status === "interrupted")) {
-		const error = call.diagnostics
-			.filter((each) => each.severity === "error")
-			.map((each) => each.message)
-			.join("\n");
-		if (error !== "") {
-			return (
-				<Text role="alert" className={styles.error}>
-					{error}
-				</Text>
-			);
-		}
-	}
-	return null;
+	return output;
 }
 
-function BrowserDetail({ call }: { call: ItemCall }) {
+function BrowserDetail({ call }: { call: Call }) {
 	return (
 		<>
 			<BrowserResult call={call} />
@@ -250,20 +362,71 @@ function ranked(raw: unknown) {
 	return results;
 }
 
-function SearchDetail({ call }: { call: ItemCall | ToolCall }) {
+function SettledSearch({ call }: { call: Call }) {
+	const { t } = useMessages(messages);
+	const raw = argument(call.args, "query");
+	const query = typeof raw === "string" ? raw.replace(/\s+/gu, " ").trim() : "";
+	return (
+		<Stack align="stretch" gap="xxSmall">
+			{query === "" ? null : <Text className={styles.notice}>{t("searchQuery", query)}</Text>}
+			<Text className={styles.notice}>{t("searchResultsNotKept")}</Text>
+		</Stack>
+	);
+}
+
+function SearchNotes({ details }: { details: Record<string, unknown> | undefined }) {
+	const { t } = useMessages(messages);
+	const notices = stringList(details?.notices);
+	const outputPath = nonEmptyString(details?.outputPath);
+	const lines = [
+		...notices,
+		...(details?.truncated === true ? [t("searchTruncated")] : []),
+		...(outputPath === undefined ? [] : [t("searchSaved", outputPath)]),
+	];
+	return lines.length === 0 ? null : <Text className={styles.notice}>{lines.join("\n")}</Text>;
+}
+
+function SearchResults({ results }: { results: ReturnType<typeof ranked> }) {
+	return (
+		<ol className={styles.results} role="list">
+			{Array.from(results, ([href, { url, title, snippet }]) => (
+				<li className={styles.result} key={href}>
+					<Link className={styles.target} href={href} rel="noopener noreferrer" target="_blank">
+						{title}
+					</Link>
+					<Chip.Root className={styles.host} variant="soft">
+						<Chip.Icon>
+							<PublicIcon />
+						</Chip.Icon>
+						<Chip.Label>{url.host}</Chip.Label>
+					</Chip.Root>
+					{snippet === "" ? null : <span className={styles.snippet}>{snippet}</span>}
+				</li>
+			))}
+		</ol>
+	);
+}
+
+function SearchDetail({ call }: { call: Call }) {
 	const details = record(call.details) ? call.details : undefined;
 	const results = ranked(details?.results);
 	const synthesis = typeof details?.synthesis === "string" ? details.synthesis.trim() : "";
 	const summary = synthesis === "" ? null : <Text className={styles.synthesis}>{synthesis}</Text>;
-	if (
-		results.size === 0 ||
-		call.status === "error" ||
-		call.status === "interrupted" ||
-		"error" in call
-	) {
+	const isFailed = failed(call) || callErrorText(call) !== "";
+	if (results.size === 0 || isFailed) {
+		if (
+			!isFailed &&
+			call.status === "done" &&
+			"depth" in call &&
+			call.details === undefined &&
+			(call.output ?? "") === ""
+		) {
+			return <SettledSearch call={call} />;
+		}
 		return (
 			<>
 				{summary}
+				<SearchNotes details={details} />
 				<Output call={call} />
 			</>
 		);
@@ -271,39 +434,42 @@ function SearchDetail({ call }: { call: ItemCall | ToolCall }) {
 	return (
 		<Stack align="stretch" gap="small">
 			{summary}
-			<ol className={styles.results}>
-				{Array.from(results, ([href, { url, title, snippet }]) => (
-					<li className={styles.result} key={href}>
-						<Link className={styles.target} href={href} rel="noopener noreferrer" target="_blank">
-							{title}
-						</Link>
-						<Chip.Root className={styles.host} variant="soft">
-							<Chip.Icon>
-								<PublicIcon />
-							</Chip.Icon>
-							<Chip.Label>{url.host}</Chip.Label>
-						</Chip.Root>
-						{snippet === "" ? null : <span className={styles.snippet}>{snippet}</span>}
-					</li>
-				))}
-			</ol>
+			<SearchNotes details={details} />
+			<SearchResults results={results} />
 		</Stack>
 	);
 }
 
 export const browserCard = {
-	describe: (call) => browserLabel(call, false),
+	describe: (call) => {
+		if (pending(call)) {
+			const action = nonEmptyString(detailRecord(detailsOf(call))?.confirmationAction);
+			return {
+				kind: "tool",
+				verb:
+					action === undefined
+						? messages.message("approval")
+						: messages.message("approvalFor", action),
+			};
+		}
+		return browserLabel(call, false);
+	},
 	running: (call) => browserLabel(call, true),
 	summary: (count, place) => ({ message: messages.message("browserRuns", count, place), count }),
+	description: (call) => {
+		if (!pending(call)) {
+			return;
+		}
+		const action = nonEmptyString(detailRecord(call.details)?.confirmationAction);
+		return action === undefined
+			? messages.message("approval")
+			: messages.message("approvalAction", action);
+	},
 	input: () => null,
 	// A custom detail would replace Roam's built-in screenshot gallery and diagnostics.
-	hasResult: (call) =>
-		pending(call) ||
-		browserArgs(call).url !== undefined ||
-		call.status === "error" ||
-		call.status === "interrupted",
-	result: ({ call }: { call: ItemCall | ToolCall }) =>
-		call.status === "error" || call.status === "interrupted" || "error" in call ? (
+	hasResult: (call) => pending(call) || browserArgs(call).url !== undefined || failed(call),
+	result: ({ call }: { call: Call }) =>
+		failed(call) || callErrorText(call) !== "" ? (
 			<BrowserDetail call={call} />
 		) : (
 			<BrowserResult call={call} />

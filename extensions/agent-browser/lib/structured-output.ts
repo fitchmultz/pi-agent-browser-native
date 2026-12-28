@@ -1,6 +1,7 @@
 import type { JsonValue } from "@earendil-works/pi-ai";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
-import { hasText, isRecord } from "./config-layers.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import { hasText } from "../../../src/portable/text.js";
 import { formatSaveFailureWarning } from "./output-save.js";
 import { DEFAULT_MAX_BYTES } from "./pi-host.js";
 import type { RunProcessResult } from "./process.js";

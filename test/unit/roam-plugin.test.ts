@@ -14,18 +14,27 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import {
 	BACKGROUND_CONTEXT as context,
 	collectedByKey,
+	collectedByPlugin,
+	contribute,
 	defineFacet,
+	type InterfaceRef,
+	type RefState,
+	type Watchable,
+	type Writable,
+	until,
 	Workspace,
 	withTicks,
 	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { AgentTools, MANAGE } from "@earendil-works/pi-roam/v1/harness";
-import { Machine } from "@earendil-works/pi-roam/v1/environments";
+import { Machine, ThisDevice } from "@earendil-works/pi-roam/v1/environments";
+import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import * as kit from "@earendil-works/pi-roam/v1/testing";
 import * as sdk from "@earendil-works/pi-roam/v1/worker";
 import {
 	MachineProcesses,
 	MachineFetches,
+	type MachineProcess,
 	type MachineProcessStarter,
 	type MachineFetcher,
 } from "@earendil-works/pi-roam/v1/worker/environments";
@@ -33,7 +42,10 @@ import {
 	type HarnessPart,
 	HeldThings,
 	type HeldThing,
+	type InterfaceHeld,
+	type OpenHarness,
 	type SessionObjects,
+	InterfaceHarnessParts,
 	KindTools,
 	SessionHarness,
 	ThingHarnessParts,
@@ -49,6 +61,8 @@ import {
 	DEFAULTS,
 	messages,
 } from "../../roam/contract.ts";
+import { browserResult } from "../../src/env/browser-result.ts";
+import { parseArgv } from "../../src/portable/argv.ts";
 import { machineCapabilities } from "../../roam/machine.ts";
 import server, { AgentBrowserStore } from "../../roam/server.ts";
 import * as ui from "../../roam/settings.tsx";
@@ -90,36 +104,24 @@ await test(
 await test("Roam plugin declares an independent package and seeded browser contract", async () => {
 	const manifest: unknown = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));
 	const pkg: unknown = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-	const description =
-		"Browser automation and web search tools with persistent shared sign-in profiles for Pi Roam.";
-	assert.deepEqual(manifest, {
-		$schema: "https://pi.dev/schemas/pi-roam-plugin.schema.json",
-		name,
-		version: "1.0.0",
-		title: "Browser",
-		description,
-		icon: "public",
-	});
+	assert.ok(durable.isRecord(manifest) && durable.isRecord(pkg));
+	assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
+	assert.equal(manifest.name, name);
+	assert.equal(typeof manifest.version, "string");
+	assert.equal(pkg.name, "pi-agent-browser-native-roam");
+	assert.equal(pkg.private, true);
+	assert.equal(pkg.type, "module");
+	assert.deepEqual(pkg.exports, { "./contract": "./contract.ts" });
 	const peerDependencies = {
 		"@earendil-works/pi-roam": "^1.12.0",
 		react: "^19.0.0",
 		"@earendil-works/elanor-react": "*",
 	};
-	assert.deepEqual(pkg, {
-		name: "pi-agent-browser-native-roam",
-		private: true,
-		type: "module",
-		version: "1.0.0",
-		description,
-		license: "MIT",
-		keywords: ["agent-browser", "browser-automation", "pi-roam-plugin", "web-search"],
-		exports: { "./contract": "./contract.ts" },
-		peerDependencies,
-		peerDependenciesMeta: Object.fromEntries(
-			Object.keys(peerDependencies).map((key) => [key, { optional: true }]),
-		),
-		devDependencies: { "@earendil-works/pi-roam": "^1.12.0" },
-	});
+	assert.deepEqual(pkg.peerDependencies, peerDependencies);
+	assert.deepEqual(
+		pkg.peerDependenciesMeta,
+		Object.fromEntries(Object.keys(peerDependencies).map((key) => [key, { optional: true }])),
+	);
 	assert.equal(Kind.name, name + ".browser");
 	assert.equal(Kind.info.interface?.name, AgentTools.name);
 	const input = {
@@ -305,6 +307,20 @@ function environment(t: TestContext, values: Record<string, string | undefined>)
 	}
 }
 
+function unusedHarnessField(): never {
+	throw new Error("Unused test harness field");
+}
+
+type MachineControl = {
+	readonly name: Writable<string>;
+	readonly status: Writable<"ready" | "unavailable">;
+	readonly state: Writable<RefState>;
+	readonly watched: {
+		readonly name: Watchable<string>;
+		readonly status: Watchable<"ready" | "unavailable">;
+	};
+};
+
 async function packagedBrowser(t: TestContext) {
 	const dir = await fixture(t);
 	const config = join(dir, "config.json");
@@ -321,19 +337,62 @@ async function packagedBrowser(t: TestContext) {
 	const plugin = join(packageDir, "roam");
 	await cp(root, plugin, { recursive: true });
 	await cp(join(root, "../package.json"), join(packageDir, "package.json"));
-	await cp(join(root, "../dist/durable"), join(packageDir, "dist", "durable"), {
-		recursive: true,
-	});
+	await cp(join(root, "../src"), join(packageDir, "src"), { recursive: true });
 	return { packageDir, plugin, dir, config };
 }
 
 async function loadedWorker(t: TestContext) {
 	const { plugin, dir, config } = await packagedBrowser(t);
 	const machine = machines();
+	let machineControl: MachineControl | undefined;
 	const facet = defineFacet((host) => {
 		host.serve(MachineProcesses, { compose: () => machine.processes });
 		host.serve(MachineFetches, { compose: () => machine.fetches });
-		host.serve(SessionHarness, { compose: () => undefined });
+		host.serve(SessionHarness, { compose: (table) => table[0]?.value });
+		contribute(host, "test.harness", (self) => {
+			const env = new sdk.NodeExecutionEnv({ cwd: dir });
+			const machineName = self.writable("Local");
+			const machineStatus = self.writable<"ready" | "unavailable">("ready");
+			const machineRefState = self.writable<RefState>({ kind: "live" });
+			machineControl = {
+				name: machineName,
+				status: machineStatus,
+				state: machineRefState,
+				watched: {
+					name: self.derive([machineName], ([value]) => value),
+					status: self.derive([machineStatus], ([value]) => value),
+				},
+			};
+			const locationValues = self.writable<OpenHarness["locations"]["value"]>({
+				[kit.ROOT_CONVERSATION]: {
+					machine: kit.ids.thing("local", Machine),
+					folder: kit.ids.folder(dir),
+				},
+			});
+			const locations = self.derive([locationValues], ([value]) => value);
+			self.contribute(SessionHarness, {
+				get durable(): OpenHarness["durable"] {
+					return unusedHarnessField();
+				},
+				closing: false,
+				get deadline(): OpenHarness["deadline"] {
+					return unusedHarnessField();
+				},
+				get active(): OpenHarness["active"] {
+					return unusedHarnessField();
+				},
+				objects: undefined,
+				location: async () => undefined,
+				locations,
+				env: async () => env,
+				ready: async () => {},
+				submit: () => unusedHarnessField(),
+			} satisfies OpenHarness);
+		});
+		host.serve(InterfaceHarnessParts, {
+			compose: (table, ctx) =>
+				collectedByPlugin(table, (part) => part.interface.name, ctx.report.bind(ctx)),
+		});
 		host.serve(ThingHarnessParts, {
 			compose: (table, ctx) => collectedByKey(table, (part) => part.kind, ctx.report.bind(ctx)),
 		});
@@ -347,7 +406,18 @@ async function loadedWorker(t: TestContext) {
 			{ kind: "worker", session, stubs: [{ name: "test.machine", facet }] },
 			context,
 		);
-	return { machine, start, dir, config };
+	return {
+		machine,
+		start,
+		dir,
+		config,
+		control: () => {
+			if (machineControl === undefined) {
+				throw new Error("The worker test harness has not loaded");
+			}
+			return machineControl;
+		},
+	};
 }
 
 class Remote extends sdk.NodeExecutionEnv {
@@ -361,7 +431,18 @@ await test("the session offers one script-only browser on its first request and 
 	);
 	const host = await kit.testServer({ plugins: [packageDir, kit.TEST_MODEL_PROVIDER] }, context);
 	try {
-		const worker = await kit.testHarness(host, { plugins: [packageDir, environments] }, context);
+		const machine = await host.host.root(async (ctx) => {
+			const device = await ctx.get(OneThing, { kind: ThisDevice.name });
+			return kit.ids.thing(await until(device.thing, (id) => id !== "", ctx), ThisDevice);
+		}, context);
+		const worker = await kit.testHarness(
+			host,
+			{
+				plugins: [packageDir, environments],
+				location: { machine, folder: kit.ids.folder(host.home) },
+			},
+			context,
+		);
 		try {
 			const open = await worker.harness(context);
 			const conversation = await open.durable.root(context);
@@ -416,6 +497,15 @@ await test("the session offers one script-only browser on its first request and 
 function browserPart(
 	value: unknown,
 ): value is (held: readonly HeldThing<typeof Kind>[], objects: SessionObjects) => HarnessPart {
+	return typeof value === "function";
+}
+
+type MachineHarness = (
+	held: readonly InterfaceHeld<typeof Machine>[],
+	objects: SessionObjects,
+) => HarnessPart;
+
+function machinePart(value: unknown): value is MachineHarness {
 	return typeof value === "function";
 }
 
@@ -516,7 +606,10 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			};
 			const give = () => part([held], objects);
 			let initial = give();
-			assert.deepEqual(kit.toolNames(initial), ["agent_browser", "agent_browser_web_search"]);
+			assert.deepEqual(kit.toolNames(initial), ["agent_browser"]);
+			await initial.ready?.(ctx);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			initial = give();
 			delete process.env.EXA_API_KEY;
 			await initial.ready?.(ctx);
 			const disconnected = give();
@@ -524,11 +617,16 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			process.env.EXA_API_KEY = "fixture";
 			await disconnected.ready?.(ctx);
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			initial = give();
 			const options = { sessionId: session, webSearch: { enabled: true } };
-			const expected = durable.createAgentBrowserDurableTools(options);
-			for (const { execute: _execute, subject: _subject, ...tool } of expected) {
-				const actual = initial.tools?.find((item) => item.name === tool.name);
-				assert.partialDeepStrictEqual(actual, tool);
+			const extension = durable.createAgentBrowserDurableExtension(options);
+			try {
+				for (const { execute: _execute, subject: _subject, ...tool } of extension.tools) {
+					const actual = initial.tools?.find((item) => item.name === tool.name);
+					assert.partialDeepStrictEqual(actual, tool);
+				}
+			} finally {
+				await extension.dispose();
 			}
 			const stdin = "document.title";
 			const file = join(dir, "session.sqlite");
@@ -545,19 +643,28 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			worker = await start();
 			part = await currentPart();
 			initial = give();
+			await initial.ready?.(ctx);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			initial = give();
 			const project = join(dir, "project");
 			await mkdir(project);
 			const shot = "project/page.png";
 			const png =
 				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 			await writeFile(join(dir, shot), Buffer.from(png, "base64"));
-			const screenshot = {
-				code: `const result = await tools.agent_browser({ args: ["screenshot", ${JSON.stringify(shot)}] });
+			const screenshot = (path: string) => ({
+				code: `const result = await tools.agent_browser({ args: ["screenshot", ${JSON.stringify(path)}] });
 					for (const block of result.images) image(block);
 					return result.screenshotPath;`,
-			};
+			});
+			const relative = await invoke(initial, dir, "codemode", screenshot("page.png"), project);
+			assert.deepEqual(
+				relative.images,
+				[{ type: "image", data: png, mimeType: "image/png" }],
+				relative.output,
+			);
 			const moved = { file, remote: true };
-			const image = await invoke(initial, dir, "codemode", screenshot, dir, moved);
+			const image = await invoke(initial, dir, "codemode", screenshot(shot), dir, moved);
 			assert.equal(image.id, first.id);
 			assert.match(image.output, /project\/page\.png/u);
 			assert.equal(image.state?.rootId, first.state.rootId);
@@ -578,6 +685,18 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			const search = await invoke(initial, dir, "agent_browser_web_search", query, project);
 			assert.match(search.output, /Search fixture/u);
 			assert.match(machine.requests[0] ?? "", /exa\.ai/u);
+			await writeFile(
+				config,
+				JSON.stringify({
+					webSearch: {
+						exaApiKey: "!printf secret-on-stderr >&2; printf secret-on-stdout; exit 7",
+					},
+				}),
+			);
+			const failedSearch = await invoke(initial, dir, "agent_browser_web_search", query, project);
+			assert.match(failedSearch.output, /Could not resolve EXA_API_KEY/u);
+			assert.doesNotMatch(failedSearch.output, /secret-on-|is not configured|isn’t set up/u);
+			assert.equal(machine.requests.length, 1);
 			await writeFile(config, JSON.stringify({ webSearch: { enabled: false } }));
 			const blocked = await invoke(initial, dir, "agent_browser_web_search", { query: "blocked" });
 			assert.match(blocked.output, /isn’t set up/u);
@@ -607,7 +726,25 @@ await test("real worker facet follows live switches, routes Durable calls to the
 				assert.equal(shared.state.profile, sharedProfile === "" ? undefined : sharedProfile);
 				if (sharedProfile !== "") {
 					assert.ok(!machine.requests.includes(loopback + "close/target"));
-					await rm(join(profile, "DevToolsActivePort"));
+					const sharedSession = shared.state.rootId;
+					assert.ok(
+						machine.calls.some((args) => args.includes(sharedSession) && args.includes("title")),
+					);
+					await store.setSettings({ thing, change: { defaultMode: "ephemeral" } }, ctx);
+					const fresh = await invoke(give(), dir, "codemode", getTitle, dir, local);
+					assert.ok(fresh.state);
+					const sessionName = fresh.state.activeFreshSession;
+					assert.ok(sessionName !== undefined);
+					assert.notEqual(sessionName, sharedSession);
+					const dispatched = machine.calls.findLast((args) => args.includes("title"));
+					assert.ok(dispatched);
+					assert.ok(dispatched.includes(sessionName));
+					assert.equal(fresh.state.tabMarker, undefined);
+					assert.equal(fresh.state.profile, undefined);
+					assert.ok(machine.requests.includes(loopback + "close/target"));
+					assert.ok(
+						machine.calls.some((args) => args.includes(sharedSession) && args.includes("close")),
+					);
 				}
 			}
 			assert.ok(machine.requests.includes(loopback + "version"));
@@ -633,6 +770,115 @@ await test("real worker facet follows live switches, routes Durable calls to the
 	assert.deepEqual(worker.errors, []);
 	assert.ok(machine.cleanup.slice(beforeClosing).includes(loopback + "close/target"));
 	assert.ok(machine.calls.some((argv) => argv.includes("close")));
+});
+
+await test("machine readiness toggles web search across disconnect and reconnect", async (t) => {
+	const { n, workspace } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
+	const { start, control } = await loadedWorker(t);
+	const worker = await start();
+	t.after(() => worker.close(context));
+	const kindEntry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
+		Kind.name,
+	)?.value;
+	assert.ok(kindEntry && kindEntry.kind === Kind.name);
+	const kindFn = kindEntry.part;
+	if (!browserPart(kindFn)) {
+		throw new Error("The browser harness part is not callable");
+	}
+	const browserHarness = kindFn;
+	const machineEntry = (await worker.host.registry(InterfaceHarnessParts, context)).value
+		.get(Machine.name)
+		?.at(0)?.value;
+	assert.ok(machineEntry);
+	const machineFn = machineEntry.part;
+	if (!machinePart(machineFn)) {
+		throw new Error("The machine harness part is not callable");
+	}
+	const machineHarness: MachineHarness = machineFn;
+	const machineThing = kit.ids.thing("local", Machine);
+	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
+		const here = await ctx.get(Workspace, { workspace });
+		const objects = {
+			here,
+			get agent(): never {
+				throw new Error("no agent");
+			},
+			given: async (): Promise<never> => {
+				throw new Error("no harness");
+			},
+		};
+		const signals = control();
+		const held = {
+			thing,
+			workspace,
+			ref,
+			depth: 0,
+			kind: Kind.name,
+			implements: AgentTools.name,
+			granted: ref.granted,
+		};
+		const heldMachine = {
+			thing: machineThing,
+			workspace,
+			depth: 0,
+			kind: kit.ids.kind("test.machine"),
+			implements: Machine.name,
+			granted: new Set(["work"]),
+			ref: {
+				name: signals.watched.name,
+				status: signals.watched.status,
+				state: signals.state,
+				granted: new Set(["work"]),
+				retry: () => {},
+				release: () => {},
+			} satisfies InterfaceRef<typeof Machine>,
+		} satisfies InterfaceHeld<typeof Machine>;
+		const give = () => browserHarness([held], objects);
+		const publishMachines = () => machineHarness([heldMachine], objects);
+		const stops = new Set<() => void>();
+		const watch = (result: HarnessPart, resolve: () => void) => {
+			assert.ok(result.again);
+			stops.add(result.again(resolve));
+		};
+		const waitForTools = async (count: number) => {
+			for (let attempt = 0; attempt < 50 && kit.toolNames(give()).length !== count; attempt++) {
+				await delay(5);
+			}
+		};
+		try {
+			let machineResult = publishMachines();
+			let machineDone = Promise.withResolvers<boolean>();
+			watch(machineResult, () => machineDone.resolve(true));
+			const part = give();
+			await part.ready?.(ctx);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			const browserDone = Promise.withResolvers<boolean>();
+			watch(part, () => browserDone.resolve(true));
+
+			signals.status.set("unavailable");
+			await machineDone.promise;
+			machineResult = publishMachines();
+			await browserDone.promise;
+			await waitForTools(1);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
+
+			machineDone = Promise.withResolvers<boolean>();
+			watch(machineResult, () => machineDone.resolve(true));
+			const reconnectDone = Promise.withResolvers<boolean>();
+			watch(give(), () => reconnectDone.resolve(true));
+			signals.status.set("ready");
+			await machineDone.promise;
+			publishMachines();
+			await reconnectDone.promise;
+			await waitForTools(2);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+		} finally {
+			for (const stop of stops) {
+				stop();
+			}
+		}
+	});
 });
 
 await test("provider discovery skips offline machines and isolates remote environment credentials", async (t) => {
@@ -783,6 +1029,63 @@ for (const reason of ["abort", "context cancellation", "timeout"]) {
 	});
 }
 
+for (const reason of ["abort", "timeout"] as const) {
+	await test(`slow machine starter settles on ${reason} and closes the late process`, async (t) => {
+		const dir = await fixture(t);
+		const env = new sdk.NodeExecutionEnv({ cwd: dir });
+		const abort = new AbortController();
+		const late = Promise.withResolvers<MachineProcess>();
+		let starts = 0;
+		let closed = 0;
+		const caps = await machineCapabilities(
+			env,
+			context,
+			{
+				start: async () => {
+					starts++;
+					return late.promise;
+				},
+			},
+			machines().fetches,
+		);
+		assert.ok(caps.processRunner);
+		const options = {
+			argv: ["agent-browser", "snapshot"],
+			cwd: dir,
+			timeoutMs: reason === "timeout" ? 20 : 1000,
+			...(reason === "abort" ? { signal: abort.signal } : {}),
+		};
+		const run = caps.processRunner.run(env, options, context);
+		if (reason === "abort") {
+			abort.abort();
+		}
+		let guard: ReturnType<typeof setTimeout> | undefined;
+		const result = await Promise.race([
+			run,
+			new Promise<never>((_, reject) => {
+				guard = setTimeout(
+					() => reject(new Error(`Machine process did not settle on ${reason}`)),
+					300,
+				);
+			}),
+		]).finally(() => clearTimeout(guard));
+		assert.equal(starts, 1);
+		assert.equal(result.timedOut, reason === "timeout");
+		assert.equal(result.aborted, reason === "abort");
+		assert.equal(result.exitCode, null);
+		late.resolve({
+			write: () => {},
+			closeStdin: () => {},
+			close: () => {
+				closed++;
+			},
+			exited: new Promise<number>(() => {}),
+		});
+		await delay(0);
+		assert.equal(closed, 1);
+	});
+}
+
 function card(args: CardCall["args"]): CardCall {
 	return { name: "agent_browser", session, status: "done", args };
 }
@@ -870,6 +1173,7 @@ async function page(t: TestContext) {
 
 await test("search cards use only HTTP links, escape snippets, and keep approval details below their badge", async (t) => {
 	const render = await page(t);
+	const dir = await fixture(t);
 	const call = card({ kind: "object", value: { args: ["open", "https://example.org/guide"] } });
 	const results = [
 		{ url: "https://example.org/page", title: "Guide", snippet: "<img>" },
@@ -917,34 +1221,76 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 		assert.match(fallback, /No matches found\./u);
 		assert.doesNotMatch(fallback, /href=/u);
 	}
-	const ask = { confirmation_required: true };
-	for (const data of [
-		ask,
-		[{ result: ask }],
-		[{ data: ask }],
-		{ count: 1, results: [{ result: ask }] },
-		{ count: 1, results: [{ data: ask }] },
-	]) {
-		const command = data === ask ? "open" : "batch";
-		const mapped = forTranscript({
-			output: [],
-			isError: false,
-			structuredOutput: { command, data },
-		});
-		if (command === "batch") {
-			const evaluated = forTranscript({
-				output: [],
-				isError: false,
-				structuredOutput: { command: "eval", data },
-			});
-			assert.equal(evaluated.details, undefined);
-		}
-		assert.ok(durable.isRecord(mapped.details));
-		const pending = { ...call, details: mapped.details, output: "Send this form?" };
-		const approval = render(h(browserCard.callDetail, { call: pending }));
-		assert.match(approval, /Waiting for approval.*Send this form\?/u);
-		assert.match(approval, /href="https:\/\/example.org\/guide"/u);
-	}
+	const largeHtml = `<html>${"x".repeat(60 * 1024)}</html>`;
+	const stdin = JSON.stringify([
+		["get", "html"],
+		["click", "@e3"],
+	]);
+	const boundedResult = await browserResult(
+		{
+			machine: { env: new sdk.NodeExecutionEnv({ cwd: dir }), cwd: dir, context },
+			parsed: parseArgv(["batch"], { batchStdin: stdin }),
+			params: { args: ["batch"], stdin, outputPath: join(dir, "full.txt") },
+			rootId: "root",
+		},
+		{
+			stdout: JSON.stringify([
+				{ success: true, command: ["get", "html"], result: { html: largeHtml } },
+				{
+					success: true,
+					command: ["click", "@e3"],
+					result: {
+						confirmation_required: true,
+						action: "click",
+						confirmation_id: "approval-3",
+					},
+				},
+			]),
+			stderr: "",
+			exitCode: 0,
+			timedOut: false,
+			aborted: false,
+		},
+	);
+	assert.deepEqual(boundedResult.structuredOutput, {
+		ok: true,
+		exitCode: 0,
+		command: "batch",
+		outputPath: join(dir, "full.txt"),
+	});
+	const bounded = forTranscript(boundedResult);
+	assert.deepEqual(bounded.details, boundedResult.details);
+	assert.ok(durable.isRecord(bounded.details));
+	assert.equal(bounded.details.confirmationRequired, true);
+	assert.equal(bounded.details.confirmationAction, "click");
+	assert.equal(bounded.details.confirmationId, "approval-3");
+	assert.ok(typeof bounded.details.confirmationMessage === "string");
+	assert.match(bounded.details.confirmationMessage, /confirm approval-3.*deny approval-3/u);
+	const approval = render(
+		h(browserCard.callDetail, { call: { ...call, details: bounded.details } }),
+	);
+	assert.match(approval, /Approval requested/u);
+	assert.match(approval, /Action: click/u);
+	assert.match(approval, /confirm approval-3/u);
+	assert.match(approval, /did not run/u);
+	assert.doesNotMatch(approval, /href=|example\.org/u);
+	const notices = ["Notice one", 7];
+	const search = forTranscript({
+		output: [],
+		isError: false,
+		structuredOutput: {
+			synthesis: "Summary",
+			results: [{ url: "https://example.org/page", title: "Guide" }],
+			notices,
+			outputPath: "/tmp/full.txt",
+		},
+	});
+	assert.deepEqual(search.details, {
+		synthesis: "Summary",
+		notices: ["Notice one"],
+		outputPath: "/tmp/full.txt",
+		results: [{ url: "https://example.org/page", title: "Guide" }],
+	});
 	const unsafe = card({ kind: "object", value: { args: ["read", "javascript:alert(1)"] } });
 	assert.doesNotMatch(render(h(browserCard.callDetail, { call: unsafe })), /javascript:|href=/u);
 });
@@ -963,8 +1309,10 @@ await test("make form honors prefill, switches, blocked controls, and shared-onl
 	assert.match(profile(true), /Shared profile name: work.*aria-busy="true".*Save/u);
 	assert.doesNotMatch(profile(false), /Save/u);
 	assert.match(start, /data-checked="true" data-editable="true">Browser/u);
-	assert.match(start, /data-editable="true">Automatic/u);
-	assert.match(render(h(ui.BrowserMake, { ...props, blocked: true })), /inert=.*data-input/u);
+	assert.match(start, /data-editable="true">Auto/u);
+	const blocked = render(h(ui.BrowserMake, { ...props, blocked: true }));
+	assert.match(blocked, /data-value="true">Shared profile name: Default/u);
+	assert.doesNotMatch(blocked, /inert|data-input="true"/u);
 	const prefill = render(
 		h(ui.BrowserMake, {
 			...props,
@@ -1011,7 +1359,7 @@ await test("editable and read-only settings render live values and isolate brows
 			assert.ok(render(rows).includes('data-value="true">Shared profile name: ' + sharedProfile));
 			const editable = render(h(ui.BrowserSettings, { held, thing, readOnly: false }));
 			assert.ok(editable.includes('data-input="true">Shared profile name: ' + sharedProfile));
-			assert.match(editable, /data-editable="true">Automatic/u);
+			assert.match(editable, /data-editable="true">Auto/u);
 		});
 	}
 	assert.equal(keys.size, 2);

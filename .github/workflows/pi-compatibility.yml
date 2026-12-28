@@ -13,10 +13,6 @@ on:
         description: Exact maintained fork commit; blank resolves main
         type: string
         default: ""
-      fork-artifact:
-        description: Optional built fork artifact name from this workflow run
-        type: string
-        default: ""
   workflow_call:
     inputs:
       official-version:

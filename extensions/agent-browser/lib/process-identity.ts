@@ -275,13 +275,24 @@ function readSingletonOwner(
 	profileDir: string,
 	pid: number,
 ): "same" | "missing" | "other" | "unknown" {
+	let target: string;
 	try {
-		return readlinkSync(join(profileDir, "SingletonLock")) === `${hostname()}-${pid}`
-			? "same"
-			: "other";
+		target = readlinkSync(join(profileDir, "SingletonLock"));
 	} catch (error) {
 		return errorCode(error) === "ENOENT" ? "missing" : "unknown";
 	}
+	if (target === `${hostname()}-${pid}`) {
+		return "same";
+	}
+	const match = /^(.+)-(\d+)$/u.exec(target);
+	if (match === null || match[1] !== hostname()) {
+		return "other";
+	}
+	const targetPid = Number(match[2]);
+	if (!Number.isSafeInteger(targetPid) || targetPid <= 0) {
+		return "other";
+	}
+	return probeProcess(targetPid) === "dead" ? "missing" : "other";
 }
 
 function matchesRecordedFlattenedCommand(
@@ -575,9 +586,11 @@ export async function prefetchProcessCreationTimes(
 		return;
 	}
 	if (platform === "win32") {
-		for (const pid of missing) {
-			pass.set(pid, undefined);
-		}
+		await Promise.all(
+			missing.map(async (pid) => {
+				pass.set(pid, (await readWindowsProcess(pid, env))?.creationTime);
+			}),
+		);
 		return;
 	}
 	if (platform === "linux" || platform === "android") {
