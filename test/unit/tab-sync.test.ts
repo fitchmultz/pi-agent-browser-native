@@ -5,10 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
-import {
-	applyTabSyncUpdates,
-	getOwnedTargets,
-} from "../../extensions/agent-browser/lib/tab-sync.js";
+import { getOwnedTargets } from "../../extensions/agent-browser/lib/tab-sync.js";
+import { applyTabSyncUpdates } from "../../src/portable/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,

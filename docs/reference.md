@@ -86,3 +86,33 @@ npx --package pi-agent-browser-native pi-agent-browser unset browser.executableP
 ```
 
 Add `--project` to write to `.pi/config/pi-agent-browser-native/config.json` (in Pi sessions, loaded only when Pi trusts the project; standalone `pi-agent-browser` CLI reads `cwd` config directly) instead of the global `~/.pi/config/pi-agent-browser-native/config.json`. Run `pi-agent-browser keys` (or `--help`) to inspect every supported dotted key, default, allowed value, layer precedence, environment override vs fallback, and `$ENV` / `!command` secret syntax.
+
+## Durable, Roam, and state boundaries
+
+### Pi Durable library adapter
+
+Install with `npm install pi-agent-browser-native` and import from `pi-agent-browser-native/durable` to run `agent_browser` and `agent_browser_web_search` inside a Pi Durable harness without installing Pi coding-agent peers or runtime dependencies:
+
+- `createAgentBrowserStateDoc(defineDoc)` defines the conversation-scoped logical state document (`kind: "pi.agent-browser.state"`, `version: 1`, `scope: "conversation"`, `history: "latest"`, `fork: "initial"`).
+- `createAgentBrowserDurableExtension(options)` accepts `stateDoc` and returns a `DurableExtension` ready for `registry.install(ext)` with `tools`, prompt `sections`, `runtime`, `getLogicalState()`, and `dispose()`.
+- `createAgentBrowserDurableExtensionForEnv(env, cwd, options, context)` probes the target `DurableExecutionEnv` to decide whether `agent_browser_web_search` should be registered.
+- `shutdownAgentBrowser(target)` (or `await ext.dispose()`) releases managed leases and cleans up owned browser sessions.
+
+### Pi Roam plugin
+
+`package.json` declares `"chord": { "plugins": ["roam"] }`, registering plugin `fitchmultz.agent-browser` from `roam/`. Install from npm with `pi-roam plugin install npm:pi-agent-browser-native`; when installing from a local checkout, run `npm run build` first because Roam runs `--ignore-scripts` and loads the built `dist/durable/` bundle:
+
+- `roam/server.ts`, `roam/worker.ts`, and `roam/machine.ts` for workspace configuration, execution environment bridging, and per-machine cleanup.
+- `roam/web.tsx`, `roam/settings.tsx`, and `roam/tool-cards.tsx` for settings UI and structured browser/search tool cards.
+- `pi-agent-browser-native/roam/contract` for typed cross-plugin contract imports.
+
+### Durable vs ephemeral state and cross-machine reconciliation
+
+The extension, Durable adapter, and Roam plugin enforce a strict split between durable logical state and ephemeral host-local runtime state:
+
+- **Durable logical state** (persisted in Pi session branch entries or the Durable conversation state document): `rootId`, `sessionNamespace`, route generation, browser mode/profile intent, logical tab summary (`sessionName`, `hasAttachedTab`, `tabCount`), `activeFreshSession` name, `lastMachineId`, `surfaceGating` (`projectTrusted`, `searchVisible`), and machine-bound pending approval metadata (`id`, `action`, `machineId`). It never persists PIDs, process creation times, CDP ports, DevTools target IDs, profile directories, socket directories, or credentials.
+- **Ephemeral machine-local state** (stored only on the local machine): running browser processes, `agent-browser` daemons, PIDs and process creation times, CDP ports, DevTools target IDs, profile and session locks, browser profiles on disk, and spilled tool outputs.
+- **Cross-machine reconciliation and handoff guarantees**:
+  - Moving or resuming a conversation on a different machine clears stale machine-local tab markers and `activeFreshSession` references and expires any foreign-machine pending approval.
+  - Pending approvals are verified under the local profile lock against both the local machine identity and the live daemon's PID and process creation time before confirming or denying, preventing a stale or roamed approval ID from confirming an unrelated parked command.
+  - Coding-agent `session_shutdown` with `reason: "reload"` or `disposition: "handoff"` (or `"provisional"`) preserves root attachment and publishes handoff leases so a replacement worker can seamlessly resume without tearing down the active tab.

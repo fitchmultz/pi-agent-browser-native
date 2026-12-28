@@ -1,4 +1,6 @@
-import { Check, Type } from "./pi-host.js";
+import type { BrowserFetcher } from "./env-types.js";
+import { isRecord } from "./schemas.js";
+import { nonEmptyString as nonEmptyTrimmed } from "./config-sources.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS, type ExaSearchType } from "./config-keys.js";
 
 export { EXA_MAX_DOMAINS, EXA_MAX_RESULTS };
@@ -31,6 +33,7 @@ export interface WebSearchResponse {
 
 export interface ExaSearchRequest {
 	readonly apiKey: string;
+	readonly fetcher: BrowserFetcher;
 	readonly query: string;
 	readonly searchType: ExaSearchType;
 	readonly count: number;
@@ -55,16 +58,6 @@ const FRESHNESS_DAYS: Readonly<Record<FreshnessWindow, number>> = {
 	pm: 30,
 	py: 365,
 };
-/** Documented Exa `/search` limits (`https://docs.exa.ai/reference/search`). */
-/** Documented Exa `/search` maximums are canonical in `config-keys.ts` and re-exported above. */
-
-function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
 
 /**
  * Request timeouts sized at ~5x Exa's published `/search` latency ranges
@@ -80,55 +73,6 @@ function defaultExaTimeoutMs(searchType: ExaSearchType): number {
 	}
 	return 15_000;
 }
-
-const ExaNoticeObjectSchema = Type.Object({
-	code: Type.Optional(Type.String()),
-	path: Type.Optional(Type.String()),
-	message: Type.String(),
-});
-
-const ExaCitationSchema = Type.Object({
-	url: Type.String(),
-	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-});
-
-const ExaGroundingEntrySchema = Type.Object({
-	url: Type.Optional(Type.String()),
-	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	citations: Type.Optional(Type.Array(Type.Unknown())),
-});
-
-const ExaResultItemSchema = Type.Object({
-	url: Type.String(),
-	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	publishedDate: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	author: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	highlights: Type.Optional(Type.Array(Type.Unknown())),
-	summary: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	text: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-});
-
-const ExaResponseSchema = Type.Object({
-	results: Type.Optional(Type.Array(Type.Unknown())),
-	output: Type.Optional(
-		Type.Union([
-			Type.Object({
-				content: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-				grounding: Type.Optional(Type.Array(Type.Unknown())),
-			}),
-			Type.Null(),
-		]),
-	),
-	notices: Type.Optional(Type.Array(Type.Unknown())),
-	costDollars: Type.Optional(
-		Type.Union([
-			Type.Object({
-				total: Type.Optional(Type.Number()),
-			}),
-			Type.Null(),
-		]),
-	),
-});
 
 /** Deterministic, source-free HTTP error message (never echoes provider response bodies). */
 export function formatSearchHttpError(provider: "Exa" | "Brave", status: number): string {
@@ -152,11 +96,7 @@ function freshnessToStartDate(freshness: FreshnessWindow): string {
 	return new Date(Date.now() - days * 86_400_000).toISOString();
 }
 
-function extractHighlights(entry: {
-	readonly highlights?: readonly unknown[];
-	readonly summary?: string | null;
-	readonly text?: string | null;
-}): string {
+function extractHighlights(entry: Record<string, unknown>): string {
 	if (Array.isArray(entry.highlights)) {
 		const parts = entry.highlights
 			.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
@@ -174,8 +114,16 @@ function extractHighlights(entry: {
 	return "";
 }
 
+export function isSearchText(value: unknown): value is string | null | undefined {
+	return value === undefined || value === null || typeof value === "string";
+}
+
+export function isSearchList(value: unknown): value is readonly unknown[] | undefined {
+	return value === undefined || Array.isArray(value);
+}
+
 function parseGroundingCitation(cite: unknown, seen: Set<string>): WebSearchGrounding | undefined {
-	if (!Check(ExaCitationSchema, cite)) {
+	if (!isRecord(cite) || !isSearchText(cite.title)) {
 		return undefined;
 	}
 	const url = nonEmptyTrimmed(cite.url);
@@ -194,10 +142,15 @@ function parseGrounding(raw: readonly unknown[] | undefined): WebSearchGrounding
 	const seen = new Set<string>();
 	const out: WebSearchGrounding[] = [];
 	for (const entry of raw) {
-		if (!Check(ExaGroundingEntrySchema, entry)) {
+		if (
+			!isRecord(entry) ||
+			(entry.url !== undefined && typeof entry.url !== "string") ||
+			!isSearchText(entry.title) ||
+			!isSearchList(entry.citations)
+		) {
 			continue;
 		}
-		const citations = Array.isArray(entry.citations) ? entry.citations : [entry];
+		const citations = entry.citations ?? [entry];
 		for (const cite of citations) {
 			const parsed = parseGroundingCitation(cite, seen);
 			if (parsed !== undefined) {
@@ -215,7 +168,12 @@ export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
 	}
 	const notices: string[] = [];
 	for (const entry of raw) {
-		if (Check(ExaNoticeObjectSchema, entry)) {
+		if (
+			isRecord(entry) &&
+			typeof entry.message === "string" &&
+			(entry.code === undefined || typeof entry.code === "string") &&
+			(entry.path === undefined || typeof entry.path === "string")
+		) {
 			const msg = entry.message.trim();
 			if (msg.length === 0) {
 				continue;
@@ -231,7 +189,9 @@ export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
 	return notices;
 }
 
-function buildExaFilterFields(req: ExaSearchRequest): Record<string, unknown> {
+type ExaPayloadOptions = Omit<ExaSearchRequest, "fetcher"> & { readonly fetcher?: BrowserFetcher };
+
+function buildExaFilterFields(req: ExaPayloadOptions): Record<string, unknown> {
 	const fields: Record<string, unknown> = {};
 	if (req.includeDomains && req.includeDomains.length > 0) {
 		fields.includeDomains = req.includeDomains.slice(0, EXA_MAX_DOMAINS);
@@ -253,7 +213,7 @@ function buildExaFilterFields(req: ExaSearchRequest): Record<string, unknown> {
 }
 
 /** Build the Exa `/search` request body using current 2026 Exa Search API conventions. */
-export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> {
+export function buildExaPayload(req: ExaPayloadOptions): Record<string, unknown> {
 	const isDeep = req.searchType === "deep" || req.searchType === "deep-lite";
 	const objective = nonEmptyTrimmed(req.objective);
 	const highlights: Record<string, unknown> = {
@@ -296,6 +256,7 @@ function wrapExaRequestError(
 }
 
 async function fetchExaJson(
+	fetcher: BrowserFetcher,
 	endpoint: string,
 	apiKey: string,
 	payload: Record<string, unknown>,
@@ -310,7 +271,7 @@ async function fetchExaJson(
 
 	let response: Response;
 	try {
-		response = await fetch(endpoint, {
+		response = await fetcher(endpoint, {
 			method: "POST",
 			headers: {
 				"x-api-key": apiKey,
@@ -332,7 +293,7 @@ async function fetchExaJson(
 	}
 
 	if (!response.ok) {
-		await response.body?.cancel();
+		await response.body?.cancel().catch(() => undefined);
 		throw new Error(formatSearchHttpError("Exa", response.status));
 	}
 
@@ -350,7 +311,11 @@ async function fetchExaJson(
 }
 
 function parseExaResultItem(item: unknown): WebSearchResultItem | undefined {
-	if (!Check(ExaResultItemSchema, item)) {
+	if (
+		!isRecord(item) ||
+		!isSearchList(item.highlights) ||
+		![item.title, item.publishedDate, item.author, item.summary, item.text].every(isSearchText)
+	) {
 		return undefined;
 	}
 	const url = nonEmptyTrimmed(item.url);
@@ -380,13 +345,37 @@ function parseExaResults(rawResults: readonly unknown[] | undefined): WebSearchR
 	return results;
 }
 
+function isExaOutput(
+	value: unknown,
+): value is { content?: string | null; grounding?: readonly unknown[] } | null | undefined {
+	return (
+		value === undefined ||
+		value === null ||
+		(isRecord(value) && isSearchText(value.content) && isSearchList(value.grounding))
+	);
+}
+
+function isExaCost(value: unknown): value is { total?: number } | null | undefined {
+	return (
+		value === undefined ||
+		value === null ||
+		(isRecord(value) && (value.total === undefined || Number.isFinite(value.total)))
+	);
+}
+
 function parseExaResponse(raw: unknown, searchType: ExaSearchType): WebSearchResponse {
-	if (!Check(ExaResponseSchema, raw)) {
+	if (
+		!isRecord(raw) ||
+		!isSearchList(raw.results) ||
+		!isSearchList(raw.notices) ||
+		!isExaOutput(raw.output) ||
+		!isExaCost(raw.costDollars)
+	) {
 		throw new Error("Exa search returned an unexpected response shape.");
 	}
 	const results = parseExaResults(raw.results);
 	const synthesis = nonEmptyTrimmed(raw.output?.content);
-	const grounding = raw.output ? parseGrounding(raw.output.grounding) : [];
+	const grounding = parseGrounding(raw.output?.grounding);
 	const notices = parseExaNotices(raw.notices);
 	const costUsd = raw.costDollars?.total;
 	return {
@@ -405,6 +394,6 @@ export async function searchExa(req: ExaSearchRequest): Promise<WebSearchRespons
 	const endpoint = req.endpoint ?? DEFAULT_EXA_ENDPOINT;
 	const payload = buildExaPayload(req);
 	const timeoutMs = req.timeoutMs ?? defaultExaTimeoutMs(req.searchType);
-	const raw = await fetchExaJson(endpoint, req.apiKey, payload, timeoutMs, req.signal);
+	const raw = await fetchExaJson(req.fetcher, endpoint, req.apiKey, payload, timeoutMs, req.signal);
 	return parseExaResponse(raw, req.searchType);
 }

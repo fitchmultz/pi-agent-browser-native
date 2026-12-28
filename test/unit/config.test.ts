@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { runCli } from "../../extensions/agent-browser/cli.js";
-import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import { parseArgv } from "../../src/portable/argv.js";
 import {
 	clearSecretCache,
 	CONFIG_KEY_SPECS,

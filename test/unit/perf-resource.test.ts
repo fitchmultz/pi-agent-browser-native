@@ -22,7 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { buildSync } from "esbuild";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
 import { resolveSharedProfileDir } from "../../extensions/agent-browser/lib/config.js";
-import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import { parseArgv } from "../../src/portable/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
 import {
 	matchesAgentBrowserDaemonProcess,

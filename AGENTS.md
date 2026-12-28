@@ -2,25 +2,32 @@
 
 ## Overview
 
-`pi install npm:pi-agent-browser-native` installs the bundled Pi extension. Official Pi and Fitch Pi 1.9.0+ supply host APIs. The separately installed `agent-browser` CLI (0.45.0+) owns browser commands; this package manages profiles, tabs, results and optional Exa/Brave search. See `scripts/agent-browser-target.mjs` for version floors.
+`pi install npm:pi-agent-browser-native` installs the bundled Pi coding-agent extension; the same package also exports the peer-free Pi Durable adapter (`pi-agent-browser-native/durable`) and declares the Pi Roam plugin (`chord.plugins: ["roam"]`, id `fitchmultz.agent-browser`). Official Pi and Fitch Pi 1.9.0+ supply host APIs. The separately installed `agent-browser` CLI (0.45.0+) owns browser commands; this package manages profiles, tabs, results, logical state reconciliation, and optional Exa/Brave search. See `scripts/agent-browser-target.mjs` for version floors.
 
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort and is not tested in CI; file an issue or PR if you hit a Windows issue.
 
 ## Architecture and code map
 
-Paths below are relative to `extensions/agent-browser/` unless noted.
+Coding-agent extension (`extensions/agent-browser/`):
 
-- `index.ts` registers `agent_browser`, conditional `agent_browser_web_search`, `/browser-auth` and shutdown handling. `lib/guidance.ts` supplies model instructions. `cli.ts` implements the configuration and sign-in CLI; `lib/config-layers.ts` reads settings and `lib/config-sources.ts` detects configured providers without running commands.
-- `lib/browser-tool.ts` registers the tool. `lib/browser-execute.ts` routes calls using `lib/argv.ts`, `lib/upstream-launch-flags.ts` and `lib/session.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `lib/redact.ts`, `lib/json-document.ts` and `lib/spill.ts` for result handling.
+- `index.ts` registers `agent_browser`, conditional `agent_browser_web_search`, `/browser-auth`, logical-state ledger hooks (`session_start`, `session_tree`, `working_session_save`), and shutdown/handoff handling. `src/portable/guidance.ts` supplies model instructions. `cli.ts` implements the configuration and sign-in CLI; `lib/config-layers.ts` reads settings and `src/portable/config-sources.ts` detects configured providers without running commands.
+- `lib/browser-tool.ts` registers the tool. `lib/browser-execute.ts` routes calls using `src/portable/argv.ts`, `lib/upstream-launch-flags.ts`, `lib/session.ts`, and `lib/browser-state.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `src/portable/redact.ts`, `lib/json-document.ts`, and `lib/spill.ts` for result handling.
 - Profile lifetime: `lib/shared-browser.ts` coordinates sign-in and persistent hosts; `lib/direct-browser.ts` launches local browsers and `lib/browser-cdp.ts` checks endpoints. The profile on disk outlives the browser process.
-- Tab lifetime: `lib/session.ts:resolveRootSessionId` groups subagents with their root. `lib/shared-session.ts` manages attachment and approvals. `lib/tab-sync.ts` tracks tab markers; `lib/profile-lock.ts`, `lib/process-identity.ts` and `lib/shared-reap.ts` coordinate ownership and cleanup.
-- `lib/web-search-tool.ts` registers the tool. `lib/web-search-execute.ts` selects a provider and validates its parameters before calling `lib/exa.ts` or `lib/brave.ts`. `lib/web-search-format.ts` renders results.
+- Tab & durable lease lifetime: `lib/session.ts:resolveRootSessionId` groups subagents with their root. `lib/shared-session.ts` and `lib/managed-sessions.ts` manage attachment, leases, handoffs, and approvals. `lib/logical-ledger.ts` and `lib/machine-id.ts` bridge portable logical state with local machine identity. `src/portable/tab-sync.ts` interprets tab changes and replay safety. `lib/tab-sync.ts` persists tab markers; `lib/profile-lock.ts`, `lib/process-identity.ts`, and `lib/shared-reap.ts` coordinate ownership and cleanup.
+- `lib/web-search-tool.ts` registers the tool. `lib/web-search-execute.ts` selects a provider and validates its parameters before calling `src/portable/exa.ts` or `src/portable/brave.ts`. `src/portable/web-search-format.ts` renders results; `lib/web-search-format.ts` saves overflow to disk.
+
+Shared portable core, Durable adapter, and Roam plugin:
+
+- `src/portable/`: host-agnostic, zero-I/O modules shared across coding-agent, Durable, and Roam (`argv.ts`, `argv-tables.ts`, `logical-state.ts`, `schemas.ts`, `guidance.ts`, `browser-output.ts`, `redact.ts`, `tab-sync.ts`, `config-keys.ts`, `config-sources.ts`, `exa.ts`, `brave.ts`, `web-search-format.ts`, `text.ts`, `env-types.ts`).
+- `src/env/`: `DurableExecutionEnv`-backed browser and web-search runtime (`browser-engine.ts`, `browser-process.ts`, `browser-result.ts`, `browser-session.ts`, `shared-host.ts`, `markers.ts`, `config-loader.ts`, `search-engine.ts`, `files.ts`).
+- `src/durable/`: peer-free Pi Durable entry (`index.ts`), bundled to `dist/durable/index.js` with emitted declarations under `dist/types/` + `dist/durable/index.d.ts` (`exports["./durable"]`).
+- `roam/`: Pi Roam plugin `fitchmultz.agent-browser` (`plugin.json`, `package.json`, `plugin.ts`, `contract.ts`, `messages.ts`, `server.ts`, `worker.ts`, `machine.ts`, `settings.tsx`, `web.tsx`, `tool-cards.tsx`, `tool-cards.module.css`).
 
 ## Documentation map
 
 - Human: [README](README.md), [browser and search reference](docs/reference.md).
 - Agent (contributor/explorer): [quality record](docs/code-quality.md).
-- Agent (runtime): [tool guidance](extensions/agent-browser/lib/guidance.ts). No separate skill or prompt package.
+- Agent (runtime): [tool guidance](src/portable/guidance.ts). No separate skill or prompt package.
 
 ## Invariants and gotchas
 

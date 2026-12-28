@@ -6,14 +6,14 @@ import {
 	EXA_MAX_RESULTS,
 	type ExaSearchType,
 	type WebSearchProvider,
-} from "./config-keys.js";
-import { hasConfiguredSecretSource } from "./config-sources.js";
+} from "../../../src/portable/config-keys.js";
+import { hasConfiguredSecretSource } from "../../../src/portable/config-sources.js";
 import type { WebSearchConfig } from "./config-layers.js";
 import {
 	WEB_SEARCH_PROMPT_GUIDELINES,
 	WEB_SEARCH_PROMPT_SNIPPET,
 	WEB_SEARCH_TOOL_DESCRIPTION,
-} from "./guidance.js";
+} from "../../../src/portable/guidance.js";
 
 function stringEnum<const T extends readonly string[]>(
 	values: T,

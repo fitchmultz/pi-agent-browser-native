@@ -4,8 +4,13 @@ import type {
 	ExtensionAPI,
 	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
+import { isCrossMachineMove } from "../../../src/portable/logical-state.js";
+import { getLocalMachineId } from "./machine-id.js";
+import { withTabProfileLock } from "./profile-lock.js";
+import { publishBrowserState, restoredSharedProfile } from "./browser-state.js";
+import { isTrustedDirectory } from "./config-layers.js";
 import type { AgentBrowserParams } from "./browser-tool.js";
-import { parseArgv, type ParsedArgv } from "./argv.js";
+import { parseArgv, type ParsedArgv } from "../../../src/portable/argv.js";
 import {
 	baseDetails,
 	buildAbortedOrTimedOutResult,
@@ -13,10 +18,7 @@ import {
 	buildPlainTextResult,
 	buildSpillResult,
 	collectScreenshotPaths,
-	hasText,
 	MAX_BATCH_IMAGES,
-	parseProcessJson,
-	pickNonEmpty,
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
 } from "./browser-output.js";
@@ -28,9 +30,11 @@ import {
 	withDefaultIdleTimeoutEnv,
 	type RunProcessResult,
 } from "./process.js";
-import { redactArgv, redactText } from "./redact.js";
+import { redactArgv, redactText } from "../../../src/portable/redact.js";
 import {
 	buildFreshSessionName,
+	isRootFreshSession,
+	managedHostReady,
 	planSessionRoute,
 	resolveExecutionCwd,
 	resolveOwnerPid,
@@ -54,18 +58,29 @@ import { applyOutputPathOrTruncate, prependWarning } from "./output-save.js";
 import {
 	daemonInventory,
 	type DaemonInventory,
+	closeSucceeded,
+	inspectActiveDaemonPid,
+	inventoryEnv,
+	invalidateTabBinding,
 	recordCommandApproval,
 	replayApproval,
 	runSharedConfirmation,
 } from "./shared-session.js";
 import { renderOverflow } from "./spill.js";
+import { readLocalSessionMarker } from "./tab-sync.js";
+import { hasText, pickNonEmpty } from "../../../src/portable/browser-output.js";
 import {
-	extractParsedTabSyncUpdates,
-	isStaleCdpError,
-	reportsUnexpectedLaunch,
-} from "./tab-sync.js";
+	canReattach,
+	classifyTabAction,
+	extractParsedTabSyncEvents,
+	parseProcessJson,
+	reportsTabGone,
+} from "../../../src/portable/tab-sync.js";
 
 interface CallContext extends BrowserOutputContext {
+	readonly profileOverride: string | undefined;
+	readonly runtime: BrowserToolRuntime;
+	readonly projectTrusted: boolean;
 	readonly params: AgentBrowserParams;
 	readonly config: BrowserConfig;
 	readonly env: NodeJS.ProcessEnv;
@@ -118,6 +133,9 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		env: ctx.env,
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
+	if (closed.closed) {
+		publishBrowserState(ctx, { closed: true });
+	}
 	const rawText = formatSharedCloseRawText(sessionName, closed);
 	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
 		rawText,
@@ -170,91 +188,32 @@ function createOverflowRenderer(
 		});
 }
 
-const PRE_DISPATCH_CDP_ERROR =
-	/^(?:Error:\s*)?(?:CDP connection failed:|Failed to connect to CDP:)/u;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function matchesPreDispatchError(text: string): boolean {
-	return PRE_DISPATCH_CDP_ERROR.test(text.trimStart());
-}
-
-function hasOutcomeUnknown(proc: RunProcessResult): boolean {
-	if (proc.spill?.errorCode === "outcome_unknown") {
-		return true;
-	}
-	const parsed = parseProcessJson(proc);
-	if (Array.isArray(parsed)) {
-		return parsed.some((step) => isRecord(step) && step.code === "outcome_unknown");
-	}
-	if (isRecord(parsed) && parsed.code === "outcome_unknown") {
-		return true;
-	}
-	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
-}
-
-function isPreDispatchFailure(proc: RunProcessResult): boolean {
-	if (proc.exitCode === 0 || proc.spill !== undefined) {
-		return false;
-	}
-	const parsed = parseProcessJson(proc);
-	if (Array.isArray(parsed)) {
-		const first: unknown = parsed[0];
-		if (!isRecord(first) || first.success === true) {
-			return false;
-		}
-		const error = typeof first.error === "string" ? first.error : "";
-		return matchesPreDispatchError(error);
-	}
-	if (isRecord(parsed)) {
-		const error = typeof parsed.error === "string" ? parsed.error : "";
-		return matchesPreDispatchError(error);
-	}
-	return matchesPreDispatchError(`${proc.stderr}\n${proc.stdout}`);
-}
-
-function failureAllowsReplay(ctx: CallContext, proc: RunProcessResult): boolean {
-	if (isPreDispatchFailure(proc)) {
-		return ctx.parsed.command !== "batch" || ctx.readOnlyInvocation;
-	}
-	return isStaleCdpError(`${proc.stderr}\n${proc.stdout}`) && ctx.readOnlyInvocation;
-}
-
-function shouldReattachSharedCall(ctx: CallContext, proc: RunProcessResult): boolean {
-	if (proc.aborted || proc.timedOut || hasOutcomeUnknown(proc)) {
-		return false;
-	}
-	const unexpectedLaunch =
-		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc));
-	if (unexpectedLaunch) {
-		return ctx.readOnlyInvocation;
-	}
-	if (proc.exitCode === 0) {
-		return false;
-	}
-	return failureAllowsReplay(ctx, proc);
-}
-
 function syncSharedTabsAfterRun(
 	ctx: CallContext,
 	path: string,
 	proc: RunProcessResult,
 ): string | undefined {
-	if (proc.aborted || proc.timedOut || hasText(proc.spawnError)) {
+	const tabGone = reportsTabGone(proc, ctx.parsed.command);
+	if (!tabGone && (proc.aborted || proc.timedOut || hasText(proc.spawnError))) {
 		return undefined;
 	}
 	try {
 		const updates =
-			proc.spill?.tabUpdates ?? extractParsedTabSyncUpdates(ctx.parsed, parseProcessJson(proc));
-		if (updates.length > 0) {
-			syncAttachedSessionTabs({
+			proc.spill?.tabUpdates ?? extractParsedTabSyncEvents(ctx.parsed, parseProcessJson(proc));
+		const ordered =
+			tabGone && !updates.some((step) => step.action === "gone")
+				? [{ action: "gone" as const }, ...updates]
+				: updates;
+		if (ordered.length > 0) {
+			const gone = syncAttachedSessionTabs({
 				path,
 				parsed: ctx.parsed,
 				stdout: proc.stdout,
-				spillUpdates: updates,
+				spillUpdates: ordered,
 			});
+			if (gone.length > 0 && ctx.route.sessionName !== undefined) {
+				invalidateTabBinding(ctx.route.sessionName, ctx.cwd, ctx.env, gone);
+			}
 		}
 		return undefined;
 	} catch (error) {
@@ -264,6 +223,7 @@ function syncSharedTabsAfterRun(
 }
 
 interface RoutedRunResult {
+	readonly parked?: boolean;
 	readonly proc: RunProcessResult;
 	readonly useJsonEnvelope: boolean;
 	readonly tabSyncWarning?: string;
@@ -278,7 +238,7 @@ interface SharedRunRequest {
 }
 
 function approvalResult(proc: RunProcessResult): RoutedRunResult {
-	return { proc, useJsonEnvelope: true };
+	return { proc, useJsonEnvelope: true, parked: true };
 }
 
 async function runWithSharedTab(
@@ -291,7 +251,7 @@ async function runWithSharedTab(
 		const [host, precheckedDaemonPid] = await Promise.all([
 			ensureSharedHost({
 				config: ctx.config,
-				...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+				...(hasText(ctx.profileOverride) ? { profileOverride: ctx.profileOverride } : {}),
 				cwd: ctx.cwd,
 				env: ctx.env,
 				...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -315,7 +275,11 @@ async function runWithSharedTab(
 		return approvalResult(parked);
 	}
 	const result = await run();
-	if (result.parked || !shouldReattachSharedCall(ctx, result.proc)) {
+	if (
+		result.parked ||
+		ctx.signal?.aborted === true ||
+		!canReattach(ctx.parsed, result.proc, "pre-dispatch")
+	) {
 		return result;
 	}
 	if (hasText(result.proc.spill?.path) && !hasText(ctx.params.outputPath)) {
@@ -354,38 +318,78 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 			...root,
 			ownerPid: ctx.ownerPid,
 			sessionId: ctx.sessionId,
+			instanceId: initRuntime(ctx.runtime).instance,
 			config: ctx.config,
 			reserveProfileHost,
-			...(hasText(ctx.params.profile) ? { profileOverride: ctx.params.profile } : {}),
+			...(hasText(ctx.profileOverride) ? { profileOverride: ctx.profileOverride } : {}),
 			...(ctx.signal ? { signal: ctx.signal } : {}),
 		},
 		async (state) => {
-			if (ctx.parsed.command === "confirm" || ctx.parsed.command === "deny") {
-				return runSharedConfirmation({
-					...state,
-					...root,
-					confirmationId: ctx.parsed.subcommand,
-					run,
-				});
-			}
-			if (state.record.pendingApproval !== undefined) {
-				return approvalResult(replayApproval(state.record.pendingApproval));
-			}
 			const { path } = state;
-			const dispatch = async () => {
+			const command = ctx.parsed.command;
+			const pending = state.record.pendingApproval;
+			ctx.runtime.ledger?.checkApprovalAction(pending);
+			if (command === "confirm" || command === "deny") {
+				const id = ctx.parsed.subcommand;
+				const expiredId = ctx.runtime.ledger?.current?.expiredApprovalId;
+				// A colliding local action must never be approved, but the verified
+				// local slot may be cancelled so the session can continue.
+				const blocked =
+					expiredId !== undefined &&
+					id === expiredId &&
+					(command === "confirm" || pending?.id !== id);
+				let approvalDenied = false;
+				try {
+					return await runSharedConfirmation({
+						...state,
+						...root,
+						confirmationId: id,
+						expired: state.expired || blocked,
+						onDenied: () => {
+							approvalDenied = true;
+						},
+						run,
+					});
+				} finally {
+					publishBrowserState(ctx, { path, approvalDenied });
+				}
+			}
+			if (pending !== undefined) {
+				publishBrowserState(ctx, { path });
+				return approvalResult(replayApproval(pending));
+			}
+			const dispatchLocked = async () => {
 				const result = await run();
+				const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
 				const parked = await recordCommandApproval({
 					...root,
 					path,
 					proc: result.proc,
+					parsed: ctx.parsed,
 				});
-				return { ...result, parked };
+				return { ...result, parked, ...(warning === undefined ? {} : { tabSyncWarning: warning }) };
+			};
+			const dispatch = async () => {
+				if (command !== "tab" && (command !== "batch" || ctx.readOnlyInvocation)) {
+					return dispatchLocked();
+				}
+				const marker = readLocalSessionMarker(path);
+				return withTabProfileLock(
+					marker?.port === undefined ? undefined : marker.profileDir,
+					dispatchLocked,
+					ctx.signal,
+				);
 			};
 			const result = await (ctx.parsed.readsExplicitUrl
 				? dispatch()
 				: runWithSharedTab(req, dispatch, state.precheckDaemonPid));
-			const warning = syncSharedTabsAfterRun(ctx, path, result.proc);
-			return { ...result, ...(warning !== undefined ? { tabSyncWarning: warning } : {}) };
+			const action = classifyTabAction(ctx.parsed.command, ctx.parsed.subcommand);
+			publishBrowserState(ctx, {
+				path,
+				freshApprovalRecorded: result.parked === true,
+				...(action === undefined ? {} : { tabAction: action }),
+			});
+			return result;
 		},
 	);
 }
@@ -413,14 +417,15 @@ function buildCallContext(options: {
 	readonly cwd: string;
 	readonly params: AgentBrowserParams;
 	readonly ctx: ExtensionToolContext;
-	readonly activeFreshSessions: ReadonlyMap<string, string>;
+	readonly runtime: BrowserToolRuntime;
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal: AbortSignal | undefined;
 }): CallContext {
-	const { cwd, params, ctx, activeFreshSessions, env, signal } = options;
+	const { cwd, params, ctx, runtime, env, signal } = options;
+	const projectTrusted = isTrustedDirectory(ctx, cwd);
 	const config = loadConfig({
 		cwd,
-		isProjectTrusted: ctx.isProjectTrusted(),
+		isProjectTrusted: projectTrusted,
 		env,
 	});
 	const parsed: ParsedArgv = parseArgv(
@@ -442,17 +447,25 @@ function buildCallContext(options: {
 		params.sessionMode,
 		parsed,
 		rootSessionId,
-		activeFreshSessions,
+		runtime.activeFreshSessions ?? new Map(),
 		freshKey,
 	);
+	// Fresh and explicit upstream routes take precedence over any profile override.
+	const trimmed = params.profile?.trim();
+	const profileOverride = hasText(trimmed)
+		? trimmed
+		: restoredSharedProfile(runtime, sessionId, rootSessionId);
 	const route: SessionRoute = planSessionRoute({
 		parsed,
 		config: config.browser,
 		rootSessionId,
 		...(managedFreshSession !== undefined ? { freshSessionName: managedFreshSession } : {}),
-		...(hasText(params.profile) ? { profileOverride: params.profile } : {}),
+		...(hasText(profileOverride) ? { profileOverride } : {}),
 	});
 	return {
+		runtime,
+		projectTrusted,
+		profileOverride,
 		parsed,
 		route,
 		params,
@@ -560,13 +573,12 @@ function dispatchManaged(
 	if (parsed.explicitSession !== undefined || sessionName === undefined) {
 		return run();
 	}
-	const managed = initRuntime(runtime);
 	if (route.kind !== "direct" && managedFreshSession === undefined) {
 		return run();
 	}
 	return runManaged(
 		{
-			runtime: managed,
+			runtime: initRuntime(runtime),
 			inventory,
 			sessionName,
 			ownerPid,
@@ -656,6 +668,38 @@ function finalizeRoutedResult(
 	}
 }
 
+async function resumeFreshSession(ctx: CallContext): Promise<CallContext> {
+	const { runtime, route, rootSessionId, freshKey, inventory, cwd, env } = ctx;
+	const state = runtime.ledger?.current;
+	const name = state?.activeFreshSession;
+	if (
+		!route.isFresh ||
+		runtime.activeFreshSessions?.has(freshKey) === true ||
+		state?.rootId !== rootSessionId ||
+		state.sessionNamespace !== ctx.sessionId ||
+		name === undefined ||
+		isCrossMachineMove(state, getLocalMachineId()) ||
+		!isRootFreshSession(rootSessionId, name)
+	) {
+		return ctx;
+	}
+	const daemon = await inspectActiveDaemonPid(name, cwd, inventoryEnv(inventory, env));
+	if (daemon.status !== "live") {
+		return ctx;
+	}
+	// runManaged publishes the verified session into activeFreshSessions before dispatch.
+	return {
+		...ctx,
+		managedFreshSession: name,
+		route: planSessionRoute({
+			parsed: ctx.parsed,
+			config: ctx.config,
+			rootSessionId,
+			freshSessionName: name,
+		}),
+	};
+}
+
 async function executeBrowserInPass(
 	options: ExecuteBrowserOptions,
 ): Promise<AgentToolResult<AgentBrowserDetails>> {
@@ -669,11 +713,11 @@ async function executeBrowserInPass(
 		};
 	}
 
-	const callCtx = buildCallContext({
+	let callCtx = buildCallContext({
 		cwd,
 		params,
 		ctx,
-		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
+		runtime,
 		env,
 		signal,
 	});
@@ -688,10 +732,24 @@ async function executeBrowserInPass(
 		callCtx.parsed.explicitJson !== false;
 	let routed: RoutedRunResult;
 	try {
+		if (!(await managedHostReady(ctx))) {
+			return errorToolResult("Browser ownership was not transferred to this worker.", callCtx);
+		}
+
 		if (isSharedCloseRoute(callCtx)) {
 			return await executeSharedClose(callCtx);
 		}
+		if (callCtx.route.isFresh) {
+			callCtx = await resumeFreshSession(callCtx);
+		}
 		routed = await dispatchManaged(runtime, callCtx, useJsonEnvelope);
+		if (callCtx.route.kind === "direct") {
+			const activeFresh = runtime.activeFreshSessions?.get(callCtx.freshKey);
+			publishBrowserState(callCtx, {
+				closed: callCtx.parsed.isClose && closeSucceeded(routed.proc),
+				...(activeFresh === undefined ? {} : { activeFresh }),
+			});
+		}
 	} catch (error) {
 		return dispatchFailureResult(error, signal, callCtx);
 	}

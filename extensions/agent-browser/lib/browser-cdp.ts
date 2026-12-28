@@ -21,14 +21,18 @@ export function parseBrowserEndpoint(
 		: undefined;
 }
 
+export function readBrowserEndpointFile(profileDir: string): BrowserEndpoint | undefined {
+	const [port, browserId] = readFileSync(join(profileDir, "DevToolsActivePort"), "utf8")
+		.trim()
+		.split(/\r?\n/u);
+	return port !== undefined && /^\d+$/u.test(port)
+		? parseBrowserEndpoint(Number(port), browserId)
+		: undefined;
+}
+
 export function readBrowserEndpoint(profileDir: string): BrowserEndpoint | undefined {
 	try {
-		const [port, browserId] = readFileSync(join(profileDir, "DevToolsActivePort"), "utf8")
-			.trim()
-			.split(/\r?\n/u);
-		return port !== undefined && /^\d+$/u.test(port)
-			? parseBrowserEndpoint(Number(port), browserId)
-			: undefined;
+		return readBrowserEndpointFile(profileDir);
 	} catch {
 		return undefined;
 	}

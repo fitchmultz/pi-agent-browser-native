@@ -4,6 +4,7 @@ import {
 	type BrowserEndpoint,
 	parseBrowserEndpoint,
 	readBrowserEndpoint,
+	readBrowserEndpointFile,
 	verifyBrowserEndpoint,
 	isCdpConnectionRefused,
 } from "./browser-cdp.js";
@@ -29,36 +30,69 @@ import {
 	isLiveOwnerPid,
 } from "./shared-session.js";
 import {
+	isLocalMachine,
 	probeProcess,
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
-import { withProfileLock, withSessionLock } from "./profile-lock.js";
+import { withProfileLock, withSessionLock, withTabProfileLock } from "./profile-lock.js";
 import {
 	type ApprovalAttachment,
 	type AttachedSessionRecord,
 	getOwnedTargets,
-	parseJsonSafe,
 	readSessionMarker,
 	type SharedSessionRecord,
 } from "./tab-sync.js";
+import { parseJsonSafe } from "../../../src/portable/tab-sync.js";
+
+type ProfileProbe =
+	| { readonly kind: "match"; readonly endpoint: BrowserEndpoint }
+	| { readonly kind: "absent" | "mismatch" }
+	| { readonly kind: "inconclusive"; readonly error?: string };
+
+function readEndpointCandidate(
+	profileDir: string,
+): { readonly ok: true; readonly endpoint: BrowserEndpoint | undefined } | { readonly ok: false } {
+	try {
+		return { ok: true, endpoint: readBrowserEndpointFile(profileDir) };
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "ENOENT"
+			? { ok: true, endpoint: undefined }
+			: { ok: false };
+	}
+}
+
+export async function probeProfileEndpoint(
+	profileDir: string,
+	options: { readonly signal?: AbortSignal; readonly env?: NodeJS.ProcessEnv } = {},
+): Promise<ProfileProbe> {
+	options.signal?.throwIfAborted();
+	const candidate = readEndpointCandidate(profileDir);
+	if (!candidate.ok) {
+		return { kind: "inconclusive" };
+	}
+	const { endpoint } = candidate;
+	if (endpoint === undefined) {
+		const host = await readLiveProcessMarker(hostMarkerPath(profileDir), {
+			pruneStale: false,
+			...(options.env !== undefined ? { env: options.env } : {}),
+		});
+		return { kind: host?.identity === "match" ? "inconclusive" : "absent" };
+	}
+	const recorded = readRecordedHostEndpoint(profileDir);
+	if (recorded === null || (recorded !== undefined && !sameEndpoint(recorded, endpoint))) {
+		return { kind: "mismatch" };
+	}
+	const kind = await verifyBrowserEndpoint(endpoint);
+	options.signal?.throwIfAborted();
+	return kind === "match" ? { kind, endpoint } : { kind };
+}
 
 export async function verifiedProfileEndpoint(
 	profileDir: string,
 ): Promise<BrowserEndpoint | undefined> {
-	const endpoint = readBrowserEndpoint(profileDir);
-	if (endpoint === undefined) {
-		return undefined;
-	}
-	const recorded = readRecordedHostEndpoint(profileDir);
-	if (
-		recorded === null ||
-		(recorded !== undefined &&
-			(recorded.port !== endpoint.port || recorded.browserId !== endpoint.browserId))
-	) {
-		return undefined;
-	}
-	return (await verifyBrowserEndpoint(endpoint)) === "match" ? endpoint : undefined;
+	const result = await probeProfileEndpoint(profileDir);
+	return result.kind === "match" ? result.endpoint : undefined;
 }
 
 /**
@@ -115,6 +149,59 @@ export async function disconnectDaemon(
 		stdout: result.stdout,
 		stderr: result.spawnError ?? result.stderr,
 	};
+}
+
+/** A different root can pin a tab it did not create. Take a fresh snapshot
+ * under the closing root's lock before dispatching any CDP closes. */
+async function unsharedTargets(
+	record: AttachedSessionRecord,
+	path: string,
+	env: NodeJS.ProcessEnv,
+): Promise<AttachedSessionRecord> {
+	const owned = getOwnedTargets(record);
+	if (owned.length === 0) {
+		return record;
+	}
+	const peers = listTabMarkerFiles(env)
+		.filter((file) => file !== path)
+		.map(readSessionMarker)
+		.filter(
+			(peer): peer is AttachedSessionRecord =>
+				peer?.port === record.port && peer.browserId === record.browserId,
+		);
+	return runWithProcessIdentityPassAsync(
+		peers.flatMap((peer) => collectSharedRecordPids(peer)),
+		() => {
+			const held = new Set<string>();
+			for (const peer of peers) {
+				if (!hasLiveSessionOwner(peer)) {
+					continue;
+				}
+				if (peer.targetId !== undefined) {
+					held.add(peer.targetId);
+				}
+				for (const id of getOwnedTargets(peer)) {
+					held.add(id);
+				}
+			}
+			return { ...record, ownedTargetIds: owned.filter((id) => !held.has(id)) };
+		},
+		env,
+	);
+}
+
+export function closeUnsharedTargets<T>(
+	record: AttachedSessionRecord,
+	path: string,
+	env: NodeJS.ProcessEnv,
+	close: (targets: AttachedSessionRecord) => Promise<T>,
+): Promise<T> {
+	if (getOwnedTargets(record).length === 0) {
+		return close(record);
+	}
+	return withTabProfileLock(record.profileDir, async () =>
+		close(await unsharedTargets(record, path, env)),
+	);
 }
 
 export async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
@@ -328,13 +415,16 @@ interface DeadMarkerOptions {
 
 async function closeDeadOwnerSession(
 	current: SharedSessionRecord,
-	{ sessionName, cwd, env, callbacks }: DeadMarkerOptions,
+	{ filePath, sessionName, cwd, env, callbacks }: DeadMarkerOptions,
 ): Promise<boolean> {
 	// Legacy pending markers no longer own the name. Retire only the Pi marker.
 	if (current.fresh === "pendingCleanup") {
 		return true;
 	}
-	if (current.port !== undefined && !(await callbacks.closeRecordedTarget(current)).closed) {
+	if (
+		current.port !== undefined &&
+		!(await closeUnsharedTargets(current, filePath, env, callbacks.closeRecordedTarget)).closed
+	) {
 		return false;
 	}
 	const daemonEnv = inventoryEnv(current, env);
@@ -351,6 +441,10 @@ async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMar
 	return withSessionLock(`${filePath}.lock`, async () => {
 		const current = readSessionMarker(filePath);
 		if (current === undefined) {
+			return { status: "reaped" };
+		}
+		if (!isLocalMachine(current)) {
+			rmSync(filePath, { force: true });
 			return { status: "reaped" };
 		}
 		const live = await runWithProcessIdentityPassAsync(
@@ -636,7 +730,11 @@ async function stopUnusedHostLocked(options: {
 	if (await hasHeadedOrDebugHold(profileDir, env)) {
 		return false;
 	}
-	const liveEndpoint = await verifiedProfileEndpoint(profileDir);
+	const probe = await probeProfileEndpoint(profileDir);
+	if (probe.kind === "inconclusive") {
+		return false;
+	}
+	const liveEndpoint = probe.kind === "match" ? probe.endpoint : undefined;
 	if (!matchesExpectedHost(profileDir, liveEndpoint, expectedEndpoints)) {
 		return false;
 	}
@@ -696,6 +794,7 @@ export async function reapWatchedHost(
 		}
 		if (
 			marker.identity === "unknown" ||
+			(await probeProfileEndpoint(profileDir)).kind === "inconclusive" ||
 			hasUnreapedHostOwner(reap, profileDir, marker.endpoint) ||
 			(await countLiveOwnersReadOnlyAsync(env, profileDir, marker.endpoint)) > 0
 		) {

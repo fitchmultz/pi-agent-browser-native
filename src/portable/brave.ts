@@ -1,6 +1,10 @@
-import { Check, Type } from "./pi-host.js";
+import type { BrowserFetcher } from "./env-types.js";
+import { isRecord } from "./schemas.js";
+import { nonEmptyString as nonEmptyTrimmed } from "./config-sources.js";
 import {
 	formatSearchHttpError,
+	isSearchList,
+	isSearchText,
 	type FreshnessWindow,
 	type SafeSearchLevel,
 	type WebSearchResponse,
@@ -9,6 +13,7 @@ import {
 
 export interface BraveSearchRequest {
 	readonly apiKey: string;
+	readonly fetcher: BrowserFetcher;
 	readonly query: string;
 	readonly count: number;
 	readonly offset?: number;
@@ -89,14 +94,6 @@ export const BRAVE_SEARCH_LANGS = new Set([
 	"vi",
 ]);
 
-function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
-
 function resolveBraveLocaleLang(cleaned: string): string | undefined {
 	try {
 		const locale = new Intl.Locale(cleaned);
@@ -127,26 +124,6 @@ export function normalizeBraveSearchLang(raw: string): string | undefined {
 	return resolveBraveLocaleLang(cleaned);
 }
 
-const BraveResultItemSchema = Type.Object({
-	url: Type.String(),
-	title: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	page_age: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	age: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	description: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-	extra_snippets: Type.Optional(Type.Array(Type.Unknown())),
-});
-
-const BraveResponseSchema = Type.Object({
-	web: Type.Optional(
-		Type.Union([
-			Type.Object({
-				results: Type.Optional(Type.Array(Type.Unknown())),
-			}),
-			Type.Null(),
-		]),
-	),
-});
-
 let braveQueue: Promise<void> = Promise.resolve();
 let lastBraveRequestAt: number | undefined;
 
@@ -171,7 +148,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 			signal?.removeEventListener("abort", onAbort);
 			resolvePromise();
 		}, ms);
-		timer.unref();
+
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
@@ -310,6 +287,7 @@ function wrapBraveRequestError(
 }
 
 async function fetchBraveJson(
+	fetcher: BrowserFetcher,
 	url: URL,
 	apiKey: string,
 	timeoutMs: number,
@@ -322,7 +300,7 @@ async function fetchBraveJson(
 
 	let response: Response;
 	try {
-		response = await fetch(url, {
+		response = await fetcher(url, {
 			method: "GET",
 			headers: {
 				"x-subscription-token": apiKey,
@@ -342,7 +320,7 @@ async function fetchBraveJson(
 	}
 
 	if (!response.ok) {
-		await response.body?.cancel();
+		await response.body?.cancel().catch(() => undefined);
 		throw new Error(formatSearchHttpError("Brave", response.status));
 	}
 
@@ -360,7 +338,7 @@ async function fetchBraveJson(
 }
 
 function extractBraveSnippet(
-	description: string | null | undefined,
+	description: unknown,
 	extraSnippets: readonly unknown[] | undefined,
 ): string {
 	const parts: string[] = [];
@@ -383,7 +361,11 @@ function extractBraveSnippet(
 }
 
 function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
-	if (!Check(BraveResultItemSchema, item)) {
+	if (
+		!isRecord(item) ||
+		!isSearchList(item.extra_snippets) ||
+		![item.title, item.page_age, item.age, item.description].every(isSearchText)
+	) {
 		return undefined;
 	}
 	const itemUrl = nonEmptyTrimmed(item.url);
@@ -405,8 +387,12 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS, req.signal);
 	const url = buildBraveSearchUrl(req);
 	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
-	const raw = await fetchBraveJson(url, req.apiKey, timeoutMs, req.signal);
-	if (!Check(BraveResponseSchema, raw)) {
+	const raw = await fetchBraveJson(req.fetcher, url, req.apiKey, timeoutMs, req.signal);
+	if (
+		!isRecord(raw) ||
+		(raw.web !== undefined && raw.web !== null && !isRecord(raw.web)) ||
+		!isSearchList(raw.web?.results)
+	) {
 		throw new Error("Brave search returned an unexpected response shape.");
 	}
 	const results: WebSearchResultItem[] = [];

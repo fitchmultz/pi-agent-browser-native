@@ -24,7 +24,24 @@ const listFiles = process.argv.includes("--list-files");
 const REQUIRED_PACKED_FILES = [
 	"package.json",
 	"dist/extensions/agent-browser/index.js",
+	"dist/durable/index.js",
+	"dist/durable/index.d.ts",
+	"dist/types/durable/index.d.ts",
 	"dist/cli/config.js",
+	"roam/plugin.json",
+	"roam/package.json",
+	"roam/README.md",
+	"roam/tsconfig.json",
+	"roam/plugin.ts",
+	"roam/messages.ts",
+	"roam/contract.ts",
+	"roam/server.ts",
+	"roam/worker.ts",
+	"roam/machine.ts",
+	"roam/settings.tsx",
+	"roam/web.tsx",
+	"roam/tool-cards.tsx",
+	"roam/tool-cards.module.css",
 	"scripts/config-cli.mjs",
 	"scripts/doctor.mjs",
 	"scripts/agent-browser-target.mjs",
@@ -37,10 +54,13 @@ const FORBIDDEN_PREFIXES = [
 	"test/",
 	".github/",
 	"extensions/",
+	"src/",
+	"roam/test/",
 	"docs/",
 	"AGENTS.md",
 	"scripts/build.mjs",
 	"scripts/prepare.mjs",
+	"scripts/verify-6cell-matrix.mjs",
 ];
 
 /** @param {string} cwd
@@ -90,8 +110,10 @@ function listTarballEntries(tarball) {
 
 /** @param {string} consumerDir
  * @param {string} tarball
+ * @param {{ readonly omitPeers?: boolean }} [options]
  */
-function installConsumer(consumerDir, tarball) {
+function installConsumer(consumerDir, tarball, options = {}) {
+	const omitPeers = options.omitPeers ?? true;
 	mkdirSync(consumerDir, { recursive: true });
 
 	writeFileSync(
@@ -103,9 +125,8 @@ function installConsumer(consumerDir, tarball) {
 		tarball,
 		"--offline",
 		"--omit=dev",
-		"--omit=peer",
+		...(omitPeers ? ["--omit=peer", "--legacy-peer-deps"] : []),
 		"--ignore-scripts",
-		"--legacy-peer-deps",
 		"--no-audit",
 		"--no-fund",
 	]);
@@ -120,6 +141,71 @@ function installConsumer(consumerDir, tarball) {
 
 	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
 	return installedPkgDir;
+}
+
+/** @param {string} workDir
+ * @param {string} tarball
+ */
+function runPackagedDurableSmoke(workDir, tarball) {
+	const consumerDir = join(workDir, "durable-clean");
+	// Install with normal npm peer semantics (no --omit=peer / --legacy-peer-deps) to prove
+	// optional peerDependencies are never pulled in automatically.
+	const installedPkgDir = installConsumer(consumerDir, tarball, { omitPeers: false });
+	const fromDurable = createRequire(join(installedPkgDir, "dist/durable/index.js"));
+	for (const peer of [
+		"typebox",
+		"react",
+		"@earendil-works/elanor-react",
+		"@earendil-works/pi-coding-agent",
+		"@earendil-works/pi-ai",
+		"@earendil-works/pi-tui",
+		"@earendil-works/pi-agent-core",
+		"@earendil-works/pi-durable",
+		"@earendil-works/pi-roam",
+	]) {
+		assert.throws(() => fromDurable.resolve(peer), { code: "MODULE_NOT_FOUND" });
+	}
+	const smokeScript = join(consumerDir, "durable-smoke.mjs");
+	writeFileSync(
+		smokeScript,
+		`import assert from "node:assert/strict";
+import { createAgentBrowserDurableExtension } from "pi-agent-browser-native/durable";
+
+const ext = createAgentBrowserDurableExtension({
+	sessionId: "pkg-durable-smoke",
+	env: { EXA_API_KEY: "test" },
+});
+try {
+	const byName = new Map(ext.tools.map((tool) => [tool.name, tool]));
+	const browser = byName.get("agent_browser");
+	const search = byName.get("agent_browser_web_search");
+	assert.ok(browser !== undefined, "durable export did not return agent_browser");
+	assert.ok(search !== undefined, "durable export did not return agent_browser_web_search");
+	assert.equal(browser.parameters.type, "object");
+	assert.equal(browser.structuredOutputSchema?.type, "object");
+	assert.equal(search.parameters.type, "object");
+	assert.equal(search.structuredOutputSchema?.type, "object");
+} finally {
+	await ext.dispose();
+}
+`,
+	);
+	execFileSync(process.execPath, [smokeScript], {
+		cwd: consumerDir,
+		stdio: "inherit",
+		env: {
+			HOME: consumerDir,
+			USERPROFILE: consumerDir,
+			TMPDIR: consumerDir,
+			TEMP: consumerDir,
+			TMP: consumerDir,
+			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+		},
+	});
+	console.log(
+		"✓ Packaged durable export loaded peer-free with agent_browser and agent_browser_web_search.",
+	);
 }
 
 /** @param {string} workDir
@@ -275,6 +361,7 @@ function verifyPackage(workDir) {
 		console.log(files.join("\n"));
 	}
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
+	runPackagedDurableSmoke(workDir, tarball);
 
 	if (smokePi) {
 		runPackagedPiSmoke(workDir, tarball);

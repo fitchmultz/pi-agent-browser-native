@@ -1,5 +1,5 @@
 import { addAbortListener } from "node:events";
-import { nonEmptyString, parseCommand } from "./config-sources.js";
+import { nonEmptyString, parseCommand } from "../../../src/portable/config-sources.js";
 
 interface PendingSecretLookup {
 	readonly controller: AbortController;

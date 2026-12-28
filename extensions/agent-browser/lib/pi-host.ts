@@ -6,6 +6,4 @@ export {
 	formatSize,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-export { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 export { Type } from "typebox";
-export { Check } from "typebox/value";

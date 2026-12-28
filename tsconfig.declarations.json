@@ -4,7 +4,7 @@
 		"skipLibCheck": false,
 		"types": ["node"]
 	},
-	"files": ["dist/cli/config.d.ts"],
-	"include": [],
+	"files": ["dist/cli/config.d.ts", "dist/durable/index.d.ts"],
+	"include": ["dist/types/**/*.d.ts"],
 	"exclude": []
 }

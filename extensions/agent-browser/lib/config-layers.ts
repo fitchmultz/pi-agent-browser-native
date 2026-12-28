@@ -10,7 +10,7 @@ import {
 	type ExaSearchType,
 	type ProfilePolicy,
 	type WebSearchProvider,
-} from "./config-keys.js";
+} from "../../../src/portable/config-keys.js";
 
 export interface BrowserProfileConfig {
 	readonly name?: string;
@@ -103,6 +103,21 @@ function rawProcessCwd(): string | undefined {
 export function safeProcessCwd(): string | undefined {
 	const cwd = rawProcessCwd();
 	return cwd !== undefined && isExistingDirectory(cwd) ? cwd : undefined;
+}
+
+/** Project trust belongs to the physical project, never to a fallback or change_dir destination. */
+export function isTrustedDirectory(
+	ctx: { readonly cwd: string; readonly isProjectTrusted: () => boolean },
+	cwd: string,
+): boolean {
+	if (!ctx.isProjectTrusted()) {
+		return false;
+	}
+	try {
+		return realpathSync.native(ctx.cwd) === realpathSync.native(cwd);
+	} catch {
+		return false;
+	}
 }
 
 /** Resolve a live working directory for subprocess spawns and path resolution when `cwd` was deleted. */

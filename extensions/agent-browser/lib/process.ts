@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { resolveWindowsAgentBrowser } from "../../../scripts/windows-paths.mjs";
 import { isExistingDirectory, resolveSelectedWorkingDirectory } from "./config.js";
-import type { Approval, TabSyncUpdate } from "./tab-sync.js";
+import {
+	DEFAULT_TIMEOUT_MS,
+	type Approval,
+	type TabSyncEvent,
+} from "../../../src/portable/tab-sync.js";
 
 /** Keep ordinary envelopes on the existing JSON.parse path. Larger streams live in an anonymous temp file. */
 const CAPTURE_BYTES = 256 * 1024;
@@ -26,8 +30,10 @@ export interface SpillResult {
 	readonly saveTarget?: string;
 	readonly ok: boolean;
 	readonly errorCode?: string;
+	readonly tabGone?: boolean;
+	readonly partialBatch?: boolean;
 	readonly unexpectedLocalBrowser?: boolean;
-	readonly tabUpdates?: readonly TabSyncUpdate[];
+	readonly tabUpdates?: readonly TabSyncEvent[];
 	readonly approval?: Approval;
 	readonly confirmation?: Record<string, unknown>;
 	readonly screenshots?: string[];
@@ -125,28 +131,14 @@ export interface RunProcessResult {
 	readonly spill?: SpillResult;
 }
 
-export const DEFAULT_TIMEOUT_MS = 60_000;
-export const MAX_TIMEOUT_MS = 600_000;
-/** Headroom over `eval --timeout` (upstream IPC read margin in `cli/src/connection.rs` is +10s, plus 5s for CLI spawn/flush). */
-export const EVAL_WATCHDOG_MARGIN_MS = 15_000;
-/** Upper bound for derived `eval --timeout` watchdogs so even a 600s eval retains its +15s margin over upstream's +10s IPC deadline. */
-export const MAX_DERIVED_EVAL_WATCHDOG_MS = MAX_TIMEOUT_MS + EVAL_WATCHDOG_MARGIN_MS;
+export {
+	DEFAULT_TIMEOUT_MS,
+	MAX_TIMEOUT_MS,
+	EVAL_WATCHDOG_MARGIN_MS,
+	MAX_DERIVED_EVAL_WATCHDOG_MS,
+	resolveWatchdogTimeoutMs,
+} from "../../../src/portable/tab-sync.js";
 
-export function resolveWatchdogTimeoutMs(
-	explicitTimeoutMs: number | undefined,
-	evalTimeoutMs: number | undefined,
-): number {
-	if (explicitTimeoutMs !== undefined) {
-		return explicitTimeoutMs;
-	}
-	if (evalTimeoutMs === undefined) {
-		return DEFAULT_TIMEOUT_MS;
-	}
-	return Math.min(
-		MAX_DERIVED_EVAL_WATCHDOG_MS,
-		Math.max(DEFAULT_TIMEOUT_MS, evalTimeoutMs + EVAL_WATCHDOG_MARGIN_MS),
-	);
-}
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
 const SIGTERM_GRACE_MS = 250;

@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
-import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
-import {
-	batchPositionalCommands,
-	splitBatchCommand,
-} from "../../extensions/agent-browser/lib/argv-tables.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import { batchPositionalCommands, splitBatchCommand } from "../../src/portable/argv-tables.js";
 import {
 	buildRootSessionName,
 	planSessionRoute,
 } from "../../extensions/agent-browser/lib/session.js";
-import {
-	redactArgv,
-	redactText,
-	redactUrl,
-	redactValue,
-} from "../../extensions/agent-browser/lib/redact.js";
+import { redactArgv, redactText, redactUrl, redactValue } from "../../src/portable/redact.js";
 import { expectRecord } from "../helpers.js";
 
 nodeDescribe("parseArgv", () => {
@@ -311,6 +303,18 @@ nodeDescribe("parseArgv", () => {
 			assert.equal(unsupported.unsupportedWaitTimeout, "--timeout=90000");
 			assert.equal(unsupported.evalTimeoutMs, undefined);
 			assert.equal(unsupported.isReadOnly, true);
+		},
+	);
+
+	nodeIt(
+		"counts only direct waits and treats nested batches as opaque, non-replayable steps",
+		() => {
+			const parsed = parseArgv(["batch"], {
+				batchStdin: '[["wait","10"],["batch","wait 40000","wait --fn mutate()"]]',
+			});
+			assert.equal(parsed.evalTimeoutMs, 10);
+			assert.equal(parsed.waitHasFn, false);
+			assert.equal(parsed.isReadOnly, false);
 		},
 	);
 

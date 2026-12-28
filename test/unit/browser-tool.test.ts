@@ -24,11 +24,8 @@ import {
 } from "../../extensions/agent-browser/lib/managed-sessions.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createSharedFixtureTracker, FAKE_DAEMON } from "../shared-fixtures.js";
-import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
-import {
-	buildJsonEnvelopeResult,
-	parseProcessJson,
-} from "../../extensions/agent-browser/lib/browser-output.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import { buildJsonEnvelopeResult } from "../../extensions/agent-browser/lib/browser-output.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	resolveWatchdogTimeoutMs,
@@ -37,11 +34,12 @@ import {
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
+import { writeSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	extractParsedTabSyncUpdates,
 	reportsUnexpectedLaunch,
-	writeSessionMarker,
-} from "../../extensions/agent-browser/lib/tab-sync.js";
+	parseProcessJson,
+} from "../../src/portable/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,

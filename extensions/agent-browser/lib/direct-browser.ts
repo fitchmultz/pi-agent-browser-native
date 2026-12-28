@@ -516,15 +516,30 @@ function delegatedPath(profileDir: string): string {
 	return join(profileDir, ".pi-delegated.json");
 }
 
-function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function recordDelegatedHost(profileDir: string, cwd: string, env: NodeJS.ProcessEnv): void {
+	writeFileSync(
+		delegatedPath(profileDir),
+		JSON.stringify({ ...daemonInventory(cwd, env), profileDir }),
+		{ mode: 0o600 },
+	);
+}
+
+function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
 	const path = delegatedPath(profileDir);
 	if (!existsSync(path)) {
-		return env;
+		// A legacy delegated sign-in window only recorded the headed hold.
+		return existsSync(join(profileDir, "DevToolsActivePort")) ||
+			existsSync(headedHoldMarkerPath(profileDir))
+			? env
+			: undefined;
 	}
 	const data: unknown = JSON.parse(readFileSync(path, "utf8"));
-	return isRecord(data) && typeof data.socketDir === "string" && typeof data.namespace === "string"
+	if (!isRecord(data) || (data.profileDir !== undefined && data.profileDir !== profileDir)) {
+		return undefined;
+	}
+	return typeof data.socketDir === "string" && typeof data.namespace === "string"
 		? inventoryEnv({ socketDir: data.socketDir, namespace: data.namespace }, env)
-		: env;
+		: undefined;
 }
 
 async function closeDelegatedDaemon(options: {
@@ -535,6 +550,9 @@ async function closeDelegatedDaemon(options: {
 }): Promise<void> {
 	const { profileDir, hostSession, cwd } = options;
 	const env = delegatedEnv(profileDir, options.env);
+	if (env === undefined) {
+		return;
+	}
 	const daemon = await inspectActiveDaemonPid(hostSession, cwd, env);
 	if (daemon.status === "unknown") {
 		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}.`);
@@ -723,8 +741,7 @@ async function launchFallbackAuthWindow(options: {
 			`Shared auth browser launched (${options.hostSession}), but DevToolsActivePort in ${options.profileDir} is not reachable.`,
 		);
 	}
-	const inventory = daemonInventory(options.cwd, authEnv);
-	writeFileSync(delegatedPath(options.profileDir), JSON.stringify(inventory), { mode: 0o600 });
+	recordDelegatedHost(options.profileDir, options.cwd, authEnv);
 	if (options.headed) {
 		const pid = await readActiveDaemonPid(options.hostSession, options.cwd, authEnv);
 		writeFileSync(headedHoldMarkerPath(options.profileDir), JSON.stringify({ ...endpoint, pid }), {
@@ -848,9 +865,7 @@ export async function startAgentBrowserHostProcess(options: {
 			`Shared persistent browser started (${hostSession}), but DevToolsActivePort in ${profileDir} is not reachable.`,
 		);
 	}
-	writeFileSync(delegatedPath(profileDir), JSON.stringify(daemonInventory(cwd, env)), {
-		mode: 0o600,
-	});
+	recordDelegatedHost(profileDir, cwd, env);
 	rmSync(headedHoldMarkerPath(profileDir), { force: true });
 	return endpoint;
 }

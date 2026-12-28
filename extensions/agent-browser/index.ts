@@ -1,13 +1,17 @@
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
+	ExtensionContext,
 	ExtensionHandler,
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+import { LogicalLedger } from "./lib/logical-ledger.js";
+import type { AgentBrowserLogicalState } from "../../src/portable/logical-state.js";
 import { createBrowserTool } from "./lib/browser-tool.js";
 import {
 	createStartupConfigLoader,
+	isTrustedDirectory,
 	loadConfig,
 	resolveWorkingDirectory,
 	type WebSearchConfig,
@@ -71,6 +75,7 @@ export interface AgentBrowserExtensionOptions {
 }
 
 export interface AgentBrowserExtensionAPI {
+	readonly appendEntry?: ExtensionAPI["appendEntry"];
 	readonly registerTool: ExtensionAPI["registerTool"];
 	readonly registerCommand: ExtensionAPI["registerCommand"];
 	readonly events: ExtensionAPI["events"];
@@ -100,7 +105,8 @@ export default function agentBrowserExtension(
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
-	const runtime: BrowserToolRuntime = { freshSessions: new Set<string>() };
+	const ledger = new LogicalLedger(pi);
+	const runtime: BrowserToolRuntime = { freshSessions: new Set<string>(), ledger };
 	// A replacement worker can inherit a lease before it runs any tools. A forced
 	// shutdown may also precede session_start, so only skip after a known fresh start.
 	let mayHaveInherited = true;
@@ -125,17 +131,46 @@ export default function agentBrowserExtension(
 	// Pi applies explicit and restored tool selections before session_start.
 	const startupConfig = createStartupConfigLoader(searchOptions.env);
 	syncWebSearch(startupConfig().webSearch);
+	const restore = (
+		ctx: Pick<ExtensionContext, "cwd" | "isProjectTrusted"> & {
+			readonly sessionManager?: { readonly getBranch?: () => readonly unknown[] };
+		},
+	) => {
+		const projectTrusted = ctx.isProjectTrusted();
+		const config = startupConfig({ cwd: ctx.cwd, isProjectTrusted: projectTrusted });
+		syncWebSearch(config.webSearch);
+		return ledger.restore(ctx.sessionManager?.getBranch?.() ?? [], {
+			projectTrusted,
+			searchVisible,
+		});
+	};
+	let started = false;
 	pi.on(
 		"session_start",
 		(event: SessionStartEvent & { restoredFromWorkingSession?: boolean }, ctx) => {
-			mayHaveInherited = event.reason === "reload" || event.restoredFromWorkingSession === true;
-			const config = startupConfig({
-				cwd: ctx.cwd,
-				isProjectTrusted: ctx.isProjectTrusted(),
-			});
-			syncWebSearch(config.webSearch);
+			const restored = restore(ctx);
+			mayHaveInherited =
+				(started && mayHaveInherited) ||
+				runtime.instance !== undefined ||
+				event.reason === "reload" ||
+				event.restoredFromWorkingSession === true ||
+				restored;
+			started = true;
 		},
 	);
+	const onTree = (_event: unknown, ctx: ExtensionContext): void => {
+		if (restore(ctx)) {
+			mayHaveInherited = true;
+		}
+	};
+	Reflect.apply(pi.on.bind(pi), undefined, ["session_tree", onTree]);
+	const onSave = (event: {
+		readonly appendEntry: (type: string, data: AgentBrowserLogicalState) => void;
+	}) => {
+		ledger.save(event);
+		return {};
+	};
+	Reflect.apply(pi.on.bind(pi), undefined, ["working_session_save", onSave]);
 
 	pi.registerCommand("browser-auth", {
 		description:
@@ -145,7 +180,7 @@ export default function agentBrowserExtension(
 			const safeCwd = resolveWorkingDirectory(ctx.cwd);
 			const config = loadConfig({
 				cwd: safeCwd,
-				isProjectTrusted: ctx.isProjectTrusted(),
+				isProjectTrusted: isTrustedDirectory(ctx, safeCwd),
 				env,
 			});
 			try {
@@ -167,12 +202,13 @@ export default function agentBrowserExtension(
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
-		if (!mayHaveInherited && runtime.instance === undefined) {
+		const release = "disposition" in event && event.disposition === "release";
+		if (!release && !mayHaveInherited && runtime.instance === undefined) {
 			return;
 		}
 		const [
 			{ initRuntime, shutdownManaged, keepsRootAttachment },
-			{ buildRootSessionName, resolveOwnerPid, resolveRootSessionId },
+			{ buildRootSessionName, managedHostReady, resolveOwnerPid, resolveRootSessionId },
 			{ closeSharedAttachedSession },
 		] = await Promise.all([
 			import("./lib/managed-sessions.js"),
@@ -180,12 +216,17 @@ export default function agentBrowserExtension(
 			import("./lib/shared-browser.js"),
 		]);
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
+		// An intentional exit retires rollback even when the replacement never became ready.
+		if (!release && !(await managedHostReady(ctx))) {
+			return;
+		}
 		const ownerPid = resolveOwnerPid(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const root = resolveRootSessionId(sessionId, env, ownerPid);
 
+		const managed = initRuntime(runtime);
 		const failures = await shutdownManaged({
-			runtime: initRuntime(runtime),
+			runtime: managed,
 			cwd: safeCwd,
 			env,
 			ownerPid,
@@ -197,10 +238,9 @@ export default function agentBrowserExtension(
 			ctx.ui.notify(message, "warning");
 		}
 
-		if (keepsRootAttachment(event)) {
-			return;
-		}
 		const result = await closeSharedAttachedSession({
+			instanceId: managed.instance,
+			handoff: keepsRootAttachment(event),
 			sessionName: buildRootSessionName(root),
 			sessionId,
 			cwd: safeCwd,

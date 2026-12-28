@@ -8,8 +8,11 @@
 		"extension",
 		"npm-package",
 		"pi",
+		"pi-durable",
 		"pi-extension",
 		"pi-package",
+		"pi-roam",
+		"pi-roam-plugin",
 		"typescript"
 	],
 	"homepage": "https://github.com/fitchmultz/pi-agent-browser-native#readme",
@@ -28,7 +31,11 @@
 	},
 	"files": [
 		"dist/extensions/agent-browser/",
+		"dist/durable/",
+		"dist/types/",
 		"dist/cli/config.js",
+		"roam/",
+		"!roam/test",
 		"scripts/agent-browser-target.mjs",
 		"scripts/config-cli.mjs",
 		"scripts/doctor.mjs",
@@ -38,6 +45,15 @@
 		"LICENSE"
 	],
 	"type": "module",
+	"exports": {
+		".": "./dist/extensions/agent-browser/index.js",
+		"./durable": {
+			"types": "./dist/durable/index.d.ts",
+			"import": "./dist/durable/index.js"
+		},
+		"./roam/contract": "./roam/contract.ts",
+		"./package.json": "./package.json"
+	},
 	"scripts": {
 		"build": "node scripts/build.mjs",
 		"prepare": "node scripts/prepare.mjs",
@@ -63,6 +79,8 @@
 	"devDependencies": {
 		"@earendil-works/pi-ai": "1.12.0",
 		"@earendil-works/pi-coding-agent": "1.12.0",
+		"@earendil-works/pi-durable": "1.12.0",
+		"@earendil-works/pi-roam": "1.12.0",
 		"@earendil-works/pi-tui": "1.12.0",
 		"@types/node": "26.6.12",
 		"esbuild": "0.28.2",
@@ -74,19 +92,35 @@
 		"typescript": "7.1.2"
 	},
 	"peerDependencies": {
+		"@earendil-works/elanor-react": "*",
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-durable": "*",
+		"@earendil-works/pi-roam": "^1.12.0",
 		"@earendil-works/pi-tui": "*",
+		"react": "*",
 		"typebox": "*"
 	},
 	"peerDependenciesMeta": {
+		"@earendil-works/elanor-react": {
+			"optional": true
+		},
 		"@earendil-works/pi-ai": {
 			"optional": true
 		},
 		"@earendil-works/pi-coding-agent": {
 			"optional": true
 		},
+		"@earendil-works/pi-durable": {
+			"optional": true
+		},
+		"@earendil-works/pi-roam": {
+			"optional": true
+		},
 		"@earendil-works/pi-tui": {
+			"optional": true
+		},
+		"react": {
 			"optional": true
 		},
 		"typebox": {
@@ -100,6 +134,11 @@
 		"node": ">=24.22.3 <25 || >=26.13.1"
 	},
 	"packageManager": "npm@12.2.3",
+	"chord": {
+		"plugins": [
+			"roam"
+		]
+	},
 	"pi": {
 		"extensions": [
 			"./dist/extensions/agent-browser/index.js"

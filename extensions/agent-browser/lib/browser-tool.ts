@@ -7,7 +7,7 @@ import {
 	BROWSER_PROMPT_GUIDELINES,
 	BROWSER_PROMPT_SNIPPET,
 	BROWSER_TOOL_DESCRIPTION,
-} from "./guidance.js";
+} from "../../../src/portable/guidance.js";
 
 export type { AgentBrowserDetails } from "./browser-output.js";
 

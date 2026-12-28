@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_BYTES } from "./pi-host.js";
-import { parseArgv } from "./argv.js";
+import { parseArgv } from "../../../src/portable/argv.js";
 import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
@@ -10,9 +10,16 @@ import {
 	readSmallStringArray,
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
-import { redactChunks } from "./redact.js";
+import { redactChunks } from "../../../src/portable/redact.js";
 import { type SpillWriteResult, writeSpillStream } from "./spill-write.js";
-import { type Approval, classifyTabAction, readApproval, type TabSyncUpdate } from "./tab-sync.js";
+import {
+	type Approval,
+	batchTabAction,
+	classifyTabAction,
+	hasTabGoneText,
+	readApproval,
+	type TabSyncEvent,
+} from "../../../src/portable/tab-sync.js";
 
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 const MAX_BATCH_FAILURE_SUMMARIES = 20;
@@ -192,7 +199,7 @@ function extractTabUpdateFromDataSpan(
 	dataSpan: Span | undefined,
 	command: string | undefined,
 	subcommand: string | undefined,
-): TabSyncUpdate | undefined {
+): TabSyncEvent | undefined {
 	const action = classifyTabAction(command, subcommand);
 	if (action === undefined || !dataSpan || doc.byte(dataSpan.start) !== 123) {
 		return undefined;
@@ -205,7 +212,7 @@ function extractBatchStepTabUpdateFromDoc(
 	doc: Document,
 	step: Span,
 	resultSpan: Span | undefined,
-): TabSyncUpdate | undefined {
+): TabSyncEvent | undefined {
 	if (!resultSpan || doc.byte(resultSpan.start) !== 123) {
 		return undefined;
 	}
@@ -273,23 +280,26 @@ function readBoundedJsonData(
 }
 
 interface RenderedOverflow {
+	readonly tabGone?: boolean;
+	readonly partialBatch?: boolean;
 	readonly ok: boolean;
 	readonly content: Iterable<string>;
 	readonly screenshots: string[];
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
-	readonly tabUpdates?: TabSyncUpdate[];
+	readonly tabUpdates?: TabSyncEvent[];
 	readonly approval?: Approval;
 	readonly confirmation?: Record<string, unknown>;
 	readonly structured?: OverflowStructuredSpec;
 }
 
 interface BatchStepFinding {
+	readonly tabGone?: boolean;
 	readonly failed: boolean;
 	readonly errorCode?: string;
 	readonly failureLine?: string;
 	readonly unexpectedLocalBrowser: boolean;
-	readonly tabUpdate?: TabSyncUpdate;
+	readonly tabUpdate?: TabSyncEvent;
 	readonly approval?: Approval;
 	readonly screenshot?: string;
 }
@@ -342,6 +352,29 @@ function readSpilledConfirmation(
 	};
 }
 
+function failureMetadata(
+	doc: Document,
+	span: Span | undefined,
+	code?: string,
+): Pick<RenderedOverflow, "errorCode" | "tabGone"> {
+	let tabGone = code === "tab_gone";
+	let errorCode = code;
+	if (span !== undefined) {
+		let tail = "";
+		for (const chunk of doc.chunks(span, doc.byte(span.start) === 34)) {
+			const piece = tail + chunk;
+			if (hasTabGoneText(piece)) {
+				tabGone = true;
+			}
+			if (/\boutcome_unknown\b/u.test(piece)) {
+				errorCode = "outcome_unknown";
+			}
+			tail = piece.slice(-16);
+		}
+	}
+	return { ...(tabGone ? { tabGone } : {}), ...(errorCode === undefined ? {} : { errorCode }) };
+}
+
 function inspectBatchStep(
 	doc: Document,
 	step: Span,
@@ -349,17 +382,19 @@ function inspectBatchStep(
 	options: OverflowOptions,
 	captureFailureSummary: boolean,
 ): BatchStepFinding {
-	const result = doc.field(step, "result");
+	const result = doc.field(step, "result") ?? doc.field(step, "data");
 	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, result);
 	const failed =
 		isNonEmptyJsonString(doc, doc.field(step, "error")) ||
 		isJsonBool(doc, doc.field(step, "success"), false);
 	if (failed) {
 		const errorCode = readSmallJsonString(doc, doc.field(step, "code"));
+		const failure = failureMetadata(doc, doc.field(step, "error"), errorCode);
 		return {
 			failed: true,
 			unexpectedLocalBrowser,
-			...(errorCode !== undefined ? { errorCode } : {}),
+			...failure,
+			...(failure.tabGone === true ? { tabUpdate: { action: "gone" } } : {}),
 			...(captureFailureSummary
 				? { failureLine: formatBatchStepFailureSummary(doc, step, stepNumber) }
 				: {}),
@@ -367,12 +402,16 @@ function inspectBatchStep(
 	}
 	const tabUpdate = extractBatchStepTabUpdateFromDoc(doc, step, result);
 	const approval = readSpilledApproval(doc, result);
+	const tabAction =
+		approval === undefined ? undefined : batchTabAction(readSmallCommandTokens(doc, step));
 	const screenshot = result ? resolveScreenshotFromSpan(doc, result, true, options) : undefined;
 	return {
 		failed: false,
 		unexpectedLocalBrowser,
 		...(tabUpdate !== undefined ? { tabUpdate } : {}),
-		...(approval !== undefined ? { approval } : {}),
+		...(approval !== undefined
+			? { approval: tabAction === undefined ? approval : { ...approval, tabAction } }
+			: {}),
 		...(hasText(screenshot) ? { screenshot } : {}),
 	};
 }
@@ -404,7 +443,10 @@ function collectBatchFindings(
 
 function batchMetadata(
 	findings: readonly BatchStepFinding[],
-): Pick<RenderedOverflow, "errorCode" | "unexpectedLocalBrowser" | "approval" | "tabUpdates"> {
+): Pick<
+	RenderedOverflow,
+	"errorCode" | "unexpectedLocalBrowser" | "approval" | "tabUpdates" | "tabGone" | "partialBatch"
+> {
 	const approval = findings.findLast((finding) => finding.approval !== undefined)?.approval;
 	const errorCode =
 		findings.find((f) => f.errorCode === "outcome_unknown")?.errorCode ??
@@ -415,6 +457,8 @@ function batchMetadata(
 		...(errorCode !== undefined ? { errorCode } : {}),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
 		...(tabUpdates.length > 0 ? { tabUpdates } : {}),
+		...(findings.some((f) => f.tabGone === true) ? { tabGone: true } : {}),
+		...(findings.length > 1 ? { partialBatch: true } : {}),
 		...(approval !== undefined ? { approval } : {}),
 	};
 }
@@ -577,6 +621,21 @@ function buildObjectContentAndStructured(
 	return { content, ...(structured !== undefined ? { structured } : {}) };
 }
 
+function wrappedBatchMetadata(
+	doc: Document,
+	data: Span | undefined,
+	options: OverflowOptions,
+): ReturnType<typeof batchMetadata> {
+	if (options.command !== "batch" || data === undefined) {
+		return {};
+	}
+	const results = doc.field(data, "results");
+	if (results === undefined || doc.byte(results.start) !== 91) {
+		return {};
+	}
+	return batchMetadata(collectBatchFindings(doc, results, options));
+}
+
 function renderObjectOverflow(
 	doc: Document,
 	root: Span,
@@ -607,7 +666,8 @@ function renderObjectOverflow(
 		content,
 		screenshots,
 		...readSpilledApprovalFields(doc, data),
-		...(errorCode !== undefined ? { errorCode } : {}),
+		...failureMetadata(doc, ok ? undefined : doc.field(root, "error"), errorCode),
+		...wrappedBatchMetadata(doc, data, options),
 		...(unexpectedLocalBrowser ? { unexpectedLocalBrowser: true } : {}),
 		...(tabUpdate !== undefined ? { tabUpdates: [tabUpdate] } : {}),
 		...(structured !== undefined ? { structured } : {}),
@@ -637,7 +697,10 @@ function tryRenderJsonOverflow(
 ): RenderedOverflow {
 	const start = doc.space(0);
 	if (!options.json || (doc.byte(start) !== 123 && doc.byte(start) !== 91)) {
-		return buildNonEnvelopeOverflow(initial);
+		return {
+			...buildNonEnvelopeOverflow(initial),
+			...(!initial.ok ? failureMetadata(doc, { start: 0, end: doc.file.bytes }) : {}),
+		};
 	}
 	try {
 		const root = doc.span(start);
@@ -706,6 +769,8 @@ function buildSpillResultRecord(
 		lines: written.lines,
 		head: written.head,
 		...spillWriteMetadata(rendered, written),
+		...(rendered.tabGone === true ? { tabGone: true } : {}),
+		...(rendered.partialBatch === true ? { partialBatch: true } : {}),
 		...(rendered.approval !== undefined ? { approval: rendered.approval } : {}),
 		...(rendered.confirmation !== undefined ? { confirmation: rendered.confirmation } : {}),
 		...(rendered.ok && rendered.screenshots.length > 0

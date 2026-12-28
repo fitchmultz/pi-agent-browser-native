@@ -6,7 +6,7 @@ Ask [Pi](https://github.com/earendil-works/pi) to test a form, inspect a page or
 
 ## Install and start
 
-Use Pi 1.9.0+, Node.js 24.22.3 or later in the 24.x series or 26.13.1+, and `agent-browser` 0.45.0+. Install the browser CLI separately:
+Use Official Pi or Fitch Pi 1.9.0+, Node.js 24.22.3 or later in the 24.x series or 26.13.1+, and `agent-browser` 0.45.0+. Install the browser CLI separately:
 
 ```bash
 npm install -g agent-browser
@@ -20,6 +20,45 @@ Start with a public page:
 > Open https://example.com, follow the “Learn more” link and take a screenshot of the destination.
 
 Pi uses `agent_browser` to run browser commands, return screenshots and save large results to disk. If setup fails, run `npx --package pi-agent-browser-native pi-agent-browser-doctor`.
+
+## Pi Durable and Pi Roam
+
+The same package also ships a peer-free Pi Durable library adapter and a Pi Roam plugin.
+
+### Pi Durable (`pi-agent-browser-native/durable`)
+
+Install with `npm install pi-agent-browser-native` (zero npm runtime or Pi peer dependencies) and wire the state document, registry, and cleanup into your durable runtime:
+
+```ts
+import { createRegistry, defineDoc } from "@earendil-works/pi-durable";
+import {
+	createAgentBrowserDurableExtension,
+	createAgentBrowserStateDoc,
+} from "pi-agent-browser-native/durable";
+
+const registry = createRegistry();
+const stateDoc = createAgentBrowserStateDoc(defineDoc);
+const ext = createAgentBrowserDurableExtension({
+	sessionId: "my-conversation",
+	stateDoc,
+	env: process.env,
+});
+registry.install(ext);
+// On shutdown:
+await ext.dispose();
+```
+
+### Pi Roam (`fitchmultz.agent-browser`)
+
+Declared via `"chord": { "plugins": ["roam"] }` in `package.json`, exposing Roam server, worker, settings, and web tool-card facets. Install from npm with:
+
+```bash
+pi-roam plugin install npm:pi-agent-browser-native
+```
+
+When installing from a local git checkout instead of npm, run `npm run build` first so `dist/durable/` exists (Roam installs plugin sources with `--ignore-scripts`).
+
+Durable session history stores only portable logical state (root session intent, tab summary, active fresh session name, surface gating, and machine-bound approval metadata). Machine-local browser processes, CDP ports, PIDs, DevTools targets, locks, and auth profiles stay ephemeral on the host machine and reconcile safely across restarts, handoffs, and cross-machine moves. See [Durable, Roam, and state boundaries](https://github.com/fitchmultz/pi-agent-browser-native/blob/main/docs/reference.md#durable-roam-and-state-boundaries) for details.
 
 ## Sign in and reuse a profile
 

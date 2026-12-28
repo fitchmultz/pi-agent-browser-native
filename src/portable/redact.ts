@@ -1,5 +1,8 @@
+import { parseArgv } from "./argv.js";
+import { splitBatchCommand } from "./argv-tables.js";
+
 export const SENSITIVE_KEY_PATTERN =
-	/^(?:cookie|cookies|set-cookie|authorization|proxy-authorization|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|private[_-]?key|session[_-]?key|csrf[_-]?token|xsrf[_-]?token|samlrequest|samlresponse|relaystate|x-api-key|x-auth-token)$/iu;
+	/^(?:capabilities|cookie|cookies|set-cookie|authorization|proxy-authorization|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|private[_-]?key|session[_-]?key|csrf[_-]?token|xsrf[_-]?token|samlrequest|samlresponse|relaystate|x-api-key|x-auth-token)$/iu;
 
 const SENSITIVE_QUERY_KEYS = new Set([
 	"access_token",
@@ -211,46 +214,55 @@ function* redactStage(chunks: Iterable<string>, stage: RedactStageName): Generat
 	}
 }
 
-function redactObjectEntry(key: string, entry: unknown, depth: number): unknown {
-	if (!SENSITIVE_KEY_PATTERN.test(key)) {
-		return redactValue(entry, depth + 1);
+/** Walk parsed JSON iteratively so nesting cannot hide a secret or exhaust the call stack. */
+export function redactValue(
+	value: unknown,
+	options?: { readonly stripLifecycle: boolean },
+): unknown {
+	const work: (() => void)[] = [];
+	const ancestors = new WeakSet<object>();
+	function visit(input: unknown, cookie = false): unknown {
+		if (cookie && (input === null || typeof input !== "object" || Array.isArray(input))) {
+			return REDACTED;
+		}
+		if (input === null || typeof input !== "object") {
+			return typeof input === "string" ? redactText(input) : input;
+		}
+		if (ancestors.has(input)) {
+			return REDACTED;
+		}
+		const out: object = Array.isArray(input) ? [] : {};
+		work.push(() => {
+			ancestors.add(input);
+			work.push(() => {
+				ancestors.delete(input);
+			});
+			for (const [key, entry] of Object.entries(input)) {
+				if (options?.stripLifecycle === true && key === "lifecycle") {
+					continue;
+				}
+				const lower = key.toLowerCase();
+				let safe: unknown = REDACTED;
+				if (lower === "cookies" && Array.isArray(entry)) {
+					safe = entry.map((item: unknown) => visit(item, true));
+				} else if (!SENSITIVE_KEY_PATTERN.test(key) && !(cookie && lower === "value")) {
+					safe = visit(entry);
+				}
+				Object.defineProperty(out, key, {
+					value: safe,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
+			}
+		});
+		return out;
 	}
-	if (key.toLowerCase() === "cookies" && Array.isArray(entry)) {
-		return entry.map((cookie) => redactCookieEntry(cookie, depth + 1));
+	const result = visit(value);
+	while (work.length > 0) {
+		work.pop()?.();
 	}
-	return REDACTED;
-}
-
-/** Deep-redact sensitive keys and credential patterns in parsed JSON data for model visibility. */
-export function redactValue(value: unknown, depth = 0): unknown {
-	if (depth > 20 || value === null || value === undefined) {
-		return value;
-	}
-	if (typeof value === "string") {
-		return redactText(value);
-	}
-	if (Array.isArray(value)) {
-		return value.map((item) => redactValue(item, depth + 1));
-	}
-	if (typeof value !== "object") {
-		return value;
-	}
-	const out: Record<string, unknown> = {};
-	for (const [key, entry] of Object.entries(value)) {
-		out[key] = redactObjectEntry(key, entry, depth);
-	}
-	return out;
-}
-
-function redactCookieEntry(entry: unknown, depth: number): unknown {
-	if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
-		return REDACTED;
-	}
-	const out: Record<string, unknown> = {};
-	for (const [key, val] of Object.entries(entry)) {
-		out[key] = key.toLowerCase() === "value" ? REDACTED : redactObjectEntry(key, val, depth);
-	}
-	return out;
+	return result;
 }
 
 function redactInlineSecretFlag(token: string): string | undefined {
@@ -343,8 +355,7 @@ export class ArgvRedactor {
 	}
 }
 
-/** Redact credential-bearing arguments before echoing argv into logs or details. */
-export function redactArgv(args: readonly string[]): string[] {
+function redactTokens(args: readonly string[]): string[] {
 	const redactor = new ArgvRedactor();
 	const out: string[] = [];
 	for (const token of args) {
@@ -354,8 +365,31 @@ export function redactArgv(args: readonly string[]): string[] {
 	return out;
 }
 
+/** Redact credential-bearing arguments before echoing argv into logs or details. */
+export function redactArgv(args: readonly string[]): string[] {
+	const out = redactTokens(args);
+	if (!args.includes("batch")) {
+		return out;
+	}
+	const { command, commandIndex } = parseArgv(args, { batchItem: true });
+	if (command !== "batch") {
+		return out;
+	}
+	return out.map((arg, index) => {
+		if (index <= commandIndex) {
+			return arg;
+		}
+		const tokens = splitBatchCommand(arg);
+		const safe = redactTokens(tokens);
+		return safe.some((token, i) => token !== tokens[i]) ? redactText(safe.join(" ")) : arg;
+	});
+}
+
 /** Redact mixed-type JSON command arrays while preserving token positions and non-string elements. */
 export function redactArgvItems(items: readonly unknown[]): unknown[] {
+	if (items.every((item): item is string => typeof item === "string")) {
+		return redactArgv(items);
+	}
 	const redactor = new ArgvRedactor();
 	const out: unknown[] = [];
 	for (const item of items) {

@@ -1,21 +1,26 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
+import { withTabProfileLock } from "./profile-lock.js";
 import type { RunProcessResult } from "./process.js";
 import {
+	getLocalMachineId,
+	isLocalMachine,
 	inspectDaemonProcess,
 	probeProcess,
+	readProcessCreationTime,
 	readProcessCreationTimeSync,
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 import {
+	applyTabUpdates,
 	type AttachedSessionRecord,
-	type Approval,
 	type ApprovalAttachment,
 	collectCreationTimes,
 	filterClaimsByOwnerCreationTimes,
@@ -26,16 +31,23 @@ import {
 	ownerCreationStamps,
 	ownerHasUnstampedEntry,
 	type SharedClaim,
-	parseProcessJson,
 	type PendingApproval,
-	readApproval,
-	readResponseData,
-	readSessionMarker,
+	readLocalSessionMarker as readSessionMarker,
 	type SharedSessionRecord,
 	withOwnerPidCreationTime,
 	withoutOwnerPidCreationTimesWhenUnreadable,
 	writeSessionMarker,
 } from "./tab-sync.js";
+import {
+	batchSteps,
+	batchTabAction,
+	classifyTabAction,
+	parseJsonSafe,
+	type Approval,
+	parseProcessJson,
+	readApproval,
+	readResponseData,
+} from "../../../src/portable/tab-sync.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -138,47 +150,45 @@ export function matchesLegacyInventory(
 
 type Ownership = Pick<
 	SharedSessionRecord,
-	"owners" | "leases" | "sharedOwners" | "managedRoot" | "sharedClaims" | "ownerCreationTimes"
+	| "machineId"
+	| "owners"
+	| "leases"
+	| "sharedOwners"
+	| "managedRoot"
+	| "sharedClaims"
+	| "ownerCreationTimes"
 >;
+
+function localOwner(record: SharedSessionRecord | undefined, pid: number): boolean {
+	if (!isLocalMachine(record)) {
+		return false;
+	}
+	const entries = [...(record?.sharedClaims ?? []), ...(record?.leases ?? [])].filter(
+		(entry) => entry.pid === pid,
+	);
+	return entries.length === 0 || entries.some(isLocalMachine);
+}
 
 export function collectSharedRecordPids(
 	record: SharedSessionRecord | undefined,
 	extra: Iterable<number> = [],
 ): number[] {
-	const pids = new Set<number>(extra);
-	if (record !== undefined) {
-		for (const pid of record.owners) {
-			pids.add(pid);
+	const pids = new Set(extra);
+	if (record !== undefined && isLocalMachine(record)) {
+		const candidates = new Set([
+			...record.owners,
+			...(record.sharedOwners ?? []),
+			...(record.leases ?? []).map((entry) => entry.pid),
+			...(record.sharedClaims ?? []).map((entry) => entry.pid),
+			...Object.keys(record.ownerCreationTimes ?? {}).map(Number),
+		]);
+		for (const pid of candidates) {
+			if (localOwner(record, pid)) {
+				pids.add(pid);
+			}
 		}
-		for (const pid of record.sharedOwners ?? []) {
-			pids.add(pid);
-		}
-		addEntryPids(pids, record.leases);
-		addEntryPids(pids, record.sharedClaims);
-		addCreationTimePids(pids, record.ownerCreationTimes);
 	}
 	return [...pids];
-}
-
-function addEntryPids(
-	pids: Set<number>,
-	entries: readonly { readonly pid: number }[] | undefined,
-): void {
-	for (const entry of entries ?? []) {
-		pids.add(entry.pid);
-	}
-}
-
-function addCreationTimePids(
-	pids: Set<number>,
-	creationTimes: Readonly<Record<string, string>> | undefined,
-): void {
-	for (const key of Object.keys(creationTimes ?? {})) {
-		const pid = Number(key);
-		if (Number.isSafeInteger(pid) && pid > 0) {
-			pids.add(pid);
-		}
-	}
 }
 
 function isLiveProcessIdentity(pid: number, creationTime: string | undefined): boolean {
@@ -195,11 +205,14 @@ function isLiveProcessIdentity(pid: number, creationTime: string | undefined): b
 
 export function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
 	return runWithProcessIdentityPass(() =>
-		(record?.leases ?? []).filter((lease) =>
-			isLiveProcessIdentity(
-				lease.pid,
-				lease.creationTime ?? record?.ownerCreationTimes?.[String(lease.pid)],
-			),
+		(record?.leases ?? []).filter(
+			(lease) =>
+				isLocalMachine(record) &&
+				isLocalMachine(lease) &&
+				isLiveProcessIdentity(
+					lease.pid,
+					lease.creationTime ?? record?.ownerCreationTimes?.[String(lease.pid)],
+				),
 		),
 	);
 }
@@ -210,6 +223,9 @@ export function liveSharedOwners(record: SharedSessionRecord | undefined): numbe
 }
 
 export function isLiveOwnerPid(record: SharedSessionRecord | undefined, pid: number): boolean {
+	if (!localOwner(record, pid)) {
+		return false;
+	}
 	return runWithProcessIdentityPass(() => {
 		const status = probeProcess(pid);
 		if (status === "dead") {
@@ -253,19 +269,41 @@ export function ownership(
 	};
 }
 
+/** Drop a retiring PID only once its last claim has transferred. Unstamped
+ * legacy owners still release through the ordinary PID-based path. */
+function remainingSharedOwners(
+	record: SharedSessionRecord | undefined,
+	claims: readonly SharedClaim[] | undefined,
+	releasing?: number,
+): number[] {
+	const retiring = new Set(
+		record?.sharedClaims?.filter((c) => c.handoff === true && isLocalMachine(c)).map((c) => c.pid),
+	);
+	if (releasing !== undefined) {
+		retiring.add(releasing);
+	}
+	return liveSharedOwners(record).filter(
+		(pid) => !retiring.has(pid) || claims?.some((c) => c.pid === pid) === true,
+	);
+}
+
 export function claimSharedOwner(
 	record: SharedSessionRecord | undefined,
 	pid: number,
 	sessionId?: string,
+	instanceId?: string,
 ): Ownership {
 	return runWithProcessIdentityPass(() => {
 		const creationTime = readProcessCreationTimeSync(pid);
-		const sourceRecord = withoutOwnerPidCreationTimesWhenUnreadable(record, pid, creationTime);
+		const sourceRecord = withoutOwnerPidCreationTimesWhenUnreadable(
+			isLocalMachine(record) ? record : undefined,
+			pid,
+			creationTime,
+		);
 		const verifiedRecord =
 			creationTime === undefined || sourceRecord === undefined
 				? sourceRecord
 				: withOwnerPidCreationTime(sourceRecord, pid, creationTime);
-		const sharedOwners = [...new Set([...liveSharedOwners(verifiedRecord), pid])];
 		const claims = verifiedRecord?.sharedClaims ?? [];
 		const active = updatedClaims(
 			claims,
@@ -273,11 +311,13 @@ export function claimSharedOwner(
 			sessionId,
 			creationTime,
 			verifiedRecord?.ownerCreationTimes,
+			instanceId,
 		);
 		const creationTimes =
 			creationTime === undefined
 				? verifiedRecord?.ownerCreationTimes
 				: { ...verifiedRecord?.ownerCreationTimes, [String(pid)]: creationTime };
+		const sharedOwners = [...new Set([...remainingSharedOwners(verifiedRecord, active), pid])];
 		const result = ownership(
 			sharedOwners,
 			liveLeases(verifiedRecord),
@@ -285,7 +325,7 @@ export function claimSharedOwner(
 			active,
 			creationTimes,
 		);
-		return result;
+		return { ...result, machineId: getLocalMachineId() };
 	});
 }
 
@@ -294,12 +334,36 @@ export async function claimSharedOwnerWithPrefetch(
 	pid: number,
 	sessionId: string | undefined,
 	env: NodeJS.ProcessEnv,
+	instanceId?: string,
 ): Promise<Ownership> {
 	return runWithProcessIdentityPassAsync(
 		collectSharedRecordPids(record, [pid]),
-		() => claimSharedOwner(record, pid, sessionId),
+		() => claimSharedOwner(record, pid, sessionId, instanceId),
 		env,
 	);
+}
+
+export function isSharedHandoff(claim: SharedClaim, sessionId: string | undefined): boolean {
+	return claim.handoff === true && claim.sessionId === sessionId && isLocalMachine(claim);
+}
+
+function selectedClaim(
+	claims: readonly SharedClaim[],
+	pid: number,
+	sessionId: string | undefined,
+	instanceId: string | undefined,
+) {
+	const matches = (claim: SharedClaim) =>
+		claim.pid === pid && (sessionId === undefined || claim.sessionId === sessionId);
+	const active = (c: SharedClaim) => matches(c) && c.instanceId !== undefined && c.handoff !== true;
+	const own = claims.some((c) => active(c) && c.instanceId === instanceId);
+	const sibling = claims.some((c) => active(c) && c.instanceId !== instanceId);
+	return (claim: SharedClaim) =>
+		(!own && isSharedHandoff(claim, sessionId)) ||
+		(matches(claim) &&
+			(instanceId === undefined ||
+				claim.instanceId === instanceId ||
+				(!sibling && claim.instanceId === undefined)));
 }
 
 function updatedClaims(
@@ -308,40 +372,61 @@ function updatedClaims(
 	sessionId: string | undefined,
 	creationTime: string | undefined,
 	ownerCreationTimes: Readonly<Record<string, string>> | undefined,
+	instanceId: string | undefined,
 ): readonly SharedClaim[] {
-	const identityClaims =
+	const valid =
 		filterClaimsByOwnerCreationTimes(claims, ownerCreationTimes, readProcessCreationTimeSync) ?? [];
-	const compatible =
-		creationTime === undefined
-			? identityClaims.map((entry) =>
-					entry.pid === pid && entry.creationTime !== undefined
-						? { pid: entry.pid, sessionId: entry.sessionId }
-						: entry,
-				)
-			: identityClaims.filter(
-					(entry) =>
-						entry.pid !== pid ||
-						entry.creationTime === undefined ||
-						entry.creationTime === creationTime,
-				);
-	const hasClaim =
-		sessionId !== undefined &&
-		compatible.some((entry) => entry.pid === pid && entry.sessionId === sessionId);
-	if (sessionId !== undefined && !hasClaim) {
-		return [
-			...compatible,
-			{ pid, sessionId, ...(creationTime !== undefined ? { creationTime } : {}) },
-		];
-	}
-	if (creationTime === undefined) {
+	const compatible = valid.filter(
+		(entry) =>
+			entry.pid !== pid ||
+			creationTime === undefined ||
+			entry.creationTime === undefined ||
+			entry.creationTime === creationTime,
+	);
+	if (sessionId === undefined) {
 		return compatible;
 	}
-	return compatible.map((entry) => {
-		if (entry.pid !== pid || entry.creationTime === creationTime) {
-			return entry;
-		}
-		return { pid: entry.pid, sessionId: entry.sessionId, creationTime };
-	});
+	if (
+		instanceId === undefined &&
+		compatible.some((c) => c.pid === pid && c.sessionId === sessionId)
+	) {
+		return compatible;
+	}
+	const own = selectedClaim(compatible, pid, sessionId, instanceId);
+	return [
+		...compatible.filter((c) => !own(c)),
+		{
+			pid,
+			sessionId,
+			machineId: getLocalMachineId(),
+			...(instanceId !== undefined ? { instanceId } : {}),
+			...(creationTime !== undefined ? { creationTime } : {}),
+		},
+	];
+}
+
+export function handoffSharedOwner(
+	path: string,
+	record: SharedSessionRecord,
+	pid: number,
+	sessionId: string | undefined,
+	instanceId: string | undefined,
+): void {
+	const claims = record.sharedClaims;
+	if (claims === undefined || instanceId === undefined) {
+		return;
+	}
+	const next = claims.map((claim) =>
+		claim.pid === pid &&
+		claim.sessionId === sessionId &&
+		claim.instanceId === instanceId &&
+		isLocalMachine(claim)
+			? { ...claim, handoff: true }
+			: claim,
+	);
+	if (next.some((claim, i) => claim !== claims[i])) {
+		writeSessionMarker(path, { ...record, sharedClaims: next });
+	}
 }
 
 /** A PID may serve several logical Pi sessions. Only the last claim releases that PID.
@@ -351,7 +436,15 @@ export function releaseSharedOwner(
 	record: SharedSessionRecord,
 	ownerPid: number,
 	sessionId: string | undefined,
+	instanceId?: string,
 ): boolean {
+	// A managed-only daemon can share the root name but has no shared claim to release.
+	if (
+		!isLocalMachine(record) ||
+		(record.managedRoot !== undefined && record.sharedOwners?.length === 0)
+	) {
+		return false;
+	}
 	return runWithProcessIdentityPass(() => {
 		const sourceRecord =
 			withoutOwnerPidCreationTimesWhenUnreadable(
@@ -359,18 +452,18 @@ export function releaseSharedOwner(
 				ownerPid,
 				readProcessCreationTimeSync(ownerPid),
 			) ?? record;
-		const claims = filterClaimsByOwnerCreationTimes(
+		const valid = filterClaimsByOwnerCreationTimes(
 			sourceRecord.sharedClaims,
 			sourceRecord.ownerCreationTimes,
 			readProcessCreationTimeSync,
-		)?.filter(
+		);
+		const own = selectedClaim(valid ?? [], ownerPid, sessionId, instanceId);
+		const claims = valid?.filter(
 			(entry) =>
-				entry.pid !== ownerPid || (sessionId !== undefined && entry.sessionId !== sessionId),
+				!own(entry) ||
+				(entry.handoff === true && instanceId !== undefined && entry.instanceId === instanceId),
 		);
-		const stillShared = claims?.some((entry) => entry.pid === ownerPid) === true;
-		const sharedOwners = liveSharedOwners(sourceRecord).filter(
-			(pid) => pid !== ownerPid || stillShared,
-		);
+		const sharedOwners = remainingSharedOwners(sourceRecord, claims, ownerPid);
 		const next = ownership(
 			sharedOwners,
 			liveLeases(sourceRecord),
@@ -389,10 +482,11 @@ export async function releaseSharedOwnerWithPrefetch(
 	ownerPid: number,
 	sessionId: string | undefined,
 	env: NodeJS.ProcessEnv,
+	instanceId?: string,
 ): Promise<boolean> {
 	return runWithProcessIdentityPassAsync(
 		collectSharedRecordPids(record, [ownerPid]),
-		() => releaseSharedOwner(location, record, ownerPid, sessionId),
+		() => releaseSharedOwner(location, record, ownerPid, sessionId, instanceId),
 		env,
 	);
 }
@@ -441,6 +535,26 @@ export function ensurePinnedTargetBinding(
 		renameSync(temp, targetPath);
 	} catch {
 		// Best-effort hint; upstream attachment still enforces `--pin-tab`.
+	}
+}
+
+/** Drop only the failed binding, retaining ownership of other session tabs. */
+export function invalidateTabBinding(
+	sessionName: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	targets: readonly string[],
+): void {
+	const binding = `${daemonInventoryDir(cwd, env)}${sep}${sessionName}.target`;
+	try {
+		const saved = parseJsonSafe(readFileSync(binding, "utf8"));
+		if (isRecord(saved) && typeof saved.targetId === "string" && targets.includes(saved.targetId)) {
+			rmSync(binding, { force: true });
+		}
+	} catch (error) {
+		if (!isRecord(error) || error.code !== "ENOENT") {
+			throw error;
+		}
 	}
 }
 
@@ -537,6 +651,7 @@ async function persistAttachedMarker(
 		...(options.host.profileDir !== undefined ? { profileDir: options.host.profileDir } : {}),
 		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
 		...options.ownership,
+		machineId: getLocalMachineId(),
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
 	};
@@ -585,23 +700,47 @@ interface RootCommandContext {
 	readonly env: NodeJS.ProcessEnv;
 }
 
+async function matchesApprovalDaemon(
+	{ sessionName, cwd, env }: RootCommandContext,
+	pending: PendingApproval,
+): Promise<boolean> {
+	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
+	if (daemon.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	if (
+		daemon.status !== "live" ||
+		daemon.pid !== pending.daemonPid ||
+		pending.daemonCreationTime === undefined
+	) {
+		return false;
+	}
+	const created = await readProcessCreationTime(daemon.pid, env);
+	if (
+		readDaemonPidFile(sessionName, cwd, env) !== daemon.pid ||
+		probeProcess(daemon.pid) === "dead"
+	) {
+		return false;
+	}
+	if (created === undefined) {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	return created === pending.daemonCreationTime;
+}
+
 /** Called under the root lock; approvals cannot survive replacement of their daemon. */
 export async function readLiveAttachmentRecord(options: RootCommandContext): Promise<{
 	readonly record: SharedSessionRecord | undefined;
 	readonly expired: boolean;
 	readonly expiredAttachment?: ApprovalAttachment;
 }> {
-	const { path, sessionName, cwd, env } = options;
+	const { path } = options;
 	const stored = readSessionMarker(path);
 	const pending = stored?.pendingApproval;
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
 	}
-	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
-	if (daemon.status === "unknown") {
-		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
-	}
-	if (daemon.status === "live" && daemon.pid === pending.daemonPid) {
+	if (await matchesApprovalDaemon(options, pending)) {
 		return { record: stored, expired: false };
 	}
 	const record = clearPendingApproval(stored);
@@ -655,6 +794,8 @@ async function recordPendingApproval(
 ): Promise<void> {
 	const { path, record, approval, attachment, sessionName, cwd, env } = options;
 	const pid = await readActiveDaemonPid(sessionName, cwd, env);
+	const daemonCreationTime =
+		pid === undefined ? undefined : await readProcessCreationTime(pid, env);
 	writeSessionMarker(path, {
 		...record,
 		...daemonInventory(cwd, env),
@@ -662,21 +803,24 @@ async function recordPendingApproval(
 		pendingApproval: {
 			...approval,
 			...(pid !== undefined ? { daemonPid: pid } : {}),
+			...(daemonCreationTime !== undefined ? { daemonCreationTime } : {}),
 			...(attachment !== undefined ? { attachment } : {}),
 		},
 	});
 }
 
 function approvalFromResult(response: unknown): Approval | undefined {
-	if (!Array.isArray(response)) {
+	const steps = batchSteps(response);
+	if (steps === undefined) {
 		return readApproval(readResponseData(response));
 	}
 	// A native batch returns each step, but only the last parked step remains in the slot.
-	for (const step of response.toReversed()) {
+	for (const step of steps.toReversed()) {
 		const approval =
-			isRecord(step) && step.success === true ? readApproval(step.result) : undefined;
+			isRecord(step) && step.success === true ? readApproval(step.result ?? step.data) : undefined;
 		if (approval !== undefined) {
-			return approval;
+			const tabAction = isRecord(step) ? batchTabAction(step.command) : undefined;
+			return tabAction === undefined ? approval : { ...approval, tabAction };
 		}
 	}
 	return undefined;
@@ -685,6 +829,7 @@ function approvalFromResult(response: unknown): Approval | undefined {
 /** Record the daemon's single pending command before allowing another dispatch. */
 export async function recordCommandApproval(
 	options: RootCommandContext & {
+		readonly parsed?: ParsedArgv;
 		readonly proc: RunProcessResult;
 	},
 ): Promise<boolean> {
@@ -694,7 +839,12 @@ export async function recordCommandApproval(
 	if (approval === undefined || record === undefined) {
 		return false;
 	}
-	await recordPendingApproval({ ...options, record, approval });
+	const tabAction = classifyTabAction(options.parsed?.command, options.parsed?.subcommand);
+	await recordPendingApproval({
+		...options,
+		record,
+		approval: tabAction === undefined ? approval : { ...approval, tabAction },
+	});
 	return true;
 }
 
@@ -724,6 +874,7 @@ function readConfirmedReplay(
 
 async function settleSharedApproval(
 	options: RootCommandContext & {
+		readonly onDenied?: () => void;
 		readonly record: SharedSessionRecord;
 		readonly pending: PendingApproval;
 		readonly proc: RunProcessResult;
@@ -737,11 +888,12 @@ async function settleSharedApproval(
 		return;
 	}
 	const data = readConfirmationData(proc, response);
-	if (proc.exitCode !== 0 || data?.action !== pending.action) {
+	if (proc.exitCode !== 0 || proc.aborted || proc.timedOut || data?.action !== pending.action) {
 		return;
 	}
 	if (data.denied === true) {
 		writeSessionMarker(path, base);
+		options.onDenied?.();
 		return;
 	}
 	const replay = readConfirmedReplay(data, pending);
@@ -766,7 +918,13 @@ async function settleApprovedReplay(
 	writeSessionMarker(path, record);
 	const { attachment } = pending;
 	const targetId = replayData?.targetId;
-	if (attachment === undefined || typeof targetId !== "string" || targetId.length === 0) {
+	if (typeof targetId !== "string" || targetId.length === 0) {
+		return;
+	}
+	if (attachment === undefined) {
+		if (record.port !== undefined && pending.tabAction !== undefined) {
+			applyTabUpdates(path, record, [{ action: pending.tabAction, targetId }]);
+		}
 		return;
 	}
 	if ((await verifyBrowserEndpoint(attachment)) !== "match") {
@@ -807,6 +965,7 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 		readonly record: SharedSessionRecord;
 		readonly expired: boolean;
 		readonly confirmationId: string | undefined;
+		readonly onDenied?: () => void;
 		readonly run: () => Promise<T>;
 	},
 ): Promise<T> {
@@ -821,7 +980,20 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 	if (pending.id !== confirmationId) {
 		throw new Error(`Resolve the outstanding browser approval using ID "${pending.id}".`);
 	}
-	const result = await run();
-	await settleSharedApproval({ ...options, pending, proc: result.proc });
-	return result;
+	const profile =
+		pending.attachment?.profileDir ?? (record.port !== undefined ? record.profileDir : undefined);
+	const verify = async () => {
+		if (!(await matchesApprovalDaemon(options, pending))) {
+			writeSessionMarker(options.path, clearPendingApproval(record));
+			throw new Error("The shared browser approval expired. Retry the browser command.");
+		}
+	};
+	return withTabProfileLock(profile, async () => {
+		// A replacement may have started while we waited for the profile lock.
+		await verify();
+		const result = await run();
+		// A successful replay may itself have shut down the verified daemon.
+		await settleSharedApproval({ ...options, pending, proc: result.proc });
+		return result;
+	});
 }

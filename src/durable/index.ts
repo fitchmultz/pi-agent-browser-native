@@ -1,0 +1,187 @@
+import {
+	createEnvBrowserRuntime,
+	type EnvBrowserOptions,
+	type EnvBrowserRuntime,
+} from "../env/browser-engine.js";
+import { hasConfiguredEnvSearchProvider } from "../env/config-loader.js";
+import { parseArgv } from "../portable/argv.js";
+import { redactText } from "../portable/redact.js";
+import {
+	LOGICAL_STATE_DOC_KIND,
+	type AgentBrowserLogicalState,
+} from "../portable/logical-state.js";
+import type {
+	DurableExecutionEnv,
+	DurableContext,
+	DurableExtension,
+	DurableStateDocHandle,
+	DurableToolRegistration,
+	JsonObject,
+	JsonValue,
+} from "../portable/env-types.js";
+import {
+	BROWSER_TOOL_DESCRIPTION,
+	BROWSER_PROMPT_GUIDELINES,
+	BROWSER_PROMPT_SNIPPET,
+	WEB_SEARCH_TOOL_DESCRIPTION,
+	WEB_SEARCH_PROMPT_GUIDELINES,
+	WEB_SEARCH_PROMPT_SNIPPET,
+} from "../portable/guidance.js";
+import {
+	BROWSER_TOOL_PARAMETERS_SCHEMA,
+	BROWSER_TOOL_OUTPUT_SCHEMA,
+	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
+	WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
+	parseBrowserToolArgs,
+	parseWebSearchToolArgs,
+} from "../portable/schemas.js";
+export * from "../portable/logical-state.js";
+export * from "../portable/schemas.js";
+export * from "../portable/guidance.js";
+export type * from "../portable/env-types.js";
+export {
+	createEnvBrowserRuntime,
+	type EnvBrowserOptions,
+	type EnvBrowserRuntime,
+	type BrowserExecutionContext,
+} from "../env/browser-engine.js";
+export { executeEnvWebSearch, type EnvWebSearchOptions } from "../env/search-engine.js";
+export {
+	hasConfiguredEnvSearchProvider,
+	loadEnvConfig,
+	type WebSearchConfig,
+	type ConfigOptions,
+} from "../env/config-loader.js";
+export interface AgentBrowserDurableOptions extends EnvBrowserOptions {
+	readonly name?: string;
+	readonly onDispose?: (dispose: () => Promise<void>) => void;
+}
+export interface AgentBrowserDurableExtension extends DurableExtension {
+	readonly runtime: EnvBrowserRuntime;
+	readonly getLogicalState: () => AgentBrowserLogicalState | undefined;
+	readonly dispose: () => Promise<void>;
+}
+interface StateDocDefinition {
+	readonly scope: "conversation";
+	readonly history: "latest";
+	readonly fork: "initial";
+	readonly kind: typeof LOGICAL_STATE_DOC_KIND;
+	readonly version: 1;
+	readonly initial: () => { state: JsonValue };
+	readonly checkpointWhen: () => boolean;
+}
+export function createAgentBrowserStateDoc<T extends DurableStateDocHandle>(
+	defineDoc: (definition: StateDocDefinition) => T,
+): T {
+	return defineDoc({
+		scope: "conversation",
+		history: "latest",
+		fork: "initial",
+		kind: LOGICAL_STATE_DOC_KIND,
+		version: 1,
+		initial: () => ({ state: null }),
+		checkpointWhen: () => true,
+	});
+}
+function compact(value: string, max: number): string {
+	const safe = redactText(value);
+	let prefix = safe.slice(0, max);
+	while (JSON.stringify(prefix).length > max) {
+		prefix = prefix.slice(0, Math.floor(prefix.length * 0.8));
+	}
+	return prefix;
+}
+function browserSubject(args: unknown): JsonObject {
+	const { args: argv, profile, sessionMode } = parseBrowserToolArgs(args);
+	const command = parseArgv(argv).command ?? "browser";
+	return {
+		command: compact(command, 450),
+		...(profile !== undefined ? { profile: compact(profile, 450) } : {}),
+		...(sessionMode !== undefined ? { sessionMode } : {}),
+	};
+}
+function searchSubject(args: unknown): JsonObject {
+	const { query, provider } = parseWebSearchToolArgs(args);
+	return { query: compact(query, 950), ...(provider !== undefined ? { provider } : {}) };
+}
+export function createAgentBrowserDurableExtension(
+	options: AgentBrowserDurableOptions,
+): AgentBrowserDurableExtension {
+	const runtime = createEnvBrowserRuntime(options);
+	const tools: DurableToolRegistration[] = [
+		{
+			name: "agent_browser",
+			description: BROWSER_TOOL_DESCRIPTION,
+			replay: "unsafe",
+			executionMode: "sequential",
+			parameters: BROWSER_TOOL_PARAMETERS_SCHEMA,
+			structuredOutputSchema: BROWSER_TOOL_OUTPUT_SCHEMA,
+			subject: browserSubject,
+			execute: (args, api, context) => runtime.executeBrowser(args, { api, context }),
+		},
+	];
+	if (
+		options.webSearch !== false &&
+		(options.webSearch?.enabled === true ||
+			hasConfiguredEnvSearchProvider(options.webSearch, options.env))
+	) {
+		tools.push({
+			name: "agent_browser_web_search",
+			description: WEB_SEARCH_TOOL_DESCRIPTION,
+			replay: "unsafe",
+			executionMode: "parallel",
+			parameters: WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
+			structuredOutputSchema: WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
+			subject: searchSubject,
+			execute: (args, api, context) => runtime.executeWebSearch(args, { api, context }),
+		});
+	}
+	options.onDispose?.(runtime.dispose);
+	return {
+		name: options.name ?? "pi-agent-browser-native",
+		runtime,
+		tools,
+		dispose: runtime.dispose,
+		getLogicalState: runtime.getLogicalState,
+		sections: [
+			{
+				key: "agent-browser",
+				render({ agent }) {
+					const active = new Set(agent.tools.map((tool) => tool.name));
+					const lines: string[] = [];
+					if (active.has("agent_browser")) {
+						lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
+					}
+					if (active.has("agent_browser_web_search") && tools.length > 1) {
+						lines.push(WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES);
+					}
+					return lines.length > 0 ? lines.join("\n") : undefined;
+				},
+			},
+		],
+	};
+}
+export async function createAgentBrowserDurableExtensionForEnv(
+	env: DurableExecutionEnv,
+	cwd: string,
+	options: AgentBrowserDurableOptions,
+	context: DurableContext = {},
+): Promise<AgentBrowserDurableExtension> {
+	const probe = createEnvBrowserRuntime(options);
+	const visible = await probe.hasWebSearchProvider(env, cwd, {}, context);
+	return createAgentBrowserDurableExtension({
+		...options,
+		webSearch:
+			visible && options.webSearch !== false ? { ...options.webSearch, enabled: true } : false,
+	});
+}
+export function createAgentBrowserDurableTools(
+	options: AgentBrowserDurableOptions,
+): readonly DurableToolRegistration[] {
+	return createAgentBrowserDurableExtension(options).tools;
+}
+export async function shutdownAgentBrowser(
+	target: AgentBrowserDurableExtension | EnvBrowserRuntime,
+): Promise<void> {
+	await target.dispose();
+}

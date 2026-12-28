@@ -725,7 +725,7 @@ function doesStateBypassSharedHost(state: Readonly<ScanState>): boolean {
 function resolveParsedTimeouts(
 	args: readonly string[],
 	state: Readonly<ScanState>,
-	batchStdin: string | undefined,
+	options: ParseOptions,
 ): {
 	readonly evalTimeoutMs: number | undefined;
 	readonly unsupportedWaitTimeout: string | undefined;
@@ -733,8 +733,8 @@ function resolveParsedTimeouts(
 	readonly waitHasDownload: boolean;
 	readonly batchReadOnly: boolean | undefined;
 } {
-	if (state.command === "batch") {
-		const analysis = analyzeBatchSteps(args, state.commandIndex, batchStdin);
+	if (state.command === "batch" && options.batchItem !== true) {
+		const analysis = analyzeBatchSteps(args, state.commandIndex, options.batchStdin);
 		return {
 			evalTimeoutMs: analysis.timeoutMs,
 			unsupportedWaitTimeout: state.unsupportedWaitTimeout ?? analysis.unsupportedWaitTimeout,
@@ -772,17 +772,18 @@ function resolveReadOnly(
 	return isReadOnlyParsed(fields);
 }
 
+interface ParseOptions {
+	readonly batchItem?: boolean;
+	readonly batchStdin?: string;
+}
 /**
  * Parse raw agent-browser argv using Node's native `util.parseArgs` without mutating caller operands.
  * Automatically honors `--` end-of-options so operands like `open -- --draft` stay literal.
  */
-export function parseArgv(
-	args: readonly string[],
-	options: { readonly batchItem?: boolean; readonly batchStdin?: string } = {},
-): ParsedArgv {
+export function parseArgv(args: readonly string[], options: ParseOptions = {}): ParsedArgv {
 	const state = scanArgvTokens(args, options.batchItem === true);
 	const { evalTimeoutMs, unsupportedWaitTimeout, waitHasFn, waitHasDownload, batchReadOnly } =
-		resolveParsedTimeouts(args, state, options.batchStdin);
+		resolveParsedTimeouts(args, state, options);
 	const bypassesSharedHost = doesStateBypassSharedHost(state);
 	const bypassSignature = resolveBypassSignature(state, bypassesSharedHost);
 	const isClose = state.command !== undefined && CLOSE_COMMANDS.has(state.command);

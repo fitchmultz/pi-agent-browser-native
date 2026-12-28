@@ -3,7 +3,7 @@ import { extname } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { formatSize } from "./pi-host.js";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { resolvePathWithinWorkingDirectory } from "./config.js";
 import {
 	applyOutputPathOrTruncate,
@@ -13,7 +13,7 @@ import {
 	writeSpillFile,
 } from "./output-save.js";
 import type { RunProcessResult } from "./process.js";
-import { redactArgvItems, redactText, redactValue } from "./redact.js";
+import { redactText } from "../../../src/portable/redact.js";
 import type { SessionRoute } from "./session.js";
 import {
 	appendStructuredSpillNotice,
@@ -24,13 +24,18 @@ import {
 	withStructuredSpillNoticeIfAdded,
 	type StructuredResolution,
 } from "./structured-output.js";
-import { parseProcessJson } from "./tab-sync.js";
-
-export { parseProcessJson };
+import { isRecord } from "../../../src/portable/schemas.js";
+import {
+	canCompactSnapshots,
+	hasText,
+	inlineSnapshotText,
+	renderEnvelope,
+	pickNonEmpty,
+	type ParsedEnvelope,
+} from "../../../src/portable/browser-output.js";
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_BATCH_IMAGES = 4;
-const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 
 const IMAGE_MIME_BY_EXT = new Map<string, string>([
 	[".png", "image/png"],
@@ -65,31 +70,6 @@ export interface BrowserOutputContext {
 	readonly timeoutMs: number;
 }
 
-interface ParsedEnvelope {
-	readonly ok: boolean;
-	readonly data: unknown;
-	readonly error: string | undefined;
-	readonly code: string | undefined;
-	readonly warning: string | undefined;
-	readonly isBatch: boolean;
-}
-
-export function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
-
-export function pickNonEmpty(primary: string, fallback: string): string {
-	return primary.length > 0 ? primary : fallback;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
 export function baseDetails(
 	ctx: BrowserOutputContext,
 	exitCode: number,
@@ -107,82 +87,6 @@ export function baseDetails(
 		exitCode,
 		args: ctx.redactedArgs,
 	};
-}
-
-/** Strip verbose `lifecycle` telemetry from parsed upstream objects so model context stays lean. */
-function stripLifecycleNoise(value: unknown): unknown {
-	if (Array.isArray(value)) {
-		return value.map((item) => stripLifecycleNoise(item));
-	}
-	if (!isRecord(value)) {
-		return value;
-	}
-	const out: Record<string, unknown> = {};
-	for (const [key, val] of Object.entries(value)) {
-		if (key === "lifecycle") {
-			continue;
-		}
-		out[key] = stripLifecycleNoise(val);
-	}
-	return out;
-}
-
-function sanitizeBatchStep(step: unknown): unknown {
-	if (!isRecord(step) || !Array.isArray(step.command)) {
-		return step;
-	}
-	return { ...step, command: redactArgvItems(step.command) };
-}
-
-function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
-	const cleaned = stripLifecycleNoise(parsed.map(sanitizeBatchStep));
-	let failed = false;
-	let firstCode: string | undefined;
-	let outcomeUnknown = false;
-	for (const step of parsed) {
-		if (!isRecord(step)) {
-			continue;
-		}
-		const stepFailed = step.success === false || nonEmptyString(step.error) !== undefined;
-		if (stepFailed) {
-			failed = true;
-			const code = nonEmptyString(step.code);
-			if (code === "outcome_unknown") {
-				outcomeUnknown = true;
-			}
-			firstCode ??= code;
-		}
-	}
-	return {
-		ok: !failed,
-		data: cleaned,
-		error: failed ? "One or more batch steps failed." : undefined,
-		code: outcomeUnknown ? "outcome_unknown" : firstCode,
-		warning: undefined,
-		isBatch: true,
-	};
-}
-
-function parseObjectEnvelope(parsed: Record<string, unknown>): ParsedEnvelope | undefined {
-	if (typeof parsed.success !== "boolean") {
-		return undefined;
-	}
-	return {
-		ok: parsed.success,
-		data: stripLifecycleNoise(parsed.data),
-		error: nonEmptyString(parsed.error),
-		code: nonEmptyString(parsed.code),
-		warning: nonEmptyString(parsed.warning),
-		isBatch: false,
-	};
-}
-
-function parseUpstreamJson(proc: RunProcessResult): ParsedEnvelope | undefined {
-	const parsed = parseProcessJson(proc);
-	if (Array.isArray(parsed)) {
-		return parseBatchEnvelope(parsed);
-	}
-	return isRecord(parsed) ? parseObjectEnvelope(parsed) : undefined;
 }
 
 function resolveExistingImagePath(candidate: unknown, cwd: string): string | undefined {
@@ -276,88 +180,6 @@ function loadImageAttachments(paths: readonly string[]): ImageContent[] {
 		}
 	}
 	return images;
-}
-
-function unwrapSingleFieldText(data: Record<string, unknown>): string | undefined {
-	const entries = Object.entries(data);
-	if (entries.length !== 1) {
-		return undefined;
-	}
-	const [onlyKey, onlyVal] = entries[0] ?? [];
-	if (onlyKey !== undefined && UNWRAP_TEXT_KEYS.has(onlyKey) && typeof onlyVal === "string") {
-		return onlyVal.length > 0 ? onlyVal : "(empty)";
-	}
-	return undefined;
-}
-
-function formatCleanData(data: unknown): string {
-	if (data === null || data === undefined) {
-		return "OK";
-	}
-	if (typeof data === "string") {
-		return data.length > 0 ? data : "(empty)";
-	}
-	if (isRecord(data)) {
-		const unwrapped = unwrapSingleFieldText(data);
-		if (unwrapped !== undefined) {
-			return unwrapped;
-		}
-	}
-	return JSON.stringify(data, null, 2);
-}
-
-// Match a native tree line, not ref-like text inside a quoted label or a value.
-const SNAPSHOT_REF =
-	/^ *- ([\w-]+)(?: ("(?:[^"\\\n]|\\.)*"))? \[(?:[\w-]+(?:=[\w-]+)?, )*ref=(e\d+)\]/gmu;
-
-function matchesTreeRef(ref: unknown, line: RegExpMatchArray | undefined): boolean {
-	return (
-		line !== undefined &&
-		isRecord(ref) &&
-		Object.keys(ref).length === 2 &&
-		ref.role === line[1] &&
-		typeof ref.name === "string" &&
-		(ref.name === "" ? line[2] === undefined : JSON.stringify(ref.name) === line[2])
-	);
-}
-
-function inlineSnapshot(data: unknown): unknown {
-	if (!isRecord(data) || typeof data.snapshot !== "string" || !isRecord(data.refs)) {
-		return data;
-	}
-	const { refs, ...rest } = data;
-	const lines = new Map<string, RegExpMatchArray | undefined>();
-	for (const line of data.snapshot.matchAll(SNAPSHOT_REF)) {
-		const id = line[3];
-		if (id !== undefined) {
-			lines.set(id, lines.has(id) ? undefined : line);
-		}
-	}
-	const entries = Object.entries(refs);
-	const remaining = entries.filter(([id, ref]) => !matchesTreeRef(ref, lines.get(id)));
-	if (remaining.length === entries.length) {
-		return data;
-	}
-	return remaining.length === 0 ? rest : { ...data, refs: Object.fromEntries(remaining) };
-}
-
-function inlineBatchStep(step: unknown): unknown {
-	if (
-		!isRecord(step) ||
-		!Array.isArray(step.command) ||
-		step.command[0] !== "snapshot" ||
-		step.command.includes("--json") ||
-		nonEmptyString(step.warning) !== undefined
-	) {
-		return step;
-	}
-	return { ...step, result: inlineSnapshot(step.result) };
-}
-
-function inlineSnapshotText(command: string | undefined, data: unknown, original: string): string {
-	const compact =
-		command === "batch" && Array.isArray(data) ? data.map(inlineBatchStep) : inlineSnapshot(data);
-	return compact === data ? original : JSON.stringify(compact, null, 2);
 }
 
 export function buildAbortedOrTimedOutResult(
@@ -557,90 +379,6 @@ export function buildPlainTextResult(
 	};
 }
 
-function formatExplicitJsonText(
-	proc: RunProcessResult,
-	envelope: ParsedEnvelope | undefined,
-	redactedData: unknown,
-): string {
-	if (!envelope) {
-		return redactText(pickNonEmpty(proc.stdout, proc.stderr).trim());
-	}
-	const payload = envelope.isBatch
-		? redactedData
-		: {
-				success: envelope.ok,
-				data: redactedData ?? null,
-				error: hasText(envelope.error) ? redactText(envelope.error) : null,
-				...(hasText(envelope.code) ? { code: envelope.code } : {}),
-				...(hasText(envelope.warning) ? { warning: redactText(envelope.warning) } : {}),
-			};
-	return JSON.stringify(payload, null, 2);
-}
-
-function formatBatchFailureStepLine(step: Record<string, unknown>, stepNumber: number): string {
-	const redactedCmd = Array.isArray(step.command)
-		? redactArgvItems(step.command).map((item) => (typeof item === "string" ? item : "…"))
-		: [];
-	const cmdLabel = redactedCmd.length > 0 ? ` (${redactedCmd.join(" ")})` : "";
-	const errText = nonEmptyString(step.error) ?? "Step failed";
-	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
-}
-
-function formatFailedBatchText(steps: readonly unknown[]): string {
-	const summaryLines: string[] = [];
-	for (let i = 0; i < steps.length; i++) {
-		const step = steps[i];
-		if (!isRecord(step)) {
-			continue;
-		}
-		if (step.success === false || nonEmptyString(step.error) !== undefined) {
-			summaryLines.push(formatBatchFailureStepLine(step, i + 1));
-		}
-	}
-	const header =
-		summaryLines.length > 0
-			? `One or more batch steps failed:\n${summaryLines.join("\n")}`
-			: "One or more batch steps failed.";
-	return `${header}\n\n${JSON.stringify(steps, null, 2)}`;
-}
-
-function formatJsonEnvelopeFailure(
-	proc: RunProcessResult,
-	envelope: ParsedEnvelope | undefined,
-	redactedData: unknown,
-): string {
-	if (envelope?.isBatch === true && Array.isArray(redactedData)) {
-		return formatFailedBatchText(redactedData);
-	}
-	const procFallback = pickNonEmpty(proc.stderr.trim(), proc.stdout.trim());
-	const errText =
-		envelope?.error ?? (procFallback.length > 0 ? procFallback : `Command exited ${proc.exitCode}`);
-	return redactText(errText);
-}
-
-function formatJsonEnvelopeText(
-	proc: RunProcessResult,
-	parsed: ParsedArgv,
-	envelope: ParsedEnvelope | undefined,
-	ok: boolean,
-	redactedData: unknown,
-): string {
-	if (parsed.explicitJson === true) {
-		return formatExplicitJsonText(proc, envelope, redactedData);
-	}
-	if (!ok) {
-		return formatJsonEnvelopeFailure(proc, envelope, redactedData);
-	}
-	if (envelope) {
-		const rendered = formatCleanData(redactedData);
-		return hasText(envelope.warning)
-			? `Warning: ${redactText(envelope.warning)}\n${rendered}`
-			: rendered;
-	}
-	const fallback = pickNonEmpty(proc.stdout, proc.stderr).trim();
-	return redactText(fallback.length > 0 ? fallback : "OK");
-}
-
 function buildJsonEnvelopeDetails(
 	ctx: BrowserOutputContext,
 	exitCode: number,
@@ -695,25 +433,6 @@ function resolveEnvelopeStructured(
 	);
 }
 
-function canCompactSnapshots(
-	parsed: ParsedArgv,
-	envelope: ParsedEnvelope | undefined,
-	ok: boolean,
-	path: string | undefined,
-): boolean {
-	return (
-		(parsed.command === "snapshot" || (parsed.command === "batch" && envelope?.isBatch === true)) &&
-		parsed.explicitJson !== true &&
-		path === undefined &&
-		ok &&
-		!hasText(envelope?.warning)
-	);
-}
-
-function resolveEnvelopeOk(proc: RunProcessResult, envelope: ParsedEnvelope | undefined): boolean {
-	return proc.exitCode === 0 && (envelope === undefined || envelope.ok);
-}
-
 interface FinalEnvelopeTextInput {
 	readonly ctx: BrowserOutputContext;
 	readonly envelope: ParsedEnvelope | undefined;
@@ -728,14 +447,14 @@ interface FinalEnvelopeTextInput {
 function formatFinalEnvelopeText(input: FinalEnvelopeTextInput): string {
 	const compact =
 		input.warning === undefined &&
-		canCompactSnapshots(input.ctx.parsed, input.envelope, input.ok, input.effectivePath);
+		input.effectivePath === undefined &&
+		input.ok &&
+		canCompactSnapshots(input.ctx.parsed, input.envelope);
 	const composedText = prependWarning(input.warning, input.visibleText);
 	return formatFinalJsonEnvelopeText(
 		input.ctx.parsed.explicitJson,
 		input.ok,
-		compact
-			? inlineSnapshotText(input.ctx.parsed.command, input.redactedData, composedText)
-			: composedText,
+		compact ? inlineSnapshotText(input.envelope, input.redactedData, composedText) : composedText,
 		input.savedPath,
 		input.effectivePath,
 	);
@@ -745,13 +464,17 @@ export function buildJsonEnvelopeResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
 ): AgentToolResult<AgentBrowserDetails> {
-	const envelope = parseUpstreamJson(proc);
-	const ok = resolveEnvelopeOk(proc, envelope);
-	const redactedData = envelope === undefined ? undefined : redactValue(envelope.data);
+	const {
+		envelope,
+		ok,
+		data: redactedData,
+		full: fullText,
+	} = renderEnvelope(proc, ctx.parsed, {
+		stripLifecycle: true,
+	});
 	const screenshotPaths = ok
 		? collectScreenshotPaths(ctx.parsed.command, ctx.parsed.screenshotPath, envelope, ctx.cwd)
 		: [];
-	const fullText = formatJsonEnvelopeText(proc, ctx.parsed, envelope, ok, redactedData);
 	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
 		fullText,
 		ctx.outputPath,

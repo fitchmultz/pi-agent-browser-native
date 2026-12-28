@@ -39,7 +39,12 @@ import {
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
+	type SessionShutdownEvent,
 } from "@earendil-works/pi-coding-agent";
+import {
+	extractLatestLogicalStateFromEntries,
+	LOGICAL_STATE_CUSTOM_TYPE,
+} from "../../src/portable/logical-state.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
@@ -683,6 +688,8 @@ nodeDescribe("agentBrowserExtension registration", () => {
 					[{ pid: process.pid, sessionId: root }],
 				);
 				await parent.session.reload();
+				const handedOff = readSessionMarker(path);
+				assert.equal(handedOff?.sharedClaims?.[0]?.handoff, true);
 				const child = await createBrowserWorker(cwd, "direct-child", {
 					...env,
 					PI_AGENT_BROWSER_MODE: "ephemeral",
@@ -699,7 +706,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 				}
 				assert.deepEqual(cdp.closedTargets, []);
 				assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
-				assert.deepEqual(readSessionMarker(path), attached);
+				assert.deepEqual(readSessionMarker(path), handedOff);
 				await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				assert.deepEqual(cdp.closedTargets, ["T2"]);
 				assert.equal(existsSync(path), false);
@@ -972,6 +979,137 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 			} finally {
 				await fixture.cleanup();
 				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	nodeIt(
+		"persists durable logical state to disk, preserves root attachment across handoff shutdown, and restores named shared profile on reopen",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const fixtures = createSharedFixtureTracker();
+			t.after(fixtures.cleanup);
+			const cwd = mkdtempSync(join(tmpdir(), "piab-host-durable-"));
+			fixtures.tempDirs.push(cwd);
+			const sessionsDir = join(cwd, "sessions");
+			mkdirSync(sessionsDir, { recursive: true });
+			const cdp = await fixtures.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls.jsonl"), cdp.port)),
+				HOME: cwd,
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+			});
+			const createSession = async (sessionManager: SessionManager) => {
+				const loader = new DefaultResourceLoader({
+					cwd,
+					agentDir: cwd,
+					noExtensions: true,
+					extensionFactories: [(pi) => agentBrowserExtension(pi, { env })],
+				});
+				await loader.reload();
+				const created = await createAgentSession({
+					cwd,
+					agentDir: cwd,
+					resourceLoader: loader,
+					sessionManager,
+				});
+				await created.session.bindExtensions({});
+				return created;
+			};
+
+			const firstManager = SessionManager.create(cwd, sessionsDir);
+			const root = firstManager.getSessionId();
+			const sessionName = buildRootSessionName(root);
+			const marker = sessionPath(sessionName, cwd, env);
+			const workProfileDir = join(cwd, "profiles", "work");
+			const defaultProfileDir = join(cwd, "profile");
+
+			const { session: first } = await createSession(firstManager);
+			let sessionFile: string | undefined;
+			try {
+				firstManager.appendMessage({
+					role: "user",
+					content: "inspect the work profile tab",
+					timestamp: Date.now(),
+				});
+				const tool = first.agent.state.tools.find((entry) => entry.name === "agent_browser");
+				assert.ok(tool);
+				const firstResult = await tool.execute("durable-1", {
+					args: ["get", "title"],
+					profile: "work",
+				});
+				assert.notEqual(firstResult.isError, true);
+
+				sessionFile = firstManager.getSessionFile();
+				assert.ok(sessionFile !== undefined && existsSync(sessionFile));
+				const branch = firstManager.getBranch();
+				assert.ok(
+					branch.some(
+						(entry) => entry.type === "custom" && entry.customType === LOGICAL_STATE_CUSTOM_TYPE,
+					),
+					"Expected logical state custom entry on the active session branch",
+				);
+				const persisted = extractLatestLogicalStateFromEntries(branch);
+				assert.ok(persisted);
+				assert.equal(persisted.rootId, root);
+				assert.equal(persisted.profile, "work");
+				assert.equal(persisted.tabMarker?.sessionName, sessionName);
+				assert.equal(persisted.tabMarker.hasAttachedTab, true);
+				assert.doesNotMatch(
+					JSON.stringify(persisted),
+					/daemonPid|ownerPid|targetId|browserId|"port"/u,
+				);
+				const firstMarker = readSessionMarker(marker);
+				assert.equal(firstMarker?.port, cdp.port);
+				assert.equal(firstMarker.profileDir, workProfileDir);
+
+				const handoffShutdown: SessionShutdownEvent & { readonly disposition: "handoff" } = {
+					type: "session_shutdown",
+					reason: "quit",
+					disposition: "handoff",
+				};
+				await first.extensionRunner.emit(handoffShutdown);
+				assert.equal(existsSync(marker), true);
+				assert.deepEqual(cdp.closedTargets, []);
+				const handoffMarker = readSessionMarker(marker);
+				assert.equal(
+					handoffMarker?.sharedClaims?.some((claim) => claim.handoff === true),
+					true,
+					"Expected handoff shutdown to mark the active shared claim with handoff: true",
+				);
+			} finally {
+				await Promise.try(() => first.dispose());
+			}
+
+			// Clear host-local attachment and profile directory so resume can only recover `"work"`
+			// from the persisted logical-state ledger entry in the reopened session file.
+			rmSync(marker);
+			rmSync(workProfileDir, { recursive: true, force: true });
+			assert.equal(existsSync(marker), false);
+
+			const reopenedManager = SessionManager.open(sessionFile);
+			const { session: resumed } = await createSession(reopenedManager);
+			try {
+				const tool = resumed.agent.state.tools.find((entry) => entry.name === "agent_browser");
+				assert.ok(tool);
+				// Omit `profile` on resume: the extension must restore `"work"` from the persisted ledger.
+				const resumedResult = await tool.execute("durable-2", { args: ["get", "title"] });
+				assert.notEqual(resumedResult.isError, true);
+				const resumedMarker = readSessionMarker(marker);
+				assert.equal(resumedMarker?.port, cdp.port);
+				assert.equal(resumedMarker.profileDir, workProfileDir);
+				assert.equal(existsSync(defaultProfileDir), false);
+				const resumedState = extractLatestLogicalStateFromEntries(reopenedManager.getBranch());
+				assert.equal(resumedState?.profile, "work");
+
+				await resumed.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				assert.deepEqual(cdp.closedTargets, ["T2"]);
+				assert.equal(existsSync(marker), false);
+			} finally {
+				await Promise.try(() => resumed.dispose());
 			}
 		},
 	);

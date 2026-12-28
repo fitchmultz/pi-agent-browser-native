@@ -1,0 +1,188 @@
+import {
+	createInitialLogicalState,
+	reduceLogicalState,
+	type AgentBrowserLogicalState,
+	type LogicalStateUpdate,
+} from "../../../src/portable/logical-state.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
+import { sanitizeProfileName, type BrowserConfig } from "./config.js";
+import type { BrowserToolRuntime } from "./managed-sessions.js";
+import { getLocalMachineId } from "./machine-id.js";
+import type { SessionRoute } from "./session.js";
+import { getOwnedTargets, readLocalSessionMarker, type SharedSessionRecord } from "./tab-sync.js";
+import type { TabSyncAction } from "../../../src/portable/tab-sync.js";
+
+interface BrowserStateContext {
+	readonly sessionId: string;
+	readonly rootSessionId: string;
+	readonly runtime: BrowserToolRuntime;
+	readonly config: BrowserConfig;
+	readonly parsed: ParsedArgv;
+	readonly route: SessionRoute;
+	readonly profileOverride: string | undefined;
+	readonly projectTrusted: boolean;
+}
+
+export function restoredSharedProfile(
+	runtime: BrowserToolRuntime,
+	sessionId: string,
+	rootSessionId: string,
+): string | undefined {
+	const state = runtime.ledger?.current;
+	return state?.mode === "shared" &&
+		state.sessionNamespace === sessionId &&
+		state.rootId === rootSessionId
+		? state.profile
+		: undefined;
+}
+
+function logicalProfile(ctx: BrowserStateContext): string | null {
+	const mode = ctx.route.effectiveMode;
+	let selected: string | undefined;
+	if (mode === "shared") {
+		selected = ctx.profileOverride ?? ctx.config.sharedProfile;
+	} else if (mode === "profile" && ctx.config.defaultProfile?.policy === "always") {
+		selected = ctx.config.defaultProfile.name;
+	}
+	return selected === undefined || selected.trim().length === 0
+		? null
+		: sanitizeProfileName(selected);
+}
+
+function sharedSummary(
+	record: SharedSessionRecord | undefined,
+	sessionName: string,
+	action: TabSyncAction | undefined,
+): LogicalStateUpdate {
+	const pending = record?.pendingApproval;
+	const attached = record?.port === undefined ? undefined : record;
+	return {
+		tabMarker:
+			record === undefined
+				? null
+				: {
+						sessionName,
+						hasAttachedTab: attached?.targetId !== undefined,
+						tabCount: attached === undefined ? 0 : getOwnedTargets(attached).length,
+						...(action === undefined ? {} : { tabAction: action }),
+					},
+		approval:
+			pending === undefined
+				? null
+				: {
+						id: pending.id,
+						action: pending.action,
+						machineId: getLocalMachineId(),
+						...(pending.tabAction === undefined ? {} : { tabAction: pending.tabAction }),
+					},
+	};
+}
+
+function nextRoute(
+	ctx: BrowserStateContext,
+	current: AgentBrowserLogicalState,
+): LogicalStateUpdate {
+	const temporary = ctx.route.isFresh || ctx.route.effectiveMode === "bypass";
+	const mode = temporary ? current.mode : ctx.route.effectiveMode;
+	const profile = temporary ? (current.profile ?? null) : logicalProfile(ctx);
+	const machine = getLocalMachineId();
+	return {
+		mode,
+		profile,
+		lastMachineId: machine,
+		incrementGeneration:
+			current.mode !== mode ||
+			current.profile !== (profile ?? undefined) ||
+			current.lastMachineId !== machine,
+		surfaceGating: {
+			projectTrusted: ctx.projectTrusted,
+			searchVisible: ctx.runtime.ledger?.surface.searchVisible ?? false,
+		},
+	};
+}
+
+function forSession(ctx: BrowserStateContext): AgentBrowserLogicalState {
+	const prev = ctx.runtime.ledger?.current;
+	return prev?.rootId === ctx.rootSessionId && prev.sessionNamespace === ctx.sessionId
+		? prev
+		: createInitialLogicalState({ sessionNamespace: ctx.sessionId, rootId: ctx.rootSessionId });
+}
+
+function reconcileApproval(
+	current: AgentBrowserLogicalState,
+	record: SharedSessionRecord | undefined,
+	freshApprovalRecorded: boolean | undefined,
+	approvalDenied: boolean | undefined,
+): LogicalStateUpdate {
+	const pending = record?.pendingApproval;
+	if (
+		freshApprovalRecorded === true ||
+		approvalDenied === true ||
+		(pending !== undefined && pending.id !== current.expiredApprovalId)
+	) {
+		return { expiredApprovalId: null };
+	}
+	return current.expiredApprovalId === undefined ? {} : { approval: null };
+}
+
+function freshState(
+	current: AgentBrowserLogicalState,
+	route: SessionRoute,
+	active: string | undefined,
+	closed: boolean | undefined,
+): LogicalStateUpdate {
+	const fresh =
+		route.isFresh && closed === true ? null : (active ?? current.activeFreshSession ?? null);
+	return {
+		activeFreshSession: fresh,
+		pendingCleanup: closed !== true || current.tabMarker !== undefined || fresh !== null,
+	};
+}
+
+export function publishBrowserState(
+	ctx: BrowserStateContext,
+	options: {
+		readonly path?: string;
+		readonly freshApprovalRecorded?: boolean;
+		readonly approvalDenied?: boolean;
+		readonly activeFresh?: string;
+		readonly closed?: boolean;
+		readonly tabAction?: TabSyncAction;
+	},
+): void {
+	const { route } = ctx;
+	const { ledger } = ctx.runtime;
+	if (
+		ledger === undefined ||
+		route.sessionName === undefined ||
+		ctx.parsed.explicitSession !== undefined
+	) {
+		return;
+	}
+	const current = forSession(ctx);
+	const update = nextRoute(ctx, current);
+	if (route.kind === "shared") {
+		const record = options.path === undefined ? undefined : readLocalSessionMarker(options.path);
+		const action = options.tabAction ?? current.tabMarker?.tabAction;
+		ledger.publish(
+			reduceLogicalState(current, {
+				...update,
+				...sharedSummary(record, route.sessionName, action),
+				...reconcileApproval(
+					current,
+					record,
+					options.freshApprovalRecorded,
+					options.approvalDenied,
+				),
+				pendingCleanup: record !== undefined || current.activeFreshSession !== undefined,
+			}),
+		);
+	} else {
+		ledger.publish(
+			reduceLogicalState(current, {
+				...update,
+				...freshState(current, route, options.activeFresh, options.closed),
+			}),
+		);
+	}
+}

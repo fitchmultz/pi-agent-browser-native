@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import {
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
@@ -9,11 +9,20 @@ import {
 	type BrowserMode,
 } from "./config.js";
 
-export function resolveOwnerPid(ctx: {
+interface ManagedContext {
 	// Official Pi needs a shared context field because it doesn't declare managedHost.
 	readonly cwd: string;
-	readonly managedHost?: { readonly owner?: { readonly pid?: number } };
-}): number {
+	readonly managedHost?: {
+		readonly owner?: { readonly pid?: number };
+		readonly ready?: Promise<boolean>;
+	};
+}
+
+export async function managedHostReady(ctx: ManagedContext): Promise<boolean> {
+	return ctx.managedHost?.ready ?? true;
+}
+
+export function resolveOwnerPid(ctx: ManagedContext): number {
 	return ctx.managedHost?.owner?.pid ?? process.pid;
 }
 
@@ -62,10 +71,17 @@ export function buildRootSessionName(rootId: string): string {
 	return `pi-root-${hash}`;
 }
 
+function freshPrefix(rootId: string): string {
+	return `pi-fresh-${createHash("sha256").update(rootId).digest("hex").slice(0, 8)}-`;
+}
+
+export function isRootFreshSession(rootId: string, name: string): boolean {
+	const prefix = freshPrefix(rootId);
+	return name.startsWith(prefix) && /^[a-f0-9]{8}$/u.test(name.slice(prefix.length));
+}
+
 export function buildFreshSessionName(rootId: string): string {
-	const prefix = createHash("sha256").update(rootId).digest("hex").slice(0, 8);
-	const nonce = randomBytes(4).toString("hex");
-	return `pi-fresh-${prefix}-${nonce}`;
+	return freshPrefix(rootId) + randomBytes(4).toString("hex");
 }
 
 export function buildBypassSessionName(rootId: string, bypassSignature?: string): string {
@@ -92,8 +108,11 @@ function extractEventExecutionCwd(reply: unknown): string | undefined {
  */
 export function resolveExecutionCwd(
 	pi: Pick<ExtensionAPI, "events">,
-	ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
+	ctx: Pick<ExtensionContext, "cwd" | "sessionManager"> & { readonly executionCwd?: string },
 ): string {
+	if (ctx.executionCwd !== undefined && isAbsolute(ctx.executionCwd)) {
+		return ctx.executionCwd;
+	}
 	const request: { sessionManager: ExtensionContext["sessionManager"]; result?: unknown } = {
 		sessionManager: ctx.sessionManager,
 	};

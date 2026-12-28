@@ -1,5 +1,5 @@
-export function nonEmptyString(raw: string | undefined): string | undefined {
-	const value = raw?.trim();
+export function nonEmptyString(raw: unknown): string | undefined {
+	const value = typeof raw === "string" ? raw.trim() : undefined;
 	return value === "" ? undefined : value;
 }
 
@@ -21,7 +21,7 @@ export function parseCommand(trimmed: string): string | undefined {
 export function resolveSecretDescriptor(
 	configured: string | undefined,
 	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv,
+	env: Readonly<Record<string, string | undefined>>,
 ): SecretDescriptor {
 	const trimmed = configured?.trim();
 	if (trimmed === undefined || trimmed === "") {
@@ -42,7 +42,7 @@ export function resolveSecretDescriptor(
 export function hasConfiguredSecretSource(
 	configured: string | undefined,
 	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv = process.env,
+	env: Readonly<Record<string, string | undefined>>,
 ): boolean {
 	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
 	return descriptor.kind === "command" || descriptor.value !== undefined;
