@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { SHUTDOWN_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { buildRootSessionName } from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
+import type { LogicalLedger } from "./logical-ledger.js";
 import {
+	getLocalMachineId,
+	isLocalMachine,
 	readProcessCreationTimeSync,
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
@@ -22,7 +25,7 @@ import {
 	inspectActiveDaemonPid,
 } from "./shared-session.js";
 import {
-	readSessionMarker,
+	readLocalSessionMarker as readSessionMarker,
 	writeSessionMarker,
 	backfillLeaseCreationTimeForPid,
 	filterClaimsByOwnerCreationTimes,
@@ -42,6 +45,7 @@ interface ManagedSession extends DaemonInventory {
 }
 
 export interface BrowserToolRuntime {
+	readonly ledger?: LogicalLedger;
 	readonly freshSessions: Set<string>;
 	readonly bypassSessions?: Set<string>;
 	readonly activeFreshSessions?: Map<string, string>;
@@ -49,7 +53,7 @@ export interface BrowserToolRuntime {
 	readonly instance?: string;
 }
 
-export function initRuntime(runtime: BrowserToolRuntime): Required<BrowserToolRuntime> {
+export function initRuntime(runtime: BrowserToolRuntime): Runtime {
 	return Object.assign(runtime, {
 		activeFreshSessions: runtime.activeFreshSessions ?? new Map<string, string>(),
 		bypassSessions: runtime.bypassSessions ?? new Set<string>(),
@@ -58,7 +62,7 @@ export function initRuntime(runtime: BrowserToolRuntime): Required<BrowserToolRu
 	});
 }
 
-type Runtime = Required<BrowserToolRuntime>;
+type Runtime = BrowserToolRuntime & Required<Omit<BrowserToolRuntime, "ledger">>;
 
 export function sessionKey(name: string, inventory: DaemonInventory): string {
 	return JSON.stringify([name, inventoryDirectory(inventory)]);
@@ -176,11 +180,13 @@ function track(request: TrackingRequest, path: string): ManagedSession {
 }
 
 function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
-	return lease.pid === owner.ownerPid && lease.sessionId === owner.sessionId;
+	return (
+		isLocalMachine(lease) && lease.pid === owner.ownerPid && lease.sessionId === owner.sessionId
+	);
 }
 
 function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {
-	return lease.handoff === true && sameSession(lease, owner);
+	return lease.handoff === true && isLocalMachine(lease) && lease.sessionId === owner.sessionId;
 }
 
 /** An active instance releases its own lease, never a sibling's pending handoff. */
@@ -210,6 +216,7 @@ function registerLease(request: TrackingRequest, path: string): void {
 			: ownerCreationTimes;
 	const record: SharedSessionRecord = {
 		...currentBase,
+		machineId: getLocalMachineId(),
 		...(nextCreationTimes !== undefined ? { ownerCreationTimes: nextCreationTimes } : {}),
 		sessionName,
 		...inventory,
@@ -224,6 +231,7 @@ function registerLease(request: TrackingRequest, path: string): void {
 				...others,
 				{
 					id: runtime.instance,
+					machineId: getLocalMachineId(),
 					pid: ownerPid,
 					sessionId: request.sessionId,
 					...(creationTime !== undefined ? { creationTime } : {}),
@@ -333,6 +341,15 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 	const { runtime, cwd, env, event } = options;
 	const record = readSessionMarker(path);
 	if (record?.sessionName === undefined) {
+		forget(runtime, path);
+		return;
+	}
+	// The retiring worker no longer has authority over its published handoff.
+	if (
+		record.leases?.some(
+			(lease) => lease.id === runtime.instance && isSessionHandoff(lease, options),
+		) === true
+	) {
 		forget(runtime, path);
 		return;
 	}

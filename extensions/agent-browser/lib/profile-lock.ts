@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
 	rmdirSync,
@@ -14,9 +15,15 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DEFAULT_TIMEOUT_MS, MAX_DERIVED_EVAL_WATCHDOG_MS } from "./process.js";
-import { probeProcess, readProcessCreationTime } from "./process-identity.js";
+import {
+	getLocalMachineId,
+	isLocalMachine,
+	probeProcess,
+	readProcessCreationTime,
+} from "./process-identity.js";
 
 const LOCK_RETRY_MS = [4, 8, 16, 50];
 const LOCK_WAIT_MS = {
@@ -38,16 +45,48 @@ function code(error: unknown): unknown {
 	return error instanceof Error && "code" in error ? error.code : undefined;
 }
 
-function readOwner(path: string): { pid: number; creationTime?: string } | undefined {
-	const [pidText, creationTime] = readFileSync(path, "utf8").trim().split("\n");
-	const pid = Number(pidText);
-	if (Number.isSafeInteger(pid) && pid > 0) {
-		return { pid, ...(creationTime === undefined ? {} : { creationTime }) };
-	}
-	return undefined;
+interface LockOwner {
+	readonly pid: number;
+	readonly creationTime?: string;
+	readonly machineId?: string;
 }
 
-async function isStale(owner: NonNullable<ReturnType<typeof readOwner>>): Promise<boolean> {
+function readOwner(path: string): LockOwner | undefined {
+	const [pidText, creationTime, machineId] = readFileSync(path, "utf8").trim().split(/\r?\n/u);
+	const pid = Number(pidText);
+	if (!Number.isSafeInteger(pid) || pid <= 0) {
+		return undefined;
+	}
+	return {
+		pid,
+		...(creationTime !== undefined && creationTime.length > 0 ? { creationTime } : {}),
+		...(machineId !== undefined ? { machineId } : {}),
+	};
+}
+
+function hasNoLocalSingleton(lockPath: string): boolean {
+	const profile = lockPath.replace(/\.lock$/u, "");
+	let target: string;
+	try {
+		target = readlinkSync(join(profile, "SingletonLock"));
+	} catch (error) {
+		return (
+			code(error) === "ENOENT" || (code(error) === "ENOTDIR" && lockPath.endsWith(".json.lock"))
+		);
+	}
+	const match = /^(.+)-(\d+)$/u.exec(target);
+	if (match === null) {
+		return false;
+	}
+	return match[1] !== hostname() || probeProcess(Number(match[2])) === "dead";
+}
+
+async function isStale(owner: LockOwner, lockPath: string): Promise<boolean> {
+	// For copied machine-local profiles, only the local Chromium singleton
+	// can identify a local holder. Never probe the foreign lock's PID.
+	if (!isLocalMachine(owner)) {
+		return hasNoLocalSingleton(lockPath);
+	}
 	const liveness = probeProcess(owner.pid);
 	if (liveness !== "live") {
 		return liveness === "dead";
@@ -95,7 +134,7 @@ async function reclaimDirectory(lockPath: string): Promise<void> {
 	}
 	const ownerPath = join(lockPath, entry);
 	const owner = readOwner(ownerPath);
-	if (owner !== undefined && (await isStale(owner))) {
+	if (owner !== undefined && (await isStale(owner, lockPath))) {
 		unlinkSync(ownerPath);
 		// Every published replacement is nonempty and has a unique owner entry.
 		// Neither this rmdir nor the unlink above can remove another generation.
@@ -196,9 +235,13 @@ async function withDiskLock<T>(request: LockRequest, fn: () => Promise<T>): Prom
 	const stage = mkdtempSync(`${lockPath}.pending-`);
 	const entry = `owner-${randomUUID()}`;
 	try {
-		writeFileSync(join(stage, entry), `${process.pid}\n${selfCreationTime ?? ""}\n`, {
-			mode: 0o600,
-		});
+		writeFileSync(
+			join(stage, entry),
+			`${process.pid}\n${selfCreationTime ?? ""}\n${getLocalMachineId()}\n`,
+			{
+				mode: 0o600,
+			},
+		);
 		await acquireLock(stage, request);
 	} catch (error) {
 		rmSync(stage, { recursive: true, force: true });
@@ -251,6 +294,16 @@ export function withProfileLock<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	return withLock(lockPath, fn, "startup", signal);
+}
+
+/** Order: root session first, then the profile. Never reap or wait for
+ * another root session from inside the profile critical section. */
+export function withTabProfileLock<T>(
+	profileDir: string | undefined,
+	fn: () => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	return profileDir === undefined ? fn() : withProfileLock(`${profileDir}.lock`, fn, signal);
 }
 
 export function withSessionLock<T>(

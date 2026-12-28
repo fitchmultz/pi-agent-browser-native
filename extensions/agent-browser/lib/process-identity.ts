@@ -13,6 +13,8 @@ import {
 } from "./config.js";
 import { getAgentBrowserBinary } from "./process.js";
 
+export { getLocalMachineId, isLocalMachine } from "./machine-id.js";
+
 interface ProcessCmdline {
 	readonly argv?: readonly string[];
 	readonly raw?: string;

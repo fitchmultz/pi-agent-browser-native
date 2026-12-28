@@ -1,16 +1,18 @@
+import type { RunProcessResult } from "./process.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isLocalMachine } from "./machine-id.js";
 import { parseArgv, type ParsedArgv } from "./argv.js";
 import { type BrowserEndpoint, parseBrowserEndpoint } from "./browser-cdp.js";
 
 export type TabSyncAction = "new" | "switch" | "close";
 
-export interface TabSyncUpdate {
-	readonly action: TabSyncAction;
-	readonly targetId: string;
-}
+export type TabSyncUpdate =
+	| { readonly action: TabSyncAction; readonly targetId: string }
+	| { readonly action: "gone" };
 
 export interface ManagedLease {
+	readonly machineId?: string;
 	readonly sessionId: string;
 	readonly pid: number;
 	readonly id: string;
@@ -19,6 +21,9 @@ export interface ManagedLease {
 }
 
 export interface SharedClaim {
+	readonly machineId?: string;
+	readonly instanceId?: string;
+	readonly handoff?: boolean;
 	readonly pid: number;
 	readonly sessionId: string;
 	readonly creationTime?: string;
@@ -30,6 +35,9 @@ export function filterClaimsByOwnerCreationTimes(
 	liveCreationTimeFor?: (pid: number) => string | undefined,
 ): readonly SharedClaim[] | undefined {
 	return claims?.filter((entry) => {
+		if (!isLocalMachine(entry)) {
+			return false;
+		}
 		const recorded = ownerCreationTimes?.[String(entry.pid)];
 		if (recorded === undefined) {
 			return true;
@@ -63,11 +71,13 @@ export function withoutClaimCreationTimeForPid(
 	if (claims === undefined) {
 		return undefined;
 	}
-	const next = claims.map((entry) =>
-		entry.pid === pid && entry.creationTime !== undefined
-			? { pid: entry.pid, sessionId: entry.sessionId }
-			: entry,
-	);
+	const next = claims.map((entry) => {
+		if (entry.pid !== pid || entry.creationTime === undefined) {
+			return entry;
+		}
+		const { creationTime: _time, ...rest } = entry;
+		return rest;
+	});
 	return next.some((entry, index) => entry !== claims[index]) ? next : claims;
 }
 
@@ -82,12 +92,8 @@ export function withoutLeaseCreationTimeForPid(
 		if (entry.pid !== pid || entry.creationTime === undefined) {
 			return entry;
 		}
-		return {
-			id: entry.id,
-			pid: entry.pid,
-			sessionId: entry.sessionId,
-			...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
-		};
+		const { creationTime: _time, ...rest } = entry;
+		return rest;
 	});
 	return next.some((entry, index) => entry !== leases[index]) ? next : leases;
 }
@@ -101,9 +107,7 @@ export function backfillClaimCreationTimeForPid(
 		return undefined;
 	}
 	const next = claims.map((entry) =>
-		entry.pid === pid && entry.creationTime === undefined
-			? { pid: entry.pid, sessionId: entry.sessionId, creationTime }
-			: entry,
+		entry.pid === pid && entry.creationTime === undefined ? { ...entry, creationTime } : entry,
 	);
 	return next.some((entry, index) => entry !== claims[index]) ? next : claims;
 }
@@ -116,18 +120,9 @@ export function backfillLeaseCreationTimeForPid(
 	if (leases === undefined) {
 		return undefined;
 	}
-	const next = leases.map((entry) => {
-		if (entry.pid !== pid || entry.creationTime !== undefined) {
-			return entry;
-		}
-		return {
-			id: entry.id,
-			pid: entry.pid,
-			sessionId: entry.sessionId,
-			...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
-			creationTime,
-		};
-	});
+	const next = leases.map((entry) =>
+		entry.pid === pid && entry.creationTime === undefined ? { ...entry, creationTime } : entry,
+	);
 	return next.some((entry, index) => entry !== leases[index]) ? next : leases;
 }
 
@@ -331,6 +326,7 @@ export function clearAttachingProfileDir(path: string, profileDir: string): void
 }
 
 interface SessionOwners {
+	readonly machineId?: string;
 	readonly sessionName?: string;
 	readonly socketDir?: string;
 	readonly namespace?: string;
@@ -347,6 +343,7 @@ interface SessionOwners {
 }
 
 export interface Approval {
+	readonly tabAction?: TabSyncAction;
 	readonly id: string;
 	readonly action: string;
 }
@@ -359,6 +356,7 @@ export interface ApprovalAttachment extends BrowserEndpoint {
 
 export interface PendingApproval extends Approval {
 	readonly daemonPid?: number;
+	readonly daemonCreationTime?: string;
 	readonly attachment?: ApprovalAttachment;
 }
 
@@ -432,11 +430,16 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 	const id = nonEmptyString(raw.id);
 	const action = nonEmptyString(raw.action);
 	const attachment = parseApprovalAttachment(raw.attachment);
+	const daemonCreationTime = nonEmptyString(raw.daemonCreationTime);
 	return id !== undefined && action !== undefined
 		? {
 				id,
 				action,
+				...(raw.tabAction === "new" || raw.tabAction === "switch" || raw.tabAction === "close"
+					? { tabAction: raw.tabAction }
+					: {}),
 				...(typeof raw.daemonPid === "number" ? { daemonPid: raw.daemonPid } : {}),
+				...(daemonCreationTime !== undefined ? { daemonCreationTime } : {}),
 				...(attachment !== undefined ? { attachment } : {}),
 			}
 		: undefined;
@@ -455,6 +458,7 @@ function parseManagedLease(value: unknown): ManagedLease | undefined {
 	const creationTime = nonEmptyString(value.creationTime);
 	return {
 		pid: value.pid,
+		...(typeof value.machineId === "string" ? { machineId: value.machineId } : {}),
 		id: value.id,
 		sessionId: value.sessionId,
 		...(value.handoff !== undefined ? { handoff: value.handoff } : {}),
@@ -469,7 +473,10 @@ function parseSharedClaim(value: unknown): SharedClaim | undefined {
 	const creationTime = nonEmptyString(value.creationTime);
 	return {
 		pid: value.pid,
+		...(typeof value.machineId === "string" ? { machineId: value.machineId } : {}),
 		sessionId: value.sessionId,
+		...(typeof value.instanceId === "string" ? { instanceId: value.instanceId } : {}),
+		...(typeof value.handoff === "boolean" ? { handoff: value.handoff } : {}),
 		...(creationTime !== undefined ? { creationTime } : {}),
 	};
 }
@@ -522,6 +529,7 @@ function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
 	const pendingApproval = parsePendingApproval(record.pendingApproval);
 	return {
 		...parseOwnership(record),
+		...(typeof record.machineId === "string" ? { machineId: record.machineId } : {}),
 		...(typeof record.sessionName === "string" ? { sessionName: record.sessionName } : {}),
 		...(typeof record.socketDir === "string" ? { socketDir: record.socketDir } : {}),
 		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
@@ -565,6 +573,12 @@ export function readSessionMarker(path: string): SharedSessionRecord | undefined
 		}
 		throw error;
 	}
+}
+
+/** Local daemon handles from a copied profile cannot be used on this machine. */
+export function readLocalSessionMarker(path: string): SharedSessionRecord | undefined {
+	const record = readSessionMarker(path);
+	return isLocalMachine(record) ? record : undefined;
 }
 
 export function writeSessionMarker(path: string, record: SharedSessionRecord): void {
@@ -648,20 +662,44 @@ export function classifyTabAction(
 	return "switch";
 }
 
-function extractBatchStepTabUpdate(step: unknown): TabSyncUpdate | undefined {
-	if (!isRecord(step) || step.success !== true || nonEmptyString(step.error) !== undefined) {
+export function batchTabAction(command: unknown): TabSyncAction | undefined {
+	if (!Array.isArray(command)) {
 		return undefined;
 	}
-	if (!Array.isArray(step.command) || !isRecord(step.result)) {
-		return undefined;
-	}
-	const tokens = step.command.filter((item): item is string => typeof item === "string");
+	const tokens = command.filter((item): item is string => typeof item === "string");
 	if (tokens.length === 0) {
 		return undefined;
 	}
-	const parsedStep = parseArgv(tokens);
-	const action = classifyTabAction(parsedStep.command, parsedStep.subcommand);
-	const targetId = nonEmptyString(step.result.targetId);
+	const parsed = parseArgv(tokens);
+	return classifyTabAction(parsed.command, parsed.subcommand);
+}
+
+function isStepList(value: unknown): value is readonly unknown[] {
+	return Array.isArray(value);
+}
+
+export function batchSteps(value: unknown): readonly unknown[] | undefined {
+	if (isStepList(value)) {
+		return value;
+	}
+	return isRecord(value) && isRecord(value.data) && isStepList(value.data.results)
+		? value.data.results
+		: undefined;
+}
+
+function extractBatchStepTabUpdate(step: unknown): TabSyncUpdate | undefined {
+	if (tabGoneFailure(step)) {
+		return { action: "gone" };
+	}
+	if (!isRecord(step) || step.success !== true || nonEmptyString(step.error) !== undefined) {
+		return undefined;
+	}
+	const result = step.result ?? step.data;
+	if (!Array.isArray(step.command) || !isRecord(result)) {
+		return undefined;
+	}
+	const action = batchTabAction(step.command);
+	const targetId = nonEmptyString(result.targetId);
 	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
 }
 
@@ -693,10 +731,10 @@ export function extractParsedTabSyncUpdates(parsed: ParsedArgv, json: unknown): 
 	if (parsed.command === "tab") {
 		return extractSingleTabUpdate(parsed, json);
 	}
-	if (parsed.command !== "batch" || !Array.isArray(json)) {
+	if (parsed.command !== "batch") {
 		return [];
 	}
-	return json
+	return (batchSteps(json) ?? [])
 		.map((step) => extractBatchStepTabUpdate(step))
 		.filter((update): update is TabSyncUpdate => update !== undefined);
 }
@@ -712,9 +750,47 @@ function isUnexpectedLocalBrowserData(data: unknown): boolean {
 	return lifecycle.launched === true || lifecycle.reused === false;
 }
 
+export function hasTabGoneText(text: string): boolean {
+	return /\btab_gone\b/iu.test(text);
+}
+
+function tabGoneFailure(result: unknown): boolean {
+	return (
+		isRecord(result) &&
+		(result.code === "tab_gone" ||
+			(typeof result.error === "string" && hasTabGoneText(result.error)))
+	);
+}
+
+export function reportsTabGone(proc: RunProcessResult, command?: string): boolean {
+	if (proc.spill?.tabGone === true || proc.spill?.errorCode === "tab_gone") {
+		return true;
+	}
+	const parsed = parseProcessJson(proc);
+	if (
+		(command === undefined || command === "batch") &&
+		batchSteps(parsed)?.some(tabGoneFailure) === true
+	) {
+		return true;
+	}
+	if (tabGoneFailure(parsed)) {
+		return true;
+	}
+	return (
+		proc.exitCode !== 0 &&
+		(hasTabGoneText(proc.stderr) ||
+			(parsed === undefined && proc.spill === undefined && hasTabGoneText(proc.stdout)))
+	);
+}
+
+export function isPartialBatch(proc: RunProcessResult): boolean {
+	const parsed = parseProcessJson(proc);
+	return proc.spill?.partialBatch === true || (batchSteps(parsed)?.length ?? 0) > 1;
+}
+
 /** Detect stale CDP disconnection errors after a shared browser host restarts. */
 export function isStaleCdpError(output: string): boolean {
-	return /ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
+	return /\btab_gone\b|ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
 		output,
 	);
 }
@@ -735,10 +811,25 @@ export function reportsUnexpectedLaunch(parsed: unknown): boolean {
 	return isRecord(parsed) && isUnexpectedLocalBrowserData(parsed.data);
 }
 
+export function applyTabUpdates(
+	path: string,
+	record: AttachedSessionRecord,
+	updates: readonly TabSyncUpdate[],
+): readonly string[] {
+	const { targetId: _old, ...base } = record;
+	const gone: string[] = [];
+	writeSessionMarker(path, {
+		...base,
+		...applyTabSyncUpdates(record, updates, (id) => gone.push(id)),
+	});
+	return gone;
+}
+
 /** Apply ordered tab updates to the active `targetId` and session-owned `ownedTargetIds`. */
 export function applyTabSyncUpdates(
 	current: { readonly targetId?: string; readonly ownedTargetIds?: readonly string[] },
 	updates: readonly TabSyncUpdate[],
+	onGone?: (id: string) => void,
 ): { readonly targetId?: string; readonly ownedTargetIds: string[] } {
 	let targetId = current.targetId;
 	const owned = new Set<string>(current.ownedTargetIds ?? []);
@@ -748,6 +839,12 @@ export function applyTabSyncUpdates(
 			owned.add(update.targetId);
 		} else if (update.action === "switch") {
 			targetId = update.targetId;
+		} else if (update.action === "gone") {
+			if (targetId !== undefined) {
+				onGone?.(targetId);
+				owned.delete(targetId);
+				targetId = undefined;
+			}
 		} else {
 			owned.delete(update.targetId);
 			if (targetId === update.targetId) {

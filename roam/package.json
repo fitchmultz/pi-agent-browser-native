@@ -1,0 +1,36 @@
+{
+	"name": "pi-agent-browser-native-roam",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Browser automation and web search tools with persistent shared sign-in profiles for Pi Roam.",
+	"keywords": [
+		"agent-browser",
+		"browser-automation",
+		"pi-roam-plugin",
+		"web-search"
+	],
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		"./contract": "./contract.ts"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-roam": "^1.12.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/elanor-react": "*",
+		"@earendil-works/pi-roam": "^1.12.0",
+		"react": "^19.0.0"
+	},
+	"peerDependenciesMeta": {
+		"@earendil-works/pi-roam": {
+			"optional": true
+		},
+		"react": {
+			"optional": true
+		},
+		"@earendil-works/elanor-react": {
+			"optional": true
+		}
+	}
+}

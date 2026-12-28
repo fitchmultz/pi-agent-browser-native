@@ -26,6 +26,8 @@ export interface SpillResult {
 	readonly saveTarget?: string;
 	readonly ok: boolean;
 	readonly errorCode?: string;
+	readonly tabGone?: boolean;
+	readonly partialBatch?: boolean;
 	readonly unexpectedLocalBrowser?: boolean;
 	readonly tabUpdates?: readonly TabSyncUpdate[];
 	readonly approval?: Approval;

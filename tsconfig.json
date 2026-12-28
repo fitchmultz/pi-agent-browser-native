@@ -1,7 +1,8 @@
 {
 	"compilerOptions": {
 		"target": "ES2024",
-		"lib": ["ES2024", "ES2025.Promise", "ESNext.Disposable", "DOM"],
+		"lib": ["ES2024", "ES2025.Promise", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+		"jsx": "react-jsx",
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
 		"strict": true,
@@ -23,6 +24,14 @@
 		"forceConsistentCasingInFileNames": true,
 		"types": ["node"]
 	},
-	"include": ["extensions/**/*.ts", "scripts/**/*.mjs", "test/**/*.ts"],
+	"files": ["node_modules/@earendil-works/pi-roam/src/api/v1/web/css.d.ts"],
+	"include": [
+		"extensions/**/*.ts",
+		"src/**/*.ts",
+		"roam/**/*.ts",
+		"roam/**/*.tsx",
+		"scripts/**/*.mjs",
+		"test/**/*.ts"
+	],
 	"exclude": ["node_modules", "dist"]
 }
