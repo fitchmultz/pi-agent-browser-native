@@ -33,17 +33,21 @@ export function combineSignals(
 	return AbortSignal.any(active);
 }
 export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
-	if (machine.context.abortSignal === abortSignal) {
+	const original = machine.context;
+	if (original.abortSignal === abortSignal) {
 		return machine;
 	}
-	// Chord getters and methods must access private fields on the original context.
-	const context = new Proxy(machine.context, {
-		get(target, prop): unknown {
+	// Proxy a fresh facade so frozen contexts never violate the non-configurable Proxy get invariant,
+	// while forwarding other reads and bound methods to the original context (preserving private fields).
+	const facade: DurableContext = { abortSignal };
+	Object.setPrototypeOf(facade, original);
+	const context = new Proxy(facade, {
+		get(_target, prop): unknown {
 			if (prop === "abortSignal") {
 				return abortSignal;
 			}
-			const value: unknown = Reflect.get(target, prop, target);
-			return typeof value === "function" ? value.bind(target) : value;
+			const value: unknown = Reflect.get(original, prop, original);
+			return typeof value === "function" ? value.bind(original) : value;
 		},
 	});
 	return { ...machine, context };

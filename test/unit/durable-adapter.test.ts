@@ -470,6 +470,18 @@ await test(
 		assert.deepEqual(commands(), [probeCommand, "agent-browser"]);
 		assert.equal(getEventListeners(caller.signal, "abort").length, 0);
 		assert.equal(getEventListeners(other.signal, "abort").length, 0);
+
+		const frozenEnv = await pipingEnv(t);
+		const frozenCaller = new AbortController();
+		const frozenCtx = Object.freeze({ abortSignal: frozenCaller.signal });
+		let seenProbeSignal: AbortSignal | undefined = frozenCaller.signal;
+		frozenEnv.exec.mock.mockImplementationOnce(async (...args) => {
+			seenProbeSignal = args[2].abortSignal;
+			return frozenEnv.pipe(...args);
+		});
+		assert.equal(plain(await frozenEnv.run(evalStdin, frozenCtx)), "received: " + evalStdin.stdin);
+		assert.equal(seenProbeSignal, undefined);
+		assert.equal(getEventListeners(frozenCaller.signal, "abort").length, 0);
 	},
 );
 
