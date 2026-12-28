@@ -1,7 +1,11 @@
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import type { WebSearchDetails, WebSearchParams, WebSearchToolOptions } from "./web-search-tool.js";
-import { DEFAULT_BRAVE_ENDPOINT, normalizeBraveSearchLang, searchBrave } from "./brave.js";
+import {
+	DEFAULT_BRAVE_ENDPOINT,
+	normalizeBraveSearchLang,
+	searchBrave,
+} from "../../../src/portable/brave.js";
 import {
 	isUncachedCommandSecret,
 	loadConfig,
@@ -9,15 +13,19 @@ import {
 	type WebSearchConfig,
 	type WebSearchProvider,
 } from "./config.js";
-import { DEFAULT_EXA_ENDPOINT, searchExa, type WebSearchResponse } from "./exa.js";
 import {
-	buildStructured,
+	DEFAULT_EXA_ENDPOINT,
+	searchExa,
+	type WebSearchResponse,
+} from "../../../src/portable/exa.js";
+import {
 	dedupeResults,
 	formatWebSearchText,
-	sanitizeDisplayText,
 	sanitizeResponse,
-	writeSearchSpillFile,
-} from "./web-search-format.js";
+} from "../../../src/portable/web-search-format.js";
+
+import { sanitizeDisplayText } from "../../../src/portable/text.js";
+import { buildStructuredWithSpill } from "./web-search-format.js";
 
 const DEFAULT_COUNT = 5;
 const DEFAULT_SEARCH_ENDPOINTS: Record<WebSearchProvider, string> = {
@@ -282,6 +290,7 @@ function buildSharedSearchFilters(ctx: DispatchSearchContext) {
 	const { params, options } = ctx;
 	return {
 		apiKey: ctx.apiKey,
+		fetcher: fetch,
 		query: ctx.query,
 		count: ctx.count,
 		...(params.freshness !== undefined ? { freshness: params.freshness } : {}),
@@ -331,21 +340,13 @@ function buildSearchSuccessResult(
 		maxBytes: DEFAULT_MAX_BYTES,
 		maxLines: DEFAULT_MAX_LINES,
 	});
-	let spillPath: string | undefined;
-	const ensureSpillPath = (): string => {
-		if (!hasText(spillPath)) {
-			spillPath = writeSearchSpillFile(fullText);
-		}
-		return spillPath;
-	};
-
+	const structuredResult = buildStructuredWithSpill(sanitized, fullText, truncated.truncated);
 	let renderedText = truncated.content;
-	if (truncated.truncated) {
-		const savedPath = ensureSpillPath();
+	if (truncated.truncated && structuredResult.spillPath !== undefined) {
+		const savedPath = structuredResult.spillPath;
 		renderedText += `\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}). Full search output saved to: ${savedPath}]`;
 	}
 
-	const structuredResult = buildStructured(sanitized, spillPath, ensureSpillPath);
 	// Never point to a result that may be cut off, or change a saved output.
 	if (structuredResult.spillPath === undefined) {
 		renderedText = formatWebSearchText(query, sanitized, "inline");

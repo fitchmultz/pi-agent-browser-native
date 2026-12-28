@@ -45,27 +45,29 @@ import {
 	CONFIG_KEY_SPECS,
 	CONFIG_PRECEDENCE_LAYERS,
 	CONFIG_SECRET_SYNTAX,
-	DEFAULT_IDLE_TIMEOUT_MS,
 	formatConfigKeysReference,
 	getConfigKeySpec,
 	parseConfigCliValue,
+	validateConfigValue,
+	type ConfigEnvRelation,
+	type ConfigKeySpec,
+	type ConfigValueKind,
+} from "./config-keys.js";
+import {
+	DEFAULT_IDLE_TIMEOUT_MS,
 	VALID_BROWSER_MODES,
 	VALID_PROFILE_POLICIES,
 	VALID_SEARCH_PROVIDERS,
 	VALID_SEARCH_TYPES,
-	validateConfigValue,
 	type BrowserMode,
-	type ConfigEnvRelation,
-	type ConfigKeySpec,
-	type ConfigValueKind,
 	type ExaSearchType,
 	type ProfilePolicy,
 	type WebSearchProvider,
-} from "./config-keys.js";
+} from "../../../src/portable/config-keys.js";
 import { resolveCommandSecret, resolveCommandSecretAsync } from "./config-secrets.js";
-import { resolveSecretDescriptor } from "./config-sources.js";
+import { resolveSecretDescriptor } from "../../../src/portable/config-sources.js";
 
-export { hasConfiguredSecretSource } from "./config-sources.js";
+export { hasConfiguredSecretSource } from "../../../src/portable/config-sources.js";
 export { clearSecretCache, isUncachedCommandSecret } from "./config-secrets.js";
 
 export {

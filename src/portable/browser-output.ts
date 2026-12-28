@@ -6,10 +6,10 @@ import type {
 } from "./env-types.js";
 import { redactArgvItems, redactText, redactValue } from "./redact.js";
 import { isRecord } from "./schemas.js";
-import { batchSteps, parseJsonSafe } from "./tab-sync.js";
+import { batchSteps, parseProcessJson } from "./tab-sync.js";
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 
-interface ParsedEnvelope {
+export interface ParsedEnvelope {
 	readonly ok: boolean;
 	readonly data: unknown;
 	readonly error: string | undefined;
@@ -37,7 +37,10 @@ function sanitizeBatchStep(step: unknown): unknown {
 	return { ...step, command: redactArgvItems(step.command) };
 }
 
-function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
+function parseBatchEnvelope(
+	parsed: readonly unknown[],
+	warning: string | undefined,
+): ParsedEnvelope {
 	const cleaned = parsed.map(sanitizeBatchStep);
 	let failed = false;
 	let firstCode: string | undefined;
@@ -61,7 +64,7 @@ function parseBatchEnvelope(parsed: readonly unknown[]): ParsedEnvelope {
 		data: cleaned,
 		error: failed ? "One or more batch steps failed." : undefined,
 		code: outcomeUnknown ? "outcome_unknown" : firstCode,
-		warning: undefined,
+		warning,
 		isBatch: true,
 	};
 }
@@ -84,10 +87,13 @@ function parseUpstreamJson(
 	proc: RunProcessResult,
 	command: string | undefined,
 ): ParsedEnvelope | undefined {
-	const parsed = parseJsonSafe(proc.stdout);
+	const parsed = parseProcessJson(proc);
 	const steps = command === "batch" ? batchSteps(parsed) : undefined;
 	if (steps) {
-		const batch = parseBatchEnvelope(steps);
+		const batch = parseBatchEnvelope(
+			steps,
+			isRecord(parsed) ? nonEmptyString(parsed.warning) : undefined,
+		);
 		if (isRecord(parsed) && parsed.success === false) {
 			return { ...batch, ok: false, error: nonEmptyString(parsed.error) ?? batch.error };
 		}
@@ -175,9 +181,26 @@ function inlineBatchStep(step: unknown): unknown {
 	return isRecord(step.data) ? { ...step, data: inlineSnapshot(step.data) } : step;
 }
 
-function inlineSnapshotText(command: string | undefined, data: unknown, original: string): string {
-	const compact =
-		command === "batch" && Array.isArray(data) ? data.map(inlineBatchStep) : inlineSnapshot(data);
+function batchResults(data: unknown): readonly unknown[] | undefined {
+	const steps = isRecord(data) ? data.results : data;
+	return Array.isArray(steps) ? steps : undefined;
+}
+
+function withEnvelopeWarning(rendered: string, warning: string | undefined): string {
+	return hasText(warning) ? `Warning: ${redactText(warning)}\n${rendered}` : rendered;
+}
+
+export function inlineSnapshotText(
+	envelope: ParsedEnvelope | undefined,
+	data: unknown,
+	original: string,
+): string {
+	const results = envelope?.isBatch === true ? batchResults(data)?.map(inlineBatchStep) : undefined;
+	if (results) {
+		const compact = stringify(isRecord(data) ? { ...data, results } : results, true);
+		return withEnvelopeWarning(compact, envelope?.warning);
+	}
+	const compact = inlineSnapshot(data);
 	return compact === data ? original : stringify(compact, true);
 }
 
@@ -210,7 +233,7 @@ function formatBatchFailureStepLine(step: Record<string, unknown>, stepNumber: n
 	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
 }
 
-function formatFailedBatchText(steps: readonly unknown[]): string {
+function formatFailedBatchText(steps: readonly unknown[], data: unknown, error?: string): string {
 	const summaryLines: string[] = [];
 	for (let i = 0; i < steps.length; i++) {
 		const step = steps[i];
@@ -224,8 +247,8 @@ function formatFailedBatchText(steps: readonly unknown[]): string {
 	const header =
 		summaryLines.length > 0
 			? `One or more batch steps failed:\n${summaryLines.join("\n")}`
-			: "One or more batch steps failed.";
-	return `${header}\n\n${stringify(steps, true)}`;
+			: redactText(error ?? "One or more batch steps failed.");
+	return `${header}\n\n${stringify(data, true)}`;
 }
 
 function formatJsonEnvelopeFailure(
@@ -233,8 +256,9 @@ function formatJsonEnvelopeFailure(
 	envelope: ParsedEnvelope | undefined,
 	redactedData: unknown,
 ): string {
-	if (envelope?.isBatch === true && Array.isArray(redactedData)) {
-		return formatFailedBatchText(redactedData);
+	const steps = envelope?.isBatch === true ? batchResults(redactedData) : undefined;
+	if (steps) {
+		return formatFailedBatchText(steps, redactedData, envelope?.error);
 	}
 	const procFallback = pickNonEmpty(proc.stderr.trim(), proc.stdout.trim());
 	const errText =
@@ -257,10 +281,7 @@ function formatJsonEnvelopeText(
 		return formatJsonEnvelopeFailure(proc, envelope, redactedData);
 	}
 	if (envelope) {
-		const rendered = formatCleanData(redactedData);
-		return hasText(envelope.warning)
-			? `Warning: ${redactText(envelope.warning)}\n${rendered}`
-			: rendered;
+		return withEnvelopeWarning(formatCleanData(redactedData), envelope.warning);
 	}
 	const fallback = pickNonEmpty(proc.stdout, proc.stderr).trim();
 	return redactText(fallback.length > 0 ? fallback : "OK");
@@ -339,28 +360,60 @@ function failure(proc: RunProcessResult): string | undefined {
 	}
 	return proc.spawnError;
 }
-function compactable(parsed: ParsedArgv, envelope: ParsedEnvelope | undefined): boolean {
+export function canCompactSnapshots(
+	parsed: ParsedArgv,
+	envelope: ParsedEnvelope | undefined,
+): boolean {
 	return (
 		parsed.explicitJson !== true &&
-		envelope?.warning === undefined &&
-		["batch", "snapshot"].includes(parsed.command ?? "")
+		((parsed.command === "snapshot" && envelope?.warning === undefined) ||
+			(parsed.command === "batch" && envelope?.isBatch === true))
 	);
 }
+
+export function renderEnvelope(
+	proc: RunProcessResult,
+	parsed: ParsedArgv,
+	options?: { readonly stripLifecycle: boolean },
+): {
+	readonly envelope: ParsedEnvelope | undefined;
+	readonly data: unknown;
+	readonly ok: boolean;
+	readonly full: string;
+} {
+	const error = failure(proc);
+	const envelope = parseUpstreamJson(proc, parsed.command);
+	const ok = proc.exitCode === 0 && error === undefined && envelope?.ok !== false;
+	if (error === undefined && envelope?.isBatch === true) {
+		const wrapped = parseProcessJson(proc);
+		if (isRecord(wrapped) && isRecord(wrapped.data)) {
+			const data = { ...wrapped.data, results: envelope.data };
+			const safe = redactValue({ ...wrapped, data }, options);
+			if (isRecord(safe)) {
+				const full =
+					parsed.explicitJson === true
+						? stringify(safe, true)
+						: formatJsonEnvelopeText(proc, parsed, envelope, ok, safe.data);
+				return { envelope, data: safe.data, ok, full };
+			}
+		}
+	}
+	const data = redactValue(envelope?.data, options);
+	const full =
+		error === undefined
+			? formatJsonEnvelopeText(proc, parsed, envelope, ok, data)
+			: redactText(error);
+	return { envelope, data, ok, full };
+}
+
 export function renderBrowser(
 	proc: RunProcessResult,
 	parsed: ParsedArgv,
 	session?: string,
 ): BrowserRender {
-	const error = failure(proc);
-	const envelope = parseUpstreamJson(proc, parsed.command);
-	const data = redactValue(envelope?.data);
-	const ok = proc.exitCode === 0 && error === undefined && envelope?.ok !== false;
-	const full =
-		error === undefined
-			? formatJsonEnvelopeText(proc, parsed, envelope, ok, data)
-			: redactText(error);
+	const { envelope, data, ok, full } = renderEnvelope(proc, parsed);
 	const inline =
-		ok && compactable(parsed, envelope) ? inlineSnapshotText(parsed.command, data, full) : full;
+		ok && canCompactSnapshots(parsed, envelope) ? inlineSnapshotText(envelope, data, full) : full;
 	const structured: JsonObject = { ok, exitCode: proc.exitCode ?? 1 };
 	if (parsed.command !== undefined) {
 		structured.command = redactText(parsed.command);
@@ -380,6 +433,6 @@ export function renderBrowser(
 		inline,
 		ok,
 		structured,
-		attachmentData: parsed.command === "batch" ? data : structured.data,
+		attachmentData: parsed.command === "batch" ? batchResults(data) : structured.data,
 	};
 }

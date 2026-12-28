@@ -10,7 +10,7 @@ import { withTabProfileLock } from "./profile-lock.js";
 import { publishBrowserState, restoredSharedProfile } from "./browser-state.js";
 import { isTrustedDirectory } from "./config-layers.js";
 import type { AgentBrowserParams } from "./browser-tool.js";
-import { parseArgv, type ParsedArgv } from "./argv.js";
+import { parseArgv, type ParsedArgv } from "../../../src/portable/argv.js";
 import {
 	baseDetails,
 	buildAbortedOrTimedOutResult,
@@ -18,10 +18,7 @@ import {
 	buildPlainTextResult,
 	buildSpillResult,
 	collectScreenshotPaths,
-	hasText,
 	MAX_BATCH_IMAGES,
-	parseProcessJson,
-	pickNonEmpty,
 	type AgentBrowserDetails,
 	type BrowserOutputContext,
 } from "./browser-output.js";
@@ -33,7 +30,7 @@ import {
 	withDefaultIdleTimeoutEnv,
 	type RunProcessResult,
 } from "./process.js";
-import { redactArgv, redactText } from "./redact.js";
+import { redactArgv, redactText } from "../../../src/portable/redact.js";
 import {
 	buildFreshSessionName,
 	isRootFreshSession,
@@ -70,16 +67,15 @@ import {
 	runSharedConfirmation,
 } from "./shared-session.js";
 import { renderOverflow } from "./spill.js";
+import { readLocalSessionMarker } from "./tab-sync.js";
+import { hasText, pickNonEmpty } from "../../../src/portable/browser-output.js";
 import {
-	batchSteps,
+	canReattach,
 	classifyTabAction,
-	extractParsedTabSyncUpdates,
-	isStaleCdpError,
-	readLocalSessionMarker,
+	extractParsedTabSyncEvents,
+	parseProcessJson,
 	reportsTabGone,
-	isPartialBatch,
-	reportsUnexpectedLaunch,
-} from "./tab-sync.js";
+} from "../../../src/portable/tab-sync.js";
 
 interface CallContext extends BrowserOutputContext {
 	readonly profileOverride: string | undefined;
@@ -192,82 +188,6 @@ function createOverflowRenderer(
 		});
 }
 
-const PRE_DISPATCH_CDP_ERROR =
-	/^(?:Error:\s*)?(?:CDP connection failed:|Failed to connect to CDP:)/u;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function matchesPreDispatchError(text: string): boolean {
-	return PRE_DISPATCH_CDP_ERROR.test(text.trimStart());
-}
-
-function hasOutcomeUnknown(proc: RunProcessResult): boolean {
-	if (proc.spill?.errorCode === "outcome_unknown") {
-		return true;
-	}
-	const parsed = parseProcessJson(proc);
-	const steps = batchSteps(parsed);
-	if (steps !== undefined) {
-		return steps.some(
-			(step) =>
-				isRecord(step) &&
-				(step.code === "outcome_unknown" ||
-					(typeof step.error === "string" && /\boutcome_unknown\b/u.test(step.error))),
-		);
-	}
-	if (isRecord(parsed) && parsed.code === "outcome_unknown") {
-		return true;
-	}
-	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
-}
-
-function isPreDispatchFailure(proc: RunProcessResult): boolean {
-	if (proc.exitCode === 0 || proc.spill !== undefined) {
-		return false;
-	}
-	const parsed = parseProcessJson(proc);
-	if (Array.isArray(parsed)) {
-		const first: unknown = parsed[0];
-		if (!isRecord(first) || first.success === true) {
-			return false;
-		}
-		const error = typeof first.error === "string" ? first.error : "";
-		return matchesPreDispatchError(error);
-	}
-	if (isRecord(parsed)) {
-		const error = typeof parsed.error === "string" ? parsed.error : "";
-		return matchesPreDispatchError(error);
-	}
-	return matchesPreDispatchError(`${proc.stderr}\n${proc.stdout}`);
-}
-
-function failureAllowsReplay(ctx: CallContext, proc: RunProcessResult): boolean {
-	if (isPreDispatchFailure(proc)) {
-		return ctx.parsed.command !== "batch" || ctx.readOnlyInvocation;
-	}
-	return isStaleCdpError(`${proc.stderr}\n${proc.stdout}`) && ctx.readOnlyInvocation;
-}
-
-function shouldReattachSharedCall(ctx: CallContext, proc: RunProcessResult): boolean {
-	if (ctx.signal?.aborted === true || proc.aborted || proc.timedOut || hasOutcomeUnknown(proc)) {
-		return false;
-	}
-	if (reportsTabGone(proc, ctx.parsed.command)) {
-		return ctx.readOnlyInvocation && !isPartialBatch(proc);
-	}
-	const unexpectedLaunch =
-		proc.spill?.unexpectedLocalBrowser === true || reportsUnexpectedLaunch(parseProcessJson(proc));
-	if (unexpectedLaunch) {
-		return ctx.readOnlyInvocation;
-	}
-	if (proc.exitCode === 0) {
-		return false;
-	}
-	return failureAllowsReplay(ctx, proc);
-}
-
 function syncSharedTabsAfterRun(
 	ctx: CallContext,
 	path: string,
@@ -279,7 +199,7 @@ function syncSharedTabsAfterRun(
 	}
 	try {
 		const updates =
-			proc.spill?.tabUpdates ?? extractParsedTabSyncUpdates(ctx.parsed, parseProcessJson(proc));
+			proc.spill?.tabUpdates ?? extractParsedTabSyncEvents(ctx.parsed, parseProcessJson(proc));
 		const ordered =
 			tabGone && !updates.some((step) => step.action === "gone")
 				? [{ action: "gone" as const }, ...updates]
@@ -355,7 +275,11 @@ async function runWithSharedTab(
 		return approvalResult(parked);
 	}
 	const result = await run();
-	if (result.parked || !shouldReattachSharedCall(ctx, result.proc)) {
+	if (
+		result.parked ||
+		ctx.signal?.aborted === true ||
+		!canReattach(ctx.parsed, result.proc, "pre-dispatch")
+	) {
 		return result;
 	}
 	if (hasText(result.proc.spill?.path) && !hasText(ctx.params.outputPath)) {

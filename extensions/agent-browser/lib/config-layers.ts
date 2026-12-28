@@ -10,7 +10,7 @@ import {
 	type ExaSearchType,
 	type ProfilePolicy,
 	type WebSearchProvider,
-} from "./config-keys.js";
+} from "../../../src/portable/config-keys.js";
 
 export interface BrowserProfileConfig {
 	readonly name?: string;

@@ -62,9 +62,7 @@ async function run(
 	const argv = inFolder(env, options.argv, options.cwd);
 	const out = stream();
 	const err = stream();
-	const timeout = new AbortController();
-	const timer = timeout.signal;
-	const deadline = setTimeout(() => timeout.abort(), timeoutMs);
+	const timer = AbortSignal.timeout(timeoutMs);
 	const stop = AbortSignal.any(
 		[timer, signal, context.abortSignal].filter((source) => source !== undefined),
 	);
@@ -100,7 +98,6 @@ async function run(
 			proc?.close();
 		}
 	} finally {
-		clearTimeout(deadline);
 		stop.removeEventListener("abort", close);
 	}
 	return {

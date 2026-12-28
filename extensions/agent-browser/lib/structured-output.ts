@@ -1,5 +1,5 @@
 import type { JsonValue } from "@earendil-works/pi-ai";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { hasText, isRecord } from "./config-layers.js";
 import { formatSaveFailureWarning } from "./output-save.js";
 import { DEFAULT_MAX_BYTES } from "./pi-host.js";

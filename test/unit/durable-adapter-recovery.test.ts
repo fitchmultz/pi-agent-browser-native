@@ -22,7 +22,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import * as adapter from "../../src/durable/index.js";
 import { canReattach, reportsUnexpectedLaunch } from "../../src/portable/tab-sync.js";
 import { parseArgv } from "../../src/portable/argv.js";
-import { hash } from "../../src/env/markers.js";
+import { current, DURABLE_TABS_DIR, hash, markerAddress } from "../../src/env/markers.js";
 
 const fixtures = await mkdtemp(join(tmpdir(), "piab-durable-"));
 
@@ -155,10 +155,24 @@ class Remote extends NodeExecutionEnv {
 		).length;
 	}
 	get directory(): string {
-		return join(this.profileRoot, ".pi-tabs");
+		return join(this.profileRoot, DURABLE_TABS_DIR);
+	}
+	async markerFiles(): Promise<string[]> {
+		return (await readdir(this.directory))
+			.filter((n) => n.endsWith(".json") && !n.endsWith(".tombstone.json"))
+			.sort((a, b) => a.localeCompare(b));
+	}
+	async activeArtifacts(): Promise<string[]> {
+		return (await readdir(this.directory)).filter(
+			(n) =>
+				(n.endsWith(".json") && !n.endsWith(".tombstone.json")) ||
+				n.includes(".hb-") ||
+				n.endsWith(".lock") ||
+				n.includes(".lock.pending-"),
+		);
 	}
 	async marker(): Promise<string> {
-		const name = (await readdir(this.directory)).find((n) => n.endsWith(".json"));
+		const name = (await this.markerFiles()).at(-1);
 		assert.ok(name !== undefined);
 		return join(this.directory, name);
 	}
@@ -213,7 +227,7 @@ await test("two real MemoryStorage roots with ID 1 share one host without sharin
 	const [a, b] = extensions;
 	assert.ok(a && b);
 	assert.notEqual(a.getLogicalState()?.rootId, b.getLogicalState()?.rootId);
-	assert.equal((await readdir(env.directory)).length, 2);
+	assert.equal((await env.markerFiles()).length, 2);
 	assert.equal(env.tabs.size, 2);
 	await adapter.shutdownAgentBrowser(a);
 	await a.dispose();
@@ -509,7 +523,8 @@ await test("simultaneous owners attach once; heartbeat, an expired verified owne
 	assert.equal(env.hostCloses, 0);
 	await a.dispose();
 	assert.equal(env.hostCloses, 1);
-	assert.deepEqual(await readdir(env.directory), []);
+	assert.deepEqual(await env.activeArtifacts(), []);
+	assert.equal(await liveMarker(env, await a.resolveRootId(1)), undefined);
 	const peer = runtime(t, {
 		sessionId: "peer",
 		isLeaseAlive: (lease) => lease.ownerPid === 44 && lease.ownerCreationTime === "live",
@@ -547,8 +562,8 @@ await test("a co-owner can release its lease while an expired peer's CDP is unre
 	env.refuse = true;
 	await b.dispose();
 	env.refuse = false;
-	const live: unknown = JSON.parse(await readFile(path, "utf8"));
-	assert.ok(adapter.isRecord(live) && Array.isArray(live.leases));
+	const live = await liveMarker(env, await a.resolveRootId(1));
+	assert.ok(live !== undefined);
 	assert.equal(live.leases.length, 1);
 	assert.equal(b.getLogicalState()?.pendingCleanup, undefined);
 });
@@ -592,7 +607,7 @@ await test("a failed host launch retains the daemon for disposal when immediate 
 	assert.equal(env.hostCloses, 2);
 	await r.dispose();
 	assert.equal(env.hostCloses, 3);
-	assert.deepEqual(await readdir(env.directory), []);
+	assert.deepEqual(await env.activeArtifacts(), []);
 });
 await test("a dead endpoint cannot retire a host daemon leased by another root", async (t) => {
 	const env = new Remote(await temp(t));
@@ -660,6 +675,290 @@ await test("root dispatch serializes across runtimes and preserves a newly parke
 	success(await a.executeBrowser(deny, env.context));
 	assert.equal(a.getLogicalState()?.expiredApprovalId, undefined);
 });
+async function liveMarker(env: Remote, root: string) {
+	const address = await markerAddress(
+		{ env, context, cwd: env.cwd },
+		env.profileRoot,
+		root,
+		root,
+		"reader",
+	);
+	return current(address);
+}
+await test("lost inventory renewal cancels a tab command and fences its finally write", async (t) => {
+	const env = new Remote(await temp(t));
+	const first = runtime(t),
+		second = runtime(t);
+	const root = await first.resolveRootId(1);
+	const entered = Promise.withResolvers<AbortSignal | undefined>();
+	const resume = Promise.withResolvers<boolean>();
+	const processRunner: adapter.BrowserProcessRunner = {
+		run: async (machine, options, ctx) => {
+			if (options.argv.includes("stale")) {
+				entered.resolve(options.signal);
+				await resume.promise;
+				return ok({ targetId: "stale" });
+			}
+			return env.runner.run(machine, options, ctx);
+		},
+	};
+	t.mock.timers.enable({ apis: ["setInterval"], now: Date.now() });
+	const command = first.executeBrowser(
+		{ args: ["tab", "new", "stale"] },
+		{
+			...env.context,
+			capabilities: { ...env.context.capabilities, processRunner },
+		},
+	);
+	try {
+		const signal = await entered.promise;
+		assert.ok(signal);
+		const lock = join(env.directory, hash(env.id) + ".lock");
+		const [owner] = await readdir(lock);
+		assert.ok(owner !== undefined);
+		await rm(join(lock, owner));
+		t.mock.timers.tick(15_000);
+		await delay(1000, undefined, { signal }).catch(() => undefined);
+		assert.ok(signal.aborted);
+		assert.match(String(signal.reason), /lock lease lost/u);
+	} finally {
+		resume.resolve(true);
+	}
+	assert.match(plain(await command), /lock lease lost/u);
+	assert.notEqual((await liveMarker(env, root))?.ownedTargetIds.includes("stale"), true);
+	env.response = () => ok({ targetId: "newer" });
+	success(await second.executeBrowser({ args: ["tab", "new"] }, env.context));
+	assert.equal((await liveMarker(env, root))?.targetId, "newer");
+});
+
+await test("an expired worker's already-dispatched rename cannot undo its successor's tab update", async (t) => {
+	const env = new Remote(await temp(t));
+	const first = runtime(t),
+		second = runtime(t);
+	const root = await first.resolveRootId(1);
+	const entered = Promise.withResolvers<boolean>();
+	const resume = Promise.withResolvers<boolean>();
+	let stall = false;
+	let landed = false;
+	const rename = env.renameFile.bind(env);
+	env.renameFile = async (from, to, ctx) => {
+		if (stall && to.endsWith(".json") && to.includes(root + ".") && !to.includes(".lock/")) {
+			stall = false;
+			entered.resolve(true);
+			await resume.promise;
+			// The rename is already in the filesystem and cannot be cancelled.
+			const moved = await rename(from, to, context);
+			landed = moved.ok;
+			return moved;
+		}
+		return rename(from, to, ctx);
+	};
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	env.response = () => {
+		stall = true;
+		return ok({ targetId: "stale" });
+	};
+	const command = first.executeBrowser({ args: ["tab", "new"] }, env.context);
+	try {
+		await entered.promise;
+		t.mock.timers.setTime(Date.now() + 61_000);
+		env.response = () => ok({ targetId: "newer" });
+		success(await second.executeBrowser({ args: ["tab", "new"] }, env.context));
+		assert.equal((await liveMarker(env, root))?.targetId, "newer");
+	} finally {
+		resume.resolve(true);
+	}
+	const stale = await command;
+	assert.ok(landed);
+	assert.equal((await liveMarker(env, root))?.targetId, "newer");
+	assert.match(plain(stale), /lock lease lost/u);
+});
+
+await test("lost session lock renewal and hard expiry cancel an in-flight command without corrupting state", async (t) => {
+	const env = new Remote(await temp(t));
+	const first = runtime(t);
+	const second = runtime(t);
+	const root = await first.resolveRootId(1);
+	success(await first.executeBrowser({ args: ["get", "title"] }, env.context));
+	const entered = Promise.withResolvers<AbortSignal | undefined>();
+	const resume = Promise.withResolvers<boolean>();
+	const processRunner: adapter.BrowserProcessRunner = {
+		run: async (machine, options, ctx) => {
+			if (options.argv.includes("slow-click")) {
+				entered.resolve(options.signal);
+				await resume.promise;
+				return ok({
+					confirmation_required: true,
+					confirmation_id: "stale-approval",
+					action: "click",
+				});
+			}
+			return env.runner.run(machine, options, ctx);
+		},
+	};
+	const rename = env.renameFile.bind(env);
+	const sessionLockDir = join(env.directory, root + "." + hash(env.id) + ".lock");
+	let blockRenewal = false;
+	env.renameFile = async (from, to, ctx) => {
+		if (blockRenewal && to.startsWith(sessionLockDir + "/")) {
+			return rename(from + ".missing-renewal-source", to, ctx);
+		}
+		return rename(from, to, ctx);
+	};
+	t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+	const command = first.executeBrowser(
+		{ args: ["click", "slow-click"] },
+		{
+			...env.context,
+			capabilities: { ...env.context.capabilities, processRunner },
+		},
+	);
+	try {
+		const signal = await entered.promise;
+		assert.ok(signal);
+		assert.equal(signal.aborted, false);
+		blockRenewal = true;
+		// Tick through failed renewals up to the hard expiry safety margin.
+		t.mock.timers.tick(55_000);
+		assert.equal(signal.aborted, true);
+		assert.match(String(signal.reason), /lock lease lost/u);
+	} finally {
+		blockRenewal = false;
+		resume.resolve(true);
+	}
+	assert.match(plain(await command), /lock lease lost/u);
+	assert.equal((await liveMarker(env, root))?.pendingApproval, undefined);
+	// A delayed lower-fence owner file straggler inside the successor's lock cannot invalidate it.
+	t.mock.timers.setTime(Date.now() + 61_000);
+	const stragglerEntered = Promise.withResolvers<boolean>();
+	const stragglerDone = Promise.withResolvers<boolean>();
+	const secondRunner: adapter.BrowserProcessRunner = {
+		run: async (machine, options, ctx) => {
+			if (options.argv.includes("after-straggler")) {
+				await writeFile(
+					join(sessionLockDir, "owner-f1-old-owner-99.json"),
+					JSON.stringify({ machineId: env.id, ownerId: "old-owner", fence: 1, expiresAt: 1 }),
+				);
+				stragglerEntered.resolve(true);
+				await stragglerDone.promise;
+				return ok({ title: "Recovered" });
+			}
+			return env.runner.run(machine, options, ctx);
+		},
+	};
+	const recovered = second.executeBrowser(
+		{ args: ["get", "title", "after-straggler"] },
+		{
+			...env.context,
+			capabilities: { ...env.context.capabilities, processRunner: secondRunner },
+		},
+	);
+	await stragglerEntered.promise;
+	stragglerDone.resolve(true);
+	assert.equal(plain(await recovered), "Recovered");
+});
+
+await test("an expired worker's stalled marker write cannot resurrect a session closed with a tombstone", async (t) => {
+	const env = new Remote(await temp(t));
+	const first = runtime(t, { leaseTtlMs: 30_000 });
+	const second = runtime(t);
+	const root = await first.resolveRootId(1);
+	const entered = Promise.withResolvers<boolean>();
+	const resume = Promise.withResolvers<boolean>();
+	let stall = false;
+	let landed = false;
+	const rename = env.renameFile.bind(env);
+	env.renameFile = async (from, to, ctx) => {
+		if (stall && to.endsWith(".json") && to.includes(root + ".") && !to.includes(".lock/")) {
+			stall = false;
+			entered.resolve(true);
+			await resume.promise;
+			const moved = await rename(from, to, context);
+			landed = moved.ok;
+			return moved;
+		}
+		return rename(from, to, ctx);
+	};
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	env.response = () => {
+		stall = true;
+		return ok({ targetId: "stale-zombie" });
+	};
+	const command = first.executeBrowser({ args: ["tab", "new"] }, env.context);
+	try {
+		await entered.promise;
+		t.mock.timers.setTime(Date.now() + 61_000);
+		// Worker 2 recovers the expired lock and closes the session, publishing a tombstone.
+		success(await second.executeBrowser({ args: ["close"] }, env.context));
+		assert.equal(await liveMarker(env, root), undefined);
+		assert.ok((await readdir(env.directory)).some((name) => name.endsWith(".tombstone.json")));
+	} finally {
+		resume.resolve(true);
+	}
+	const stale = await command;
+	assert.ok(landed);
+	assert.match(plain(stale), /lock lease lost/u);
+	// Even after Worker 1's stalled lower-fence write landed, the tombstone wins.
+	assert.equal(await liveMarker(env, root), undefined);
+	// A subsequent higher-fence write cleanly recreates the session and prunes obsolete files.
+	env.response = () => ok({ targetId: "fresh-tab" });
+	success(await second.executeBrowser({ args: ["tab", "new"] }, env.context));
+	assert.equal((await liveMarker(env, root))?.targetId, "fresh-tab");
+	assert.equal((await env.markerFiles()).length, 1);
+	assert.equal(
+		(await readdir(env.directory)).some((name) => name.endsWith(".tombstone.json")),
+		false,
+	);
+});
+
+await test("a pre-allocated fence overtaken before lock acquisition retries at a higher fence", async (t) => {
+	const env = new Remote(await temp(t));
+	const first = runtime(t, { sessionId: "store-a" });
+	const second = runtime(t, { sessionId: "store-b" });
+	const rootA = await first.resolveRootId(1);
+	const rootB = await second.resolveRootId(1);
+	const invLock = join(env.directory, hash(env.id) + ".lock");
+	const fenceDir = join(env.directory, ".fences", hash(env.id));
+	const entered = Promise.withResolvers<boolean>();
+	const resume = Promise.withResolvers<boolean>();
+	let intercepted = false;
+	const rename = env.renameFile.bind(env);
+	env.renameFile = async (from, to, ctx) => {
+		if (!intercepted && to === invLock && from.includes(".lock.pending-")) {
+			intercepted = true;
+			entered.resolve(true);
+			await resume.promise;
+		}
+		return rename(from, to, ctx);
+	};
+	const firstCall = first.executeBrowser({ args: ["tab", "new"] }, env.context);
+	try {
+		await entered.promise;
+		// Worker 1 reserved fence 1 and paused before publishing invLock.
+		assert.deepEqual(
+			(await readdir(fenceDir)).sort((a, b) => a.localeCompare(b)),
+			["f-0000000000000001"],
+		);
+		// Worker 2 reserves fence 2, acquires invLock, and finishes.
+		success(await second.executeBrowser({ args: ["tab", "new"] }, env.context));
+		assert.ok((await readdir(fenceDir)).includes("f-0000000000000002"));
+	} finally {
+		resume.resolve(true);
+	}
+	// Worker 1 detects maxFence > 1, releases invLock, and retries at fence 3.
+	success(await firstCall);
+	const fences = new Set(await readdir(fenceDir));
+	assert.ok(fences.has("f-0000000000000001"));
+	assert.ok(fences.has("f-0000000000000002"));
+	assert.ok(fences.has("f-0000000000000003"));
+	const files = await env.markerFiles();
+	const fileA = files.find((name) => name.startsWith(rootA + "."));
+	const fileB = files.find((name) => name.startsWith(rootB + "."));
+	assert.ok(fileA !== undefined && fileB !== undefined);
+	assert.match(fileB, /\.g0000000000000002-/u);
+	assert.match(fileA, /\.g0000000000000003-/u);
+});
+
 await test("stale and corrupt inventory locks recover; a live foreign lease stays intact", async (t) => {
 	const env = new Remote(await temp(t));
 	const lock = join(env.directory, hash(env.id) + ".lock");

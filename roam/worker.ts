@@ -142,10 +142,12 @@ export function forTranscript(result: DurableToolResult): DurableToolResult {
 	const requiresApproval = (value: unknown) =>
 		isRecord(value) && value.confirmation_required === true;
 	const { data } = output;
+	const steps = isRecord(data) ? data.results : data;
 	if (
 		requiresApproval(data) ||
-		(Array.isArray(data) &&
-			data.some(
+		(output.command === "batch" &&
+			Array.isArray(steps) &&
+			steps.some(
 				(step: unknown) =>
 					isRecord(step) && (requiresApproval(step.result) || requiresApproval(step.data)),
 			))

@@ -1,5 +1,5 @@
-export function nonEmptyString(raw: string | undefined): string | undefined {
-	const value = raw?.trim();
+export function nonEmptyString(raw: unknown): string | undefined {
+	const value = typeof raw === "string" ? raw.trim() : undefined;
 	return value === "" ? undefined : value;
 }
 

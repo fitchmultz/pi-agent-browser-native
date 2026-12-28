@@ -1,16 +1,6 @@
 import type { BrowserFetcher } from "./env-types.js";
 import { isRecord } from "./schemas.js";
-function array(raw: unknown): unknown[] | undefined {
-	if (raw === undefined) {
-		return undefined;
-	}
-	if (!Array.isArray(raw)) {
-		throw new Error("Search returned an unexpected response shape.");
-	}
-	const entries: readonly unknown[] = raw;
-	return [...entries];
-}
-
+import { nonEmptyString as nonEmptyTrimmed } from "./config-sources.js";
 import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS, type ExaSearchType } from "./config-keys.js";
 
 export { EXA_MAX_DOMAINS, EXA_MAX_RESULTS };
@@ -68,16 +58,6 @@ const FRESHNESS_DAYS: Readonly<Record<FreshnessWindow, number>> = {
 	pm: 30,
 	py: 365,
 };
-/** Documented Exa `/search` limits (`https://docs.exa.ai/reference/search`). */
-/** Documented Exa `/search` maximums are canonical in `config-keys.ts` and re-exported above. */
-
-function nonEmptyTrimmed(value: unknown): string | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
 
 /**
  * Request timeouts sized at ~5x Exa's published `/search` latency ranges
@@ -134,8 +114,16 @@ function extractHighlights(entry: Record<string, unknown>): string {
 	return "";
 }
 
+export function isSearchText(value: unknown): value is string | null | undefined {
+	return value === undefined || value === null || typeof value === "string";
+}
+
+export function isSearchList(value: unknown): value is readonly unknown[] | undefined {
+	return value === undefined || Array.isArray(value);
+}
+
 function parseGroundingCitation(cite: unknown, seen: Set<string>): WebSearchGrounding | undefined {
-	if (!isRecord(cite)) {
+	if (!isRecord(cite) || !isSearchText(cite.title)) {
 		return undefined;
 	}
 	const url = nonEmptyTrimmed(cite.url);
@@ -154,10 +142,15 @@ function parseGrounding(raw: readonly unknown[] | undefined): WebSearchGrounding
 	const seen = new Set<string>();
 	const out: WebSearchGrounding[] = [];
 	for (const entry of raw) {
-		if (!isRecord(entry)) {
+		if (
+			!isRecord(entry) ||
+			(entry.url !== undefined && typeof entry.url !== "string") ||
+			!isSearchText(entry.title) ||
+			!isSearchList(entry.citations)
+		) {
 			continue;
 		}
-		const citations = Array.isArray(entry.citations) ? entry.citations : [entry];
+		const citations = entry.citations ?? [entry];
 		for (const cite of citations) {
 			const parsed = parseGroundingCitation(cite, seen);
 			if (parsed !== undefined) {
@@ -175,7 +168,12 @@ export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
 	}
 	const notices: string[] = [];
 	for (const entry of raw) {
-		if (isRecord(entry) && typeof entry.message === "string") {
+		if (
+			isRecord(entry) &&
+			typeof entry.message === "string" &&
+			(entry.code === undefined || typeof entry.code === "string") &&
+			(entry.path === undefined || typeof entry.path === "string")
+		) {
 			const msg = entry.message.trim();
 			if (msg.length === 0) {
 				continue;
@@ -191,7 +189,9 @@ export function parseExaNotices(raw: readonly unknown[] | undefined): string[] {
 	return notices;
 }
 
-function buildExaFilterFields(req: ExaSearchRequest): Record<string, unknown> {
+type ExaPayloadOptions = Omit<ExaSearchRequest, "fetcher"> & { readonly fetcher?: BrowserFetcher };
+
+function buildExaFilterFields(req: ExaPayloadOptions): Record<string, unknown> {
 	const fields: Record<string, unknown> = {};
 	if (req.includeDomains && req.includeDomains.length > 0) {
 		fields.includeDomains = req.includeDomains.slice(0, EXA_MAX_DOMAINS);
@@ -213,7 +213,7 @@ function buildExaFilterFields(req: ExaSearchRequest): Record<string, unknown> {
 }
 
 /** Build the Exa `/search` request body using current 2026 Exa Search API conventions. */
-export function buildExaPayload(req: ExaSearchRequest): Record<string, unknown> {
+export function buildExaPayload(req: ExaPayloadOptions): Record<string, unknown> {
 	const isDeep = req.searchType === "deep" || req.searchType === "deep-lite";
 	const objective = nonEmptyTrimmed(req.objective);
 	const highlights: Record<string, unknown> = {
@@ -311,7 +311,11 @@ async function fetchExaJson(
 }
 
 function parseExaResultItem(item: unknown): WebSearchResultItem | undefined {
-	if (!isRecord(item)) {
+	if (
+		!isRecord(item) ||
+		!isSearchList(item.highlights) ||
+		![item.title, item.publishedDate, item.author, item.summary, item.text].every(isSearchText)
+	) {
 		return undefined;
 	}
 	const url = nonEmptyTrimmed(item.url);
@@ -341,23 +345,39 @@ function parseExaResults(rawResults: readonly unknown[] | undefined): WebSearchR
 	return results;
 }
 
+function isExaOutput(
+	value: unknown,
+): value is { content?: string | null; grounding?: readonly unknown[] } | null | undefined {
+	return (
+		value === undefined ||
+		value === null ||
+		(isRecord(value) && isSearchText(value.content) && isSearchList(value.grounding))
+	);
+}
+
+function isExaCost(value: unknown): value is { total?: number } | null | undefined {
+	return (
+		value === undefined ||
+		value === null ||
+		(isRecord(value) && (value.total === undefined || Number.isFinite(value.total)))
+	);
+}
+
 function parseExaResponse(raw: unknown, searchType: ExaSearchType): WebSearchResponse {
-	if (!isRecord(raw)) {
+	if (
+		!isRecord(raw) ||
+		!isSearchList(raw.results) ||
+		!isSearchList(raw.notices) ||
+		!isExaOutput(raw.output) ||
+		!isExaCost(raw.costDollars)
+	) {
 		throw new Error("Exa search returned an unexpected response shape.");
 	}
-	if (raw.output !== null && raw.output !== undefined && !isRecord(raw.output)) {
-		throw new Error("Exa search returned an unexpected response shape.");
-	}
-	const results = parseExaResults(array(raw.results));
+	const results = parseExaResults(raw.results);
 	const synthesis = nonEmptyTrimmed(raw.output?.content);
-	const grounding = raw.output ? parseGrounding(array(raw.output.grounding)) : [];
-	const notices = parseExaNotices(array(raw.notices));
-	const costUsd =
-		isRecord(raw.costDollars) &&
-		typeof raw.costDollars.total === "number" &&
-		Number.isFinite(raw.costDollars.total)
-			? raw.costDollars.total
-			: undefined;
+	const grounding = parseGrounding(raw.output?.grounding);
+	const notices = parseExaNotices(raw.notices);
+	const costUsd = raw.costDollars?.total;
 	return {
 		provider: "exa",
 		searchType,

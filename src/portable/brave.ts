@@ -1,18 +1,10 @@
 import type { BrowserFetcher } from "./env-types.js";
 import { isRecord } from "./schemas.js";
-function array(raw: unknown): unknown[] | undefined {
-	if (raw === undefined) {
-		return undefined;
-	}
-	if (!Array.isArray(raw)) {
-		throw new Error("Search returned an unexpected response shape.");
-	}
-	const entries: readonly unknown[] = raw;
-	return [...entries];
-}
-
+import { nonEmptyString as nonEmptyTrimmed } from "./config-sources.js";
 import {
 	formatSearchHttpError,
+	isSearchList,
+	isSearchText,
 	type FreshnessWindow,
 	type SafeSearchLevel,
 	type WebSearchResponse,
@@ -101,14 +93,6 @@ export const BRAVE_SEARCH_LANGS = new Set([
 	"uk",
 	"vi",
 ]);
-
-function nonEmptyTrimmed(value: unknown): string | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
 
 function resolveBraveLocaleLang(cleaned: string): string | undefined {
 	try {
@@ -377,7 +361,11 @@ function extractBraveSnippet(
 }
 
 function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
-	if (!isRecord(item)) {
+	if (
+		!isRecord(item) ||
+		!isSearchList(item.extra_snippets) ||
+		![item.title, item.page_age, item.age, item.description].every(isSearchText)
+	) {
 		return undefined;
 	}
 	const itemUrl = nonEmptyTrimmed(item.url);
@@ -391,10 +379,7 @@ function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
 		title,
 		url: itemUrl,
 		...(publishedDate !== undefined ? { publishedDate } : {}),
-		snippet: extractBraveSnippet(
-			item.description,
-			Array.isArray(item.extra_snippets) ? item.extra_snippets : undefined,
-		),
+		snippet: extractBraveSnippet(item.description, item.extra_snippets),
 	};
 }
 
@@ -403,14 +388,15 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	const url = buildBraveSearchUrl(req);
 	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
 	const raw = await fetchBraveJson(req.fetcher, url, req.apiKey, timeoutMs, req.signal);
-	if (!isRecord(raw)) {
+	if (
+		!isRecord(raw) ||
+		(raw.web !== undefined && raw.web !== null && !isRecord(raw.web)) ||
+		!isSearchList(raw.web?.results)
+	) {
 		throw new Error("Brave search returned an unexpected response shape.");
 	}
 	const results: WebSearchResultItem[] = [];
-	if (raw.web !== undefined && raw.web !== null && !isRecord(raw.web)) {
-		throw new Error("Brave search returned an unexpected response shape.");
-	}
-	for (const item of array(raw.web?.results) ?? []) {
+	for (const item of raw.web?.results ?? []) {
 		const parsed = parseBraveResultItem(item);
 		if (parsed !== undefined) {
 			results.push(parsed);

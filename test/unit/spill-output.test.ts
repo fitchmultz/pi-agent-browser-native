@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
-import { parseArgv } from "../../extensions/agent-browser/lib/argv.js";
+import { parseArgv } from "../../src/portable/argv.js";
 import {
 	buildJsonEnvelopeResult,
 	collectScreenshotPaths,
@@ -31,7 +31,7 @@ import {
 	SPILL_BLOCK_BYTES,
 } from "../../extensions/agent-browser/lib/json-document.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
-import { redactArgv, redactChunks, redactText } from "../../extensions/agent-browser/lib/redact.js";
+import { redactArgv, redactChunks, redactText } from "../../src/portable/redact.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import { renderOverflow } from "../../extensions/agent-browser/lib/spill.js";
 import {
@@ -378,6 +378,39 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 		);
 		assert.deepEqual(expectRecord(inline.structuredContent).data, steps);
 		assert.equal(getFirstText((await run(full, ["batch", "--json"])).content), full);
+		const wrapped = (secret: string) => ({
+			success: true,
+			warning: "partial",
+			token: secret,
+			data: { count: 2, results: [first, { command: ["cookies", "set", "sid", secret], result }] },
+		});
+		const raw = wrapped("hidden");
+		const input = { ...raw, data: { ...raw.data, lifecycle: { launched: false } } };
+		const explicit = await run(JSON.stringify(input), ["batch", "--json"]);
+		const expected = wrapped("[REDACTED]");
+		assert.deepEqual(parseJsonRecord(getFirstText(explicit.content)), expected);
+		assert.deepEqual(expectRecord(explicit.structuredContent).data, expected.data);
+		const implicit = await run(JSON.stringify(input));
+		assert.deepEqual(expectRecord(implicit.structuredContent).data, expected.data);
+		const implicitText = getFirstText(implicit.content);
+		assert.match(implicitText, /^Warning: partial\n/u);
+		assert.deepEqual(parseJsonRecord(implicitText.slice(implicitText.indexOf("\n") + 1)), {
+			count: 2,
+			results: [{ ...first, result: { snapshot, refs: { e2 } } }, expected.data.results[1]],
+		});
+		const failure = {
+			success: false,
+			data: { results: [{ command: ["click"], error: "Failed" }] },
+		};
+		assert.match(
+			getFirstText((await run(JSON.stringify(failure))).content),
+			/Step 1 \(click\): Failed/u,
+		);
+		const rejected = { success: false, error: "Rejected Bearer secret123", data: { results: [] } };
+		assert.match(
+			getFirstText((await run(JSON.stringify(rejected))).content),
+			/^Rejected Bearer \[REDACTED\]/u,
+		);
 		const path = join(dir, "batch.json");
 		await run(full, ["batch"], path);
 		assert.equal(readFileSync(path, "utf8"), full);

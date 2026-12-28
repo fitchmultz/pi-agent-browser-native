@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, browserWebSocketUrl, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
@@ -57,20 +57,22 @@ import {
 	applyTabUpdates,
 	type AttachedSessionRecord,
 	clearAttachingProfileDir,
-	didUnexpectedlyLaunchLocalBrowser,
-	extractTabSyncUpdates,
-	isStaleCdpError,
 	omitOwnerCreationTimesRecord,
-	parseJsonSafe,
 	markerPath,
-	readApproval,
-	readResponseData,
 	readLocalSessionMarker as readSessionMarker,
 	refreshOwnersMarkerIfNeeded,
 	type SharedSessionRecord,
-	type TabSyncUpdate,
 	writeSessionMarker,
 } from "./tab-sync.js";
+import {
+	didUnexpectedlyLaunchLocalBrowser,
+	extractTabSyncUpdates,
+	isStaleCdpError,
+	parseJsonSafe,
+	readApproval,
+	readResponseData,
+	type TabSyncEvent,
+} from "../../../src/portable/tab-sync.js";
 
 export { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError };
 
@@ -602,7 +604,7 @@ export function syncAttachedSessionTabs(options: {
 	readonly path: string;
 	readonly parsed: ParsedArgv;
 	readonly stdout: string;
-	readonly spillUpdates?: readonly TabSyncUpdate[];
+	readonly spillUpdates?: readonly TabSyncEvent[];
 }): readonly string[] {
 	const updates = extractTabSyncUpdates(options.parsed, options.stdout, options.spillUpdates);
 	if (updates.length === 0) {

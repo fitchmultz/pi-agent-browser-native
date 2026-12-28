@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { writeStringAtomically } from "./atomic-write.js";
 import { resolvePathWithinWorkingDirectory } from "./config.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
-import { redactText } from "./redact.js";
+import { redactText } from "../../../src/portable/redact.js";
 
 export interface OutputApplication {
 	readonly visibleText: string;

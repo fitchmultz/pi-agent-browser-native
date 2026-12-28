@@ -8,12 +8,9 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
-import { resetBraveRateLimiter } from "../../extensions/agent-browser/lib/brave.js";
-import { buildExaPayload } from "../../extensions/agent-browser/lib/exa.js";
-import {
-	dedupeResults,
-	normalizeResultUrl,
-} from "../../extensions/agent-browser/lib/web-search-format.js";
+import { resetBraveRateLimiter } from "../../src/portable/brave.js";
+import { buildExaPayload } from "../../src/portable/exa.js";
+import { dedupeResults, normalizeResultUrl } from "../../src/portable/web-search-format.js";
 import {
 	createWebSearchTool,
 	WebSearchParamsSchema,

@@ -40,10 +40,10 @@ import {
 	type ApprovalAttachment,
 	type AttachedSessionRecord,
 	getOwnedTargets,
-	parseJsonSafe,
 	readSessionMarker,
 	type SharedSessionRecord,
 } from "./tab-sync.js";
+import { parseJsonSafe } from "../../../src/portable/tab-sync.js";
 
 type ProfileProbe =
 	| { readonly kind: "match"; readonly endpoint: BrowserEndpoint }

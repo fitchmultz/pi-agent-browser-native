@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createHost, defineFacet as hostFacet } from "@earendil-works/chord";
@@ -70,11 +71,21 @@ const root = fileURLToPath(new URL("../../roam/", import.meta.url));
 const name = "fitchmultz.agent-browser";
 const session = kit.ids.session("browser-test");
 
-await test("Roam accepts the plugin repository, independent package, and seeded browser contract", async () => {
-	const cli = fileURLToPath(
-		new URL("../../../pi-roam.js", import.meta.resolve("@earendil-works/pi-roam/v1")),
-	);
-	await promisify(execFile)(process.execPath, [cli, "plugin", "check", root]);
+// Roam's dist/minimum-node.js exits on import below this version, even in the bundled CLI.
+const MINIMUM_NODE = "26.15.1";
+const tooOld = process.versions.node.localeCompare(MINIMUM_NODE, "en", { numeric: true }) < 0;
+await test(
+	"Roam CLI accepts the plugin repository",
+	{ skip: tooOld ? `pi-roam CLI requires Node >= ${MINIMUM_NODE}` : false },
+	async () => {
+		const cli = fileURLToPath(
+			new URL("../../../pi-roam.js", import.meta.resolve("@earendil-works/pi-roam/v1")),
+		);
+		await promisify(execFile)(process.execPath, [cli, "plugin", "check", root]);
+	},
+);
+
+await test("Roam plugin declares an independent package and seeded browser contract", async () => {
 	const manifest: unknown = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));
 	const pkg: unknown = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 	const description =
@@ -648,7 +659,8 @@ for (const reason of ["abort", "context cancellation", "timeout"]) {
 			caller,
 			{
 				start: async () => {
-					const done = Promise.withResolvers<number>();
+					// A real running process keeps the event loop alive; AbortSignal.timeout does not.
+					const running = new AbortController();
 					return {
 						write: () => {},
 						closeStdin: () => {
@@ -658,9 +670,9 @@ for (const reason of ["abort", "context cancellation", "timeout"]) {
 						},
 						close: () => {
 							closed++;
-							done.reject(new Error("closed"));
+							running.abort();
 						},
-						exited: done.promise,
+						exited: delay(1000, 0, { signal: running.signal }),
 					};
 				},
 			},
@@ -812,8 +824,27 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 		assert.doesNotMatch(fallback, /href=/u);
 	}
 	const ask = { confirmation_required: true };
-	for (const data of [ask, [{ result: ask }], [{ data: ask }]]) {
-		const mapped = forTranscript({ output: [], isError: false, structuredOutput: { data } });
+	for (const data of [
+		ask,
+		[{ result: ask }],
+		[{ data: ask }],
+		{ count: 1, results: [{ result: ask }] },
+		{ count: 1, results: [{ data: ask }] },
+	]) {
+		const command = data === ask ? "open" : "batch";
+		const mapped = forTranscript({
+			output: [],
+			isError: false,
+			structuredOutput: { command, data },
+		});
+		if (command === "batch") {
+			const evaluated = forTranscript({
+				output: [],
+				isError: false,
+				structuredOutput: { command: "eval", data },
+			});
+			assert.equal(evaluated.details, undefined);
+		}
 		assert.ok(durable.isRecord(mapped.details));
 		const pending = { ...call, details: mapped.details, output: "Send this form?" };
 		const approval = render(h(browserCard.callDetail, { call: pending }));

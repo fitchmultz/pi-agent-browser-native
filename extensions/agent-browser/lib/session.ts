@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import {
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,

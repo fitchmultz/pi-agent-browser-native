@@ -4,17 +4,13 @@ import {
 	type AgentBrowserLogicalState,
 	type LogicalStateUpdate,
 } from "../../../src/portable/logical-state.js";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { sanitizeProfileName, type BrowserConfig } from "./config.js";
 import type { BrowserToolRuntime } from "./managed-sessions.js";
 import { getLocalMachineId } from "./machine-id.js";
 import type { SessionRoute } from "./session.js";
-import {
-	getOwnedTargets,
-	readLocalSessionMarker,
-	type SharedSessionRecord,
-	type TabSyncAction,
-} from "./tab-sync.js";
+import { getOwnedTargets, readLocalSessionMarker, type SharedSessionRecord } from "./tab-sync.js";
+import type { TabSyncAction } from "../../../src/portable/tab-sync.js";
 
 interface BrowserStateContext {
 	readonly sessionId: string;

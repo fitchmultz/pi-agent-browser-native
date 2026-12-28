@@ -21,26 +21,33 @@ import {
 	type TabSyncUpdate,
 } from "../portable/tab-sync.js";
 import type { BrowserConfig } from "./config-loader.js";
-import { invoke, run, synthetic, type BrowserCall } from "./browser-process.js";
+import { invoke, run, synthetic, withLockMachine, type BrowserCall } from "./browser-process.js";
 import {
 	hash,
 	acquire,
 	saveMarker,
 	current,
 	otherMarkers,
+	throwIfLockLost,
 	withInventory,
+	withLockAddress,
 	withSessionLock,
+	type InventoryLease,
 	type MarkerAddress,
 	type Marker,
 	type Pending,
+	type SessionLease,
 } from "./markers.js";
 import {
+	cleanupOrphanedHost,
 	ensureHost,
 	daemonIdentity,
 	targets,
 	hostFor,
 	closeDaemon,
 	sessionActive,
+	type HostLaunchTracker,
+	type LaunchedHost,
 } from "./shared-host.js";
 export interface Plan {
 	readonly session: string;
@@ -210,14 +217,24 @@ function survivingTarget(marker: Marker, live: Set<string>): string | undefined 
 	const root = marker.rootTargetClosed === true ? undefined : marker.rootTargetId;
 	return root ?? marker.ownedTargetIds[0];
 }
+function withLockSession(call: Session, ...signals: readonly (AbortSignal | undefined)[]): Session {
+	return {
+		...call,
+		machine: withLockMachine(call.machine, ...signals),
+		address: withLockAddress(call.address, ...signals),
+	};
+}
 async function attach(
 	call: Session,
 	marker: Marker,
 	retry: BrowserProcessResult | undefined,
+	inventory: InventoryLease,
+	sessionLock: SessionLease,
+	tracker?: HostLaunchTracker,
 ): Promise<BrowserProcessResult | undefined> {
 	const { machine, profileRoot, config, plan: route } = call;
 	const host = await hostFor(machine, profileRoot, config, route.profile ?? config.sharedProfile);
-	const endpoint = await ensureHost(call.address, host, marker);
+	const endpoint = await ensureHost(call.address, host, marker, inventory, sessionLock, tracker);
 	if (retry) {
 		await closeDaemon(machine, route.session, marker.namespace);
 	}
@@ -368,7 +385,12 @@ export async function routeApproval(
 	}
 	// Discover the session without holding the inventory lock across dispatch.
 	// handleApproval revalidates the pending slot under the selected session's lock.
-	return withInventory(address, async () => {
+	return withInventory(address, async (lease) => {
+		const scopedAddress = withLockAddress(address, lease.signal);
+		const scopedCall: BrowserCall = {
+			...call,
+			machine: withLockMachine(call.machine, lease.signal),
+		};
 		let inconclusive: Error | undefined;
 		async function verified(marker: Marker | undefined): Promise<boolean> {
 			const pending = marker?.pendingApproval;
@@ -376,8 +398,9 @@ export async function routeApproval(
 				return false;
 			}
 			try {
-				return await eligible(call, marker, pending);
+				return await eligible(scopedCall, marker, pending);
 			} catch (error) {
+				throwIfLockLost(lease);
 				inconclusive ??=
 					error instanceof Error
 						? error
@@ -385,10 +408,10 @@ export async function routeApproval(
 				return false;
 			}
 		}
-		if (await verified(await current(address))) {
+		if (await verified(await current(scopedAddress))) {
 			return { route, address };
 		}
-		for (const { path, marker } of await otherMarkers(address)) {
+		for (const { path, marker } of await otherMarkers(scopedAddress)) {
 			if (!(await verified(marker))) {
 				continue;
 			}
@@ -478,63 +501,97 @@ interface SessionResult {
 }
 async function prepare(
 	call: Session,
+	sessionLock: SessionLease,
 	retry?: BrowserProcessResult,
 ): Promise<SessionResult | { proc: undefined; marker: Marker; previousApproval?: Pending }> {
-	return withInventory(call.address, async () => {
-		const marker = await acquire(call.address);
-		call.onLeaseAcquired();
-		try {
-			const previousApproval = marker.pendingApproval;
-			const approval = await handleApproval(call, marker);
-			if (approval || !call.plan.shared || call.parsed.readsExplicitUrl) {
-				return { proc: approval, marker, ...(previousApproval ? { previousApproval } : {}) };
+	let launchedHost: LaunchedHost | undefined;
+	const tracker: HostLaunchTracker = {
+		onLaunched(host) {
+			launchedHost = host;
+		},
+		onCleaned() {
+			launchedHost = undefined;
+		},
+	};
+	try {
+		return await withInventory(call.address, async (inventoryLock) => {
+			throwIfLockLost(sessionLock, inventoryLock);
+			const scoped = withLockSession(call, inventoryLock.signal);
+			const marker = await acquire(scoped.address, inventoryLock, sessionLock);
+			scoped.onLeaseAcquired();
+			try {
+				const previousApproval = marker.pendingApproval;
+				const approval = await handleApproval(scoped, marker);
+				throwIfLockLost(sessionLock, inventoryLock);
+				if (approval || !scoped.plan.shared || scoped.parsed.readsExplicitUrl) {
+					return { proc: approval, marker, ...(previousApproval ? { previousApproval } : {}) };
+				}
+				const proc = await attach(scoped, marker, retry, inventoryLock, sessionLock, tracker);
+				throwIfLockLost(sessionLock, inventoryLock);
+				if (!proc && changesTabs(scoped.parsed)) {
+					// Publish the pin in the same inventory transaction as the switch.
+					const mutation = await invoke(scoped, scoped.plan.flags, scoped.plan.idle);
+					throwIfLockLost(sessionLock, inventoryLock);
+					await record(scoped, marker, mutation);
+					return { proc: mutation, marker };
+				}
+				return { proc, marker };
+			} finally {
+				if (!inventoryLock.signal.aborted && !sessionLock.signal.aborted) {
+					await saveMarker(scoped.address, marker, inventoryLock, sessionLock);
+					launchedHost = undefined;
+				}
 			}
-			const proc = await attach(call, marker, retry);
-			if (!proc && changesTabs(call.parsed)) {
-				// Publish the pin in the same inventory transaction as the switch.
-				const mutation = await invoke(call, call.plan.flags, call.plan.idle);
-				await record(call, marker, mutation);
-				return { proc: mutation, marker };
-			}
-			return { proc, marker };
-		} finally {
-			await saveMarker(call.address, marker);
+		});
+	} catch (error) {
+		if (launchedHost !== undefined) {
+			await cleanupOrphanedHost(call.address, launchedHost).catch(() => undefined);
 		}
-	});
+		throw error;
+	}
 }
 export async function runSession(call: Session): Promise<SessionResult> {
 	const timeout = resolveWatchdogTimeoutMs(call.params.timeoutMs, call.parsed.evalTimeoutMs);
-	return withSessionLock(call.address, () => dispatchSession(call), timeout);
+	return withSessionLock(
+		call.address,
+		(sessionLock) => dispatchSession(withLockSession(call, sessionLock.signal), sessionLock),
+		timeout,
+	);
 }
-async function dispatchSession(call: Session): Promise<SessionResult> {
+async function dispatchSession(call: Session, sessionLock: SessionLease): Promise<SessionResult> {
 	const { address, plan: route } = call;
-	const initial = await prepare(call);
+	const initial = await prepare(call, sessionLock);
 	if (initial.proc) {
 		return initial;
 	}
 	let proc = await invoke(call, route.flags, route.idle);
+	throwIfLockLost(sessionLock);
 	if (
 		route.shared &&
 		!call.parsed.readsExplicitUrl &&
 		canReattach(call.parsed, proc) &&
 		call.machine.context.abortSignal?.aborted !== true
 	) {
-		const retry = await prepare(call, proc);
+		const retry = await prepare(call, sessionLock, proc);
 		if (retry.proc) {
 			return retry;
 		}
 		proc = await invoke(call, route.flags, route.idle);
+		throwIfLockLost(sessionLock);
 	}
 	if (proc.aborted || proc.timedOut) {
 		return { ...initial, proc };
 	}
-	return withInventory(address, async () => {
-		const live = await current(address);
-		if (!live || !live.leases.some((lease) => lease.id === address.ownerInstanceId)) {
+	return withInventory(address, async (inventoryLock) => {
+		throwIfLockLost(sessionLock, inventoryLock);
+		const scoped = withLockSession(call, inventoryLock.signal);
+		const live = await current(scoped.address);
+		if (!live || !live.leases.some((lease) => lease.id === scoped.address.ownerInstanceId)) {
 			throw new Error("Browser lease was released.");
 		}
-		await record(call, live, proc);
-		await saveMarker(address, live);
+		await record(scoped, live, proc);
+		throwIfLockLost(sessionLock, inventoryLock);
+		await saveMarker(scoped.address, live, inventoryLock, sessionLock);
 		return { ...initial, proc, marker: live };
 	});
 }

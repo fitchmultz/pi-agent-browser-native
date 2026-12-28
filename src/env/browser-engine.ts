@@ -34,7 +34,7 @@ import {
 } from "./config-loader.js";
 import { executeEnvWebSearch } from "./search-engine.js";
 import { join, unwrap } from "./files.js";
-import { heartbeat, markerAddress, hash, type MarkerAddress } from "./markers.js";
+import { DURABLE_TABS_DIR, heartbeat, markerAddress, hash, type MarkerAddress } from "./markers.js";
 import {
 	cleanupMachine,
 	exec,
@@ -315,7 +315,7 @@ async function writableRoot(machine: Machine, root: string): Promise<boolean> {
 			return false;
 		}
 	}
-	const probe = await join(env, context, root, ".pi-tabs", ".probe-" + randomUUID());
+	const probe = await join(env, context, root, DURABLE_TABS_DIR, ".probe-" + randomUUID());
 	const result = await env.writeFile(probe, "", context);
 	if (!result.ok && result.error.code === "permission_denied") {
 		return false;

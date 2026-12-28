@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { sep } from "node:path";
-import type { ParsedArgv } from "./argv.js";
+import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import { withTabProfileLock } from "./profile-lock.js";
@@ -20,12 +20,7 @@ import {
 import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 import {
 	applyTabUpdates,
-	batchSteps,
-	batchTabAction,
-	classifyTabAction,
-	parseJsonSafe,
 	type AttachedSessionRecord,
-	type Approval,
 	type ApprovalAttachment,
 	collectCreationTimes,
 	filterClaimsByOwnerCreationTimes,
@@ -36,16 +31,23 @@ import {
 	ownerCreationStamps,
 	ownerHasUnstampedEntry,
 	type SharedClaim,
-	parseProcessJson,
 	type PendingApproval,
-	readApproval,
-	readResponseData,
 	readLocalSessionMarker as readSessionMarker,
 	type SharedSessionRecord,
 	withOwnerPidCreationTime,
 	withoutOwnerPidCreationTimesWhenUnreadable,
 	writeSessionMarker,
 } from "./tab-sync.js";
+import {
+	batchSteps,
+	batchTabAction,
+	classifyTabAction,
+	parseJsonSafe,
+	type Approval,
+	parseProcessJson,
+	readApproval,
+	readResponseData,
+} from "../../../src/portable/tab-sync.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);

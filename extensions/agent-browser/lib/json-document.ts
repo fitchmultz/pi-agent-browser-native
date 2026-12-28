@@ -1,6 +1,11 @@
 import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
-import { ArgvRedactor, SENSITIVE_KEY_PATTERN, redactChunks, redactText } from "./redact.js";
+import {
+	ArgvRedactor,
+	SENSITIVE_KEY_PATTERN,
+	redactChunks,
+	redactText,
+} from "../../../src/portable/redact.js";
 
 export function isStructuredJsonEnvelopeText(stdout: string): boolean {
 	try {

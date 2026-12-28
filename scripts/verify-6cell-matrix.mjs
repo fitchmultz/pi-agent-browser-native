@@ -503,6 +503,21 @@ async function checkCodingAgent(fitch) {
 		await execute(session, browser, title, /Matrix title/u);
 		same(calls("title"), [first, first, first]);
 		same(ledger(), original);
+		if (fitch) {
+			await session.extensionRunner.emit({
+				type: "session_shutdown",
+				reason: "quit",
+				disposition: "provisional",
+			});
+			assert.deepEqual(calls("close"), []);
+			assert.match(readFileSync(join(tabs, marker), "utf8"), /"handoff":\s*true/u);
+			// Only a new owner can release the published handoff.
+			await Promise.try(() => session.dispose());
+			session = await open(true);
+			await session.bindExtensions(bind);
+			await execute(session, browser, title, /Matrix title/u);
+			same(markers(), [marker]);
+		}
 		await session.extensionRunner.emit({
 			type: "session_shutdown",
 			reason: "quit",
@@ -510,21 +525,6 @@ async function checkCodingAgent(fitch) {
 		});
 		// Without a live daemon PID shutdown releases the lease without dispatching close.
 		assert.deepEqual(markers(), []);
-		if (fitch) {
-			// Fitch currently calls final shutdown "release". Also exercise the
-			// explicit "terminate" event on a fresh owner of the same session.
-			await Promise.try(() => session.dispose());
-			session = await open(true);
-			await session.bindExtensions(bind);
-			await execute(session, browser, title, /Matrix title/u);
-			same(markers(), [marker]);
-			await session.extensionRunner.emit({
-				type: "session_shutdown",
-				reason: "quit",
-				disposition: "terminate",
-			});
-			assert.deepEqual(markers(), []);
-		}
 		assert.deepEqual(errors, []);
 		return {
 			tools: [browser, search],
@@ -532,7 +532,7 @@ async function checkCodingAgent(fitch) {
 			reopenedFromDisk: true,
 			reloaded: true,
 			...(fitch
-				? { restored, shutdown: ["handoff", "release", "terminate"] }
+				? { restored, shutdown: ["handoff", "provisional", "release"] }
 				: { shutdown: ["quit"] }),
 		};
 	} finally {

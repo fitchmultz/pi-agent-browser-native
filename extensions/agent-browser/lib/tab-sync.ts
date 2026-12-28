@@ -1,15 +1,13 @@
-import type { RunProcessResult } from "./process.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalMachine } from "./machine-id.js";
-import { parseArgv, type ParsedArgv } from "./argv.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import {
+	applyTabSyncUpdates,
+	type Approval,
+	type TabSyncEvent,
+} from "../../../src/portable/tab-sync.js";
 import { type BrowserEndpoint, parseBrowserEndpoint } from "./browser-cdp.js";
-
-export type TabSyncAction = "new" | "switch" | "close";
-
-export type TabSyncUpdate =
-	| { readonly action: TabSyncAction; readonly targetId: string }
-	| { readonly action: "gone" };
 
 export interface ManagedLease {
 	readonly machineId?: string;
@@ -342,12 +340,6 @@ interface SessionOwners {
 	readonly pendingApproval?: PendingApproval;
 }
 
-export interface Approval {
-	readonly tabAction?: TabSyncAction;
-	readonly id: string;
-	readonly action: string;
-}
-
 export interface ApprovalAttachment extends BrowserEndpoint {
 	readonly existingTarget?: string;
 	readonly profileDir?: string;
@@ -372,10 +364,6 @@ export interface AttachedSessionRecord extends SessionOwners {
 export type SharedSessionRecord =
 	| AttachedSessionRecord
 	| (SessionOwners & { readonly daemonOnly: true; readonly port?: never });
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -591,230 +579,10 @@ export function getOwnedTargets(record: AttachedSessionRecord): string[] {
 	return record.ownedTargetIds ?? [];
 }
 
-export function readResponseData(response: unknown): Record<string, unknown> | undefined {
-	return isRecord(response) && response.success === true && isRecord(response.data)
-		? response.data
-		: undefined;
-}
-
-export function readApproval(data: unknown): Approval | undefined {
-	if (!isRecord(data) || data.confirmation_required !== true) {
-		return undefined;
-	}
-	const id = nonEmptyString(data.confirmation_id);
-	const action = nonEmptyString(data.action);
-	if (id === undefined || action === undefined) {
-		throw new Error("Browser returned a confirmation without an ID or action.");
-	}
-	return { id, action };
-}
-
-export function parseJsonSafe(stdout: string): unknown {
-	const trimmed = stdout.trim();
-	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-		return undefined;
-	}
-	try {
-		return JSON.parse(trimmed);
-	} catch {
-		return undefined;
-	}
-}
-
-export interface JsonProcessOutput {
-	readonly stdout: string;
-	readonly stdoutSpilled?: boolean;
-}
-
-const processJson = new WeakMap<JsonProcessOutput, { readonly value: unknown }>();
-
-/** Shared consumers inspect the same immutable response; skip only when stdout itself overflowed. */
-export function parseProcessJson(proc: JsonProcessOutput): unknown {
-	if (proc.stdoutSpilled === true) {
-		return undefined;
-	}
-	const cached = processJson.get(proc);
-	if (cached !== undefined) {
-		return cached.value;
-	}
-	const value = parseJsonSafe(proc.stdout);
-	processJson.set(proc, { value });
-	return value;
-}
-
-/** Classify a parsed `tab` command into a marker sync action, or undefined for read-only/non-tab calls. */
-export function classifyTabAction(
-	command: string | undefined,
-	subcommand: string | undefined,
-): TabSyncAction | undefined {
-	if (command !== "tab" || subcommand === undefined || subcommand.length === 0) {
-		return undefined;
-	}
-	if (subcommand === "new") {
-		return "new";
-	}
-	if (subcommand === "close") {
-		return "close";
-	}
-	if (subcommand === "list" || subcommand === "keep") {
-		return undefined;
-	}
-	return "switch";
-}
-
-export function batchTabAction(command: unknown): TabSyncAction | undefined {
-	if (!Array.isArray(command)) {
-		return undefined;
-	}
-	const tokens = command.filter((item): item is string => typeof item === "string");
-	if (tokens.length === 0) {
-		return undefined;
-	}
-	const parsed = parseArgv(tokens);
-	return classifyTabAction(parsed.command, parsed.subcommand);
-}
-
-function isStepList(value: unknown): value is readonly unknown[] {
-	return Array.isArray(value);
-}
-
-export function batchSteps(value: unknown): readonly unknown[] | undefined {
-	if (isStepList(value)) {
-		return value;
-	}
-	return isRecord(value) && isRecord(value.data) && isStepList(value.data.results)
-		? value.data.results
-		: undefined;
-}
-
-function extractBatchStepTabUpdate(step: unknown): TabSyncUpdate | undefined {
-	if (tabGoneFailure(step)) {
-		return { action: "gone" };
-	}
-	if (!isRecord(step) || step.success !== true || nonEmptyString(step.error) !== undefined) {
-		return undefined;
-	}
-	const result = step.result ?? step.data;
-	if (!Array.isArray(step.command) || !isRecord(result)) {
-		return undefined;
-	}
-	const action = batchTabAction(step.command);
-	const targetId = nonEmptyString(result.targetId);
-	return action !== undefined && targetId !== undefined ? { action, targetId } : undefined;
-}
-
-function extractSingleTabUpdate(parsed: ParsedArgv, envelope: unknown): TabSyncUpdate[] {
-	const action = classifyTabAction(parsed.command, parsed.subcommand);
-	if (action === undefined || !isRecord(envelope) || envelope.success !== true) {
-		return [];
-	}
-	const targetId = isRecord(envelope.data) ? nonEmptyString(envelope.data.targetId) : undefined;
-	return targetId !== undefined ? [{ action, targetId }] : [];
-}
-
-/** Extract tab lifecycle updates from a `tab` or `batch` JSON envelope (or pre-extracted spill updates). */
-export function extractTabSyncUpdates(
-	parsed: ParsedArgv,
-	stdout: string,
-	spillUpdates?: readonly TabSyncUpdate[],
-): TabSyncUpdate[] {
-	if (spillUpdates !== undefined) {
-		return [...spillUpdates];
-	}
-	if (parsed.command !== "tab" && parsed.command !== "batch") {
-		return [];
-	}
-	return extractParsedTabSyncUpdates(parsed, parseJsonSafe(stdout));
-}
-
-export function extractParsedTabSyncUpdates(parsed: ParsedArgv, json: unknown): TabSyncUpdate[] {
-	if (parsed.command === "tab") {
-		return extractSingleTabUpdate(parsed, json);
-	}
-	if (parsed.command !== "batch") {
-		return [];
-	}
-	return (batchSteps(json) ?? [])
-		.map((step) => extractBatchStepTabUpdate(step))
-		.filter((update): update is TabSyncUpdate => update !== undefined);
-}
-
-function isUnexpectedLocalBrowserData(data: unknown): boolean {
-	if (!isRecord(data) || !isRecord(data.lifecycle)) {
-		return false;
-	}
-	const lifecycle = data.lifecycle;
-	if (lifecycle.relaunchedBrowser === true) {
-		return false;
-	}
-	return lifecycle.launched === true || lifecycle.reused === false;
-}
-
-export function hasTabGoneText(text: string): boolean {
-	return /\btab_gone\b/iu.test(text);
-}
-
-function tabGoneFailure(result: unknown): boolean {
-	return (
-		isRecord(result) &&
-		(result.code === "tab_gone" ||
-			(typeof result.error === "string" && hasTabGoneText(result.error)))
-	);
-}
-
-export function reportsTabGone(proc: RunProcessResult, command?: string): boolean {
-	if (proc.spill?.tabGone === true || proc.spill?.errorCode === "tab_gone") {
-		return true;
-	}
-	const parsed = parseProcessJson(proc);
-	if (
-		(command === undefined || command === "batch") &&
-		batchSteps(parsed)?.some(tabGoneFailure) === true
-	) {
-		return true;
-	}
-	if (tabGoneFailure(parsed)) {
-		return true;
-	}
-	return (
-		proc.exitCode !== 0 &&
-		(hasTabGoneText(proc.stderr) ||
-			(parsed === undefined && proc.spill === undefined && hasTabGoneText(proc.stdout)))
-	);
-}
-
-export function isPartialBatch(proc: RunProcessResult): boolean {
-	const parsed = parseProcessJson(proc);
-	return proc.spill?.partialBatch === true || (batchSteps(parsed)?.length ?? 0) > 1;
-}
-
-/** Detect stale CDP disconnection errors after a shared browser host restarts. */
-export function isStaleCdpError(output: string): boolean {
-	return /\btab_gone\b|ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
-		output,
-	);
-}
-
-/**
- * Defense-in-depth check: on a shared-CDP route, if upstream's `data.lifecycle` reports
- * `launched === true` or `reused === false`, the pinned daemon exited and upstream
- * silently launched a fresh unattached local daemon/browser instead of reusing the shared host.
- */
-export function didUnexpectedlyLaunchLocalBrowser(stdout: string): boolean {
-	return reportsUnexpectedLaunch(parseJsonSafe(stdout));
-}
-
-export function reportsUnexpectedLaunch(parsed: unknown): boolean {
-	if (Array.isArray(parsed)) {
-		return parsed.some((step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result));
-	}
-	return isRecord(parsed) && isUnexpectedLocalBrowserData(parsed.data);
-}
-
 export function applyTabUpdates(
 	path: string,
 	record: AttachedSessionRecord,
-	updates: readonly TabSyncUpdate[],
+	updates: readonly TabSyncEvent[],
 ): readonly string[] {
 	const { targetId: _old, ...base } = record;
 	const gone: string[] = [];
@@ -823,37 +591,4 @@ export function applyTabUpdates(
 		...applyTabSyncUpdates(record, updates, (id) => gone.push(id)),
 	});
 	return gone;
-}
-
-/** Apply ordered tab updates to the active `targetId` and session-owned `ownedTargetIds`. */
-export function applyTabSyncUpdates(
-	current: { readonly targetId?: string; readonly ownedTargetIds?: readonly string[] },
-	updates: readonly TabSyncUpdate[],
-	onGone?: (id: string) => void,
-): { readonly targetId?: string; readonly ownedTargetIds: string[] } {
-	let targetId = current.targetId;
-	const owned = new Set<string>(current.ownedTargetIds ?? []);
-	for (const update of updates) {
-		if (update.action === "new") {
-			targetId = update.targetId;
-			owned.add(update.targetId);
-		} else if (update.action === "switch") {
-			targetId = update.targetId;
-		} else if (update.action === "gone") {
-			if (targetId !== undefined) {
-				onGone?.(targetId);
-				owned.delete(targetId);
-				targetId = undefined;
-			}
-		} else {
-			owned.delete(update.targetId);
-			if (targetId === update.targetId) {
-				targetId = undefined;
-			}
-		}
-	}
-	return {
-		...(targetId !== undefined && targetId.length > 0 ? { targetId } : {}),
-		ownedTargetIds: [...owned],
-	};
 }

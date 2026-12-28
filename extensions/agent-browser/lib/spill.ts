@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_BYTES } from "./pi-host.js";
-import { parseArgv } from "./argv.js";
+import { parseArgv } from "../../../src/portable/argv.js";
 import {
 	JsonDocument as Document,
 	SPILL_BLOCK_BYTES as BLOCK,
@@ -10,7 +10,7 @@ import {
 	readSmallStringArray,
 } from "./json-document.js";
 import type { FileOutput, SpillResult } from "./process.js";
-import { redactChunks } from "./redact.js";
+import { redactChunks } from "../../../src/portable/redact.js";
 import { type SpillWriteResult, writeSpillStream } from "./spill-write.js";
 import {
 	type Approval,
@@ -18,8 +18,8 @@ import {
 	classifyTabAction,
 	hasTabGoneText,
 	readApproval,
-	type TabSyncUpdate,
-} from "./tab-sync.js";
+	type TabSyncEvent,
+} from "../../../src/portable/tab-sync.js";
 
 const UNWRAP_TEXT_KEYS = new Set(["snapshot", "text", "html", "url", "title"]);
 const MAX_BATCH_FAILURE_SUMMARIES = 20;
@@ -199,7 +199,7 @@ function extractTabUpdateFromDataSpan(
 	dataSpan: Span | undefined,
 	command: string | undefined,
 	subcommand: string | undefined,
-): TabSyncUpdate | undefined {
+): TabSyncEvent | undefined {
 	const action = classifyTabAction(command, subcommand);
 	if (action === undefined || !dataSpan || doc.byte(dataSpan.start) !== 123) {
 		return undefined;
@@ -212,7 +212,7 @@ function extractBatchStepTabUpdateFromDoc(
 	doc: Document,
 	step: Span,
 	resultSpan: Span | undefined,
-): TabSyncUpdate | undefined {
+): TabSyncEvent | undefined {
 	if (!resultSpan || doc.byte(resultSpan.start) !== 123) {
 		return undefined;
 	}
@@ -287,7 +287,7 @@ interface RenderedOverflow {
 	readonly screenshots: string[];
 	readonly errorCode?: string;
 	readonly unexpectedLocalBrowser?: boolean;
-	readonly tabUpdates?: TabSyncUpdate[];
+	readonly tabUpdates?: TabSyncEvent[];
 	readonly approval?: Approval;
 	readonly confirmation?: Record<string, unknown>;
 	readonly structured?: OverflowStructuredSpec;
@@ -299,7 +299,7 @@ interface BatchStepFinding {
 	readonly errorCode?: string;
 	readonly failureLine?: string;
 	readonly unexpectedLocalBrowser: boolean;
-	readonly tabUpdate?: TabSyncUpdate;
+	readonly tabUpdate?: TabSyncEvent;
 	readonly approval?: Approval;
 	readonly screenshot?: string;
 }

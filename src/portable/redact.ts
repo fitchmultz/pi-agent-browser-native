@@ -69,8 +69,156 @@ export function redactText(text: string): string {
 		);
 }
 
+/** Redact an unbounded string without treating pipe, UTF-8, or JSON escape boundaries as delimiters. */
+export function* redactChunks(chunks: Iterable<string>): Generator<string> {
+	yield* redactStage(redactStage(redactStage(chunks, "bearer"), "url"), "header");
+}
+
+type RedactStageName = "bearer" | "url" | "header";
+
+function stagePrefix(stage: RedactStageName): RegExp {
+	if (stage === "bearer") {
+		return /\b(?:Bearer|Basic)/gu;
+	}
+	if (stage === "url") {
+		return /https?:\/\//gu;
+	}
+	return /\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)/giu;
+}
+
+class ChunkCursor {
+	private readonly input: Iterator<string>;
+	buf = "";
+	previous = "";
+	done = false;
+
+	constructor(chunks: Iterable<string>) {
+		this.input = chunks[Symbol.iterator]();
+	}
+
+	fill(min: number): void {
+		while (!this.done && this.buf.length < min) {
+			const next = this.input.next();
+			if (next.done === true) {
+				this.done = true;
+			} else {
+				this.buf += next.value;
+			}
+		}
+	}
+
+	take(requested: number): string {
+		let count = requested;
+		if (
+			count < this.buf.length &&
+			/[\uD800-\uDBFF]/u.test(this.buf.charAt(count - 1)) &&
+			/[\uDC00-\uDFFF]/u.test(this.buf.charAt(count))
+		) {
+			count -= 1;
+		}
+		const part = this.buf.slice(0, count);
+		this.buf = this.buf.slice(count);
+		if (part.length > 0) {
+			this.previous = part.slice(-1);
+		}
+		return part;
+	}
+
+	*until(end: RegExp): Generator<string> {
+		while (true) {
+			this.fill(1);
+			const i = this.buf.search(end);
+			if (i !== 0 && this.buf.length > 0) {
+				yield this.take(i < 0 ? this.buf.length : i);
+			}
+			if (i >= 0 || this.done) {
+				return;
+			}
+		}
+	}
+}
+
+function* redactUrlMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	let url = word;
+	let oversized = false;
+	for (const part of cursor.until(/[\s"'<>]/u)) {
+		if (url.length + part.length <= 64 * 1024) {
+			url += part;
+		} else {
+			oversized = true;
+		}
+	}
+	yield oversized ? REDACTED : redactUrl(url);
+}
+
+function* redactBearerMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	yield word;
+	cursor.fill(1);
+	if (!/^\s/u.test(cursor.buf)) {
+		return;
+	}
+	yield* cursor.until(/\S/u);
+	cursor.fill(8);
+	if (/^[A-Za-z0-9._~+/=-]{8}/u.test(cursor.buf)) {
+		for (const _ of cursor.until(/[^A-Za-z0-9._~+/=-]/u)) {
+			/* discard the credential */
+		}
+		yield REDACTED;
+	}
+}
+
+function* redactHeaderMatch(cursor: ChunkCursor, word: string): Generator<string> {
+	yield word;
+	yield* cursor.until(/\S/u);
+	if (!cursor.buf.startsWith(":")) {
+		return;
+	}
+	yield cursor.take(1);
+	yield* cursor.until(/\S/u);
+	if (cursor.buf.length === 0) {
+		return;
+	}
+	for (const _ of cursor.until(/[\r\n]/u)) {
+		/* discard the header value */
+	}
+	yield REDACTED;
+}
+
+function* redactStage(chunks: Iterable<string>, stage: RedactStageName): Generator<string> {
+	const cursor = new ChunkCursor(chunks);
+	const prefix = stagePrefix(stage);
+	while (true) {
+		cursor.fill(32);
+		if (cursor.buf.length === 0) {
+			return;
+		}
+		prefix.lastIndex = cursor.previous.length;
+		const match = prefix.exec(cursor.previous + cursor.buf);
+		const safe = cursor.done ? cursor.buf.length : cursor.buf.length - 16;
+		const index = match ? match.index - cursor.previous.length : safe;
+		if (!match || index >= safe) {
+			yield cursor.take(safe);
+			continue;
+		}
+		if (index > 0) {
+			yield cursor.take(index);
+		}
+		const word = cursor.take(match[0].length);
+		if (stage === "url") {
+			yield* redactUrlMatch(cursor, word);
+		} else if (stage === "bearer") {
+			yield* redactBearerMatch(cursor, word);
+		} else {
+			yield* redactHeaderMatch(cursor, word);
+		}
+	}
+}
+
 /** Walk parsed JSON iteratively so nesting cannot hide a secret or exhaust the call stack. */
-export function redactValue(value: unknown): unknown {
+export function redactValue(
+	value: unknown,
+	options?: { readonly stripLifecycle: boolean },
+): unknown {
 	const work: (() => void)[] = [];
 	const ancestors = new WeakSet<object>();
 	function visit(input: unknown, cookie = false): unknown {
@@ -90,6 +238,9 @@ export function redactValue(value: unknown): unknown {
 				ancestors.delete(input);
 			});
 			for (const [key, entry] of Object.entries(input)) {
+				if (options?.stripLifecycle === true && key === "lifecycle") {
+					continue;
+				}
 				const lower = key.toLowerCase();
 				let safe: unknown = REDACTED;
 				if (lower === "cookies" && Array.isArray(entry)) {

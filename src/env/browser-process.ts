@@ -20,13 +20,33 @@ export interface BrowserCall {
 	readonly params: BrowserToolArgs;
 	readonly rootId: string;
 }
-export function cleanupMachine(machine: Machine): Machine {
-	// Keep the machine's telemetry and routing context after the tool's signal is cancelled.
-	const context: DurableContext = { abortSignal: undefined };
+export function combineSignals(
+	...signals: readonly (AbortSignal | undefined)[]
+): AbortSignal | undefined {
+	const active = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+	if (active.length === 0) {
+		return undefined;
+	}
+	if (active.length === 1) {
+		return active[0];
+	}
+	return AbortSignal.any(active);
+}
+export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
+	const context: DurableContext = { abortSignal };
 	Object.setPrototypeOf(context, machine.context);
+	return { ...machine, context };
+}
+export function withLockMachine(
+	machine: Machine,
+	...signals: readonly (AbortSignal | undefined)[]
+): Machine {
+	return withSignal(machine, combineSignals(machine.context.abortSignal, ...signals));
+}
+export function cleanupMachine(machine: Machine, lockSignal?: AbortSignal): Machine {
+	// Ignore caller cancellation during cleanup, but never outlive a held lock.
 	return {
-		...machine,
-		context,
+		...withSignal(machine, lockSignal),
 		...(machine.cleanupFetcher ? { fetcher: machine.cleanupFetcher } : {}),
 		...(machine.cleanupRunner ? { processRunner: machine.cleanupRunner } : {}),
 	};
