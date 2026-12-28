@@ -460,16 +460,20 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		}
 		return complete;
 	}
-	async function load(execution: BrowserExecutionContext): Promise<Loaded> {
+	async function load(
+		execution: BrowserExecutionContext,
+		machine = useMachine(options, execution),
+	): Promise<Loaded> {
 		active();
-		const machine = useMachine(options, execution);
 		const { api, context } = execution;
+		context.abortSignal?.throwIfAborted();
 		const root = await roots.resolve(api.conversationId, api, context);
 		const previous = roots.stateFor(root);
 		const moved = isCrossMachineMove(previous, machine.env.id);
-		await cleanup((binding) => binding.rootId === root.id && binding.machineId !== machine.env.id);
 		const layers = configured(machine, options);
 		const { browser, webSearch: search } = await loadEnvConfig(layers);
+		context.abortSignal?.throwIfAborted();
+		await cleanup((binding) => binding.rootId === root.id && binding.machineId !== machine.env.id);
 		const config = { ...browser, mode: options.mode ?? browser.mode };
 		const surfaceGating = {
 			projectTrusted: layers.trust === true,
@@ -631,6 +635,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		args: unknown,
 		execution: BrowserExecutionContext,
 	): Promise<DurableToolResult> {
+		active();
 		const params = parseBrowserToolArgs(args);
 		const parsed = parseArgv(
 			params.args,
@@ -641,13 +646,17 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 				`Unsupported wait option ${parsed.unsupportedWaitTimeout}. Use "--timeout <ms>" instead.`,
 			);
 		}
-		const loaded = await load(execution);
-		const { machine, root, state } = loaded;
+		const machine = useMachine(options, execution);
+		if (!machine.processRunner && !machine.env.exec) {
+			throw new Error("Supply a BrowserProcessRunner or an ExecutionEnv with exec.");
+		}
 		await requireStdin(
 			machine,
 			params.stdin,
 			resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
 		);
+		const loaded = await load(execution, machine);
+		const { root, state } = loaded;
 		const call = { machine, rootId: root.id, params, parsed };
 		if (
 			parsed.isInspection ||
@@ -664,14 +673,16 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		args: unknown,
 		execution: BrowserExecutionContext,
 	): Promise<DurableToolResult> {
-		const { machine, search: config } = await queue(async () => {
-			const loaded = await load(execution);
-			await roots.save(loaded.root, loaded.state, execution);
-			return loaded;
-		});
+		active();
+		const machine = useMachine(options, execution);
 		if (!machine.fetcher) {
 			throw new Error("Web search requires a BrowserFetcher on this machine.");
 		}
+		const { search: config } = await queue(async () => {
+			const loaded = await load(execution, machine);
+			await roots.save(loaded.root, loaded.state, execution);
+			return loaded;
+		});
 		return executeEnvWebSearch(args, {
 			...machine,
 			fetcher: machine.fetcher,

@@ -277,6 +277,102 @@ await test("machine movement detaches with the old capability, forgets fresh and
 	assert.equal(b.hostCloses, 1);
 });
 
+await test("failed capability preflights on another machine leave the active machine's browser and state intact", async (t) => {
+	const a = new Remote(await temp(t), "machine:a");
+	const b = new Remote(await temp(t), "machine:b");
+	const r = runtime(t, { trust: (cwd) => cwd === a.cwd, env: { EXA_API_KEY: "configured" } });
+	success(await r.executeBrowser({ args: ["get", "title"], profile: "work" }, a.context));
+	success(await r.executeBrowser({ args: ["get", "title"], sessionMode: "fresh" }, a.context));
+	const before = r.getLogicalState();
+	assert.equal(before?.lastMachineId, "machine:a");
+	assert.equal(before.tabMarker?.hasAttachedTab, true);
+	assert.ok(before.activeFreshSession !== undefined);
+	assert.equal(a.hostCloses, 0);
+
+	// 1. Official Pi 1.12.0 NodeExecutionEnv on machine B (no processRunner) rejects stdin before load()/cleanup().
+	const officialDrop = await r.executeBrowser(
+		{ args: ["batch", "--bail"], stdin: '[["get","title"]]' },
+		{ api: { env: b, conversationId: 1 }, context },
+	);
+	assert.equal(officialDrop.isError, true);
+	assert.match(plain(officialDrop), /ShellExecOptions\.stdin.*supportsStdin/u);
+	assert.equal(a.hostCloses, 0);
+	assert.deepEqual(r.getLogicalState(), before);
+
+	// 2. Runner with supportsStdin: false on machine B rejects stdin before load()/cleanup().
+	const noStdinRunner = await r.executeBrowser(
+		{ args: ["eval", "--stdin"], stdin: "document.title" },
+		{
+			...b.context,
+			capabilities: {
+				...b.context.capabilities,
+				processRunner: { ...b.runner, supportsStdin: false },
+			},
+		},
+	);
+	assert.equal(noStdinRunner.isError, true);
+	assert.match(plain(noStdinRunner), /supportsStdin/u);
+	assert.equal(a.hostCloses, 0);
+	assert.deepEqual(r.getLogicalState(), before);
+
+	// 3. Machine B lacking both processRunner and env.exec rejects before load()/cleanup().
+	const noExecEnv = Object.assign(new Remote(await temp(t), "machine:c"), { exec: undefined });
+	const noExec = await r.executeBrowser(
+		{ args: ["get", "title"] },
+		{ api: { env: noExecEnv, conversationId: 1 }, context },
+	);
+	assert.equal(noExec.isError, true);
+	assert.match(plain(noExec), /ExecutionEnv with exec/u);
+	assert.equal(a.hostCloses, 0);
+	assert.deepEqual(r.getLogicalState(), before);
+
+	// 4. Web search on machine B without a BrowserFetcher rejects before load()/cleanup().
+	const noFetcher = await r.executeWebSearch(
+		{ query: "pi" },
+		{ api: { env: b, conversationId: 1 }, context },
+	);
+	assert.equal(noFetcher.isError, true);
+	assert.match(plain(noFetcher), /BrowserFetcher/u);
+	assert.equal(a.hostCloses, 0);
+	assert.deepEqual(r.getLogicalState(), before);
+
+	// 5. Cancellation during target config loading (even when the config read resolves normally)
+	//    rejects before detaching machine A.
+	const cancelController = new AbortController();
+	const cancelReason = new Error("cancelled during target config load");
+	const originalReadTextFile = b.readTextFile.bind(b);
+	b.readTextFile = async (path, ctx) => {
+		if (!cancelController.signal.aborted) {
+			cancelController.abort(cancelReason);
+			return { ok: true, value: "{}" };
+		}
+		return originalReadTextFile(path, ctx);
+	};
+	try {
+		const cancelled = await r.executeBrowser(
+			{ args: ["get", "title"] },
+			{
+				...b.context,
+				context: { abortSignal: cancelController.signal },
+				capabilities: { ...b.context.capabilities, homeDir: b.cwd },
+			},
+		);
+		assert.equal(cancelled.isError, true);
+		assert.equal(plain(cancelled), cancelReason.message);
+		assert.equal(a.hostCloses, 0);
+		assert.deepEqual(r.getLogicalState(), before);
+	} finally {
+		b.readTextFile = originalReadTextFile;
+	}
+
+	// 6. Machine A's session is still alive and reusable; a valid move to machine B detaches machine A once.
+	success(await r.executeBrowser({ args: ["get", "title"] }, a.context));
+	assert.equal(a.hostCloses, 0);
+	success(await r.executeBrowser({ args: ["get", "title"] }, b.context));
+	assert.equal(a.hostCloses, 1);
+	assert.equal(r.getLogicalState()?.lastMachineId, "machine:b");
+});
+
 await test("tab_gone and pre-dispatch stale CDP failures replay exactly once for read-only calls, never ambiguous failures", async (t) => {
 	const env = new Remote(await temp(t));
 	const r = runtime(t);
