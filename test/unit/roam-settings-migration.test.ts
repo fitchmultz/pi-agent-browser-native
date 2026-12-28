@@ -59,6 +59,7 @@ function oldSettings(pattern: RegExp) {
 		params: {},
 		members: {
 			set: method(obj({ thing: AgentBrowserId, input: Input })),
+			get: method(obj({ thing: AgentBrowserId }), Input),
 		},
 	});
 	const facet = chordFacet<Principal>((host) => {
@@ -69,6 +70,12 @@ function oldSettings(pattern: RegExp) {
 					self.tx(async (tx) => {
 						tx.put(rows, { thing, input });
 						return null;
+					}, ctx),
+				get: ({ thing }, ctx) =>
+					self.tx(async (tx) => {
+						const row = await tx.get(rows, { thing });
+						assert.ok(row);
+						return row.input;
 					}, ctx),
 			};
 		});
@@ -104,6 +111,30 @@ async function seedOldStore(
 		assert.ok(recorded);
 		assert.equal(recorded.version, 1);
 		assert.equal(recorded.fingerprint, expectedFingerprint);
+	} finally {
+		await host.close(context);
+		await store.close(context);
+	}
+}
+
+async function oldRow(path: string, pattern: RegExp): Promise<BrowserInput> {
+	const { facet, OldStore } = oldSettings(pattern);
+	const store = await openStore(sqliteBackend(await openNodeSqliteDatabase(path)), context);
+	const host = createChordHost({
+		address: Server(),
+		principal: { kind: "server" },
+		store,
+		onError: (error) => assert.fail(error.kind),
+	});
+	try {
+		const loaded = await host.load([{ name: "old-settings", facet }], context);
+		assert.deepEqual(loaded.failed, []);
+		const old = await host.get(OldStore, {}, context);
+		try {
+			return await old.get({ thing: seededThing }, context);
+		} finally {
+			old.release();
+		}
 	} finally {
 		await host.close(context);
 		await store.close(context);
@@ -228,10 +259,16 @@ await test("unknown v1 settings definitions stay refused with their data untouch
 	const { Rows } = oldSettings(unknownPattern);
 	assert.notEqual(Rows.fingerprint, LEGACY_FINGERPRINT);
 	assert.notEqual(Rows.fingerprint, WIDE_FINGERPRINT);
-	const { server, sqlitePath } = await seededServer(t, unknownPattern, Rows.fingerprint, {
+	const seededInput: BrowserInput = {
 		...DEFAULTS,
 		sharedProfile: "other",
-	});
+	};
+	const { server, sqlitePath } = await seededServer(
+		t,
+		unknownPattern,
+		Rows.fingerprint,
+		seededInput,
+	);
 	try {
 		assert.ok(
 			server.errors.some(
@@ -252,6 +289,7 @@ await test("unknown v1 settings definitions stay refused with their data untouch
 		const recorded = await recordedTable(sqlitePath);
 		assert.equal(recorded.version, 1);
 		assert.equal(recorded.fingerprint, Rows.fingerprint);
+		assert.deepEqual(await oldRow(sqlitePath, unknownPattern), seededInput);
 	} finally {
 		await server.close(context);
 	}
