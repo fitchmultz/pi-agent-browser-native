@@ -53,6 +53,7 @@ import { machineCapabilities } from "../../roam/machine.ts";
 import server, { AgentBrowserStore } from "../../roam/server.ts";
 import * as ui from "../../roam/settings.tsx";
 import { BROWSER_NAMESPACE, forTranscript, searchAvailable } from "../../roam/worker.ts";
+import { installedTool } from "../../node_modules/@earendil-works/pi-roam/dist/plugins/harness/installed-tool.js";
 import { heldOf } from "../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/access.js";
 
 // Node has no CSS loader. Keep the real card components and Elanor markup in these server renders.
@@ -309,6 +310,7 @@ async function loadedWorker(t: TestContext) {
 	const config = join(dir, "config.json");
 	environment(t, {
 		HOME: dir,
+		TMPDIR: dir,
 		EXA_API_KEY: "fixture",
 		BRAVE_API_KEY: undefined,
 		PI_AGENT_BROWSER_GLOBAL_CONFIG: config,
@@ -363,18 +365,9 @@ function browserPart(
 }
 
 function installedExtension(extension: sdk.Extension): sdk.Extension {
-	return {
-		...extension,
-		...(extension.tools === undefined
-			? {}
-			: {
-					tools: extension.tools.map((tool) =>
-						"direct" in tool && tool.direct === true
-							? tool
-							: { ...tool, deferred: true, callers: ["tools"] as const },
-					),
-				}),
-	};
+	return extension.tools === undefined
+		? extension
+		: { ...extension, tools: extension.tools.map(installedTool) };
 }
 
 function extensionToolNames(extension: sdk.Extension | undefined): string[] {
@@ -423,8 +416,8 @@ function makeHeld(
 async function invoke(
 	extension: sdk.Extension | undefined,
 	dir: string,
-	tool: string,
-	args: Record<string, string | string[]>,
+	tool: "codemode" | "agent_browser_web_search",
+	args: Record<string, string>,
 	cwd = dir,
 	restart?: { file: string; remote: boolean },
 ) {
@@ -432,9 +425,12 @@ async function invoke(
 	const faux = sdk.fauxProvider({ provider: "roam-test", tokensPerSecond: 1_000_000 });
 	models.setProvider(faux.provider);
 	const registry = sdk.createRegistry();
-	if (extension !== undefined) {
-		registry.install(extension);
+	const sandbox = tool === "codemode" ? new sdk.CodemodeSandbox() : undefined;
+	if (sandbox) {
+		registry.install(sdk.createCodemodeExtension({ sandbox, models: false }));
 	}
+	assert.ok(extension);
+	registry.install(installedExtension(extension));
 	const Env = restart?.remote === true ? Remote : sdk.NodeExecutionEnv;
 	const env = new Env({ cwd: dir });
 	const harness = await sdk.Harness.open(
@@ -456,13 +452,20 @@ async function invoke(
 		const doc = durable.createAgentBrowserStateDoc((definition) => sdk.defineDoc(definition));
 		const saved = await harness.snapshot(doc, conversation.id, context);
 		const entries = await conversation.entries({}, 100, undefined, context);
+		const result = entries.items.find((item) => sdk.ToolResultEntry.is(item))?.model?.[0];
+		assert.equal(result?.role, "toolResult");
 		return {
 			id: conversation.id,
-			output: JSON.stringify(entries.items),
+			output: result.content
+				.filter((block) => block.type === "text")
+				.map((block) => block.text)
+				.join(""),
+			images: result.content.filter((block) => block.type === "image"),
 			state: durable.parseLogicalState(saved?.state),
 		};
 	} finally {
 		await harness.close(context);
+		await sandbox?.close();
 	}
 }
 
@@ -525,10 +528,13 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			}
 			const stdin = "document.title";
 			const file = join(dir, "session.sqlite");
-			const evaluate = { args: ["eval", "--stdin"], stdin };
+			const evaluate = {
+				code: `return await tools.agent_browser({ args: ["eval", "--stdin"], stdin: ${JSON.stringify(stdin)} });`,
+			};
 			const local = { file, remote: false };
-			const first = await invoke(initial.extension, dir, "agent_browser", evaluate, dir, local);
+			const first = await invoke(initial.extension, dir, "codemode", evaluate, dir, local);
 			assert.match(first.output, /Browser fixture/u);
+			assert.doesNotMatch(first.output, /"images":/u);
 			assert.equal(first.state?.sessionNamespace, session);
 			assert.deepEqual(machine.writes, [stdin]);
 			await worker.close(context);
@@ -541,15 +547,20 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			const png =
 				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 			await writeFile(shot, Buffer.from(png, "base64"));
-			const screenshot = { args: ["screenshot", shot] };
+			const screenshot = {
+				code: `const result = await tools.agent_browser({ args: ["screenshot", ${JSON.stringify(shot)}] });
+					for (const block of result.images) image(block);`,
+			};
 			const moved = { file, remote: true };
-			const image = await invoke(initial.extension, dir, "agent_browser", screenshot, dir, moved);
+			const image = await invoke(initial.extension, dir, "codemode", screenshot, dir, moved);
 			assert.equal(image.id, first.id);
 			assert.equal(image.state?.rootId, first.state.rootId);
 			assert.equal(image.state.lastMachineId, "remote");
 			assert.equal(image.state.routeGeneration, first.state.routeGeneration + 1);
-			assert.ok(
-				image.output.includes(JSON.stringify({ type: "image", data: png, mimeType: "image/png" })),
+			assert.deepEqual(
+				image.images,
+				[{ type: "image", data: png, mimeType: "image/png" }],
+				image.output,
 			);
 			await writeFile(
 				config,
@@ -591,11 +602,11 @@ await test("real worker facet follows live switches, routes Durable calls to the
 				await mkdir(profile, { recursive: true });
 				await writeFile(join(profile, "DevToolsActivePort"), "9888\n/devtools/browser/fixture");
 				await store.setSettings({ thing, change: { defaultMode: "shared", sharedProfile } }, ctx);
-				const getTitle = { args: ["get", "title"] };
+				const getTitle = { code: 'return await tools.agent_browser({ args: ["get", "title"] });' };
 				const shared = await invoke(
 					(await give()).extension,
 					dir,
-					"agent_browser",
+					"codemode",
 					getTitle,
 					dir,
 					local,

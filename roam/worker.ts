@@ -89,7 +89,11 @@ const BROWSER_TOOLS_EXTENSION = agentBrowserPlugin.id("tools");
 export const BROWSER_NAMESPACE = {
 	name: "fitchmultz__agent_browser",
 	description: "Browser automation and web research.",
-	instructions: [BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES].join("\n"),
+	instructions: [
+		BROWSER_PROMPT_SNIPPET,
+		...BROWSER_PROMPT_GUIDELINES,
+		"Show screenshots with `for (const block of result.images ?? []) image(block)` instead of printing base64.",
+	].join("\n"),
 } as const;
 const BROWSER_CODEMODE_POINTER =
 	'Browser automation (`agent_browser`) is available via code mode: call `api("fitchmultz__agent_browser")` for usage and schema.';
@@ -119,10 +123,16 @@ function checkAccess(tool: Tool, held: Held, inEffect: boolean) {
 }
 
 function codeModeReply(result: DurableToolResult): CodeModeReply<JsonValue> {
-	if (result.isError || result.structuredOutput === undefined) {
+	const { structuredOutput } = result;
+	if (!isRecord(structuredOutput)) {
 		return { ...result, isError: true };
 	}
-	return { ...result, isError: false, structuredOutput: result.structuredOutput };
+	// Nested calls receive only structuredOutput, including for batches with multiple screenshots.
+	const images = result.output.filter((block) => block.type === "image");
+	const value = images.length === 0 ? structuredOutput : { ...structuredOutput, images };
+	return result.isError
+		? { ...result, isError: true, structuredOutput: value }
+		: { ...result, isError: false, structuredOutput: value };
 }
 
 type GuardedExecute = (

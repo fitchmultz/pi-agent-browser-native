@@ -55,6 +55,19 @@ export const BROWSER_TOOL_OUTPUT_SCHEMA = {
 		error: { type: "string" },
 		outputPath: { type: "string" },
 		screenshotPath: { type: "string" },
+		images: {
+			type: "array",
+			description: "Screenshot blocks for image() in Roam code mode.",
+			items: {
+				type: "object",
+				required: ["type", "data", "mimeType"],
+				properties: {
+					type: { type: "string", const: "image" },
+					data: { type: "string" },
+					mimeType: { type: "string" },
+				},
+			},
+		},
 	},
 } as const;
 
