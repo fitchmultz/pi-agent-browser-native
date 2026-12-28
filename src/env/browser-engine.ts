@@ -642,7 +642,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		}
 		const loaded = await load(execution);
 		const { machine, root, state } = loaded;
-		requireStdin(machine, params.stdin);
+		await requireStdin(machine, params.stdin);
 		const call = { machine, rootId: root.id, params, parsed };
 		if (
 			parsed.isInspection ||

@@ -96,6 +96,7 @@ Install with `npm install pi-agent-browser-native` and import from `pi-agent-bro
 - `createAgentBrowserStateDoc(defineDoc)` defines the conversation-scoped logical state document (`kind: "pi.agent-browser.state"`, `version: 1`, `scope: "conversation"`, `history: "latest"`, `fork: "initial"`).
 - `createAgentBrowserDurableExtension(options)` accepts `stateDoc` and returns a `DurableExtension` ready for `registry.install(ext)` with `tools`, prompt `sections`, `runtime`, `getLogicalState()`, and `dispose()`.
 - `createAgentBrowserDurableExtensionForEnv(env, cwd, options, context)` probes the target `DurableExecutionEnv` to decide whether `agent_browser_web_search` should be registered.
+- `batch` and `eval --stdin` use `ShellExecOptions.stdin` directly when the `ExecutionEnv` client and any `pi-env` daemon both support stdin piping (`execStdin` on the daemon). Fitch Pi’s `NodeExecutionEnv` supports it. Official Pi 1.12.0’s `NodeExecutionEnv` and `RemoteExecutionEnv` return an actionable error unless you supply a `BrowserProcessRunner` with `supportsStdin: true`.
 - `shutdownAgentBrowser(target)` (or `await ext.dispose()`) releases managed leases and cleans up owned browser sessions.
 
 ### Pi Roam plugin

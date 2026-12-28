@@ -7,7 +7,7 @@ import type {
 } from "../portable/env-types.js";
 import { resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
 import type { ParsedArgv } from "../portable/argv.js";
-import type { BrowserToolArgs } from "../portable/schemas.js";
+import { isRecord, type BrowserToolArgs } from "../portable/schemas.js";
 
 export interface Machine extends BrowserMachineCapabilities {
 	readonly env: DurableExecutionEnv;
@@ -33,8 +33,19 @@ export function combineSignals(
 	return AbortSignal.any(active);
 }
 export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
-	const context: DurableContext = { abortSignal };
-	Object.setPrototypeOf(context, machine.context);
+	if (machine.context.abortSignal === abortSignal) {
+		return machine;
+	}
+	// Chord getters and methods must access private fields on the original context.
+	const context = new Proxy(machine.context, {
+		get(target, prop): unknown {
+			if (prop === "abortSignal") {
+				return abortSignal;
+			}
+			const value: unknown = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 	return { ...machine, context };
 }
 export function withLockMachine(
@@ -51,12 +62,160 @@ export function cleanupMachine(machine: Machine, lockSignal?: AbortSignal): Mach
 		...(machine.cleanupRunner ? { processRunner: machine.cleanupRunner } : {}),
 	};
 }
-export function requireStdin(machine: Machine, stdin: string | undefined): void {
-	const selected = machine.processRunner ?? machine.env;
-	if (stdin !== undefined && selected.supportsStdin !== true) {
+const RUNNER_HINT =
+	"Supply a BrowserProcessRunner with supportsStdin: true for batch or eval --stdin.";
+const NO_STDIN = "This ExecutionEnv does not support ShellExecOptions.stdin. " + RUNNER_HINT;
+const STDIN_PROBE_TOKEN = "pi-agent-browser-stdin-probe";
+const stdinSupportCache = new WeakMap<DurableExecutionEnv, boolean>();
+const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Promise<boolean>>();
+
+function hasDaemonInfo(
+	env: unknown,
+): env is { connection: { info: (signal?: AbortSignal) => unknown } } {
+	return isRecord(env) && isRecord(env.connection) && typeof env.connection.info === "function";
+}
+
+async function daemonSupportsStdin({ env, context }: Machine): Promise<boolean | undefined> {
+	if (!hasDaemonInfo(env)) {
+		return undefined;
+	}
+	// Connection.info tracks the live daemon, including reconnects and upgrades.
+	const signal = context.abortSignal;
+	let info: unknown;
+	try {
+		info = await env.connection.info(signal);
+	} catch (error) {
+		signal?.throwIfAborted();
+		throw error;
+	}
+	signal?.throwIfAborted();
+	if (isRecord(info)) {
+		if (Array.isArray(info.features)) {
+			return info.features.includes("execStdin");
+		}
+		if (typeof info.protocol === "number") {
+			return false;
+		}
+	}
+	return undefined;
+}
+
+async function isWindowsTarget({ env, cwd, context }: Machine): Promise<boolean> {
+	if (env.os !== undefined) {
+		return env.os === "win32";
+	}
+	const resolved = await env.absolutePath(cwd, context);
+	return /^(?:[a-z]:[\\/]|\\\\)/iu.test(resolved.ok ? resolved.value : cwd);
+}
+
+async function probeStdin(machine: Machine): Promise<boolean> {
+	async function probe(argv: string[]): Promise<BrowserProcessResult> {
+		const result = await exec(machine, {
+			argv,
+			cwd: machine.cwd,
+			timeoutMs: 5_000,
+			stdin: `${STDIN_PROBE_TOKEN}\n`,
+		});
+		if (result.aborted) {
+			throw new Error("Aborted while probing ExecutionEnv stdin support.");
+		}
+		if (result.timedOut) {
+			throw new Error("ExecutionEnv stdin probe timed out. " + RUNNER_HINT);
+		}
+		return result;
+	}
+	const windows = await isWindowsTarget(machine);
+	let result = await probe(windows ? ["findstr", "^"] : ["cat"]);
+	if (result.spawnError !== undefined && !/stdin/iu.test(result.spawnError)) {
+		const cwdExists = await machine.env.exists(machine.cwd, machine.context);
+		if (cwdExists.ok && !cwdExists.value) {
+			throw new Error(result.spawnError);
+		}
+		if (!windows) {
+			result = await probe(["/bin/sh", "-c", 'IFS= read -r line && printf "%s\\n" "$line" || :']);
+		}
+	}
+	if (
+		windows &&
+		result.spawnError === undefined &&
+		result.exitCode === 1 &&
+		result.stdout === "" &&
+		result.stderr === ""
+	) {
+		// findstr reports no matching lines on empty stdin.
+		stdinSupportCache.set(machine.env, false);
+		return false;
+	}
+	if (result.spawnError !== undefined || result.exitCode !== 0) {
+		const reason = result.spawnError ?? `exit code ${String(result.exitCode)}`;
+		throw new Error(`ExecutionEnv stdin probe failed: ${reason}. ${RUNNER_HINT}`);
+	}
+	const supported = result.stdout.trim() === STDIN_PROBE_TOKEN;
+	stdinSupportCache.set(machine.env, supported);
+	return supported;
+}
+
+async function sharedStdinProbe(machine: Machine): Promise<boolean> {
+	const { env, context } = machine;
+	const signal = context.abortSignal;
+	signal?.throwIfAborted();
+	const cached = stdinSupportCache.get(env);
+	if (cached !== undefined) {
+		return cached;
+	}
+	let pending = stdinProbeInFlight.get(env);
+	if (!pending) {
+		// Callers cancel their own wait, never another runtime's probe.
+		pending = Promise.resolve()
+			.then(() => probeStdin(withSignal(machine, undefined)))
+			.finally(() => {
+				stdinProbeInFlight.delete(env);
+			});
+		void pending.catch(() => undefined);
+		stdinProbeInFlight.set(env, pending);
+	}
+	if (!signal) {
+		return pending;
+	}
+	const aborted = Promise.withResolvers<never>();
+	const onAbort = () => aborted.reject(signal.reason);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		return await Promise.race([pending, aborted.promise]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+export async function requireStdin(machine: Machine, stdin: string | undefined): Promise<void> {
+	if (stdin === undefined) {
+		return;
+	}
+	machine.context.abortSignal?.throwIfAborted();
+	const { processRunner, env } = machine;
+	if (processRunner !== undefined) {
+		if (processRunner.supportsStdin !== true) {
+			throw new Error("The selected process runner does not support stdin. " + RUNNER_HINT);
+		}
+		return;
+	}
+	if (!env.exec) {
+		throw new Error("Supply a BrowserProcessRunner or an ExecutionEnv with exec.");
+	}
+	if (env.supportsStdin === true) {
+		return;
+	}
+	if (env.supportsStdin === false) {
+		throw new Error(NO_STDIN);
+	}
+	if ((await daemonSupportsStdin(machine)) === false) {
 		throw new Error(
-			"The selected process runner does not support stdin. Supply a BrowserProcessRunner with supportsStdin: true for batch or eval --stdin.",
+			"The pi-env daemon lacks the execStdin feature. Update the daemon or supply a BrowserProcessRunner with supportsStdin: true.",
 		);
+	}
+	// Even a capable daemon can be paired with a client that ignores options.stdin.
+	if (!(await sharedStdinProbe(machine))) {
+		throw new Error(NO_STDIN);
 	}
 }
 export async function exec(
@@ -77,7 +236,7 @@ export async function exec(
 			timeout: options.timeoutMs / 1000,
 			...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
 			onOutput: (chunk, _ctx, info) => {
-				if (info.stream === "stderr") {
+				if (info?.stream === "stderr") {
 					stderr += chunk;
 				} else {
 					stdout += chunk;
@@ -111,7 +270,7 @@ export async function run(
 	stdin?: string,
 	defaults: Record<string, string> = {},
 ): Promise<BrowserProcessResult> {
-	requireStdin(machine, stdin);
+	await requireStdin(machine, stdin);
 	const signal = machine.context.abortSignal;
 	signal?.throwIfAborted();
 	const env: Record<string, string> = { ...defaults };
