@@ -466,11 +466,13 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	): Promise<Loaded> {
 		active();
 		const { api, context } = execution;
+		context.abortSignal?.throwIfAborted();
 		const root = await roots.resolve(api.conversationId, api, context);
 		const previous = roots.stateFor(root);
 		const moved = isCrossMachineMove(previous, machine.env.id);
 		const layers = configured(machine, options);
 		const { browser, webSearch: search } = await loadEnvConfig(layers);
+		context.abortSignal?.throwIfAborted();
 		await cleanup((binding) => binding.rootId === root.id && binding.machineId !== machine.env.id);
 		const config = { ...browser, mode: options.mode ?? browser.mode };
 		const surfaceGating = {

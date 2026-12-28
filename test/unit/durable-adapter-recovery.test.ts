@@ -336,7 +336,36 @@ await test("failed capability preflights on another machine leave the active mac
 	assert.equal(a.hostCloses, 0);
 	assert.deepEqual(r.getLogicalState(), before);
 
-	// 5. Machine A's session is still alive and reusable; a valid move to machine B detaches machine A once.
+	// 5. Cancellation during target config loading (even when the config read resolves normally)
+	//    rejects before detaching machine A.
+	const cancelController = new AbortController();
+	const cancelReason = new Error("cancelled during target config load");
+	const originalReadTextFile = b.readTextFile.bind(b);
+	b.readTextFile = async (path, ctx) => {
+		if (!cancelController.signal.aborted) {
+			cancelController.abort(cancelReason);
+			return { ok: true, value: "{}" };
+		}
+		return originalReadTextFile(path, ctx);
+	};
+	try {
+		const cancelled = await r.executeBrowser(
+			{ args: ["get", "title"] },
+			{
+				...b.context,
+				context: { abortSignal: cancelController.signal },
+				capabilities: { ...b.context.capabilities, homeDir: b.cwd },
+			},
+		);
+		assert.equal(cancelled.isError, true);
+		assert.equal(plain(cancelled), cancelReason.message);
+		assert.equal(a.hostCloses, 0);
+		assert.deepEqual(r.getLogicalState(), before);
+	} finally {
+		b.readTextFile = originalReadTextFile;
+	}
+
+	// 6. Machine A's session is still alive and reusable; a valid move to machine B detaches machine A once.
 	success(await r.executeBrowser({ args: ["get", "title"] }, a.context));
 	assert.equal(a.hostCloses, 0);
 	success(await r.executeBrowser({ args: ["get", "title"] }, b.context));
