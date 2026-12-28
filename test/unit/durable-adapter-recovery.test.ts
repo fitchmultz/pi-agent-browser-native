@@ -22,7 +22,13 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import * as adapter from "../../src/durable/index.js";
 import { canReattach, reportsUnexpectedLaunch } from "../../src/portable/tab-sync.js";
 import { parseArgv } from "../../src/portable/argv.js";
-import { current, DURABLE_TABS_DIR, hash, markerAddress } from "../../src/env/markers.js";
+import {
+	current,
+	DURABLE_TABS_DIR,
+	hash,
+	markerAddress,
+	withInventory,
+} from "../../src/env/markers.js";
 
 const fixtures = await mkdtemp(join(tmpdir(), "piab-durable-"));
 
@@ -947,16 +953,107 @@ await test("a pre-allocated fence overtaken before lock acquisition retries at a
 	}
 	// Worker 1 detects maxFence > 1, releases invLock, and retries at fence 3.
 	success(await firstCall);
-	const fences = new Set(await readdir(fenceDir));
-	assert.ok(fences.has("f-0000000000000001"));
-	assert.ok(fences.has("f-0000000000000002"));
-	assert.ok(fences.has("f-0000000000000003"));
+	assert.deepEqual(await readdir(fenceDir), ["f-0000000000000003"]);
 	const files = await env.markerFiles();
 	const fileA = files.find((name) => name.startsWith(rootA + "."));
 	const fileB = files.find((name) => name.startsWith(rootB + "."));
 	assert.ok(fileA !== undefined && fileB !== undefined);
 	assert.match(fileB, /\.g0000000000000002-/u);
 	assert.match(fileA, /\.g0000000000000003-/u);
+});
+
+await test("fence reservations stay O(1) bounded across sequential, concurrent, and stalled allocations", async (t) => {
+	const env = new Remote(await temp(t));
+	const address = await markerAddress(
+		{ env, context, cwd: env.cwd },
+		env.profileRoot,
+		"pi-root-fences",
+		"pi-root-fences",
+		"owner-1",
+	);
+	const fenceDir = join(env.directory, ".fences", hash(env.id));
+	const seen: number[] = [];
+	for (let i = 0; i < 16; i++) {
+		const fence = await withInventory(address, async (lease) => lease.fence);
+		seen.push(fence);
+	}
+	assert.deepEqual(
+		seen,
+		Array.from({ length: 16 }, (_v, idx) => idx + 1),
+	);
+	assert.deepEqual(await readdir(fenceDir), ["f-0000000000000016"]);
+
+	// Concurrent contenders all receive strictly distinct fences above 16 and compact back to O(1).
+	const concurrent = await Promise.all(
+		Array.from({ length: 6 }, () => withInventory(address, async (lease) => lease.fence)),
+	);
+	const unique = new Set(concurrent);
+	assert.equal(unique.size, 6);
+	for (const fence of concurrent) {
+		assert.ok(fence > 16);
+	}
+	const afterConcurrent = await readdir(fenceDir);
+	assert.equal(afterConcurrent.length, 1);
+	const highWater = Number(afterConcurrent[0]?.slice(2));
+	assert.ok(highWater >= Math.max(...concurrent));
+
+	// A contender stalled before reserving a now-compacted lower fence cleans it up and advances past high-water.
+	const staleFence = highWater + 1;
+	const nextFence = highWater + 3;
+	const targetSlot = join(fenceDir, "f-" + String(staleFence).padStart(16, "0"));
+	const nextSlot = join(fenceDir, "f-" + String(nextFence).padStart(16, "0"));
+	const staleOwnerToken = `owner-f${String(staleFence)}-`;
+	const stalledAtCreate = Promise.withResolvers<boolean>();
+	const releaseStalled = Promise.withResolvers<boolean>();
+	const events: string[] = [];
+	let intercepted = false;
+	let recording = false;
+	const createDir = env.createDir.bind(env);
+	const removeFile = env.remove.bind(env);
+	const writeText = env.writeFile.bind(env);
+	env.createDir = async (dirPath, opts, ctx) => {
+		if (!intercepted && dirPath === targetSlot) {
+			intercepted = true;
+			stalledAtCreate.resolve(true);
+			await releaseStalled.promise;
+		}
+		if (recording && dirPath === targetSlot) {
+			events.push("create:stale");
+		}
+		if (recording && dirPath === nextSlot) {
+			events.push("create:next");
+		}
+		return createDir(dirPath, opts, ctx);
+	};
+	env.remove = async (targetPath, opts, ctx) => {
+		if (recording && targetPath === targetSlot) {
+			events.push("remove:stale");
+		}
+		return removeFile(targetPath, opts, ctx);
+	};
+	env.writeFile = async (targetPath, content, ctx) => {
+		if (recording && targetPath.includes(staleOwnerToken)) {
+			events.push("write:stale-owner");
+		}
+		return writeText(targetPath, content, ctx);
+	};
+	const stalledAcquire = withInventory(address, async (lease) => lease.fence);
+	try {
+		await stalledAtCreate.promise;
+		// Advance two more acquisitions so targetSlot is allocated and then compacted away.
+		const firstAhead = await withInventory(address, async (lease) => lease.fence);
+		const secondAhead = await withInventory(address, async (lease) => lease.fence);
+		assert.equal(firstAhead, staleFence);
+		assert.equal(secondAhead, highWater + 2);
+		assert.deepEqual(await readdir(fenceDir), ["f-" + String(highWater + 2).padStart(16, "0")]);
+		recording = true;
+	} finally {
+		releaseStalled.resolve(true);
+	}
+	const resumedFence = await stalledAcquire;
+	assert.equal(resumedFence, nextFence);
+	assert.deepEqual(await readdir(fenceDir), ["f-" + String(resumedFence).padStart(16, "0")]);
+	assert.deepEqual(events, ["create:stale", "remove:stale", "create:next"]);
 });
 
 await test("stale and corrupt inventory locks recover; a live foreign lease stays intact", async (t) => {

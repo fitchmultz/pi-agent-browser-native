@@ -246,6 +246,10 @@ async function verifySoleOwner(
 	}
 	return true;
 }
+interface FenceEntry {
+	readonly name: string;
+	readonly fence: number;
+}
 async function readFenceDir(
 	machine: Machine,
 	directory: string,
@@ -254,6 +258,7 @@ async function readFenceDir(
 	readonly fenceDir: string;
 	readonly exists: boolean;
 	readonly maxFence: number;
+	readonly entries: FenceEntry[];
 }> {
 	const { env, context } = machine;
 	const fenceDir = await join(env, context, directory, ".fences", name);
@@ -262,20 +267,38 @@ async function readFenceDir(
 		if (listed.error.code !== "not_found" && unwrap(await env.exists(fenceDir, context))) {
 			throw new Error(listed.error.message);
 		}
-		return { fenceDir, exists: false, maxFence: 0 };
+		return { fenceDir, exists: false, maxFence: 0, entries: [] };
 	}
 	let maxFence = 0;
+	const entries: FenceEntry[] = [];
 	for (const file of listed.value) {
 		const match = /^f-(\d+)$/u.exec(file.name);
 		if (!match) {
 			continue;
 		}
 		const parsed = Number(match[1]);
-		if (Number.isSafeInteger(parsed) && parsed > maxFence) {
-			maxFence = parsed;
+		if (Number.isSafeInteger(parsed)) {
+			entries.push({ name: file.name, fence: parsed });
+			if (parsed > maxFence) {
+				maxFence = parsed;
+			}
 		}
 	}
-	return { fenceDir, exists: true, maxFence };
+	return { fenceDir, exists: true, maxFence, entries };
+}
+async function compactOlderFences(
+	machine: Machine,
+	fenceDir: string,
+	entries: readonly FenceEntry[],
+	keepFence: number,
+): Promise<void> {
+	const { env, context } = cleanupMachine(machine);
+	for (const entry of entries) {
+		if (entry.fence < keepFence) {
+			const oldPath = await join(env, context, fenceDir, entry.name);
+			await env.remove(oldPath, { recursive: true, force: true }, context).catch(() => undefined);
+		}
+	}
 }
 async function allocateFence(
 	machine: Machine,
@@ -297,13 +320,24 @@ async function allocateFence(
 		context.abortSignal?.throwIfAborted();
 		const candidatePath = await join(env, context, state.fenceDir, "f-" + formatFence(candidate));
 		const created = await env.createDir(candidatePath, { recursive: false }, context);
-		if (created.ok) {
-			return candidate;
+		if (!created.ok) {
+			if (!isAlreadyExistsError(created.error)) {
+				throw new Error(created.error.message);
+			}
+			candidate += 1;
+			continue;
 		}
-		if (!isAlreadyExistsError(created.error)) {
-			throw new Error(created.error.message);
+		const after = await readFenceDir(machine, directory, name);
+		if (after.maxFence > candidate) {
+			const cleanupCtx = cleanupMachine(machine).context;
+			await env
+				.remove(candidatePath, { recursive: true, force: true }, cleanupCtx)
+				.catch(() => undefined);
+			candidate = after.maxFence + 1;
+			continue;
 		}
-		candidate += 1;
+		await compactOlderFences(machine, state.fenceDir, after.entries, candidate);
+		return candidate;
 	}
 }
 async function tryAcquireFencedLock(
