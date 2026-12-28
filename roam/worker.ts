@@ -4,14 +4,17 @@ import {
 	contribute,
 	defineFacet,
 	forbidden,
+	type JsonValue,
 	obj,
 	until,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import {
+	CODEMODE_TOOL_NAME,
 	chord,
 	defineDoc,
 	type ExecutionEnv,
+	type Extension,
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import { MachineProcesses, MachineFetches } from "@earendil-works/pi-roam/v1/worker/environments";
@@ -20,9 +23,13 @@ import {
 	againAll,
 	againWhen,
 	answered,
+	type CodeModeReply,
+	type CodeModeTool,
 	defineTool,
 	type DirectTool,
 	getThingWith,
+	HarnessPlugins,
+	type HarnessTool,
 	type HeldThing,
 	managedPart,
 	managedTools,
@@ -78,6 +85,14 @@ const search = {
 	structuredOutputSchema: WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
 	executionMode: "parallel",
 } as const;
+const BROWSER_TOOLS_EXTENSION = agentBrowserPlugin.id("tools");
+export const BROWSER_NAMESPACE = {
+	name: "fitchmultz__agent_browser",
+	description: "Browser automation and web research.",
+	instructions: [BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES].join("\n"),
+} as const;
+const BROWSER_CODEMODE_POINTER =
+	'Browser automation (`agent_browser`) is available via code mode: call `api("fitchmultz__agent_browser")` for usage and schema.';
 
 function allowed(held: Held, tool: Tool): boolean {
 	const use = withTicks(held.ref, "use");
@@ -103,27 +118,55 @@ function checkAccess(tool: Tool, held: Held, inEffect: boolean) {
 	};
 }
 
+function codeModeReply(result: DurableToolResult): CodeModeReply<JsonValue> {
+	if (result.isError || result.structuredOutput === undefined) {
+		return { ...result, isError: true };
+	}
+	return { ...result, isError: false, structuredOutput: result.structuredOutput };
+}
+
+type GuardedExecute = (
+	args: unknown,
+	api: Parameters<DirectTool["execute"]>[1],
+	context: Context,
+) => Promise<DurableToolResult>;
+
 function guarded(
-	tool: Tool,
+	tool: "browser",
 	held: Held,
 	check: () => void,
-	execute: DirectTool["execute"],
-): DirectTool {
+	execute: GuardedExecute,
+): CodeModeTool;
+function guarded(
+	tool: "web_search",
+	held: Held,
+	check: () => void,
+	execute: GuardedExecute,
+): DirectTool;
+function guarded(tool: Tool, held: Held, check: () => void, execute: GuardedExecute): HarnessTool {
+	const run: GuardedExecute = async (args, api, context) => {
+		if (held.ref.state.value.kind === "loading") {
+			try {
+				await until(held.ref.state, (now) => now.kind !== "loading", context);
+			} catch {
+				context.abortSignal?.throwIfAborted();
+			}
+		}
+		check();
+		return execute(args, api, context);
+	};
+	if (tool === "browser") {
+		return {
+			...browser,
+			replay: "unsafe",
+			execute: async (args, api, context) => codeModeReply(await run(args, api, context)),
+		};
+	}
 	return {
-		...(tool === "browser" ? browser : search),
+		...search,
 		direct: true,
 		replay: "unsafe",
-		execute: async (args, api, context) => {
-			if (held.ref.state.value.kind === "loading") {
-				try {
-					await until(held.ref.state, (now) => now.kind !== "loading", context);
-				} catch {
-					context.abortSignal?.throwIfAborted();
-				}
-			}
-			check();
-			return execute(args, api, context);
-		},
+		execute: run,
 	};
 }
 
@@ -293,6 +336,8 @@ export default defineFacet((host, facet) => {
 			nearest?.ref.state.value.kind === "live" ? withTicks(nearest.ref, "use") : undefined;
 		const calls = new AsyncLocalStorage<Call>();
 		const available = self.writable(hasConfiguredEnvSearchProvider(undefined, searchEnv()));
+		const installed = self.writable<readonly Extension[]>([]);
+		self.contribute(HarnessPlugins, installed);
 		const opened = self.open(
 			async () => {
 				const owner = worker.value;
@@ -343,73 +388,91 @@ export default defineFacet((host, facet) => {
 			nearest = held;
 			const use = current();
 			if (!held || !use || !held.granted.has("use")) {
+				installed.set([]);
 				return {};
 			}
 			const disabled = use.disabled.value;
 			const runtime = opened.value.runtime;
-			const tools: DirectTool[] = [];
+			const tools: HarnessTool[] = [];
 			function add(tool: Tool, source: Held) {
 				const check = () => checkAccess(tool, source, nearest?.thing === source.thing);
+				const execute: GuardedExecute = async (args, api, context) => {
+					const env = api.env;
+					if (!env) {
+						throw new Error("Choose a machine to use the browser.");
+					}
+					const capabilities = await machineCapabilities(
+						env,
+						context,
+						processes.value,
+						fetches.value,
+					);
+					if (tool === "browser") {
+						return calls.run({ ...check(), env, cwd: env.cwd, context }, async () =>
+							forTranscript(await runtime.executeBrowser(args, { api, context, capabilities })),
+						);
+					}
+					const target = { ...capabilities, envVars: searchEnv(env) };
+					const cwd =
+						"cwd" in api && typeof api.cwd === "string"
+							? api.cwd
+							: ((await api.agent(context)).cwd ?? env.cwd);
+					if (!(await runtime.hasWebSearchProvider(env, cwd, target, context))) {
+						throw forbidden("Web search isn’t set up on this machine.");
+					}
+					return calls.run({ ...check(), env, cwd, context }, async () =>
+						forTranscript(
+							await runtime.executeWebSearch(args, { api, context, capabilities: target }),
+						),
+					);
+				};
 				tools.push(
-					guarded(tool, source, check, async (args, api, context) => {
-						const env = api.env;
-						if (!env) {
-							throw new Error("Choose a machine to use the browser.");
-						}
-						const capabilities = await machineCapabilities(
-							env,
-							context,
-							processes.value,
-							fetches.value,
-						);
-						if (tool === "browser") {
-							return calls.run({ ...check(), env, cwd: env.cwd, context }, async () =>
-								forTranscript(await runtime.executeBrowser(args, { api, context, capabilities })),
-							);
-						}
-						const target = { ...capabilities, envVars: searchEnv(env) };
-						const cwd =
-							"cwd" in api && typeof api.cwd === "string"
-								? api.cwd
-								: ((await api.agent(context)).cwd ?? env.cwd);
-						if (!(await runtime.hasWebSearchProvider(env, cwd, target, context))) {
-							throw forbidden("Web search isn’t set up on this machine.");
-						}
-						return calls.run({ ...check(), env, cwd, context }, async () =>
-							forTranscript(
-								await runtime.executeWebSearch(args, { api, context, capabilities: target }),
-							),
-						);
-					}),
+					tool === "browser"
+						? guarded("browser", source, check, execute)
+						: guarded("web_search", source, check, execute),
 				);
 			}
-			if (allowed(held, "browser")) {
+			const hasBrowser = allowed(held, "browser");
+			if (hasBrowser) {
 				add("browser", held);
 			}
 			const searches = allowed(held, "web_search");
 			if (searches && available.value) {
 				add("web_search", held);
 			}
+			installed.set(
+				tools.length === 0
+					? []
+					: [
+							{
+								name: BROWSER_TOOLS_EXTENSION,
+								...(hasBrowser ? { namespace: BROWSER_NAMESPACE } : {}),
+								tools,
+								sections: [
+									{
+										key: "agent-browser",
+										render: ({ agent }) => {
+											const offered = new Set(agent.tools.map((tool) => tool.name));
+											const callable = new Set(agent.callable.map((tool) => tool.name));
+											const lines: string[] = [];
+											if (offered.has(browser.name)) {
+												lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
+											} else if (offered.has(CODEMODE_TOOL_NAME) && callable.has(browser.name)) {
+												lines.push(BROWSER_CODEMODE_POINTER);
+											}
+											if (offered.has(search.name)) {
+												lines.push(WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES);
+											}
+											return lines.length === 0 ? undefined : lines.join("\n");
+										},
+									},
+								],
+							},
+						],
+			);
 			const open = harness.value;
 			return {
-				tools,
 				...managedPart(disabled),
-				prompt: [
-					{
-						key: "agent-browser",
-						render: ({ agent }) => {
-							const active = new Set(agent.tools.map((tool) => tool.name));
-							const lines: string[] = [];
-							if (active.has(browser.name)) {
-								lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
-							}
-							if (active.has(search.name)) {
-								lines.push(WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES);
-							}
-							return lines.length === 0 ? undefined : lines.join("\n");
-						},
-					},
-				],
 				again: againAll(
 					againWhen<BrowserInput[keyof BrowserInput], string>(
 						[use.disabled, use.defaultMode, use.sharedProfile, use.searchProvider],

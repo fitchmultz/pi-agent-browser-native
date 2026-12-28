@@ -31,6 +31,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/environments";
 import {
 	type HarnessPart,
+	HarnessPlugins,
 	type HeldThing,
 	type SessionObjects,
 	KindTools,
@@ -51,7 +52,7 @@ import {
 import { machineCapabilities } from "../../roam/machine.ts";
 import server, { AgentBrowserStore } from "../../roam/server.ts";
 import * as ui from "../../roam/settings.tsx";
-import { forTranscript, searchAvailable } from "../../roam/worker.ts";
+import { BROWSER_NAMESPACE, forTranscript, searchAvailable } from "../../roam/worker.ts";
 import { heldOf } from "../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/access.js";
 
 // Node has no CSS loader. Keep the real card components and Elanor markup in these server renders.
@@ -330,6 +331,16 @@ async function loadedWorker(t: TestContext) {
 		host.serve(KindTools, {
 			compose: (table, ctx) => collectedByKey(table, (entry) => entry.kind, ctx.report.bind(ctx)),
 		});
+		host.serve(HarnessPlugins, {
+			compose: (table) =>
+				new Map(
+					table.flatMap(({ plugin: owner, value }) =>
+						value.map(
+							(extension) => [extension.name, { plugin: owner, value: extension }] as const,
+						),
+					),
+				),
+		});
 	});
 	const start = () =>
 		kit.testPlugin(
@@ -351,8 +362,66 @@ function browserPart(
 	return typeof value === "function";
 }
 
+function installedExtension(extension: sdk.Extension): sdk.Extension {
+	return {
+		...extension,
+		...(extension.tools === undefined
+			? {}
+			: {
+					tools: extension.tools.map((tool) =>
+						"direct" in tool && tool.direct === true
+							? tool
+							: { ...tool, deferred: true, callers: ["tools"] as const },
+					),
+				}),
+	};
+}
+
+function extensionToolNames(extension: sdk.Extension | undefined): string[] {
+	return (extension?.tools ?? []).map((tool) => tool.name);
+}
+
+async function runExtensionTool(
+	extension: sdk.Extension | undefined,
+	toolName: string,
+	args: Record<string, unknown>,
+	ctx: typeof context,
+): Promise<void> {
+	const tool = extension?.tools?.find((item) => item.name === toolName);
+	assert.ok(tool, `Expected tool ${toolName}`);
+	await kit.runTool({ tools: [{ ...tool, direct: true }] }, toolName, args, ctx);
+}
+
+function makeObjects(here: SessionObjects["here"]): SessionObjects {
+	return {
+		here,
+		get agent(): never {
+			throw new Error("no agent");
+		},
+		given: async (): Promise<never> => {
+			throw new Error("no harness");
+		},
+	};
+}
+
+function makeHeld(
+	thing: HeldThing<typeof Kind>["thing"],
+	workspace: HeldThing<typeof Kind>["workspace"],
+	ref: HeldThing<typeof Kind>["ref"],
+): HeldThing<typeof Kind> {
+	return {
+		thing,
+		workspace,
+		ref,
+		depth: 0,
+		kind: Kind.name,
+		implements: AgentTools.name,
+		granted: ref.granted,
+	};
+}
+
 async function invoke(
-	part: HarnessPart,
+	extension: sdk.Extension | undefined,
 	dir: string,
 	tool: string,
 	args: Record<string, string | string[]>,
@@ -363,7 +432,9 @@ async function invoke(
 	const faux = sdk.fauxProvider({ provider: "roam-test", tokensPerSecond: 1_000_000 });
 	models.setProvider(faux.provider);
 	const registry = sdk.createRegistry();
-	registry.install({ name: "test-browser", tools: part.tools ?? [], sections: part.prompt ?? [] });
+	if (extension !== undefined) {
+		registry.install(extension);
+	}
 	const Env = restart?.remote === true ? Remote : sdk.NodeExecutionEnv;
 	const env = new Env({ cwd: dir });
 	const harness = await sdk.Harness.open(
@@ -408,56 +479,62 @@ await test("real worker facet follows live switches, routes Durable calls to the
 		assert.ok(entry && entry.kind === Kind.name && browserPart(entry.part));
 		return entry.part;
 	}
+	async function currentExtension() {
+		return (await worker.host.registry(HarnessPlugins, context)).value.get(name + ".tools")?.value;
+	}
 	try {
 		let part = await currentPart();
 		await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
-			const here = await ctx.get(Workspace, { workspace });
-			const objects = {
-				here,
-				get agent(): never {
-					throw new Error("no agent");
-				},
-				given: async (): Promise<never> => {
-					throw new Error("no harness");
-				},
+			const objects = makeObjects(await ctx.get(Workspace, { workspace }));
+			const held = makeHeld(thing, workspace, ref);
+			const give = async () => {
+				const givenPart = part([held], objects);
+				return { part: givenPart, extension: await currentExtension() };
 			};
-			const held = {
-				thing,
-				workspace,
-				ref,
-				depth: 0,
-				kind: Kind.name,
-				implements: AgentTools.name,
-				granted: ref.granted,
-			};
-			const give = () => part([held], objects);
-			let initial = give();
-			assert.deepEqual(kit.toolNames(initial), ["agent_browser", "agent_browser_web_search"]);
+			let initial = await give();
+			assert.equal(initial.part.tools, undefined);
+			assert.ok(initial.extension);
+			assert.deepEqual(extensionToolNames(initial.extension), [
+				"agent_browser",
+				"agent_browser_web_search",
+			]);
+			assert.deepEqual(initial.extension.namespace, BROWSER_NAMESPACE);
+			const browserTool = initial.extension.tools?.find((item) => item.name === "agent_browser");
+			const searchTool = initial.extension.tools?.find(
+				(item) => item.name === "agent_browser_web_search",
+			);
+			assert.ok(browserTool && !("direct" in browserTool));
+			assert.ok(searchTool && "direct" in searchTool && searchTool.direct === true);
 			delete process.env.EXA_API_KEY;
-			await initial.ready?.(ctx);
-			const disconnected = give();
-			assert.deepEqual(kit.toolNames(disconnected), ["agent_browser"]);
+			await initial.part.ready?.(ctx);
+			const disconnected = await give();
+			assert.ok(disconnected.extension);
+			assert.deepEqual(extensionToolNames(disconnected.extension), ["agent_browser"]);
+			assert.deepEqual(disconnected.extension.namespace, BROWSER_NAMESPACE);
 			process.env.EXA_API_KEY = "fixture";
-			await disconnected.ready?.(ctx);
-			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			await disconnected.part.ready?.(ctx);
+			assert.deepEqual(extensionToolNames((await give()).extension), [
+				"agent_browser",
+				"agent_browser_web_search",
+			]);
 			const options = { sessionId: session, webSearch: { enabled: true } };
 			const expected = durable.createAgentBrowserDurableTools(options);
 			for (const { execute: _execute, subject: _subject, ...tool } of expected) {
-				const actual = initial.tools?.find((item) => item.name === tool.name);
+				const actual = initial.extension.tools?.find((item) => item.name === tool.name);
 				assert.partialDeepStrictEqual(actual, tool);
 			}
 			const stdin = "document.title";
 			const file = join(dir, "session.sqlite");
 			const evaluate = { args: ["eval", "--stdin"], stdin };
 			const local = { file, remote: false };
-			const first = await invoke(initial, dir, "agent_browser", evaluate, dir, local);
+			const first = await invoke(initial.extension, dir, "agent_browser", evaluate, dir, local);
 			assert.match(first.output, /Browser fixture/u);
 			assert.equal(first.state?.sessionNamespace, session);
 			assert.deepEqual(machine.writes, [stdin]);
 			await worker.close(context);
 			worker = await start();
 			part = await currentPart();
-			initial = give();
+			initial = await give();
 			const project = join(dir, "project");
 			await mkdir(project);
 			const shot = join(project, "page.png");
@@ -466,7 +543,7 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			await writeFile(shot, Buffer.from(png, "base64"));
 			const screenshot = { args: ["screenshot", shot] };
 			const moved = { file, remote: true };
-			const image = await invoke(initial, dir, "agent_browser", screenshot, dir, moved);
+			const image = await invoke(initial.extension, dir, "agent_browser", screenshot, dir, moved);
 			assert.equal(image.id, first.id);
 			assert.equal(image.state?.rootId, first.state.rootId);
 			assert.equal(image.state.lastMachineId, "remote");
@@ -481,24 +558,32 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			delete process.env.EXA_API_KEY;
 			assert.ok(machine.calls.some((argv) => argv.includes("--session") && argv.includes("eval")));
 			const query = { query: "fixture", searchType: "auto" };
-			const search = await invoke(initial, dir, "agent_browser_web_search", query, project);
+			const search = await invoke(
+				initial.extension,
+				dir,
+				"agent_browser_web_search",
+				query,
+				project,
+			);
 			assert.match(search.output, /Search fixture/u);
 			assert.match(machine.requests[0] ?? "", /exa\.ai/u);
 			await writeFile(config, JSON.stringify({ webSearch: { enabled: false } }));
-			const blocked = await invoke(initial, dir, "agent_browser_web_search", { query: "blocked" });
+			const blocked = await invoke(initial.extension, dir, "agent_browser_web_search", {
+				query: "blocked",
+			});
 			assert.match(blocked.output, /isn’t set up/u);
 			assert.equal(machine.requests.length, 1);
 
 			const refreshed = Promise.withResolvers<boolean>();
-			const stop = initial.again?.(() => refreshed.resolve(true));
+			const stop = initial.part.again?.(() => refreshed.resolve(true));
 			try {
 				await store.setSettings({ thing, change: { searchProvider: "off" } }, ctx);
 				await refreshed.promise;
 			} finally {
 				stop?.();
 			}
-			await kit.refused(kit.runTool(initial, "agent_browser_web_search", {}, ctx));
-			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
+			await kit.refused(runExtensionTool(initial.extension, "agent_browser_web_search", {}, ctx));
+			assert.deepEqual(extensionToolNames((await give()).extension), ["agent_browser"]);
 			for (const sharedProfile of ["work", ""]) {
 				const home = join(dir, ".pi", "agent-browser");
 				const profile =
@@ -507,7 +592,14 @@ await test("real worker facet follows live switches, routes Durable calls to the
 				await writeFile(join(profile, "DevToolsActivePort"), "9888\n/devtools/browser/fixture");
 				await store.setSettings({ thing, change: { defaultMode: "shared", sharedProfile } }, ctx);
 				const getTitle = { args: ["get", "title"] };
-				const shared = await invoke(give(), dir, "agent_browser", getTitle, dir, local);
+				const shared = await invoke(
+					(await give()).extension,
+					dir,
+					"agent_browser",
+					getTitle,
+					dir,
+					local,
+				);
 				assert.match(shared.output, /Browser fixture/u);
 				assert.ok(shared.state);
 				assert.equal(shared.state.profile, sharedProfile === "" ? undefined : sharedProfile);
@@ -520,17 +612,19 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			assert.ok(machine.requests.includes(loopback + "list"));
 			await store.switchTool({ thing, change: { tool: "manage", on: false } }, ctx);
 			await store.switchTool({ thing, change: { tool: "browser", on: false } }, ctx);
-			await kit.refused(kit.runTool(initial, "agent_browser", {}, ctx));
-			assert.equal(give().kindTools, "withheld");
-			assert.deepEqual(kit.toolNames(give()), []);
+			await kit.refused(runExtensionTool(initial.extension, "agent_browser", {}, ctx));
+			const allOff = await give();
+			assert.equal(allOff.part.kindTools, "withheld");
+			assert.equal(allOff.extension, undefined);
 			await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
-			const before = give();
-			assert.deepEqual(kit.toolNames(part([], objects)), []);
-			await kit.refused(kit.runTool(before, "agent_browser", {}, ctx));
-			const granted = give();
-			assert.deepEqual(kit.toolNames(granted), ["agent_browser"]);
+			const before = await give();
+			assert.equal(part([], objects).tools, undefined);
+			assert.equal(await currentExtension(), undefined);
+			await kit.refused(runExtensionTool(before.extension, "agent_browser", {}, ctx));
+			const granted = await give();
+			assert.deepEqual(extensionToolNames(granted.extension), ["agent_browser"]);
 			await n.role(workspace, thing, { kind: "agent", session }, "none");
-			await kit.refused(kit.runTool(granted, "agent_browser", {}, ctx));
+			await kit.refused(runExtensionTool(granted.extension, "agent_browser", {}, ctx));
 		});
 	} finally {
 		beforeClosing = machine.cleanup.length;
@@ -539,6 +633,148 @@ await test("real worker facet follows live switches, routes Durable calls to the
 	assert.deepEqual(worker.errors, []);
 	assert.ok(machine.cleanup.slice(beforeClosing).includes(loopback + "close/target"));
 	assert.ok(machine.calls.some((argv) => argv.includes("close")));
+});
+
+await test("Roam worker puts agent_browser behind code mode under fitchmultz__agent_browser and keeps web search direct", async (t) => {
+	const { n, workspace, store } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", { ...DEFAULTS, defaultMode: "ephemeral" });
+	const { start, dir } = await loadedWorker(t);
+	const worker = await start();
+	t.after(() => worker.close(context));
+	const entry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
+		Kind.name,
+	)?.value;
+	assert.ok(entry && entry.kind === Kind.name && browserPart(entry.part));
+	const part = entry.part;
+
+	async function inspectInHarness(
+		extension: sdk.Extension,
+		withCodemode: boolean,
+		script?: string,
+	) {
+		const models = sdk.createModels();
+		const faux = sdk.fauxProvider({ provider: "roam-test", tokensPerSecond: 1_000_000 });
+		models.setProvider(faux.provider);
+		const registry = sdk.createRegistry();
+		const sandbox = withCodemode ? new sdk.CodemodeSandbox() : undefined;
+		if (sandbox) {
+			registry.install(sdk.createCodemodeExtension({ sandbox, models: false }));
+		}
+		registry.install(installedExtension(extension));
+		const env = new sdk.NodeExecutionEnv({ cwd: dir });
+		const harness = await sdk.Harness.open(
+			new sdk.MemoryStorage(),
+			{ models, registry, env: () => env },
+			context,
+		);
+		try {
+			const model = faux.getModel();
+			const conversation = await harness.root(context, {
+				agent: { cwd: dir, model: { provider: model.provider, modelId: model.id } },
+			});
+			const agent = await conversation.agent(context);
+			faux.setResponses(
+				script === undefined
+					? [sdk.fauxAssistantMessage("ok")]
+					: [
+							sdk.fauxAssistantMessage(sdk.fauxToolCall("codemode", { code: script }), {
+								stopReason: "toolUse",
+							}),
+							sdk.fauxAssistantMessage("ok"),
+						],
+			);
+			const submission = await conversation.submit({ type: "input", content: "check" }, context);
+			await submission.wait(context);
+			const entries = await conversation.entries({}, 100, undefined, context);
+			const system = entries.items.find((item) => sdk.SystemEntry.is(item))?.model?.[0];
+			const sections = system?.role === "system" ? (system.sections ?? {}) : {};
+			const toolResult = entries.items.find((item) => sdk.ToolResultEntry.is(item))?.model?.[0];
+			const resultText =
+				toolResult?.role === "toolResult"
+					? toolResult.content
+							.filter((block) => block.type === "text")
+							.map((block) => block.text)
+							.join("")
+					: "";
+			return {
+				offered: agent.tools.map((tool) => tool.name),
+				callable: agent.callable.map((tool) => tool.name),
+				sections,
+				resultText,
+			};
+		} finally {
+			await harness.close(context);
+			await sandbox?.close();
+		}
+	}
+
+	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
+		const objects = makeObjects(await ctx.get(Workspace, { workspace }));
+		const held = makeHeld(thing, workspace, ref);
+		const current = async () => {
+			part([held], objects);
+			return (await worker.host.registry(HarnessPlugins, context)).value.get(name + ".tools")
+				?.value;
+		};
+
+		// Both enabled: agent_browser behind code mode under fitchmultz__agent_browser, web search direct.
+		const both = await current();
+		assert.ok(both);
+		assert.deepEqual(both.namespace, BROWSER_NAMESPACE);
+		const run = await inspectInHarness(
+			both,
+			true,
+			[
+				'const docs = await api("fitchmultz__agent_browser");',
+				'const res = await tools.agent_browser({ args: ["eval", "--stdin"], stdin: "document.title" });',
+				"return { hasDocs: docs.includes('agent_browser') && docs.includes('snapshot -i'), ok: res.ok, exitCode: res.exitCode };",
+			].join("\n"),
+		);
+		assert.deepEqual(run.offered.toSorted(), ["agent_browser_web_search", "codemode"]);
+		assert.ok(run.callable.includes("agent_browser"));
+		assert.ok(run.callable.includes("agent_browser_web_search"));
+		assert.match(
+			run.sections.codemode ?? "",
+			/fitchmultz__agent_browser: Browser automation and web research\./u,
+		);
+		assert.match(run.sections["agent-browser"] ?? "", /api\("fitchmultz__agent_browser"\)/u);
+		assert.match(run.sections["agent-browser"] ?? "", /agent_browser_web_search/u);
+		assert.doesNotMatch(run.sections["agent-browser"] ?? "", /\/browser-auth/u);
+		assert.match(run.resultText, /"hasDocs":true,"ok":true,"exitCode":0/u);
+
+		// Without code mode: omit browser pointer, keep direct web search guidance.
+		const noCodemode = await inspectInHarness(both, false);
+		assert.deepEqual(noCodemode.offered, ["agent_browser_web_search"]);
+		assert.doesNotMatch(noCodemode.sections["agent-browser"] ?? "", /fitchmultz__agent_browser/u);
+		assert.match(noCodemode.sections["agent-browser"] ?? "", /agent_browser_web_search/u);
+
+		// Disable browser in settings: removes agent_browser and namespace, keeps direct web search.
+		await store.switchTool({ thing, change: { tool: "browser", on: false } }, ctx);
+		const searchOnly = await current();
+		assert.ok(searchOnly);
+		assert.equal(searchOnly.namespace, undefined);
+		assert.deepEqual(extensionToolNames(searchOnly), ["agent_browser_web_search"]);
+		const searchRun = await inspectInHarness(searchOnly, true);
+		assert.deepEqual(searchRun.offered.toSorted(), ["agent_browser_web_search", "codemode"]);
+		assert.ok(!searchRun.callable.includes("agent_browser"));
+		assert.doesNotMatch(searchRun.sections.codemode ?? "", /fitchmultz__agent_browser/u);
+		assert.doesNotMatch(searchRun.sections["agent-browser"] ?? "", /fitchmultz__agent_browser/u);
+		assert.match(searchRun.sections["agent-browser"] ?? "", /agent_browser_web_search/u);
+
+		// Re-enable browser and disable web_search: keeps agent_browser behind code mode, removes web search.
+		await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
+		await store.switchTool({ thing, change: { tool: "web_search", on: false } }, ctx);
+		const browserOnly = await current();
+		assert.ok(browserOnly);
+		assert.deepEqual(browserOnly.namespace, BROWSER_NAMESPACE);
+		assert.deepEqual(extensionToolNames(browserOnly), ["agent_browser"]);
+		const browserRun = await inspectInHarness(browserOnly, true);
+		assert.deepEqual(browserRun.offered, ["codemode"]);
+		assert.ok(browserRun.callable.includes("agent_browser"));
+		assert.ok(!browserRun.callable.includes("agent_browser_web_search"));
+		assert.match(browserRun.sections["agent-browser"] ?? "", /api\("fitchmultz__agent_browser"\)/u);
+		assert.doesNotMatch(browserRun.sections["agent-browser"] ?? "", /agent_browser_web_search/u);
+	});
 });
 
 await test("provider discovery skips offline machines and isolates remote environment credentials", async (t) => {
