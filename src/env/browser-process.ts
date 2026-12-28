@@ -189,23 +189,27 @@ async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<bo
 		void pending.catch(() => undefined);
 		bucket.set(probeTimeoutMs, pending);
 	}
-	const shortTimeout = timeoutMs < probeTimeoutMs;
-	if (!signal && !shortTimeout) {
+	const timeoutSignal = timeoutMs < probeTimeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+	const waitSignal = combineSignals(signal, timeoutSignal);
+	if (!waitSignal) {
 		return pending;
 	}
 	const wait = Promise.withResolvers<never>();
-	const onAbort = () => wait.reject(signal?.reason);
-	signal?.addEventListener("abort", onAbort, { once: true });
-	const timer = shortTimeout
-		? setTimeout(() => wait.reject(new Error(PROBE_TIMEOUT)), timeoutMs)
-		: undefined;
+	const onAbort = () =>
+		wait.reject(
+			timeoutSignal?.aborted === true && waitSignal.reason === timeoutSignal.reason
+				? new Error(PROBE_TIMEOUT)
+				: waitSignal.reason,
+		);
+	if (waitSignal.aborted) {
+		onAbort();
+	} else {
+		waitSignal.addEventListener("abort", onAbort, { once: true });
+	}
 	try {
 		return await Promise.race([pending, wait.promise]);
 	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		if (timer !== undefined) {
-			clearTimeout(timer);
-		}
+		waitSignal.removeEventListener("abort", onAbort);
 	}
 }
 
