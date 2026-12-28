@@ -57,6 +57,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
           docs_only=false
           if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             changed="$(git diff --name-only HEAD^1 HEAD)"
@@ -116,6 +117,7 @@ jobs:
           OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/official-evidence
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node scripts/ci-host-compat.mjs official runtime "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
           git diff --exit-code
@@ -175,6 +177,7 @@ jobs:
           PI_OFFLINE: "1"
           PI_TELEMETRY: "0"
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
           npm ci --ignore-scripts --no-audit --no-fund
           npm --prefix packages/ai run hydrate-model-data -- --from-snapshot
@@ -231,6 +234,7 @@ jobs:
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
         run: |
+          set -euo pipefail
           node --input-type=module -e 'import assert from "node:assert/strict"; import { readFileSync } from "node:fs"; assert.equal(JSON.parse(readFileSync(process.argv[1], "utf8")).ref, process.env.FORK_REF)' "$RUNNER_TEMP/fork-package/receipt.json"
       - name: Qualify the installed fork graph
         if: needs.scope.outputs.docs-only != 'true'
@@ -238,6 +242,7 @@ jobs:
         env:
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/fork-evidence
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node scripts/ci-host-compat.mjs fork runtime "$GITHUB_WORKSPACE/automation" "$RUNNER_TEMP/fork-package"
           git diff --exit-code
@@ -290,6 +295,7 @@ jobs:
           OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/macos-evidence
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node scripts/ci-host-compat.mjs official smoke "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
           git diff --exit-code
@@ -318,6 +324,7 @@ jobs:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
           AUTOMATION_REF: ${{ needs.resolve.outputs.automation-ref }}
         run: |
+          set -euo pipefail
           jq -n '{
             testedSha: env.TESTED_SHA,
             testedTree: env.TESTED_TREE,
