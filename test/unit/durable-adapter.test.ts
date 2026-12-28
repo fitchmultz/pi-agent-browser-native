@@ -567,12 +567,26 @@ await test("stdin probe inherits the caller watchdog timeout and isolates shorte
 	const resume = Promise.withResolvers<boolean>();
 	shared.exec.mock.mockImplementationOnce(async (...args) => {
 		entered.resolve(true);
-		await resume.promise;
+		const activeExec = setTimeout(() => undefined, 5_000);
+		try {
+			await resume.promise;
+		} finally {
+			clearTimeout(activeExec);
+		}
 		return shared.pipe(...args);
 	});
 	const machine = { env: shared.env, cwd: shared.env.cwd, context };
 	const shortWait = requireStdin(machine, "short", 25);
 	await entered.promise;
+	const abortController = new AbortController();
+	const abortWithShortDeadline = requireStdin(
+		{ ...machine, context: { abortSignal: abortController.signal } },
+		"aborted-first",
+		5_000,
+	);
+	abortController.abort(new Error("caller aborted before deadline"));
+	await assert.rejects(abortWithShortDeadline, /caller aborted before deadline/u);
+	assert.equal(getEventListeners(abortController.signal, "abort").length, 0);
 	const defaultWait = requireStdin(machine, "default");
 	await assert.rejects(shortWait, /timed out.*supportsStdin/u);
 	resume.resolve(true);
