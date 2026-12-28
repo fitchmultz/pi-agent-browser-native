@@ -237,6 +237,9 @@ function machines(dir = "") {
 		if (argv.includes("click")) {
 			return { confirmation_required: true, confirmation_id: "approval-3", action: "click" };
 		}
+		if (argv.includes("snapshot")) {
+			return { snapshot: 'button "Next" [ref=e1]\n'.repeat(2500) };
+		}
 		if (argv.includes("screenshot")) {
 			return { path: argv.at(-1) };
 		}
@@ -904,6 +907,51 @@ await test("settled nested browser approval keeps its pending approval card", as
 		assert.match(html, /Action: click/u);
 		assert.match(html, /confirm approval-3/u);
 		assert.match(html, /did not run/u);
+	});
+});
+
+await test("failed snapshot spill keeps its bounded fallback text for code-mode callers", async (t) => {
+	const { n, workspace } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", { ...DEFAULTS, defaultMode: "ephemeral" });
+	const { start, dir } = await loadedWorker(t);
+	const worker = await start();
+	t.after(() => worker.close(context));
+	const entry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
+		Kind.name,
+	)?.value;
+	assert.ok(entry && entry.kind === Kind.name && browserPart(entry.part));
+	const part = entry.part;
+	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
+		const here = await ctx.get(Workspace, { workspace });
+		const objects = {
+			here,
+			get agent(): never {
+				throw new Error("no agent");
+			},
+			given: async (): Promise<never> => {
+				throw new Error("no harness");
+			},
+		};
+		const held = {
+			thing,
+			workspace,
+			ref,
+			depth: 0,
+			kind: Kind.name,
+			implements: AgentTools.name,
+			granted: ref.granted,
+		};
+		const initial = part([held], objects);
+		await initial.ready?.(ctx);
+		const blocker = join(dir, "unwritable-output");
+		await writeFile(blocker, "blocks the output directory");
+		const result = await invoke(initial, dir, "codemode", {
+			code: `return await tools.agent_browser({ args: ["snapshot"], outputPath: ${JSON.stringify(join(blocker, "snapshot.txt"))} });`,
+		});
+		assert.match(result.output, /Could not save the full browser output/u);
+		assert.match(result.output, /button/u);
+		assert.ok(Buffer.byteLength(result.output) <= 52 * 1024, "fallback text must stay bounded");
+		assert.doesNotMatch(result.output, /"outputPath"/u);
 	});
 });
 
