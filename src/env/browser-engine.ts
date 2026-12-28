@@ -23,6 +23,7 @@ import {
 	type LogicalStateUpdate,
 } from "../portable/logical-state.js";
 import { parseBrowserToolArgs } from "../portable/schemas.js";
+import { resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
 import {
 	loadEnvConfig,
 	hasConfiguredEnvSearchProvider,
@@ -642,7 +643,11 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		}
 		const loaded = await load(execution);
 		const { machine, root, state } = loaded;
-		await requireStdin(machine, params.stdin);
+		await requireStdin(
+			machine,
+			params.stdin,
+			resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
+		);
 		const call = { machine, rootId: root.id, params, parsed };
 		if (
 			parsed.isInspection ||

@@ -5,7 +5,7 @@ import type {
 	DurableExecutionEnv,
 	DurableContext,
 } from "../portable/env-types.js";
-import { resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
+import { DEFAULT_TIMEOUT_MS, resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
 import type { ParsedArgv } from "../portable/argv.js";
 import { isRecord, type BrowserToolArgs } from "../portable/schemas.js";
 
@@ -69,6 +69,7 @@ export function cleanupMachine(machine: Machine, lockSignal?: AbortSignal): Mach
 const RUNNER_HINT =
 	"Supply a BrowserProcessRunner with supportsStdin: true for batch or eval --stdin.";
 const NO_STDIN = "This ExecutionEnv does not support ShellExecOptions.stdin. " + RUNNER_HINT;
+const PROBE_TIMEOUT = "ExecutionEnv stdin probe timed out. " + RUNNER_HINT;
 const STDIN_PROBE_TOKEN = "pi-agent-browser-stdin-probe";
 const stdinSupportCache = new WeakMap<DurableExecutionEnv, boolean>();
 const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Promise<boolean>>();
@@ -112,19 +113,19 @@ async function isWindowsTarget({ env, cwd, context }: Machine): Promise<boolean>
 	return /^(?:[a-z]:[\\/]|\\\\)/iu.test(resolved.ok ? resolved.value : cwd);
 }
 
-async function probeStdin(machine: Machine): Promise<boolean> {
+async function probeStdin(machine: Machine, timeoutMs: number): Promise<boolean> {
 	async function probe(argv: string[]): Promise<BrowserProcessResult> {
 		const result = await exec(machine, {
 			argv,
 			cwd: machine.cwd,
-			timeoutMs: 5_000,
+			timeoutMs,
 			stdin: `${STDIN_PROBE_TOKEN}\n`,
 		});
 		if (result.aborted) {
 			throw new Error("Aborted while probing ExecutionEnv stdin support.");
 		}
 		if (result.timedOut) {
-			throw new Error("ExecutionEnv stdin probe timed out. " + RUNNER_HINT);
+			throw new Error(PROBE_TIMEOUT);
 		}
 		return result;
 	}
@@ -159,7 +160,7 @@ async function probeStdin(machine: Machine): Promise<boolean> {
 	return supported;
 }
 
-async function sharedStdinProbe(machine: Machine): Promise<boolean> {
+async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<boolean> {
 	const { env, context } = machine;
 	const signal = context.abortSignal;
 	signal?.throwIfAborted();
@@ -167,31 +168,43 @@ async function sharedStdinProbe(machine: Machine): Promise<boolean> {
 	if (cached !== undefined) {
 		return cached;
 	}
+	const probeTimeoutMs = Math.max(DEFAULT_TIMEOUT_MS, timeoutMs);
 	let pending = stdinProbeInFlight.get(env);
 	if (!pending) {
-		// Callers cancel their own wait, never another runtime's probe.
+		// Callers cancel or time out their own wait without cutting short another runtime's probe.
 		pending = Promise.resolve()
-			.then(() => probeStdin(withSignal(machine, undefined)))
+			.then(() => probeStdin(withSignal(machine, undefined), probeTimeoutMs))
 			.finally(() => {
 				stdinProbeInFlight.delete(env);
 			});
 		void pending.catch(() => undefined);
 		stdinProbeInFlight.set(env, pending);
 	}
-	if (!signal) {
+	const shortTimeout = timeoutMs < probeTimeoutMs;
+	if (!signal && !shortTimeout) {
 		return pending;
 	}
-	const aborted = Promise.withResolvers<never>();
-	const onAbort = () => aborted.reject(signal.reason);
-	signal.addEventListener("abort", onAbort, { once: true });
+	const wait = Promise.withResolvers<never>();
+	const onAbort = () => wait.reject(signal?.reason);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = shortTimeout
+		? setTimeout(() => wait.reject(new Error(PROBE_TIMEOUT)), timeoutMs)
+		: undefined;
 	try {
-		return await Promise.race([pending, aborted.promise]);
+		return await Promise.race([pending, wait.promise]);
 	} finally {
-		signal.removeEventListener("abort", onAbort);
+		signal?.removeEventListener("abort", onAbort);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
 	}
 }
 
-export async function requireStdin(machine: Machine, stdin: string | undefined): Promise<void> {
+export async function requireStdin(
+	machine: Machine,
+	stdin: string | undefined,
+	timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<void> {
 	if (stdin === undefined) {
 		return;
 	}
@@ -218,7 +231,7 @@ export async function requireStdin(machine: Machine, stdin: string | undefined):
 		);
 	}
 	// Even a capable daemon can be paired with a client that ignores options.stdin.
-	if (!(await sharedStdinProbe(machine))) {
+	if (!(await sharedStdinProbe(machine, timeoutMs))) {
 		throw new Error(NO_STDIN);
 	}
 }
@@ -274,7 +287,7 @@ export async function run(
 	stdin?: string,
 	defaults: Record<string, string> = {},
 ): Promise<BrowserProcessResult> {
-	await requireStdin(machine, stdin);
+	await requireStdin(machine, stdin, timeoutMs);
 	const signal = machine.context.abortSignal;
 	signal?.throwIfAborted();
 	const env: Record<string, string> = { ...defaults };

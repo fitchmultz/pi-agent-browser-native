@@ -32,6 +32,7 @@ import * as adapter from "../../src/durable/index.js";
 import { redactValue } from "../../src/portable/redact.js";
 import { stringify } from "../../src/portable/browser-output.js";
 import { hash } from "../../src/env/markers.js";
+import { requireStdin } from "../../src/env/browser-process.js";
 
 const fixtures = await mkdtemp(join(tmpdir(), "piab-durable-"));
 
@@ -546,6 +547,37 @@ await test("explicit stdin capabilities bypass discovery and a selected runner t
 	assert.equal(runner.run.mock.callCount(), 0);
 	assert.equal(info.mock.callCount(), 0);
 	assert.deepEqual(commands(), ["agent-browser"]);
+});
+
+await test("stdin probe inherits the caller watchdog timeout and isolates shorter caller deadlines", async (t) => {
+	const defaultProbe = await pipingEnv(t);
+	assert.equal(plain(await defaultProbe.run()), "received: " + evalStdin.stdin);
+	assert.equal(defaultProbe.exec.mock.calls[0]?.arguments[1].timeout, 60);
+
+	const longBatch = await pipingEnv(t);
+	const waitBatch = {
+		args: ["--session", "custom", "batch", "--bail"],
+		stdin: '[["wait","120000"],["get","title"]]',
+	};
+	assert.equal(plain(await longBatch.run(waitBatch)), "received: " + waitBatch.stdin);
+	assert.ok((longBatch.exec.mock.calls[0]?.arguments[1].timeout ?? 0) >= 135);
+
+	const shared = await pipingEnv(t);
+	const entered = Promise.withResolvers<boolean>();
+	const resume = Promise.withResolvers<boolean>();
+	shared.exec.mock.mockImplementationOnce(async (...args) => {
+		entered.resolve(true);
+		await resume.promise;
+		return shared.pipe(...args);
+	});
+	const machine = { env: shared.env, cwd: shared.env.cwd, context };
+	const shortWait = requireStdin(machine, "short", 25);
+	await entered.promise;
+	const defaultWait = requireStdin(machine, "default");
+	await assert.rejects(shortWait, /timed out.*supportsStdin/u);
+	resume.resolve(true);
+	await defaultWait;
+	assert.deepEqual(shared.commands(), [probeCommand]);
 });
 
 await test("aborts, timeouts, and a daemon rejecting stdin leave the probe retryable", async (t) => {
