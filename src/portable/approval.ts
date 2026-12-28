@@ -24,6 +24,9 @@ export function compactCommandSummary(args: readonly string[], maxBytes = 120): 
 }
 
 export interface ApprovalGuidanceOptions {
+	/** Non-default inventory/config selectors when the follow-up must target that daemon. */
+	readonly configArg?: string;
+	readonly namespaceArg?: string;
 	/** Bare daemon name, only when the follow-up must explicitly select a session. */
 	readonly sessionArg?: string;
 	readonly previousCommandSummary?: string;
@@ -37,11 +40,29 @@ interface Guidance {
 
 export type PresentedApproval = Approval & Guidance;
 
+function formatFlagValue(value: string): string {
+	return /[\s"'`\\]/u.test(value) ? JSON.stringify(value) : value;
+}
+
+function approvalCommandPrefix(options?: ApprovalGuidanceOptions): string {
+	const tokens: string[] = [];
+	if (options?.configArg !== undefined) {
+		tokens.push("--config", formatFlagValue(options.configArg));
+	}
+	if (options?.namespaceArg !== undefined) {
+		tokens.push("--namespace", formatFlagValue(options.namespaceArg));
+	}
+	if (options?.sessionArg !== undefined) {
+		tokens.push("--session", formatFlagValue(options.sessionArg));
+	}
+	return tokens.length === 0 ? "" : `${tokens.join(" ")} `;
+}
+
 export function approvalGuidanceFields(
 	approval: Approval,
 	options?: ApprovalGuidanceOptions,
 ): Guidance {
-	const prefix = options?.sessionArg === undefined ? "" : `--session ${options.sessionArg} `;
+	const prefix = approvalCommandPrefix(options);
 	const confirm = `${prefix}confirm ${approval.id}`;
 	const deny = `${prefix}deny ${approval.id}`;
 	const message =
@@ -130,6 +151,24 @@ export function approvalFromResult(
 		: approval;
 }
 
+function resolveGuidanceOptions(
+	parsed: ParsedArgv,
+	active: Record<string, unknown>,
+	options?: ApprovalGuidanceOptions,
+): ApprovalGuidanceOptions {
+	const configArg = options?.configArg ?? parsed.configPath;
+	const namespaceArg = options?.namespaceArg ?? parsed.namespace;
+	const sessionArg = options?.sessionArg ?? parsed.explicitSession;
+	const previousCommandSummary = options?.previousCommandSummary ?? active.previousCommandSummary;
+	delete active.previousCommandSummary;
+	return {
+		...(configArg !== undefined ? { configArg } : {}),
+		...(namespaceArg !== undefined ? { namespaceArg } : {}),
+		...(sessionArg !== undefined ? { sessionArg } : {}),
+		...(typeof previousCommandSummary === "string" ? { previousCommandSummary } : {}),
+	};
+}
+
 /** Decorate the renderer's redacted copy in place, leaving cached process JSON untouched. */
 export function presentApprovals(
 	data: unknown,
@@ -148,13 +187,10 @@ export function presentApprovals(
 		record.superseded = true;
 		record.message = "Superseded by a later batch approval; this command did not run.";
 	}
-	const sessionArg = options?.sessionArg ?? parsed.explicitSession;
-	const previousCommandSummary = options?.previousCommandSummary ?? active.previousCommandSummary;
-	delete active.previousCommandSummary;
-	const guidance = approvalGuidanceFields(approval, {
-		...(sessionArg !== undefined ? { sessionArg } : {}),
-		...(typeof previousCommandSummary === "string" ? { previousCommandSummary } : {}),
-	});
+	const guidance = approvalGuidanceFields(
+		approval,
+		resolveGuidanceOptions(parsed, active, options),
+	);
 	Object.assign(active, guidance);
 	return { ...approval, ...guidance };
 }

@@ -157,18 +157,39 @@ nodeDescribe("shared session approvals & native inventory", () => {
 	}
 
 	nodeIt("routes approval instructions back to bypass and explicitly named daemons", async () => {
-		const { run } = await setupTabApproval("click");
-		for (const flags of [["--headed"], ["--session", "named"]]) {
+		const { cwd, run } = await setupTabApproval("click");
+		const cfgPath = join(cwd, "custom-ns.json");
+		writeFileSync(cfgPath, JSON.stringify({ namespace: "from-cfg" }), "utf8");
+		for (const flags of [
+			["--headed"],
+			["--session", "named"],
+			["--namespace", "work", "--session", "demo"],
+			["--config", cfgPath, "--session", "cfgdemo"],
+		]) {
 			const parked = await run([...flags, "--confirm-actions", "click", "click", "@e1"]);
 			const data = expectRecord(expectRecord(parked.structuredContent).data);
 			const name = parked.details.session;
 			assert.ok(name !== undefined);
-			assert.match(name, flags.includes("--headed") ? /^pi-bypass-/u : /^named$/u);
+			if (flags.includes("--headed")) {
+				assert.match(name, /^pi-bypass-/u);
+			} else {
+				const sessionIdx = flags.indexOf("--session");
+				assert.equal(name, flags[sessionIdx + 1]);
+			}
 			const id = data.confirmation_id;
 			assert.ok(typeof id === "string");
-			assert.equal(data.confirm, `--session ${name} confirm ${id}`);
-			assert.equal(data.deny, `--session ${name} deny ${id}`);
-			assert.equal((await run(data.deny.split(" "))).isError, false);
+			const expectedPrefix = flags.includes("--headed") ? `--session ${name}` : flags.join(" ");
+			assert.equal(data.confirm, `${expectedPrefix} confirm ${id}`);
+			assert.equal(data.deny, `${expectedPrefix} deny ${id}`);
+			const resolveWith = flags.includes("--namespace") ? data.confirm : data.deny;
+			const resolved = await run(resolveWith.split(" "));
+			assert.equal(resolved.isError, false);
+			const resolvedData = expectRecord(expectRecord(resolved.structuredContent).data);
+			if (flags.includes("--namespace")) {
+				assert.equal(resolvedData.confirmed, true);
+			} else {
+				assert.equal(resolvedData.denied, true);
+			}
 		}
 	});
 

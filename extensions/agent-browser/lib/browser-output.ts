@@ -71,7 +71,11 @@ function approvalOptions(ctx: BrowserOutputContext): ApprovalGuidanceOptions {
 	const sessionArg =
 		ctx.parsed.explicitSession ??
 		(ctx.route.effectiveMode === "bypass" ? ctx.route.sessionName : undefined);
-	return hasText(sessionArg) ? { sessionArg } : {};
+	return {
+		...(hasText(ctx.parsed.configPath) ? { configArg: ctx.parsed.configPath } : {}),
+		...(hasText(ctx.parsed.namespace) ? { namespaceArg: ctx.parsed.namespace } : {}),
+		...(hasText(sessionArg) ? { sessionArg } : {}),
+	};
 }
 
 export function baseDetails(
