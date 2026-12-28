@@ -94,28 +94,6 @@ const RowsLegacy = evolveTable(RowsV1Legacy, (t) =>
 const RowsWide = evolveTable(RowsV1Wide, (t) =>
 	t.json("input", json(StoredInput, { version: 2, migrate: migrateStoredInput })),
 );
-type RecordedTable = { readonly version: number; readonly fingerprint: string };
-
-function isTableCatalog(value: unknown): value is { readonly table: (name: string) => unknown } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"table" in value &&
-		typeof value.table === "function"
-	);
-}
-
-function isRecordedTable(value: unknown): value is RecordedTable {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"version" in value &&
-		typeof value.version === "number" &&
-		"fingerprint" in value &&
-		typeof value.fingerprint === "string"
-	);
-}
-
 const Key = obj({ thing: AgentBrowserId });
 export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 	version: 1,
@@ -131,14 +109,13 @@ export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 
 export default defineFacet((host) => {
 	host.serve(AgentBrowserStore, (_params, self) => {
-		const catalog: unknown = self.registry(ServerRuntime).value.store;
-		const recorded = isTableCatalog(catalog)
-			? catalog.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`)
-			: undefined;
+		// pi-roam's things-host test runtime omits store; keep this lookup optional.
+		// oxlint-disable-next-line typescript/no-unnecessary-condition -- QX-001: things-host test runtime omits store
+		const recorded = self
+			.registry(ServerRuntime)
+			.value.store?.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`);
 		const Rows =
-			isRecordedTable(recorded) &&
-			recorded.version === 1 &&
-			recorded.fingerprint === RowsV1Wide.fingerprint
+			recorded?.version === 1 && recorded.fingerprint === RowsV1Wide.fingerprint
 				? RowsWide
 				: RowsLegacy;
 		const rows = self.table(Rows);
