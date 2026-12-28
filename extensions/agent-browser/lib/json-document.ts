@@ -6,6 +6,7 @@ import {
 	redactChunks,
 	redactText,
 } from "../../../src/portable/redact.js";
+import { hasText } from "../../../src/portable/text.js";
 
 export function isStructuredJsonEnvelopeText(stdout: string): boolean {
 	try {
@@ -35,10 +36,6 @@ export const SPILL_BLOCK_BYTES = 32 * 1024;
 const SMALL_STRING_BYTES = 4096;
 const MAX_INDEX_MEMBERS = 64;
 const MAX_INDEXED_OBJECTS = 64;
-
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
 
 function decodeStringSlice(
 	raw: string,
@@ -87,13 +84,33 @@ function shouldRedactJsonMember(
 	return cookieArray && valueStartByte !== 123;
 }
 
-/** Parse a small JSON string array (e.g. a batch step `command`) without buffering the whole file. */
+const MAX_LEADING_COMMAND_TOKENS = 32;
+const MAX_COMMAND_TOKEN_CHARS = 256;
+
+/** Parse a JSON string array (e.g. a batch step `command`) without buffering the whole file. */
 export function readSmallStringArray(
 	doc: JsonDocument,
 	span: Span | undefined,
 ): string[] | undefined {
-	if (!span || doc.byte(span.start) !== 91 || span.end - span.start > 1024) {
+	if (!span || doc.byte(span.start) !== 91) {
 		return undefined;
+	}
+	if (span.end - span.start > 1024) {
+		const tokens: string[] = [];
+		try {
+			for (const { value } of doc.members(span)) {
+				if (tokens.length >= MAX_LEADING_COMMAND_TOKENS) {
+					break;
+				}
+				if (doc.byte(value.start) !== 34) {
+					return tokens.length > 0 ? tokens : undefined;
+				}
+				tokens.push(doc.readStringPrefix(value, MAX_COMMAND_TOKEN_CHARS).prefix);
+			}
+		} catch {
+			return undefined;
+		}
+		return tokens.length > 0 ? tokens : undefined;
 	}
 	try {
 		const parsed: unknown = JSON.parse(doc.readBlock(span));
@@ -502,6 +519,7 @@ export class JsonDocument {
 		cookieArray: boolean,
 		cookie: boolean,
 		preRendered?: Iterable<string>,
+		stripLifecycle?: (span: Span) => boolean,
 	): Generator<string> {
 		if (preRendered !== undefined) {
 			yield* preRendered;
@@ -517,7 +535,7 @@ export class JsonDocument {
 			return;
 		}
 		const cookies = key?.toLowerCase() === "cookies" && valueByte === 91;
-		yield* this.json(value, cookies, cookieArray);
+		yield* this.json(value, cookies, cookieArray, undefined, stripLifecycle);
 	}
 	private *jsonContainer(
 		span: Span,
@@ -525,12 +543,14 @@ export class JsonDocument {
 		cookieArray: boolean,
 		cookie: boolean,
 		preRendered?: PreRenderedMember,
+		stripLifecycle?: (span: Span) => boolean,
 	): Generator<string> {
 		let pending = preRendered;
+		const skipLifecycle = stripLifecycle?.(span) === true;
 		yield type === 123 ? "{" : "[";
 		let first = true;
 		for (const { key, keySpan, value } of this.members(span)) {
-			if (key === "lifecycle") {
+			if (skipLifecycle && key === "lifecycle") {
 				continue;
 			}
 			if (!first) {
@@ -550,7 +570,7 @@ export class JsonDocument {
 				memberChunks = pending.chunks;
 				pending = undefined;
 			}
-			yield* this.jsonMemberValue(key, value, cookieArray, cookie, memberChunks);
+			yield* this.jsonMemberValue(key, value, cookieArray, cookie, memberChunks, stripLifecycle);
 		}
 		yield type === 123 ? "}" : "]";
 	}
@@ -574,6 +594,7 @@ export class JsonDocument {
 		cookieArray = false,
 		cookie = false,
 		preRendered?: PreRenderedMember,
+		stripLifecycle?: (span: Span) => boolean,
 	): Generator<string> {
 		const type = this.byte(span.start);
 		if (type === 34) {
@@ -587,7 +608,7 @@ export class JsonDocument {
 			}
 			yield '"';
 		} else if (type === 123 || type === 91) {
-			yield* this.jsonContainer(span, type, cookieArray, cookie, preRendered);
+			yield* this.jsonContainer(span, type, cookieArray, cookie, preRendered, stripLifecycle);
 		} else if (span.end - span.start <= SPILL_BLOCK_BYTES) {
 			yield this.readBlock(span);
 		} else {

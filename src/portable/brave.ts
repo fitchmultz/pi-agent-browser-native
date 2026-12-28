@@ -5,13 +5,14 @@ import {
 	formatSearchHttpError,
 	isSearchList,
 	isSearchText,
+	readSearchHttpErrorCode,
 	type FreshnessWindow,
 	type SafeSearchLevel,
 	type WebSearchResponse,
 	type WebSearchResultItem,
 } from "./exa.js";
 
-export interface BraveSearchRequest {
+interface BraveSearchRequest {
 	readonly apiKey: string;
 	readonly fetcher: BrowserFetcher;
 	readonly query: string;
@@ -35,11 +36,10 @@ const DEFAULT_BRAVE_MIN_GAP_MS = 1_100;
  * so normal slow responses finish while stalled connections still fail boundedly.
  */
 const DEFAULT_BRAVE_TIMEOUT_MS = 15_000;
-/** Documented Brave Web Search API maximum `count`. */
-export const BRAVE_MAX_RESULTS = 20;
+const BRAVE_MAX_RESULTS = 20;
 
 /** Documented Brave Web Search `search_lang` enum (`https://api-dashboard.search.brave.com/api-reference/web/search/get`). */
-export const BRAVE_SEARCH_LANGS = new Set([
+const BRAVE_SEARCH_LANGS = new Set([
 	"ar",
 	"eu",
 	"bn",
@@ -320,8 +320,8 @@ async function fetchBraveJson(
 	}
 
 	if (!response.ok) {
-		await response.body?.cancel().catch(() => undefined);
-		throw new Error(formatSearchHttpError("Brave", response.status));
+		const code = await readSearchHttpErrorCode(response);
+		throw new Error(formatSearchHttpError("Brave", response.status, code));
 	}
 
 	try {
@@ -339,7 +339,7 @@ async function fetchBraveJson(
 
 function extractBraveSnippet(
 	description: unknown,
-	extraSnippets: readonly unknown[] | undefined,
+	extraSnippets: readonly unknown[] | null | undefined,
 ): string {
 	const parts: string[] = [];
 	if (typeof description === "string") {

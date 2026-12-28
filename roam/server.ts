@@ -92,6 +92,9 @@ export default defineFacet((host) => {
 					const to = await update(tx, thing, ctx, (from) => ({
 						...from,
 						disabled: switched(from.disabled, change.tool, change.on),
+						...(change.tool === "web_search" && change.on && from.searchProvider === "off"
+							? { searchProvider: "auto" as const }
+							: {}),
 					}));
 					return to.disabled;
 				}, ctx),

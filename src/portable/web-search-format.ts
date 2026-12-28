@@ -1,4 +1,11 @@
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, sanitizeDisplayText, truncateHead } from "./text.js";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	hasText,
+	sanitizeDisplayText,
+	sliceUtf8Head,
+	truncateHead,
+} from "./text.js";
 import type { JsonValue } from "./env-types.js";
 import type { WebSearchGrounding, WebSearchResponse, WebSearchResultItem } from "./exa.js";
 
@@ -12,10 +19,6 @@ const TRACKING_PARAMS = new Set([
 	"gclid",
 	"ref",
 ]);
-
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
 
 /** Normalize URLs for exact first-wins deduplication without stripping meaningful query params. */
 export function normalizeResultUrl(raw: string): string {
@@ -97,9 +100,10 @@ export function formatWebSearchText(
 	query: string,
 	response: WebSearchResponse,
 	mode: "full" | "inline" = "full",
+	options?: { readonly alreadySanitized?: boolean },
 ): string {
 	const safeQuery = sanitizeDisplayText(query, true);
-	const safe = sanitizeResponse(response);
+	const safe = options?.alreadySanitized === true ? response : sanitizeResponse(response);
 	const header =
 		safe.provider === "exa"
 			? `Exa web search (${safe.searchType ?? "deep"}) for: ${safeQuery}`
@@ -180,10 +184,7 @@ function truncateSynthesisToBudget(
 	synthesis: string,
 	measureWithSynthesis: (candidate: string | undefined) => number,
 ): string | undefined {
-	let candidate = truncateHead(synthesis, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: DEFAULT_MAX_LINES,
-	}).content;
+	let candidate = clampTextHead(synthesis, DEFAULT_MAX_BYTES);
 	let currentTotalBytes = measureWithSynthesis(candidate);
 	if (currentTotalBytes <= DEFAULT_MAX_BYTES) {
 		return candidate.length > 0 ? candidate : undefined;
@@ -202,13 +203,21 @@ function truncateSynthesisToBudget(
 		if (nextMaxBytes <= 0) {
 			return undefined;
 		}
-		candidate = truncateHead(candidate, {
-			maxBytes: nextMaxBytes,
-			maxLines: DEFAULT_MAX_LINES,
-		}).content;
+		candidate = clampTextHead(candidate, nextMaxBytes);
 		currentTotalBytes = measureWithSynthesis(candidate);
 	}
 	return candidate.length > 0 ? candidate : undefined;
+}
+
+function clampTextHead(text: string, maxBytes: number): string {
+	const truncated = truncateHead(text, {
+		maxBytes,
+		maxLines: DEFAULT_MAX_LINES,
+	});
+	if (truncated.content.length > 0) {
+		return truncated.content;
+	}
+	return truncated.firstLineExceedsLimit ? sliceUtf8Head(text, maxBytes) : "";
 }
 
 interface PayloadMetadata {

@@ -16,6 +16,7 @@ import {
 	type ExtensionToolContext,
 	type SessionShutdownEvent,
 	type SessionStartEvent,
+	type SessionTreeEvent,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
@@ -100,10 +101,12 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 		event: "session_shutdown",
 		handler: ExtensionHandler<SessionShutdownEvent>,
 	): () => void;
+	function on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): () => void;
 	function on(
 		...args:
 			| ["session_start", ExtensionHandler<SessionStartEvent>]
 			| ["session_shutdown", ExtensionHandler<SessionShutdownEvent>]
+			| ["session_tree", ExtensionHandler<SessionTreeEvent>]
 	): () => void {
 		events.push(args[0]);
 		if (args[0] === "session_shutdown") {

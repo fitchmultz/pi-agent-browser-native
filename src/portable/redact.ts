@@ -215,10 +215,7 @@ function* redactStage(chunks: Iterable<string>, stage: RedactStageName): Generat
 }
 
 /** Walk parsed JSON iteratively so nesting cannot hide a secret or exhaust the call stack. */
-export function redactValue(
-	value: unknown,
-	options?: { readonly stripLifecycle: boolean },
-): unknown {
+export function redactValue(value: unknown): unknown {
 	const work: (() => void)[] = [];
 	const ancestors = new WeakSet<object>();
 	function visit(input: unknown, cookie = false): unknown {
@@ -238,9 +235,6 @@ export function redactValue(
 				ancestors.delete(input);
 			});
 			for (const [key, entry] of Object.entries(input)) {
-				if (options?.stripLifecycle === true && key === "lifecycle") {
-					continue;
-				}
 				const lower = key.toLowerCase();
 				let safe: unknown = REDACTED;
 				if (lower === "cookies" && Array.isArray(entry)) {

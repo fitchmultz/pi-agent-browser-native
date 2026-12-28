@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { existsSync, chmodSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const distDir = resolve(root, "dist");
@@ -8,8 +9,23 @@ const cliEntry = resolve(root, "extensions/agent-browser/cli.ts");
 const durableEntry = resolve(root, "src/durable/index.ts");
 const srcDir = resolve(root, "src");
 
-/** @param {typeof import("esbuild")} esbuild */
-export async function buildPackage(esbuild) {
+/**
+ * @typedef {{
+ *   typescript: typeof import("typescript/async");
+ *   typeRoots: readonly string[];
+ * }} DeclarationTooling
+ */
+
+/**
+ * @param {typeof import("esbuild")} esbuild
+ * @param {DeclarationTooling | undefined} tooling
+ */
+export async function buildPackage(esbuild, tooling) {
+	if (tooling === undefined) {
+		throw new Error(
+			"buildPackage requires a resolved TypeScript compiler and typeRoots for declaration emission.",
+		);
+	}
 	rmSync(distDir, { recursive: true, force: true });
 
 	const sharedOptions = {
@@ -53,12 +69,8 @@ export async function buildPackage(esbuild) {
 	]);
 	chmodSync(resolve(root, "scripts/config-cli.mjs"), 0o755);
 	chmodSync(resolve(root, "scripts/doctor.mjs"), 0o755);
-	// Type declarations are emitted when TypeScript is available (dev builds & publishing).
-	if (!existsSync(resolve(root, "node_modules/typescript"))) {
-		return;
-	}
 	const { API, EmitOnly, ModuleKind, ModuleResolutionKind, ScriptTarget, formatDiagnostics } =
-		await import("typescript/async");
+		tooling.typescript;
 	await using compiler = new API();
 	const declaration = await compiler.transpileDeclarationFromFile(cliEntry, {
 		reportDiagnostics: true,
@@ -86,6 +98,7 @@ export async function buildPackage(esbuild) {
 		rootDir: srcDir,
 		outDir: resolve(distDir, "types"),
 		skipLibCheck: true,
+		typeRoots: [...tooling.typeRoots],
 		types: ["node"],
 	});
 	const preEmitDiagnostics = [
@@ -108,6 +121,20 @@ export async function buildPackage(esbuild) {
 	);
 }
 
+/** @returns {Promise<DeclarationTooling>} */
+async function resolveLocalTooling() {
+	try {
+		const require = createRequire(import.meta.url);
+		const typeRoots = [dirname(dirname(require.resolve("@types/node/package.json")))];
+		return { typescript: await import("typescript/async"), typeRoots };
+	} catch (error) {
+		throw new Error(
+			"TypeScript and @types/node are required to emit declarations; install devDependencies first.",
+			{ cause: error },
+		);
+	}
+}
+
 if (import.meta.main) {
-	await buildPackage(await import("esbuild"));
+	await buildPackage(await import("esbuild"), await resolveLocalTooling());
 }

@@ -29,15 +29,37 @@ has_identity() {
   fi
   [ -n "$actual" ] && [ "$actual" = "$created" ]
 }
+read_current_endpoint() {
+  [ -r "$profile/DevToolsActivePort" ] || return 1
+  host_port=
+  host_browser_id=
+  {
+    IFS= read -r host_port || [ -n "$host_port" ]
+    IFS= read -r host_browser_id || [ -n "$host_browser_id" ]
+  } < "$profile/DevToolsActivePort" || return 1
+  [ -n "$host_port" ] && [ -n "$host_browser_id" ]
+}
 has_owner() {
   found=0
   set +f
+  endpoint_ok=0
+  if read_current_endpoint; then endpoint_ok=1; fi
   for file in "$tabs"/*.json; do
     set -f
     [ -f "$file" ] || continue
     line=
     IFS= read -r line < "$file" || [ -n "$line" ] || continue
     case "$line" in *"$needle"*) ;; *) continue ;; esac
+    case "$line" in
+      *'"port":'*)
+        [ "$endpoint_ok" = 1 ] || continue
+        case "$line" in
+          *'"port":'"$host_port"','*|*'"port":'"$host_port"'}'*) ;;
+          *) continue ;;
+        esac
+        case "$line" in *'"browserId":"'"$host_browser_id"'"'*) ;; *) continue ;; esac
+        ;;
+    esac
     found=1
     owners=\${line#*'"owners":['}
     owners=\${owners%%]*}

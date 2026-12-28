@@ -1,6 +1,16 @@
 {
 	"$schema": "./node_modules/oxlint/configuration_schema.json",
-	"plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"],
+	"plugins": [
+		"eslint",
+		"typescript",
+		"unicorn",
+		"oxc",
+		"import",
+		"promise",
+		"node",
+		"react",
+		"jsx-a11y"
+	],
 	"categories": {
 		"correctness": "error",
 		"suspicious": "error",
@@ -342,6 +352,31 @@
 							}
 						],
 						"patterns": ["agent-browser/*"]
+					}
+				]
+			}
+		},
+		{
+			"files": ["roam/**/*.{ts,tsx}"],
+			"rules": {
+				"react/rules-of-hooks": "error",
+				"react/exhaustive-deps": "error",
+				"react/jsx-key": "error",
+				"react/jsx-no-duplicate-props": "error",
+				"react/jsx-no-undef": "error",
+				"react/react-in-jsx-scope": "off",
+				"jsx-a11y/alt-text": "error",
+				"jsx-a11y/anchor-has-content": "error",
+				"jsx-a11y/aria-props": "error",
+				"jsx-a11y/aria-proptypes": "error",
+				"jsx-a11y/aria-role": "error",
+				"jsx-a11y/role-has-required-aria-props": "error",
+				"jsx-a11y/role-supports-aria-props": "error",
+				"jsx-a11y/no-redundant-roles": "off",
+				"import/no-unassigned-import": [
+					"error",
+					{
+						"allow": ["**/*.css"]
 					}
 				]
 			}

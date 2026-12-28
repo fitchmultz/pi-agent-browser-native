@@ -4,6 +4,13 @@
 
 The default `browser.mode: "shared"` uses a persistent profile at `~/.pi/agent-browser/profile` and host name `pi-shared-browser`. The extension looks for Brave, Google Chrome or Chromium on macOS, Linux and Windows. It skips confined Linux Snap launchers that can't access hidden profile directories and falls back to Chromium installed by `agent-browser`. Override detection with `browser.executablePath`. Live desktop Brave and Chrome profile directories cannot be used in place.
 
+| `browser.mode`     | Behavior                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shared` (default) | Run one persistent isolated host browser with pinned tabs shared across the root session.                                                                           |
+| `auto-connect`     | Attach to a running browser that already has remote debugging enabled (`--auto-connect --pin-tab`).                                                                 |
+| `profile`          | Run a persistent profile selected by `browser.defaultProfile.name` or `browser.defaultProfile.path` (applied with `--profile` when the profile policy is `always`). |
+| `ephemeral`        | Launch a temporary isolated browser that exits with the session or idle timeout.                                                                                    |
+
 - With a local unconfined browser, `browser.idleTimeoutMs: 0` (default) and no authenticated proxy, `/browser-auth` opens an interactive window without remote debugging or automation flags. The headless host uses the same OS keychain and profile with `--disable-blink-features=AutomationControlled`. Cookies, local storage and IndexedDB can persist across restarts.
 - Otherwise both launches go through `agent-browser` using the Chrome DevTools Protocol (CDP) and a mock keychain. Google Sign-In and similar services may reject this mode.
 - For named profiles, pair `/browser-auth --profile work <url>` with tool parameter `profile: "work"` or set `browser.sharedProfile`. Avoid passing CLI `--profile` or `--session` in shared calls. Use `tab new` for another tab.
@@ -14,7 +21,8 @@ Each root session attaches with `--session pi-root-<20-hex> --cdp <port> --pin-t
 
 - Non-headed `agent_browser` calls (including `--auto-connect` and `--cdp` against a live headed browser) default `AGENT_BROWSER_BACKGROUND=1` so `agent-browser` builds with background-mode support avoid stealing desktop focus (ignored by `agent-browser` 0.45.0). Set `AGENT_BROWSER_BACKGROUND=0` in the environment to opt out across all versions.
 - Pass `sessionMode: "fresh"` on each `agent_browser` call that uses the isolated browser. Fresh calls reuse the isolated browser within the root session while it is running. Headless fresh browsers default to a five-minute idle timeout unless overridden. Close it to start over sooner.
-- Passing launch-conflicting flags (`--state` for launch storage state, not `wait --state`; `--allowed-domains`, non-Chrome `--engine`, custom `--profile`, `--cdp`, `--capabilities`, `--auto-connect`, `--headed`, `--relaunch`, or an explicit `--session`) bypasses the shared host and routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint).
+- Shared-host bypass: an explicit `--session`, `connect`, `--headed`, `--auto-connect`, `--no-auto-connect`, or any launch/attach flag outside the shared call surface (`--state` for launch storage state, not `wait --state`; `--profile`, `--cdp`, `--cdp-headers`, `--capabilities`, `--allowed-domains`, non-Chrome `--engine`, `--namespace`, `--config`, `--extension`, `--proxy`, `--proxy-bypass`, `--user-agent`, `--args`, `--init-script`, `--device`, `--provider`, `--relaunch`, `--restore`, `--session-name`, `--executable-path`, `--ignore-https-errors`, `--allow-file-access`, `--ca-cert`, `--enable`, `--capture`, `--webgpu`, `--no-webmcp`) routes directly to upstream with the flags you supplied (not necessarily unauthenticated when pointing at an existing profile, state, or CDP endpoint). Common flags such as `--json`, `--observe`, `--smooth-scrolling`, `--max-sessions`, and `--idle-timeout` stay on the shared host. `--cdp` accepts a full WebSocket endpoint such as `--cdp ws://127.0.0.1:<port>/devtools/browser/<id>`.
+- When a bypass call omits `--session`, the wrapper isolates it in a per-root `pi-bypass-<8-hex>-<12-hex-flags>` session derived from the root session ID and bypass flags, reuses that isolated session for matching bypass calls, and closes it on session shutdown or reload. An explicit `--session` passes through unchanged without wrapper injection.
 - With agent-browser 0.45.1+, `--observe`, `--smooth-scrolling` and `--max-sessions` work in shared calls. WebDriver `--capabilities` values are redacted in echoed arguments.
 
 ## Using `agent_browser`
@@ -101,7 +109,7 @@ Install with `npm install pi-agent-browser-native` and import from `pi-agent-bro
 
 ### Pi Roam plugin
 
-`package.json` declares `"chord": { "plugins": ["roam"] }`, registering plugin `fitchmultz.agent-browser` from `roam/`. Install from npm with `pi-roam plugin install npm:pi-agent-browser-native`; when installing from a local checkout, run `npm run build` first because Roam runs `--ignore-scripts` and loads the built `dist/durable/` bundle:
+`package.json` declares `"chord": { "plugins": ["roam"] }`, registering plugin `fitchmultz.agent-browser` from `roam/`. Install from npm with `pi-roam plugin install npm:pi-agent-browser-native` or from git with `pi-roam plugin install git:…`. Roam installs plugin sources with `--ignore-scripts`; the package ships `src/`, so `roam/worker.ts` and `roam/machine.ts` import tracked `../src/durable/index.ts` directly without a build step:
 
 - `roam/server.ts`, `roam/worker.ts`, and `roam/machine.ts` for workspace configuration, execution environment bridging, and per-machine cleanup.
 - `roam/web.tsx`, `roam/settings.tsx`, and `roam/tool-cards.tsx` for settings UI and structured browser/search tool cards.

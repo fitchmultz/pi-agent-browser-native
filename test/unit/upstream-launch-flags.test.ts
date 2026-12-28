@@ -3,6 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import {
+	resolveDirectBrowserExecutable,
+	shouldUseDirectSharedBrowser,
+} from "../../extensions/agent-browser/lib/direct-browser.js";
 import { matchesAgentBrowserDaemonProcess } from "../../extensions/agent-browser/lib/process-identity.js";
 import {
 	buildLinuxContainerBrowserFlags,
@@ -22,6 +26,33 @@ afterEach(() => {
 });
 
 nodeDescribe("upstream launch flags & container sandbox parity", () => {
+	nodeIt("keeps direct launch for disabled flags and defers to an upstream executable", (t) => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-upstream-launch-"));
+		tempDirs.push(cwd);
+		const env = {
+			HOME: cwd,
+			PATH: cwd,
+			AGENT_BROWSER_WEBGPU: "0",
+			AGENT_BROWSER_ALLOW_FILE_ACCESS: "false",
+		};
+		const config = { mode: "shared", idleTimeoutMs: 0 } as const;
+		t.mock.property(process, "platform", "linux");
+		const detected = join(cwd, "brave-browser");
+		writeFileSync(detected, "", { mode: 0o755 });
+		assert.equal(resolveDirectBrowserExecutable(config, env, cwd), detected);
+		assert.equal(shouldUseDirectSharedBrowser(detected, 0, env, cwd), true);
+		assert.equal(
+			shouldUseDirectSharedBrowser(detected, 0, { ...env, AGENT_BROWSER_WEBGPU: "1" }, cwd),
+			false,
+		);
+		const upstream = join(cwd, "upstream.json");
+		writeFileSync(upstream, JSON.stringify({ executablePath: "/opt/custom-chrome" }));
+		assert.equal(
+			resolveDirectBrowserExecutable(config, { ...env, AGENT_BROWSER_CONFIG: upstream }, cwd),
+			undefined,
+		);
+	});
+
 	nodeIt(
 		"computes Linux root/container sandbox, cgroup, and 256 MiB available /dev/shm flags for direct launches",
 		async () => {

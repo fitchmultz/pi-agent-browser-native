@@ -24,6 +24,7 @@ import {
 } from "../portable/logical-state.js";
 import { parseBrowserToolArgs } from "../portable/schemas.js";
 import { resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
+import { isValidProfileName } from "../portable/config-shared.js";
 import {
 	loadEnvConfig,
 	hasConfiguredEnvSearchProvider,
@@ -33,9 +34,22 @@ import {
 	type WebSearchConfig,
 	type BrowserConfig,
 } from "./config-loader.js";
-import { executeEnvWebSearch } from "./search-engine.js";
-import { join, unwrap } from "./files.js";
-import { DURABLE_TABS_DIR, heartbeat, markerAddress, hash, type MarkerAddress } from "./markers.js";
+import {
+	dispatchEnvWebSearch,
+	prepareEnvWebSearch,
+	type EnvWebSearchDispatch,
+	type EnvWebSearchOptions,
+} from "./search-engine.js";
+import { join, resolveMachinePath, targetHome, unwrap } from "./files.js";
+import {
+	DURABLE_TABS_DIR,
+	hash,
+	heartbeat,
+	markerAddress,
+	pendingCleanupPeers,
+	peerAddress,
+	type MarkerAddress,
+} from "./markers.js";
 import {
 	cleanupMachine,
 	exec,
@@ -46,8 +60,16 @@ import {
 	type Machine,
 } from "./browser-process.js";
 import { browserResult, failure } from "./browser-result.js";
-import { logicalMarker, plan, routeApproval, runSession, type Plan } from "./browser-session.js";
-import { isProfileName, release, type ReleaseResult } from "./shared-host.js";
+import {
+	addModeFlags,
+	logicalMarker,
+	plan,
+	routeApproval,
+	runSession,
+	type Plan,
+} from "./browser-session.js";
+import { assertIsolatedProfilePath, hostFor, type Host } from "./host-profile.js";
+import { release, type ReleaseResult } from "./shared-host.js";
 export type {
 	BrowserMachineCapabilities,
 	BrowserProcessRunner,
@@ -67,6 +89,7 @@ export interface EnvBrowserOptions extends Omit<BrowserMachineCapabilities, "env
 	readonly webSearch?: false | Partial<WebSearchConfig>;
 	readonly trust?: boolean | ((cwd: string) => boolean);
 	readonly env?: EnvVars;
+	readonly cwd?: string;
 	readonly stateDoc?: DurableStateDocHandle;
 	readonly runSecretCommand?: SecretCommand;
 }
@@ -74,6 +97,7 @@ export interface BrowserExecutionContext {
 	readonly api: DurableToolExecutionApi;
 	readonly context: DurableContext;
 	readonly capabilities?: BrowserMachineCapabilities;
+	readonly cwd?: string;
 }
 export interface EnvBrowserRuntime {
 	readonly resolveRootId: (
@@ -106,9 +130,14 @@ interface Root {
 interface Loaded {
 	readonly root: Root;
 	readonly machine: Machine;
+	readonly previous: AgentBrowserLogicalState;
+	readonly moved: boolean;
 	readonly config: BrowserConfig;
 	readonly search: WebSearchConfig;
-	readonly state: AgentBrowserLogicalState;
+	readonly surfaceGating: {
+		readonly projectTrusted: boolean;
+		readonly searchVisible: boolean;
+	};
 }
 async function ancestor(tx: DurableTx, id: number): Promise<number> {
 	const seen = new Set<number>();
@@ -124,6 +153,26 @@ async function ancestor(tx: DurableTx, id: number): Promise<number> {
 	}
 	throw new Error("Cycle in Durable conversation ownership.");
 }
+function machineLease(options: EnvBrowserOptions): Partial<Machine> {
+	return {
+		leaseTtlMs: options.leaseTtlMs ?? 1_800_000,
+		...(options.ownerPid !== undefined ? { ownerPid: options.ownerPid } : {}),
+		...(options.ownerCreationTime !== undefined
+			? { ownerCreationTime: options.ownerCreationTime }
+			: {}),
+		...(options.isLeaseAlive ? { isLeaseAlive: options.isLeaseAlive } : {}),
+	};
+}
+function machineOptionalCapabilities(options: EnvBrowserOptions): Partial<Machine> {
+	return {
+		...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+		...(options.profileRoot !== undefined ? { profileRoot: options.profileRoot } : {}),
+		...(options.processRunner ? { processRunner: options.processRunner } : {}),
+		...(options.fetcher ? { fetcher: options.fetcher } : {}),
+		...(options.cleanupRunner ? { cleanupRunner: options.cleanupRunner } : {}),
+		...(options.cleanupFetcher ? { cleanupFetcher: options.cleanupFetcher } : {}),
+	};
+}
 function useMachine(options: EnvBrowserOptions, execution: BrowserExecutionContext): Machine {
 	const {
 		api: { env },
@@ -133,28 +182,16 @@ function useMachine(options: EnvBrowserOptions, execution: BrowserExecutionConte
 	if (!env) {
 		throw new Error("agent_browser requires api.env. Configure Harness.open with an ExecutionEnv.");
 	}
-	const { homeDir, profileRoot, processRunner, fetcher, cleanupRunner, cleanupFetcher } = options;
-	const lease = {
-		leaseTtlMs: options.leaseTtlMs ?? 1_800_000,
-		...(options.ownerPid !== undefined ? { ownerPid: options.ownerPid } : {}),
-		...(options.ownerCreationTime !== undefined
-			? { ownerCreationTime: options.ownerCreationTime }
-			: {}),
-		...(options.isLeaseAlive ? { isLeaseAlive: options.isLeaseAlive } : {}),
-	};
+	const cwd = nonEmptyString(execution.cwd) ?? nonEmptyString(options.cwd) ?? env.cwd;
+	const envVars = capabilities?.envVars !== undefined ? capabilities.envVars : { ...options.env };
 	return {
 		env,
 		context,
-		cwd: env.cwd,
-		...lease,
-		...(homeDir !== undefined ? { homeDir } : {}),
-		...(profileRoot !== undefined ? { profileRoot } : {}),
-		...(processRunner ? { processRunner } : {}),
-		...(fetcher ? { fetcher } : {}),
-		...(cleanupRunner ? { cleanupRunner } : {}),
-		...(cleanupFetcher ? { cleanupFetcher } : {}),
+		cwd,
+		...machineLease(options),
+		...machineOptionalCapabilities(options),
 		...capabilities,
-		envVars: { ...options.env, ...capabilities?.envVars },
+		envVars,
 	};
 }
 function configured(
@@ -173,9 +210,28 @@ function configured(
 		...(options.webSearch !== undefined ? { webSearch: options.webSearch } : {}),
 	};
 }
+export async function hasEnvWebSearchProvider(
+	env: DurableExecutionEnv,
+	cwd: string,
+	options: EnvBrowserOptions,
+	capabilities: BrowserMachineCapabilities = {},
+	context: DurableContext = {},
+): Promise<boolean> {
+	if (options.webSearch === false) {
+		return false;
+	}
+	const machine = useMachine(options, {
+		api: { conversationId: 1, env },
+		context,
+		capabilities,
+		cwd,
+	});
+	const { webSearch } = await loadEnvConfig(configured(machine, options));
+	return hasConfiguredEnvSearchProvider(webSearch, machine.envVars);
+}
 function logicalProfile(value: string | undefined): string | undefined {
 	const name = nonEmptyString(value);
-	return name !== undefined && isProfileName(name) ? name : undefined;
+	return name !== undefined && isValidProfileName(name) ? name : undefined;
 }
 function createRoots(options: EnvBrowserOptions) {
 	const namespace = nonEmptyString(options.sessionId) ?? "";
@@ -271,15 +327,67 @@ function createRoots(options: EnvBrowserOptions) {
 	}
 	return { resolve, save, stateFor, noteCleanup, getLogicalState: () => latest };
 }
+function abortReason(signal: AbortSignal): Error {
+	return signal.reason instanceof Error
+		? signal.reason
+		: new Error("The browser operation was aborted.", { cause: signal.reason });
+}
 function serialQueue() {
 	let tail = Promise.resolve();
-	return <T>(job: () => Promise<T>): Promise<T> => {
-		const result = tail.then(job);
-		tail = result.then(
+	return <T>(job: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+		if (signal?.aborted === true) {
+			return Promise.reject(abortReason(signal));
+		}
+		const run = tail.then(() => {
+			signal?.throwIfAborted();
+			return job();
+		});
+		tail = run.then(
 			() => undefined,
 			() => undefined,
 		);
-		return result;
+		if (signal === undefined) {
+			return run;
+		}
+		return new Promise<T>((resolve, reject) => {
+			let settled = false;
+			const cleanup = (): void => signal.removeEventListener("abort", onAbort);
+			const onAbort = (): void => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cleanup();
+				reject(abortReason(signal));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			run
+				.then(
+					(value) => {
+						if (settled) {
+							return;
+						}
+						settled = true;
+						cleanup();
+						resolve(value);
+					},
+					(error: unknown) => {
+						if (settled) {
+							return;
+						}
+						settled = true;
+						cleanup();
+						reject(error);
+					},
+				)
+				.catch((error: unknown) => {
+					if (!settled) {
+						settled = true;
+						cleanup();
+						reject(error);
+					}
+				});
+		});
 	};
 }
 async function accountId(machine: Machine): Promise<string> {
@@ -401,10 +509,12 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	type Binding = MarkerAddress & {
 		readonly explicitCloseOnly?: boolean;
 		readonly pendingCleanup?: boolean;
+		readonly shared?: boolean;
 	};
 	const bindings = new Map<string, Binding>();
 	const hearts = new Map<string, ReturnType<typeof heartbeat>>();
 	const tempRoots = new Map<string, string>();
+	const searches = new Set<Promise<DurableToolResult>>();
 	const queue = serialQueue();
 	let ending: Promise<void> | undefined;
 	let disposed = false;
@@ -426,15 +536,17 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	async function close(binding: Binding): Promise<boolean> {
 		const key = binding.path + "\0" + binding.machineId;
 		bindings.set(key, { ...binding, pendingCleanup: true });
+		const intent = !disposed && binding.explicitCloseOnly === true ? "retry-close" : "dispose";
 		let released = false;
+		let completed = false;
 		try {
-			const { status, retain } = await release(
-				binding,
-				!disposed && binding.explicitCloseOnly === true ? "retry-close" : "dispose",
-			);
+			const { status, retain } = await release(binding, intent, {
+				retainExplicit: binding.shared !== false,
+			});
+			completed = true;
 			released = status === "closed" && retain !== true;
 		} finally {
-			if (released || disposed) {
+			if (released || disposed || (completed && intent === "dispose")) {
 				await stopHeartbeat(key);
 			}
 		}
@@ -460,10 +572,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		}
 		return complete;
 	}
-	async function load(
-		execution: BrowserExecutionContext,
-		machine = useMachine(options, execution),
-	): Promise<Loaded> {
+	async function preflight(execution: BrowserExecutionContext, machine: Machine): Promise<Loaded> {
 		active();
 		const { api, context } = execution;
 		context.abortSignal?.throwIfAborted();
@@ -473,20 +582,35 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const layers = configured(machine, options);
 		const { browser, webSearch: search } = await loadEnvConfig(layers);
 		context.abortSignal?.throwIfAborted();
-		await cleanup((binding) => binding.rootId === root.id && binding.machineId !== machine.env.id);
 		const config = { ...browser, mode: options.mode ?? browser.mode };
 		const surfaceGating = {
 			projectTrusted: layers.trust === true,
 			searchVisible: hasConfiguredEnvSearchProvider(search, machine.envVars),
 		};
-		const state = reduceLogicalState(previous, {
+		return { root, machine, previous, moved, config, search, surfaceGating };
+	}
+	function baseState(
+		loaded: Loaded,
+		updates: {
+			readonly mode: AgentBrowserLogicalState["mode"];
+			readonly profile?: string | null;
+			readonly pendingCleanup: boolean;
+		},
+	): AgentBrowserLogicalState {
+		const { previous, machine, moved } = loaded;
+		const nextProfile =
+			updates.profile === undefined ? previous.profile : (updates.profile ?? undefined);
+		const modeChanged = previous.mode !== updates.mode;
+		const profileChanged = nextProfile !== previous.profile;
+		return reduceLogicalState(previous, {
 			lastMachineId: machine.env.id,
-			mode: config.mode,
-			surfaceGating,
-			pendingCleanup: hasOutstandingBindings(root.id),
+			mode: updates.mode,
+			...(updates.profile !== undefined ? { profile: updates.profile } : {}),
+			surfaceGating: loaded.surfaceGating,
+			pendingCleanup: updates.pendingCleanup,
+			incrementGeneration: moved || modeChanged || profileChanged,
 			...(moved
 				? {
-						incrementGeneration: true,
 						activeFreshSession: null,
 						approval: null,
 						expiredApprovalId: previous.approval?.id ?? previous.expiredApprovalId ?? null,
@@ -494,23 +618,55 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 					}
 				: {}),
 		});
-		return { root, machine, config, search, state };
+	}
+	async function cleanupMoved(loaded: Loaded, releaseShared = false): Promise<void> {
+		loaded.machine.context.abortSignal?.throwIfAborted();
+		await cleanup(
+			(binding) =>
+				binding.rootId === loaded.root.id &&
+				(binding.machineId !== loaded.machine.env.id || (releaseShared && binding.shared === true)),
+		);
+	}
+	async function reconcilePersistedCleanup(
+		machine: Machine,
+		rootId: string,
+		base: string,
+	): Promise<boolean> {
+		const probe = await markerAddress(machine, base, rootId, rootId, owner);
+		const peers = await pendingCleanupPeers(probe);
+		for (const peer of peers) {
+			try {
+				const intent = peer.marker.rootTargetClosed === true ? "close" : "dispose";
+				await release(peerAddress(probe, peer), intent, { retainExplicit: true });
+			} catch (error) {
+				if (machine.context.abortSignal?.aborted === true) {
+					throw error;
+				}
+			}
+		}
+		return (await pendingCleanupPeers(probe)).length > 0;
 	}
 	async function profileRoot(machine: Machine): Promise<string> {
 		const { env, context, envVars, homeDir } = machine;
-		const root = machine.profileRoot ?? envVars?.PI_AGENT_BROWSER_PROFILE_ROOT;
-		if (root !== undefined) {
-			return unwrap(await env.absolutePath(root, context));
+		const configuredRoot =
+			nonEmptyString(machine.profileRoot) ?? nonEmptyString(envVars?.PI_AGENT_BROWSER_PROFILE_ROOT);
+		if (configuredRoot !== undefined) {
+			const resolved = await resolveMachinePath(machine, configuredRoot);
+			await assertIsolatedProfilePath(machine, resolved);
+			return resolved;
 		}
-		const home = homeDir ?? nonEmptyString(envVars?.HOME) ?? nonEmptyString(envVars?.USERPROFILE);
+		const home = await targetHome(env, context, homeDir, envVars);
 		if (home !== undefined) {
-			return join(env, context, home, ".pi", "agent-browser");
+			const resolved = await join(env, context, home, ".pi", "agent-browser");
+			await assertIsolatedProfilePath(machine, resolved);
+			return resolved;
 		}
 		const existing = tempRoots.get(env.id);
 		if (existing !== undefined) {
 			return existing;
 		}
 		const temp = await tempProfileRoot(machine);
+		await assertIsolatedProfilePath(machine, temp);
 		tempRoots.set(env.id, temp);
 		return temp;
 	}
@@ -519,44 +675,56 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			hearts.set(key, heartbeat(bound));
 		}
 	}
-	async function closeRoot(key: string, bound: Binding): Promise<ReleaseResult> {
+	async function closeRoot(key: string, bound: Binding, shared: boolean): Promise<ReleaseResult> {
 		const previous = bindings.get(key);
 		const binding = {
 			...bound,
 			pendingCleanup: true,
 			explicitCloseOnly: previous === undefined || previous.explicitCloseOnly === true,
+			shared,
 		};
 		bindings.set(key, binding);
-		const result = await release(bound, "close");
+		const result = await release(bound, "close", { retainExplicit: shared });
 		if (result.status !== "closed") {
 			return result;
 		}
 		if (result.retain === true) {
 			binding.pendingCleanup = false;
 			binding.explicitCloseOnly = false;
-			keepLease(key, bound);
+			keepLease(key, { ...bound, shared });
 		} else {
 			await stopHeartbeat(key);
 			bindings.delete(key);
 		}
 		return result;
 	}
-	function selectedProfile(call: BrowserCall, { state, config }: Loaded): string | undefined {
+	function selectedProfile(
+		call: BrowserCall,
+		config: BrowserConfig,
+		previous: AgentBrowserLogicalState,
+	): string | undefined {
 		const override = nonEmptyString(call.params.profile);
 		const profile = options.profile;
 		if (override !== undefined || profile === "") {
 			return override;
 		}
-		return nonEmptyString(profile) ?? state.profile ?? config.sharedProfile;
+		return (
+			nonEmptyString(profile) ??
+			(previous.mode === "shared" ? logicalProfile(previous.profile) : undefined) ??
+			config.sharedProfile
+		);
 	}
-	async function managed(
-		call: BrowserCall,
-		loaded: Loaded,
-		execution: BrowserExecutionContext,
-	): Promise<DurableToolResult> {
-		const { root, state, machine, config } = loaded;
-		const profile = selectedProfile(call, loaded);
-		const initial = await plan(call, config, state, profile);
+	interface PreparedManaged {
+		readonly base: string;
+		readonly route: Plan;
+		readonly address: MarkerAddress;
+		readonly host?: Host;
+	}
+	async function preflightManaged(call: BrowserCall, loaded: Loaded): Promise<PreparedManaged> {
+		const { root, machine, config, previous } = loaded;
+		const profile = selectedProfile(call, config, previous);
+		const initial = plan(call, config, profile);
+		await addModeFlags(initial, call, config);
 		if (initial.shared && call.parsed.explicitJson === false) {
 			throw new Error(
 				"Shared browser commands require JSON to track approvals. Remove --json false.",
@@ -573,14 +741,34 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		);
 		const { route, address } = await routeApproval(call, initial, requested);
 		active();
+		const needsHost = route.shared && !call.parsed.readsExplicitUrl && !call.parsed.isClose;
+		if (needsHost && !machine.fetcher) {
+			throw new Error(
+				"Shared mode requires a BrowserFetcher on this machine to verify CDP. Supply fetcher or use sessionMode: fresh.",
+			);
+		}
+		const host = needsHost
+			? await hostFor(machine, base, config, route.profile ?? config.sharedProfile)
+			: undefined;
+		return { base, route, address, ...(host !== undefined ? { host } : {}) };
+	}
+	async function managed(
+		call: BrowserCall,
+		loaded: Loaded,
+		state: AgentBrowserLogicalState,
+		prepared: PreparedManaged,
+		execution: BrowserExecutionContext,
+	): Promise<DurableToolResult> {
+		const { root, machine, config } = loaded;
+		const { base, route, address, host } = prepared;
 		const bound = { ...address, machine: cleanupMachine(machine) };
 		const key = address.path + "\0" + machine.env.id;
-		const mode = route.shared ? "shared" : state.mode;
+		const persistedPending = state.pendingCleanup === true;
 		if (call.parsed.isClose) {
-			const result = await closeRoot(key, bound);
+			const result = await closeRoot(key, bound, route.shared);
 			const complete = result.status === "closed";
 			const next = reduceLogicalState(state, {
-				pendingCleanup: !complete || hasOutstandingBindings(root.id),
+				pendingCleanup: !complete || persistedPending || hasOutstandingBindings(root.id),
 				...closedMarker(result, route, state, call.parsed),
 			});
 			await roots.save(root, next, execution);
@@ -594,6 +782,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			...bound,
 			pendingCleanup: existing?.pendingCleanup === true,
 			explicitCloseOnly: existing?.explicitCloseOnly === true,
+			shared: route.shared,
 		};
 		bindings.set(key, binding);
 		const session = await runSession({
@@ -607,15 +796,14 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			profileRoot: base,
 			config,
 			address,
+			...(host !== undefined ? { host } : {}),
 		});
 		const result = await browserResult(call, session.proc, route.session);
 		if (!result.isError && session.marker.pendingApproval === undefined) {
-			bindings.set(key, bound);
+			bindings.set(key, { ...bound, shared: route.shared });
 		}
 		const next = reduceLogicalState(state, {
-			mode,
-			pendingCleanup: hasOutstandingBindings(root.id),
-			...routedProfile(route, config),
+			pendingCleanup: persistedPending || hasOutstandingBindings(root.id),
 			...logicalMarker(session, state, call.parsed, route.shared),
 			...(route.fresh &&
 			session.proc.spawnError === undefined &&
@@ -630,6 +818,30 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			}
 		});
 		return result;
+	}
+	async function managedState(
+		call: BrowserCall,
+		loaded: Loaded,
+		{ route, base }: PreparedManaged,
+	): Promise<AgentBrowserLogicalState> {
+		const { machine, root, config, previous } = loaded;
+		const persistedPending = await reconcilePersistedCleanup(machine, root.id, base);
+		const isolated = route.fresh && config.mode === "ephemeral";
+		// A one-off fresh call keeps the shared attachment. Changing the default releases it.
+		await cleanupMoved(loaded, isolated);
+		const temporary = (route.fresh && !isolated) || call.parsed.bypassesSharedHost;
+		const state = baseState(loaded, {
+			mode: temporary ? previous.mode : config.mode,
+			...(isolated ? { profile: null } : routedProfile(route, config)),
+			pendingCleanup: persistedPending || hasOutstandingBindings(root.id),
+		});
+		if (!isolated) {
+			return state;
+		}
+		return reduceLogicalState(state, {
+			tabMarker: null,
+			...((state.approval?.sessionName ?? state.rootId) === root.id ? { approval: null } : {}),
+		});
 	}
 	async function executeBrowser(
 		args: unknown,
@@ -655,8 +867,8 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			params.stdin,
 			resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
 		);
-		const loaded = await load(execution, machine);
-		const { root, state } = loaded;
+		const loaded = await preflight(execution, machine);
+		const { root } = loaded;
 		const call = { machine, rootId: root.id, params, parsed };
 		if (
 			parsed.isInspection ||
@@ -664,49 +876,101 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			parsed.isCloseAll ||
 			parsed.explicitSession !== undefined
 		) {
+			await cleanupMoved(loaded);
+			const pending =
+				hasOutstandingBindings(root.id) ||
+				(!loaded.moved && loaded.previous.pendingCleanup === true);
+			const state = baseState(loaded, {
+				mode: loaded.config.mode,
+				pendingCleanup: pending,
+			});
 			await roots.save(root, state, execution);
 			return browserResult(call, await invoke(call, [], false), parsed.explicitSession);
 		}
-		return managed(call, loaded, execution);
+		const prepared = await preflightManaged(call, loaded);
+		const state = await managedState(call, loaded, prepared);
+		return managed(call, loaded, state, prepared, execution);
 	}
+	type SearchGate =
+		| { readonly result: DurableToolResult }
+		| {
+				readonly dispatch: EnvWebSearchDispatch;
+				readonly options: EnvWebSearchOptions;
+		  };
 	async function executeSearch(
 		args: unknown,
 		execution: BrowserExecutionContext,
 	): Promise<DurableToolResult> {
 		active();
 		const machine = useMachine(options, execution);
-		if (!machine.fetcher) {
+		const fetcher = machine.fetcher;
+		if (!fetcher) {
 			throw new Error("Web search requires a BrowserFetcher on this machine.");
 		}
-		const { search: config } = await queue(async () => {
-			const loaded = await load(execution, machine);
-			await roots.save(loaded.root, loaded.state, execution);
-			return loaded;
-		});
-		return executeEnvWebSearch(args, {
-			...machine,
-			fetcher: machine.fetcher,
-			config,
-			...(options.runSecretCommand ? { runSecretCommand: options.runSecretCommand } : {}),
-		});
+		const gate = await queue<SearchGate>(async () => {
+			const loaded = await preflight(execution, machine);
+			const searchOptions: EnvWebSearchOptions = {
+				env: machine.env,
+				...(machine.envVars !== undefined ? { envVars: machine.envVars } : {}),
+				fetcher,
+				context: machine.context,
+				config: loaded.search,
+				...(options.runSecretCommand !== undefined
+					? { runSecretCommand: options.runSecretCommand }
+					: {}),
+			};
+			const prepared = await prepareEnvWebSearch(args, searchOptions);
+			if (!prepared.ok) {
+				if (
+					!loaded.moved &&
+					execution.context.abortSignal?.aborted !== true &&
+					loaded.machine.context.abortSignal?.aborted !== true
+				) {
+					const pending =
+						hasOutstandingBindings(loaded.root.id) || loaded.previous.pendingCleanup === true;
+					const state = baseState(loaded, {
+						mode: loaded.config.mode,
+						pendingCleanup: pending,
+					});
+					await roots.save(loaded.root, state, execution);
+				}
+				return { result: prepared.result };
+			}
+			await cleanupMoved(loaded);
+			const pending =
+				hasOutstandingBindings(loaded.root.id) ||
+				(!loaded.moved && loaded.previous.pendingCleanup === true);
+			const state = baseState(loaded, {
+				mode: loaded.config.mode,
+				pendingCleanup: pending,
+			});
+			await roots.save(loaded.root, state, execution);
+			return { dispatch: prepared.dispatch, options: searchOptions };
+		}, execution.context.abortSignal);
+		if ("result" in gate) {
+			return gate.result;
+		}
+		return dispatchEnvWebSearch(gate.dispatch, gate.options);
 	}
 	return {
 		resolveRootId: async (id, api, context) => (await roots.resolve(id, api, context)).id,
 		getLogicalState: roots.getLogicalState,
 		executeBrowser: (args, execution) =>
-			queue(() => executeBrowser(args, execution)).catch(failure),
-		executeWebSearch: (args, execution) => executeSearch(args, execution).catch(failure),
+			queue(() => executeBrowser(args, execution), execution.context.abortSignal).catch(failure),
+		executeWebSearch(args, execution) {
+			const task = executeSearch(args, execution)
+				.catch(failure)
+				.finally(() => {
+					searches.delete(task);
+				});
+			searches.add(task);
+			return task;
+		},
 		async hasWebSearchProvider(env, cwd, capabilities = {}, context = {}) {
-			if (disposed || options.webSearch === false) {
+			if (disposed) {
 				return false;
 			}
-			const machine = useMachine(options, {
-				api: { conversationId: 1, env },
-				context,
-				capabilities,
-			});
-			const { webSearch } = await loadEnvConfig(configured(machine, options, cwd));
-			return hasConfiguredEnvSearchProvider(webSearch, machine.envVars);
+			return hasEnvWebSearchProvider(env, cwd, options, capabilities, context);
 		},
 		releaseMachine: (machineId) =>
 			queue(async () => {
@@ -718,6 +982,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 				return Promise.resolve();
 			}
 			ending ??= queue(async () => {
+				await Promise.allSettled(searches);
 				fullyCleaned = await cleanup();
 			}).finally(() => {
 				ending = undefined;

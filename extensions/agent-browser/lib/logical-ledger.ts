@@ -42,7 +42,15 @@ export class LogicalLedger {
 				: reduceLogicalState(state, {
 						surfaceGating: surface,
 						...(expired ? { approval: null, expiredApprovalId: approval.id } : {}),
-						...(moved ? { tabMarker: null, activeFreshSession: null } : {}),
+						...(moved
+							? {
+									tabMarker: null,
+									activeFreshSession: null,
+									lastMachineId: local,
+									incrementGeneration: true,
+									pendingCleanup: null,
+								}
+							: {}),
 					});
 		return state !== undefined;
 	}

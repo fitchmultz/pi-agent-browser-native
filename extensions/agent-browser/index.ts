@@ -5,6 +5,7 @@ import type {
 	ExtensionHandler,
 	SessionShutdownEvent,
 	SessionStartEvent,
+	SessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
 import { LogicalLedger } from "./lib/logical-ledger.js";
 import type { AgentBrowserLogicalState } from "../../src/portable/logical-state.js";
@@ -17,7 +18,6 @@ import {
 	type WebSearchConfig,
 } from "./lib/config-layers.js";
 import type { BrowserToolRuntime } from "./lib/managed-sessions.js";
-import type { OpenSharedAuthResult } from "./lib/direct-browser.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -28,42 +28,160 @@ function nonEmpty(value: string | undefined): string | undefined {
 	return value !== undefined && value.length > 0 ? value : undefined;
 }
 
-function parseAuthCommandArgs(raw: string): {
-	readonly url?: string;
-	readonly profile?: string;
-	readonly headless: boolean;
-} {
-	const tokens = raw
-		.trim()
-		.split(/\s+/u)
-		.filter((t) => t.length > 0);
+const AUTH_COMMAND_USAGE = "Usage: /browser-auth [url] [--profile <name>] [--headless]";
+
+type ParsedAuthCommand =
+	| {
+			readonly ok: true;
+			readonly help?: boolean;
+			readonly url?: string;
+			readonly profile?: string;
+			readonly headless: boolean;
+	  }
+	| { readonly ok: false; readonly error: string };
+
+function consumeQuotedChar(
+	raw: string,
+	index: number,
+	current: string,
+	quote: '"' | "'",
+): { readonly current: string; readonly nextIndex: number } {
+	const char = raw[index] ?? "";
+	if (char === quote) {
+		return { current, nextIndex: index + 1 };
+	}
+	if (char === "\\" && quote === '"' && index + 1 < raw.length) {
+		return { current: current + (raw[index + 1] ?? ""), nextIndex: index + 2 };
+	}
+	return { current: current + char, nextIndex: index + 1 };
+}
+
+function opensQuotedToken(char: string, current: string, started: boolean): char is '"' | "'" {
+	if (char !== '"' && char !== "'") {
+		return false;
+	}
+	return !started || (current.startsWith("-") && current.endsWith("="));
+}
+
+function tokenizeAuthArgs(
+	raw: string,
+):
+	| { readonly ok: true; readonly tokens: string[] }
+	| { readonly ok: false; readonly error: string } {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: '"' | "'" | undefined;
+	let started = false;
+	for (let i = 0; i < raw.length;) {
+		const char = raw[i] ?? "";
+		if (quote !== undefined) {
+			const consumed = consumeQuotedChar(raw, i, current, quote);
+			if (char === quote) {
+				quote = undefined;
+			}
+			current = consumed.current;
+			i = consumed.nextIndex;
+			continue;
+		}
+		i += 1;
+		if (opensQuotedToken(char, current, started)) {
+			quote = char;
+			started = true;
+		} else if (/\s/u.test(char)) {
+			if (started) {
+				tokens.push(current);
+				current = "";
+				started = false;
+			}
+		} else {
+			current += char;
+			started = true;
+		}
+	}
+	if (quote !== undefined) {
+		return { ok: false, error: `Unterminated ${quote} quote.` };
+	}
+	if (started) {
+		tokens.push(current);
+	}
+	return { ok: true, tokens };
+}
+
+type ProfileTokenResult =
+	| { readonly kind: "none" }
+	| { readonly kind: "error"; readonly error: string }
+	| { readonly kind: "value"; readonly profile: string; readonly nextIndex: number };
+
+function isAuthOptionToken(value: string): boolean {
+	return (
+		value === "--profile" ||
+		value.startsWith("--profile=") ||
+		value === "--help" ||
+		value === "-h" ||
+		value === "--headless"
+	);
+}
+
+function parseProfileToken(tokens: readonly string[], index: number): ProfileTokenResult {
+	const token = tokens[index] ?? "";
+	if (token === "--profile") {
+		const value = tokens[index + 1];
+		if (value === undefined) {
+			return { kind: "error", error: "--profile requires a profile name." };
+		}
+		if (value.trim().length === 0 || isAuthOptionToken(value)) {
+			return { kind: "error", error: "--profile requires a non-empty profile name." };
+		}
+		return { kind: "value", profile: value.trim(), nextIndex: index + 1 };
+	}
+	if (!token.startsWith("--profile=")) {
+		return { kind: "none" };
+	}
+	const value = token.slice("--profile=".length).trim();
+	return value.length === 0
+		? { kind: "error", error: "--profile requires a non-empty profile name." }
+		: { kind: "value", profile: value, nextIndex: index };
+}
+
+function parseAuthCommandArgs(raw: string): ParsedAuthCommand {
+	const tokenized = tokenizeAuthArgs(raw);
+	if (!tokenized.ok) {
+		return tokenized;
+	}
+	const tokens = tokenized.tokens;
 	let url: string | undefined;
 	let profile: string | undefined;
 	let headless = false;
-
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i] ?? "";
+		if (token === "--help" || token === "-h") {
+			return { ok: true, help: true, headless };
+		}
 		if (token === "--headless") {
 			headless = true;
-		} else if (token === "--profile" && i + 1 < tokens.length) {
-			profile = tokens[i + 1];
-			i += 1;
-		} else if (token.startsWith("--profile=")) {
-			profile = token.slice("--profile=".length);
-		} else if (!token.startsWith("-") && url === undefined) {
-			url = token;
+			continue;
 		}
+		const parsedProfile = parseProfileToken(tokens, i);
+		if (parsedProfile.kind === "error") {
+			return { ok: false, error: parsedProfile.error };
+		}
+		if (parsedProfile.kind === "value") {
+			profile = parsedProfile.profile;
+			i = parsedProfile.nextIndex;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return { ok: false, error: `Unknown option "${token}".` };
+		}
+		if (url !== undefined) {
+			return { ok: false, error: `Unexpected argument "${token}".` };
+		}
+		url = token;
 	}
-	return buildAuthCommandResult(nonEmpty(url), nonEmpty(profile), headless);
-}
-
-function buildAuthCommandResult(
-	url: string | undefined,
-	profile: string | undefined,
-	headless: boolean,
-): { readonly url?: string; readonly profile?: string; readonly headless: boolean } {
+	const normalizedUrl = nonEmpty(url);
 	return {
-		...(url !== undefined ? { url } : {}),
+		ok: true,
+		...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
 		...(profile !== undefined ? { profile } : {}),
 		headless,
 	};
@@ -82,22 +200,8 @@ export interface AgentBrowserExtensionAPI {
 	readonly on: {
 		(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
 		(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
+		(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): () => void;
 	};
-}
-
-function formatBrowserAuthMessage(
-	result: OpenSharedAuthResult,
-	profile: string | undefined,
-): string {
-	if (!result.headed) {
-		return `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
-	}
-	const profileFlag = profile !== undefined ? ` --profile ${profile}` : "";
-	const urlSuffix = result.url !== undefined && result.url.length > 0 ? ` at ${result.url}` : "";
-	if (result.cleanAuth) {
-		return `Opened clean sign-in browser (profile ${result.profileDir}, no remote debugging)${urlSuffix}. Sign in once (Google, GitHub, WorkOS, etc.)—quit the browser (Cmd+Q) or run /browser-auth${profileFlag} --headless when done and all agents will reuse those logins.`;
-	}
-	return `Opened delegated sign-in browser via agent-browser (${result.hostSession}, profile ${result.profileDir}; CDP + mock keychain—not the no-CDP clean sign-in window, so Google Sign-In may reject it)${urlSuffix}. Use an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean sign-in. Run /browser-auth${profileFlag} --headless when done to return to headless mode.`;
 }
 
 export default function agentBrowserExtension(
@@ -106,7 +210,7 @@ export default function agentBrowserExtension(
 ): void {
 	const env = options.env ?? process.env;
 	const ledger = new LogicalLedger(pi);
-	const runtime: BrowserToolRuntime = { freshSessions: new Set<string>(), ledger };
+	const runtime: BrowserToolRuntime = { ledger };
 	// A replacement worker can inherit a lease before it runs any tools. A forced
 	// shutdown may also precede session_start, so only skip after a known fresh start.
 	let mayHaveInherited = true;
@@ -120,6 +224,7 @@ export default function agentBrowserExtension(
 		if (visible === searchVisible) {
 			return;
 		}
+		ledger.surface = { ...ledger.surface, searchVisible: visible };
 		// Pi withdraws a registered tool from both model and nested calls via hidden exposure.
 		pi.registerTool({
 			...createWebSearchTool(searchOptions),
@@ -158,12 +263,12 @@ export default function agentBrowserExtension(
 			started = true;
 		},
 	);
-	const onTree = (_event: unknown, ctx: ExtensionContext): void => {
+	const onTree: ExtensionHandler<SessionTreeEvent> = (_event, ctx): void => {
 		if (restore(ctx)) {
 			mayHaveInherited = true;
 		}
 	};
-	Reflect.apply(pi.on.bind(pi), undefined, ["session_tree", onTree]);
+	pi.on("session_tree", onTree);
 	const onSave = (event: {
 		readonly appendEntry: (type: string, data: AgentBrowserLogicalState) => void;
 	}) => {
@@ -177,6 +282,14 @@ export default function agentBrowserExtension(
 			"Open the shared persistent browser in headed mode to sign in once for all agents (`/browser-auth [url] [--profile <name>] [--headless]`).",
 		async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
 			const parsed = parseAuthCommandArgs(args);
+			if (!parsed.ok) {
+				ctx.ui.notify(`browser-auth: ${parsed.error}\n${AUTH_COMMAND_USAGE}`, "error");
+				return;
+			}
+			if (parsed.help === true) {
+				ctx.ui.notify(AUTH_COMMAND_USAGE, "info");
+				return;
+			}
 			const safeCwd = resolveWorkingDirectory(ctx.cwd);
 			const config = loadConfig({
 				cwd: safeCwd,
@@ -184,7 +297,8 @@ export default function agentBrowserExtension(
 				env,
 			});
 			try {
-				const { openSharedAuthWindow } = await import("./lib/shared-browser.js");
+				const { formatBrowserAuthMessage, openSharedAuthWindow } =
+					await import("./lib/shared-browser.js");
 				const result = await openSharedAuthWindow({
 					config: config.browser,
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
@@ -192,8 +306,12 @@ export default function agentBrowserExtension(
 					headless: parsed.headless,
 					cwd: safeCwd,
 					env,
+					authSurface: "slash",
 				});
-				ctx.ui.notify(formatBrowserAuthMessage(result, parsed.profile), "info");
+				ctx.ui.notify(
+					formatBrowserAuthMessage(result, parsed.profile, config.browser.mode),
+					"info",
+				);
 			} catch (error) {
 				const msg = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(`browser-auth failed: ${msg}`, "error");

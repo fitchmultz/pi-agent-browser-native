@@ -1,4 +1,6 @@
 import {
+	BROWSER_MODE_DESCRIPTIONS,
+	DEFAULT_PROFILE_PATH_DESCRIPTION,
 	VALID_BROWSER_MODES,
 	VALID_PROFILE_POLICIES,
 	VALID_SEARCH_PROVIDERS,
@@ -41,8 +43,9 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 		allowedValues: VALID_BROWSER_MODES,
 		envVar: "PI_AGENT_BROWSER_MODE",
 		envRelation: "override",
-		description:
-			"Routing mode; shared runs one persistent host browser with isolated per-session pinned tabs.",
+		description: `Routing mode: ${VALID_BROWSER_MODES.map(
+			(mode) => `${mode} = ${BROWSER_MODE_DESCRIPTIONS[mode].replace(/\.$/u, "")}`,
+		).join("; ")}.`,
 	},
 	{
 		key: "browser.sharedProfile",
@@ -83,6 +86,12 @@ export const CONFIG_KEY_SPECS: readonly ConfigKeySpec[] = [
 		defaultDisplay: "(unset)",
 		description:
 			'Upstream --profile <name> --restore <root> injected when browser.mode is "profile".',
+	},
+	{
+		key: "browser.defaultProfile.path",
+		kind: "path",
+		defaultDisplay: "(unset)",
+		description: DEFAULT_PROFILE_PATH_DESCRIPTION,
 	},
 	{
 		key: "browser.defaultProfile.policy",

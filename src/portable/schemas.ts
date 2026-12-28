@@ -1,3 +1,5 @@
+import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS } from "./config-keys.js";
+
 export const BROWSER_TOOL_PARAMETERS_SCHEMA = {
 	type: "object",
 	required: ["args"],
@@ -25,7 +27,7 @@ export const BROWSER_TOOL_PARAMETERS_SCHEMA = {
 		profile: {
 			type: "string",
 			description:
-				'Optional named persistent shared profile (e.g. `"work"` or `"personal"`) when using shared browser mode.',
+				'Optional named shared profile (e.g. `"work"`, `"Work Account"`, `"café"`). Names with spaces and Unicode are canonicalized to a safe directory name; empty names, `.`/`..`, path separators, and control characters are rejected.',
 		},
 		outputPath: {
 			type: "string",
@@ -81,21 +83,21 @@ export const WEB_SEARCH_TOOL_PARAMETERS_SCHEMA = {
 		count: {
 			type: "integer",
 			minimum: 1,
-			maximum: 100,
+			maximum: EXA_MAX_RESULTS,
 			description: "Max results (default 5; Brave <=20).",
 		},
 		includeDomains: {
 			type: "array",
 			items: { type: "string" },
 			minItems: 1,
-			maxItems: 1200,
+			maxItems: EXA_MAX_DOMAINS,
 			description: "Exa domain/path/wildcard allowlist.",
 		},
 		excludeDomains: {
 			type: "array",
 			items: { type: "string" },
 			minItems: 1,
-			maxItems: 1200,
+			maxItems: EXA_MAX_DOMAINS,
 			description: "Exa domain/path/wildcard blocklist.",
 		},
 		freshness: {

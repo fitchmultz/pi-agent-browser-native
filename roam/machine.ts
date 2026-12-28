@@ -10,7 +10,7 @@ import type {
 	BrowserProcessRunner,
 	BrowserProcessRunOptions,
 	BrowserProcessResult,
-} from "../dist/durable/index.js";
+} from "../src/durable/index.ts";
 
 function inFolder(env: ExecutionEnv, argv: readonly string[], cwd?: string): readonly string[] {
 	if (cwd === undefined || cwd === env.cwd) {
@@ -49,6 +49,65 @@ function completion(exitCode: number | null, stop: AbortSignal, timer: AbortSign
 	return { exitCode, timedOut, aborted: exitCode === null && stop.aborted && !timedOut };
 }
 
+function abortError(stop: AbortSignal): Error {
+	const reason: unknown = stop.reason;
+	return reason instanceof Error ? reason : new Error("The browser process was aborted.");
+}
+
+function startProcess(
+	starter: MachineProcessStarter,
+	env: ExecutionEnv,
+	options: Parameters<MachineProcessStarter["start"]>[1],
+	context: Context,
+	stop: AbortSignal,
+): Promise<MachineProcess> {
+	const pending = starter.start(env, options, context);
+	return new Promise<MachineProcess>((resolve, reject) => {
+		let settled = false;
+		const finish = (settle: () => void) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			stop.removeEventListener("abort", onAbort);
+			settle();
+		};
+		const onAbort = () => {
+			void pending
+				.then(
+					(proc) => {
+						proc.close();
+						return null;
+					},
+					() => null,
+				)
+				.catch(() => undefined);
+			finish(() => reject(abortError(stop)));
+		};
+		if (stop.aborted) {
+			onAbort();
+			return;
+		}
+		stop.addEventListener("abort", onAbort, { once: true });
+		void pending
+			.then(
+				(proc) => {
+					finish(() => resolve(proc));
+					return null;
+				},
+				(error: unknown) => {
+					finish(() =>
+						reject(
+							error instanceof Error ? error : new Error("Could not start the browser process."),
+						),
+					);
+					return null;
+				},
+			)
+			.catch(() => undefined);
+	});
+}
+
 async function run(
 	starter: MachineProcessStarter,
 	env: ExecutionEnv,
@@ -72,7 +131,9 @@ async function run(
 	const close = () => proc?.close();
 	try {
 		stop.throwIfAborted();
-		proc = await starter.start(
+		stop.addEventListener("abort", close, { once: true });
+		proc = await startProcess(
+			starter,
 			env,
 			{
 				argv,
@@ -81,8 +142,8 @@ async function run(
 				onStderr: err.push,
 			},
 			withAbortSignal(stop, context),
+			stop,
 		);
-		stop.addEventListener("abort", close, { once: true });
 		if (stop.aborted) {
 			close();
 		} else {

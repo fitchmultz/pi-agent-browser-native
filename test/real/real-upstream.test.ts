@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { initRuntime } from "../../extensions/agent-browser/lib/managed-sessions.js";
 import { loadConfig } from "../../extensions/agent-browser/lib/config.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
 import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
@@ -50,7 +51,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 	let baseUrl: string;
 	let tempDir: string;
 	let env: NodeJS.ProcessEnv;
-	const runtime = { freshSessions: new Set<string>() };
+	const runtime = initRuntime({});
 	const sessions = new Set<string>();
 
 	function trackSession(session: string | undefined): void {
@@ -100,7 +101,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			});
 		} finally {
 			await Promise.all(
-				[...sessions, ...runtime.freshSessions].map((session) =>
+				[...sessions, ...runtime.activeFreshSessions.values()].map((session) =>
 					runAgentBrowser({ args: ["--session", session, "close"], cwd: tempDir, env }),
 				),
 			);
@@ -239,7 +240,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			assert.equal(fresh.isError, false);
 			assert.ok(!getFirstText(fresh.content).includes("pi_auth=alive"));
 			await Promise.all(
-				[...runtime.freshSessions].map((freshSession) =>
+				[...runtime.activeFreshSessions.values()].map((freshSession) =>
 					runAgentBrowser({
 						args: ["--session", freshSession, "close"],
 						cwd: tempDir,
@@ -247,7 +248,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 					}),
 				),
 			);
-			runtime.freshSessions.clear();
+			runtime.activeFreshSessions.clear();
 
 			// Close A & B, restart shared host, and verify C still has all 3 auth stores persisted!
 			await tool.execute(

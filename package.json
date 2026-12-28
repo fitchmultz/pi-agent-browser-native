@@ -34,6 +34,7 @@
 		"dist/durable/",
 		"dist/types/",
 		"dist/cli/config.js",
+		"src/",
 		"roam/",
 		"!roam/test",
 		"scripts/agent-browser-target.mjs",
@@ -49,7 +50,8 @@
 		".": "./dist/extensions/agent-browser/index.js",
 		"./durable": {
 			"types": "./dist/durable/index.d.ts",
-			"import": "./dist/durable/index.js"
+			"import": "./dist/durable/index.js",
+			"default": "./dist/durable/index.js"
 		},
 		"./roam/contract": "./roam/contract.ts",
 		"./package.json": "./package.json"

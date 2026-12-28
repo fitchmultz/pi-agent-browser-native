@@ -32,16 +32,18 @@ export function combineSignals(
 	}
 	return AbortSignal.any(active);
 }
-export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
-	const original = machine.context;
+export function withContextSignal(
+	original: DurableContext,
+	abortSignal: AbortSignal | undefined,
+): DurableContext {
 	if (original.abortSignal === abortSignal) {
-		return machine;
+		return original;
 	}
 	// Proxy a fresh facade so frozen contexts never violate the non-configurable Proxy get invariant,
 	// while forwarding other reads and bound methods to the original context (preserving private fields).
 	const facade: DurableContext = { abortSignal };
 	Object.setPrototypeOf(facade, original);
-	const context = new Proxy(facade, {
+	return new Proxy(facade, {
 		get(_target, prop): unknown {
 			if (prop === "abortSignal") {
 				return abortSignal;
@@ -50,7 +52,12 @@ export function withSignal(machine: Machine, abortSignal: AbortSignal | undefine
 			return typeof value === "function" ? value.bind(original) : value;
 		},
 	});
-	return { ...machine, context };
+}
+export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
+	if (machine.context.abortSignal === abortSignal) {
+		return machine;
+	}
+	return { ...machine, context: withContextSignal(machine.context, abortSignal) };
 }
 export function withLockMachine(
 	machine: Machine,
@@ -162,8 +169,8 @@ async function probeStdin(machine: Machine, timeoutMs: number): Promise<boolean>
 
 async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<boolean> {
 	const { env, context } = machine;
-	const signal = context.abortSignal;
-	signal?.throwIfAborted();
+	const waitSignal = context.abortSignal;
+	waitSignal?.throwIfAborted();
 	const cached = stdinSupportCache.get(env);
 	if (cached !== undefined) {
 		return cached;
@@ -189,18 +196,11 @@ async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<bo
 		void pending.catch(() => undefined);
 		bucket.set(probeTimeoutMs, pending);
 	}
-	const timeoutSignal = timeoutMs < probeTimeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
-	const waitSignal = combineSignals(signal, timeoutSignal);
 	if (!waitSignal) {
 		return pending;
 	}
 	const wait = Promise.withResolvers<never>();
-	const onAbort = () =>
-		wait.reject(
-			timeoutSignal?.aborted === true && waitSignal.reason === timeoutSignal.reason
-				? new Error(PROBE_TIMEOUT)
-				: waitSignal.reason,
-		);
+	const onAbort = () => wait.reject(waitSignal.reason ?? new Error(PROBE_TIMEOUT));
 	if (waitSignal.aborted) {
 		onAbort();
 	} else {
@@ -221,7 +221,8 @@ export async function requireStdin(
 	if (stdin === undefined) {
 		return;
 	}
-	machine.context.abortSignal?.throwIfAborted();
+	const callerSignal = machine.context.abortSignal;
+	callerSignal?.throwIfAborted();
 	const { processRunner, env } = machine;
 	if (processRunner !== undefined) {
 		if (processRunner.supportsStdin !== true) {
@@ -238,14 +239,27 @@ export async function requireStdin(
 	if (env.supportsStdin === false) {
 		throw new Error(NO_STDIN);
 	}
-	if ((await daemonSupportsStdin(machine)) === false) {
-		throw new Error(
-			"The pi-env daemon lacks the execStdin feature. Update the daemon or supply a BrowserProcessRunner with supportsStdin: true.",
-		);
-	}
-	// Even a capable daemon can be paired with a client that ignores options.stdin.
-	if (!(await sharedStdinProbe(machine, timeoutMs))) {
-		throw new Error(NO_STDIN);
+	const timeoutSignal = AbortSignal.timeout(Math.max(1, timeoutMs));
+	const deadline = combineSignals(callerSignal, timeoutSignal);
+	const deadlineMachine = withSignal(machine, deadline);
+	try {
+		if ((await daemonSupportsStdin(deadlineMachine)) === false) {
+			throw new Error(
+				"The pi-env daemon lacks the execStdin feature. Update the daemon or supply a BrowserProcessRunner with supportsStdin: true.",
+			);
+		}
+		// Even a capable daemon can be paired with a client that ignores options.stdin.
+		if (!(await sharedStdinProbe(deadlineMachine, timeoutMs))) {
+			throw new Error(NO_STDIN);
+		}
+	} catch (error) {
+		if (callerSignal?.aborted === true) {
+			callerSignal.throwIfAborted();
+		}
+		if (timeoutSignal.aborted) {
+			throw new Error(PROBE_TIMEOUT, { cause: error });
+		}
+		throw error;
 	}
 }
 export async function exec(

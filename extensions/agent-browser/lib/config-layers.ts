@@ -2,43 +2,34 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
-	DEFAULT_IDLE_TIMEOUT_MS,
-	VALID_BROWSER_MODES,
-	VALID_SEARCH_PROVIDERS,
-	VALID_SEARCH_TYPES,
-	type BrowserMode,
-	type ExaSearchType,
-	type ProfilePolicy,
-	type WebSearchProvider,
-} from "../../../src/portable/config-keys.js";
+	DEFAULT_BROWSER_CONFIG,
+	DEFAULT_WEB_SEARCH_CONFIG,
+	mergeBrowserLayer,
+	mergeWebSearchLayer,
+	parseMode,
+	type BrowserConfig,
+	type DefaultProfileConfig,
+	type ResolvedConfig as PortableResolvedConfig,
+	type WebSearchConfig,
+} from "../../../src/portable/config-shared.js";
+import { isRecord } from "../../../src/portable/schemas.js";
+import { hasText } from "../../../src/portable/text.js";
 
-export interface BrowserProfileConfig {
-	readonly name?: string;
-	readonly path?: string;
-	readonly policy: ProfilePolicy;
+export type {
+	BrowserConfig,
+	DefaultProfileConfig,
+	WebSearchConfig,
+} from "../../../src/portable/config-shared.js";
+export type BrowserProfileConfig = DefaultProfileConfig;
+export { sanitizeProfileName } from "../../../src/portable/config-shared.js";
+
+export interface ConfigLayerError {
+	readonly path: string;
+	readonly message: string;
 }
 
-export interface BrowserConfig {
-	readonly mode: BrowserMode;
-	readonly sharedProfile?: string;
-	readonly sharedProfileDir?: string;
-	readonly executablePath?: string;
-	readonly idleTimeoutMs: number;
-	readonly defaultProfile?: BrowserProfileConfig;
-}
-
-export interface WebSearchConfig {
-	readonly enabled: boolean;
-	readonly preferredProvider: WebSearchProvider;
-	readonly defaultSearchType: ExaSearchType;
-	readonly exaApiKey?: string;
-	readonly braveApiKey?: string;
-}
-
-export interface ResolvedConfig {
-	readonly browser: BrowserConfig;
-	readonly webSearch: WebSearchConfig;
-	readonly sources: readonly string[];
+export interface ResolvedConfig extends PortableResolvedConfig {
+	readonly errors: readonly ConfigLayerError[];
 }
 
 interface RawConfigLayer {
@@ -64,17 +55,9 @@ interface RawConfigLayer {
 	};
 }
 
-const VALID_MODES = new Set<BrowserMode>(VALID_BROWSER_MODES);
-const VALID_PROVIDERS = new Set<WebSearchProvider>(VALID_SEARCH_PROVIDERS);
-const VALID_SEARCH_TYPE_SET = new Set<ExaSearchType>(VALID_SEARCH_TYPES);
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
-}
+type ReadLayerResult =
+	| { readonly ok: true; readonly layer: RawConfigLayer | undefined }
+	| { readonly ok: false; readonly error: string };
 
 /** Check whether `dirPath` points to an existing directory on disk. */
 export function isExistingDirectory(dirPath: string): boolean {
@@ -287,110 +270,29 @@ export function expandHome(input: string): string {
 	return input;
 }
 
-function readLayer(filePath: string): RawConfigLayer | undefined {
+function readLayer(filePath: string): ReadLayerResult {
 	if (!existsSync(filePath)) {
-		return undefined;
+		return { ok: true, layer: undefined };
 	}
+	let raw: string;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-		return isRecord(raw) ? raw : undefined;
+		raw = readFileSync(filePath, "utf8");
+	} catch (error) {
+		return {
+			ok: false,
+			error: `cannot read (${error instanceof Error ? error.message : String(error)})`,
+		};
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
 	} catch {
-		return undefined;
+		return { ok: false, error: "invalid JSON" };
 	}
-}
-
-function parseMode(value: unknown): BrowserMode | undefined {
-	if (typeof value !== "string") {
-		return undefined;
+	if (!isRecord(parsed)) {
+		return { ok: false, error: "expected a JSON object" };
 	}
-	for (const candidate of VALID_MODES) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-function parseProvider(value: unknown): WebSearchProvider | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	for (const candidate of VALID_PROVIDERS) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-function parseSearchType(value: unknown): ExaSearchType | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	for (const candidate of VALID_SEARCH_TYPE_SET) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-function parseDefaultProfile(raw: Record<string, unknown>): BrowserProfileConfig {
-	const name = nonEmptyString(raw.name);
-	const path = nonEmptyString(raw.path);
-	return {
-		...(name !== undefined ? { name } : {}),
-		...(path !== undefined ? { path } : {}),
-		// Only an omitted policy gets the default. Legacy "explicit-only" and typos stay opt-in.
-		policy: raw.policy === undefined || raw.policy === "always" ? "always" : "opt-in",
-	};
-}
-
-function parseIdleTimeoutMs(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0
-		? Math.floor(value)
-		: fallback;
-}
-
-function mergeBrowserLayer(current: BrowserConfig, raw: Record<string, unknown>): BrowserConfig {
-	const mode = parseMode(raw.mode) ?? current.mode;
-	const sharedProfile = nonEmptyString(raw.sharedProfile) ?? current.sharedProfile;
-	const sharedProfileDir = nonEmptyString(raw.sharedProfileDir) ?? current.sharedProfileDir;
-	const executablePath = nonEmptyString(raw.executablePath) ?? current.executablePath;
-	const idleTimeoutMs = parseIdleTimeoutMs(raw.idleTimeoutMs, current.idleTimeoutMs);
-	const defaultProfile = isRecord(raw.defaultProfile)
-		? parseDefaultProfile(raw.defaultProfile)
-		: current.defaultProfile;
-	return {
-		mode,
-		idleTimeoutMs,
-		...(sharedProfile !== undefined ? { sharedProfile } : {}),
-		...(sharedProfileDir !== undefined ? { sharedProfileDir } : {}),
-		...(executablePath !== undefined ? { executablePath } : {}),
-		...(defaultProfile !== undefined ? { defaultProfile } : {}),
-	};
-}
-
-function mergeWebSearchLayer(
-	current: WebSearchConfig,
-	raw: Record<string, unknown>,
-): WebSearchConfig {
-	const enabled = typeof raw.enabled === "boolean" ? raw.enabled : current.enabled;
-	const preferredProvider = parseProvider(raw.preferredProvider) ?? current.preferredProvider;
-	const defaultSearchType = parseSearchType(raw.defaultSearchType) ?? current.defaultSearchType;
-	const exaApiKey = nonEmptyString(raw.exaApiKey) ?? current.exaApiKey;
-	const braveApiKey = nonEmptyString(raw.braveApiKey) ?? current.braveApiKey;
-	return {
-		enabled,
-		preferredProvider,
-		defaultSearchType,
-		...(exaApiKey !== undefined ? { exaApiKey } : {}),
-		...(braveApiKey !== undefined ? { braveApiKey } : {}),
-	};
+	return { ok: true, layer: parsed };
 }
 
 function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv): string[] {
@@ -420,22 +322,21 @@ export interface LoadConfigOptions {
 function resolveConfig(
 	candidatePaths: readonly string[],
 	envModeRaw: string | undefined,
-	read = readLayer,
+	read: (filePath: string) => ReadLayerResult = readLayer,
 ): ResolvedConfig {
-	let browser: BrowserConfig = {
-		mode: "shared",
-		idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
-	};
-	let webSearch: WebSearchConfig = {
-		enabled: true,
-		preferredProvider: "exa",
-		defaultSearchType: "deep",
-	};
+	let browser: BrowserConfig = DEFAULT_BROWSER_CONFIG;
+	let webSearch: WebSearchConfig = DEFAULT_WEB_SEARCH_CONFIG;
 	const sources: string[] = [];
+	const errors: ConfigLayerError[] = [];
 
 	for (const filePath of candidatePaths) {
-		const layer = read(filePath);
-		if (!layer) {
+		const result = read(filePath);
+		if (!result.ok) {
+			errors.push({ path: filePath, message: result.error });
+			continue;
+		}
+		const layer = result.layer;
+		if (layer === undefined) {
 			continue;
 		}
 		sources.push(filePath);
@@ -452,33 +353,33 @@ function resolveConfig(
 		browser = { ...browser, mode: envMode };
 	}
 
-	return { browser, webSearch, sources };
+	return { browser, webSearch, sources, errors };
 }
 
 /** Reuse only unchanged factory layers on the first session start. Re-evaluate trust and precedence every time. */
 export function createStartupConfigLoader(env: NodeJS.ProcessEnv) {
-	const layers = new Map<string, { stamp: string; layer: RawConfigLayer }>();
+	const layers = new Map<string, { stamp: string; result: ReadLayerResult }>();
 	let initial = true;
-	function read(filePath: string): RawConfigLayer | undefined {
+	function read(filePath: string): ReadLayerResult {
 		let stat;
 		try {
 			stat = statSync(filePath, { bigint: true, throwIfNoEntry: false });
 		} catch {
-			return undefined;
+			return { ok: true, layer: undefined };
 		}
 		if (!stat) {
-			return undefined;
+			return { ok: true, layer: undefined };
 		}
 		const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 		const saved = layers.get(filePath);
 		if (saved?.stamp === stamp) {
-			return saved.layer;
+			return saved.result;
 		}
-		const layer = readLayer(filePath);
-		if (initial && layer) {
-			layers.set(filePath, { stamp, layer });
+		const result = readLayer(filePath);
+		if (initial && result.ok && result.layer !== undefined) {
+			layers.set(filePath, { stamp, result });
 		}
-		return layer;
+		return result;
 	}
 	return (options: Omit<LoadConfigOptions, "env"> = {}): ResolvedConfig => {
 		if (!initial && layers.size === 0) {

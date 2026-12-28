@@ -1,12 +1,19 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
-import { type BrowserEndpoint, browserWebSocketUrl, verifyBrowserEndpoint } from "./browser-cdp.js";
+import {
+	type BrowserEndpoint,
+	browserWebSocketUrl,
+	parseBrowserEndpoint,
+	verifyBrowserEndpoint,
+} from "./browser-cdp.js";
 import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
+	headedHoldMarkerPath,
 	hostMarkerPath,
 	type OpenSharedAuthResult,
 	readLiveProcessMarker,
+	readProcessMarker,
 	readVerifiedProcessMarker,
 	resolveDirectBrowserExecutable,
 	runSharedAuthWindowLocked,
@@ -15,6 +22,7 @@ import {
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
 } from "./direct-browser.js";
+
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { probeProcess, runWithProcessIdentityPassAsync } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
@@ -57,6 +65,7 @@ import {
 	applyTabUpdates,
 	type AttachedSessionRecord,
 	clearAttachingProfileDir,
+	getOwnedTargets,
 	omitOwnerCreationTimesRecord,
 	markerPath,
 	readLocalSessionMarker as readSessionMarker,
@@ -64,6 +73,8 @@ import {
 	type SharedSessionRecord,
 	writeSessionMarker,
 } from "./tab-sync.js";
+import { hasText } from "../../../src/portable/text.js";
+import { isRecord } from "../../../src/portable/schemas.js";
 import {
 	didUnexpectedlyLaunchLocalBrowser,
 	extractTabSyncUpdates,
@@ -80,10 +91,6 @@ export interface SharedHostInfo extends BrowserEndpoint {
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
-}
-
-function hasText(value: string | undefined): value is string {
-	return value !== undefined && value.length > 0;
 }
 
 function formatFailureDetail(stderr: string, stdout: string, exitCode: number): string {
@@ -125,19 +132,21 @@ async function startSharedHostProcess(options: {
 	readonly config: BrowserConfig;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly profileFlag?: string;
 	readonly signal?: AbortSignal;
 }): Promise<BrowserEndpoint> {
 	const { hostSession, profileDir, config, cwd, env } = options;
 	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
 	if (liveAuth !== undefined) {
+		const followUp = authFollowUpCommand("slash", options.profileFlag);
 		throw new Error(
 			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
-				`Finish signing in and quit that browser (Cmd+Q), or run /browser-auth --headless so agents can attach.`,
+				`Finish signing in and ${quitBrowserHint()}, or run ${followUp} so agents can attach.`,
 		);
 	}
 
 	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-	const directBin = resolveDirectBrowserExecutable(config, env);
+	const directBin = resolveDirectBrowserExecutable(config, env, cwd);
 	if (shouldUseDirectSharedBrowser(directBin, config.idleTimeoutMs, env, cwd)) {
 		await stopSharedHostLocked({
 			profileDir,
@@ -176,7 +185,7 @@ export async function ensureSharedHost(options: {
 	readonly signal?: AbortSignal;
 }): Promise<SharedHostInfo> {
 	const env = options.env ?? process.env;
-	const { profileDir, hostSession, profileLabel } = resolveSharedProfileDir(
+	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
 		env,
@@ -218,6 +227,7 @@ export async function ensureSharedHost(options: {
 			config: options.config,
 			cwd: options.cwd,
 			env,
+			...(profileSource === "named" ? { profileFlag: profileLabel } : {}),
 			...(options.signal ? { signal: options.signal } : {}),
 		});
 		return { ...endpoint, profileDir, hostSession, profileLabel };
@@ -308,11 +318,14 @@ export async function withSharedSessionOwner<T>(
 				...daemonInventory(cwd, env),
 				sessionName,
 				...claimed,
+				...(hasText(profileOverride) ? { sharedProfile: profileOverride.trim() } : {}),
 			};
+			const { sharedProfile: _previousSharedProfile, ...previousWithoutSharedProfile } =
+				prev === undefined ? {} : omitOwnerCreationTimesRecord(prev);
 			const baseRecord: SharedSessionRecord =
 				prev === undefined
 					? { daemonOnly: true, ...provenance }
-					: { ...omitOwnerCreationTimesRecord(prev), ...provenance };
+					: { ...previousWithoutSharedProfile, ...provenance };
 			const attached = attachedTo(prev, targetProfileDir);
 			const needsHostReservation = options.reserveProfileHost === true && !attached;
 			const record: SharedSessionRecord = needsHostReservation
@@ -383,10 +396,18 @@ async function resolveReusableTarget(
 	sameHost: boolean,
 	port: number,
 ): Promise<string | undefined> {
-	if (!sameHost || !hasText(prev?.targetId)) {
+	if (!sameHost || prev === undefined) {
 		return undefined;
 	}
-	return (await hasTarget(port, prev.targetId)) ? prev.targetId : undefined;
+	if (hasText(prev.targetId)) {
+		return (await hasTarget(port, prev.targetId)) ? prev.targetId : undefined;
+	}
+	for (const id of getOwnedTargets(prev)) {
+		if (await hasTarget(port, id)) {
+			return id;
+		}
+	}
+	return undefined;
 }
 
 function decodeAttachmentAttempt(
@@ -450,21 +471,32 @@ async function attachSessionTab(options: {
 	return decodeAttachmentAttempt(result, existingTarget, sessionName);
 }
 
-function reusableAttachment(
+async function reusableAttachment(
 	prev: AttachedSessionRecord | undefined,
 	sameHost: boolean,
 	pid: number | undefined,
 	forceReattach: boolean,
-): AttachedSessionRecord | undefined {
-	return sameHost &&
-		prev !== undefined &&
-		prev.owners.length > 0 &&
-		(prev.targetId !== undefined || prev.ownedTargetIds === undefined) &&
-		pid !== undefined &&
-		prev.pid === pid &&
-		!forceReattach
-		? prev
-		: undefined;
+	port: number,
+): Promise<AttachedSessionRecord | undefined> {
+	if (
+		!sameHost ||
+		prev === undefined ||
+		prev.owners.length === 0 ||
+		pid === undefined ||
+		prev.pid !== pid ||
+		forceReattach
+	) {
+		return undefined;
+	}
+	if (prev.targetId !== undefined || prev.ownedTargetIds === undefined) {
+		return prev;
+	}
+	for (const id of getOwnedTargets(prev)) {
+		if (await hasTarget(port, id)) {
+			return { ...prev, targetId: id };
+		}
+	}
+	return undefined;
 }
 
 interface AttachmentOptions {
@@ -475,6 +507,7 @@ interface AttachmentOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly background?: boolean;
 	readonly forceReattach?: boolean;
+	readonly commandSummary?: string;
 	/** Checked alongside host verification under this root lock. null means no live daemon. */
 	readonly precheckedDaemonPid?: number | null;
 	readonly signal?: AbortSignal;
@@ -530,7 +563,7 @@ async function attachLocked(
 	const sameHost = isSameHost(prev, host);
 	const forceReattach = options.forceReattach === true;
 	const pid = await attachmentDaemonPid(options, env);
-	const reusable = reusableAttachment(prev, sameHost, pid, forceReattach);
+	const reusable = await reusableAttachment(prev, sameHost, pid, forceReattach, host.port);
 	if (reusable !== undefined) {
 		const { attachingProfileDir: _reserved, ...cleanReusable } =
 			omitOwnerCreationTimesRecord(reusable);
@@ -582,6 +615,8 @@ async function attachLocked(
 				existingTarget,
 				attempt,
 				sessionName,
+				...(hasText(record?.sharedProfile) ? { sharedProfile: record.sharedProfile } : {}),
+				...(hasText(options.commandSummary) ? { commandSummary: options.commandSummary } : {}),
 				cwd,
 				env,
 			});
@@ -796,6 +831,65 @@ export async function closeSharedAttachedSession(options: {
 	return result;
 }
 
+type AuthSurface = "cli" | "slash";
+
+const SAFE_SHELL_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/u;
+
+function quoteCliProfile(value: string): string {
+	if (SAFE_SHELL_ARG.test(value)) {
+		return value;
+	}
+	if (process.platform === "win32") {
+		return `"${value.replaceAll('"', '\\"')}"`;
+	}
+	return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+function quoteSlashProfile(profile: string): string {
+	if (!/[\s"']/u.test(profile)) {
+		return profile;
+	}
+	return `"${profile.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+export function authFollowUpCommand(surface: AuthSurface, profile?: string): string {
+	const base = surface === "cli" ? "pi-agent-browser auth" : "/browser-auth";
+	if (profile === undefined || profile.length === 0) {
+		return `${base} --headless`;
+	}
+	const quoted = surface === "cli" ? quoteCliProfile(profile) : quoteSlashProfile(profile);
+	const option = profile.startsWith("-") ? `--profile=${quoted}` : `--profile ${quoted}`;
+	return `${base} ${option} --headless`;
+}
+
+export function quitBrowserHint(): string {
+	return process.platform === "darwin" ? "quit the browser (Cmd+Q)" : "quit the browser";
+}
+
+export function formatBrowserAuthMessage(
+	result: OpenSharedAuthResult,
+	profile: string | undefined,
+	mode: BrowserConfig["mode"],
+): string {
+	if (!result.headed) {
+		if (result.alreadyHeadless === true) {
+			return `Shared browser (${result.hostSession}) is already in headless mode; logins remain saved in ${result.profileDir}.`;
+		}
+		return `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
+	}
+	const followUp = authFollowUpCommand("slash", profile);
+	const quit = quitBrowserHint();
+	const urlSuffix = result.url !== undefined && result.url.length > 0 ? ` at ${result.url}` : "";
+	const reuse =
+		mode === "shared"
+			? " and all agents will reuse those logins"
+			: `; logins stay saved for shared mode only, and browser.mode is "${mode}" so regular calls will not use them unless you switch to shared mode or pass a shared profile`;
+	if (result.cleanAuth) {
+		return `Opened clean sign-in browser (profile ${result.profileDir}, no remote debugging)${urlSuffix}. Sign in once (Google, GitHub, WorkOS, etc.), then ${quit} or run ${followUp} when done${reuse}.`;
+	}
+	return `Opened delegated sign-in browser via agent-browser (${result.hostSession}, profile ${result.profileDir}; CDP + mock keychain, so Google Sign-In may reject it)${urlSuffix}. Use an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean sign-in. Run ${followUp} when done to return to headless mode.`;
+}
+
 /**
  * Open the shared persistent browser in clean sign-in mode (no `--remote-debugging-port`, no
  * automation flags, real OS keychain) so Google, passkeys/Touch ID, Cloudflare, and Okta accept
@@ -809,12 +903,13 @@ export async function openSharedAuthWindow(options: {
 	readonly headless?: boolean;
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
+	readonly authSurface?: AuthSurface;
 }): Promise<OpenSharedAuthResult> {
 	const env = options.env ?? process.env;
 	const headed = options.headless !== true;
 	const trimmedUrl = options.url?.trim();
 	const requestedUrl = hasText(trimmedUrl) ? trimmedUrl : undefined;
-	const { profileDir, hostSession } = resolveSharedProfileDir(
+	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
 		options.config,
 		options.profileOverride,
 		env,
@@ -829,6 +924,7 @@ export async function openSharedAuthWindow(options: {
 			requestedUrl,
 			cwd: options.cwd,
 			env,
+			authRetryHint: `${quitBrowserHint()} first, then run ${authFollowUpCommand(options.authSurface ?? "slash", profileSource === "named" ? profileLabel : undefined)} again.`,
 		});
 	});
 }
@@ -845,6 +941,51 @@ function markerStatus(
 			};
 }
 
+function activeHeadedHold(
+	profileDir: string,
+	endpoint: BrowserEndpoint | undefined,
+): { readonly markerPath: string; readonly pid?: number } | undefined {
+	const holdPath = headedHoldMarkerPath(profileDir);
+	if (!existsSync(holdPath)) {
+		return undefined;
+	}
+	let raw: string;
+	try {
+		raw = readFileSync(holdPath, "utf8").trim();
+	} catch {
+		return undefined;
+	}
+	if (raw.length === 0) {
+		return { markerPath: holdPath };
+	}
+	const data = parseJsonSafe(raw);
+	if (!isRecord(data)) {
+		return undefined;
+	}
+	const holdEndpoint = parseBrowserEndpoint(data.port, data.browserId);
+	if (
+		holdEndpoint === undefined ||
+		endpoint === undefined ||
+		holdEndpoint.port !== endpoint.port ||
+		holdEndpoint.browserId !== endpoint.browserId
+	) {
+		return undefined;
+	}
+	if (typeof data.pid === "number") {
+		let hostPid: number | undefined;
+		try {
+			hostPid = readProcessMarker(hostMarkerPath(profileDir))?.pid;
+		} catch {
+			return undefined;
+		}
+		if ((hostPid === undefined || hostPid === data.pid) && probeProcess(data.pid) !== "dead") {
+			return { markerPath: holdPath, pid: data.pid };
+		}
+		return undefined;
+	}
+	return { markerPath: holdPath };
+}
+
 export async function inspectSharedHostStatus(
 	config: BrowserConfig,
 	profileOverride?: string,
@@ -856,12 +997,15 @@ export async function inspectSharedHostStatus(
 	readonly unverifiedAuthWindowPid?: number;
 	readonly hostPid?: number;
 	readonly unverifiedHostPid?: number;
+	readonly headedHoldMarkerPath?: string;
+	readonly headedHoldPid?: number;
 	readonly profileDir: string;
 	readonly hostSession: string;
 	readonly profileLabel: string;
+	readonly profileSource: "default" | "named" | "custom-dir";
 	readonly executablePath?: string;
 }> {
-	const { profileDir, hostSession, profileLabel } = resolveSharedProfileDir(
+	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
 		config,
 		profileOverride,
 		env,
@@ -873,14 +1017,22 @@ export async function inspectSharedHostStatus(
 		readLiveProcessMarker(hostMarkerPath(profileDir), { pruneStale: false, env }),
 		verifiedProfileEndpoint(profileDir),
 	]);
+	const headedHold = activeHeadedHold(profileDir, endpoint);
 	return {
 		running: endpoint !== undefined || liveHost?.identity === "match",
 		...(endpoint !== undefined ? { port: endpoint.port } : {}),
 		...markerStatus(liveHost, "hostPid", "unverifiedHostPid"),
 		...markerStatus(liveAuth, "authWindowPid", "unverifiedAuthWindowPid"),
+		...(headedHold !== undefined
+			? {
+					headedHoldMarkerPath: headedHold.markerPath,
+					...(headedHold.pid !== undefined ? { headedHoldPid: headedHold.pid } : {}),
+				}
+			: {}),
 		profileDir,
 		hostSession,
 		profileLabel,
+		profileSource,
 		...(hasText(executablePath) ? { executablePath } : {}),
 	};
 }

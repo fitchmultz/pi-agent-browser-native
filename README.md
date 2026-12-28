@@ -27,22 +27,29 @@ The same package also ships a peer-free Pi Durable library adapter and a Pi Roam
 
 ### Pi Durable (`pi-agent-browser-native/durable`)
 
-Install with `npm install pi-agent-browser-native` (zero npm runtime or Pi peer dependencies) and wire the state document, registry, and cleanup into your durable runtime:
+Install with `npm install pi-agent-browser-native` (zero npm runtime or Pi peer dependencies) and wire the state document, registry, and cleanup into your durable runtime. Prefer `createAgentBrowserDurableExtensionForEnv` when `agent_browser_web_search` should be registered only if the target `DurableExecutionEnv` has a configured provider after config-layer resolution; use `createAgentBrowserDurableExtension` directly when you pass explicit options or manage visibility yourself:
 
 ```ts
 import { createRegistry, defineDoc } from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import {
-	createAgentBrowserDurableExtension,
+	createAgentBrowserDurableExtensionForEnv,
 	createAgentBrowserStateDoc,
 } from "pi-agent-browser-native/durable";
 
 const registry = createRegistry();
 const stateDoc = createAgentBrowserStateDoc(defineDoc);
-const ext = createAgentBrowserDurableExtension({
-	sessionId: "my-conversation",
-	stateDoc,
-	env: process.env,
-});
+// Supply executionEnv and context from your Durable harness/host setup; this
+// standalone example creates a local NodeExecutionEnv and uses an empty context.
+const cwd = process.cwd();
+const executionEnv = new NodeExecutionEnv({ cwd });
+const context = {};
+const ext = await createAgentBrowserDurableExtensionForEnv(
+	executionEnv,
+	cwd,
+	{ sessionId: "my-conversation", stateDoc, env: process.env, fetcher: fetch },
+	context,
+);
 registry.install(ext);
 // On shutdown:
 await ext.dispose();
@@ -56,7 +63,7 @@ Declared via `"chord": { "plugins": ["roam"] }` in `package.json`, exposing Roam
 pi-roam plugin install npm:pi-agent-browser-native
 ```
 
-When installing from a local git checkout instead of npm, run `npm run build` first so `dist/durable/` exists (Roam installs plugin sources with `--ignore-scripts`).
+Roam installs plugin sources with `--ignore-scripts`. The package ships `src/` and Roam imports `../src/durable/index.ts`, so both npm and `git:` installs work without a build step.
 
 Durable session history stores only portable logical state (root session intent, tab summary, active fresh session name, surface gating, and machine-bound approval metadata). Machine-local browser processes, CDP ports, PIDs, DevTools targets, locks, and auth profiles stay ephemeral on the host machine and reconcile safely across restarts, handoffs, and cross-machine moves. See [Durable, Roam, and state boundaries](https://github.com/fitchmultz/pi-agent-browser-native/blob/main/docs/reference.md#durable-roam-and-state-boundaries) for details.
 

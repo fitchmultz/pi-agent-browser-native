@@ -1,16 +1,25 @@
-import type { BrowserFetcher } from "../portable/env-types.js";
 import { isRecord } from "../portable/schemas.js";
 import { parseJsonSafe, readResponseData } from "../portable/tab-sync.js";
-import type { BrowserConfig } from "./config-loader.js";
-import { join, unwrap } from "./files.js";
 import { cleanupMachine, combineSignals, run, type Machine } from "./browser-process.js";
+import { join } from "./files.js";
 import {
-	hash,
+	type Host,
+	boundedDiagnostic,
+	cliFailureDetail,
+	closeTarget,
+	configFlags,
+	launchFailed,
+	readEndpoint,
+	removeActivePort,
+	request,
+	verify,
+} from "./host-profile.js";
+import {
 	type InventoryLease,
-	type Pending,
 	type Marker,
-	type Peer,
 	type MarkerAddress,
+	type Peer,
+	type Pending,
 	type SessionLease,
 	acquire,
 	current,
@@ -24,120 +33,11 @@ import {
 	withSessionLock,
 } from "./markers.js";
 
-interface Host {
-	readonly profileDir: string;
-	readonly session: string;
-	readonly config: BrowserConfig;
-}
-export function isProfileName(name: string): boolean {
-	return /^[\w-][\w.-]*$/u.test(name);
-}
-export async function hostFor(
-	machine: Machine,
-	root: string,
-	config: BrowserConfig,
-	profile?: string,
-): Promise<Host> {
-	const { env, context } = machine;
-	let profileDir: string;
-	if (profile !== undefined) {
-		if (!isProfileName(profile)) {
-			throw new Error("Use a profile name, not a path.");
-		}
-		profileDir = await join(env, context, root, "profiles", profile);
-	} else {
-		profileDir = config.sharedProfileDir ?? (await join(env, context, root, "profile"));
-	}
-	const absolute = unwrap(await env.absolutePath(profileDir, context));
-	return {
-		profileDir: absolute,
-		session: "pi-shared-browser-" + hash(absolute + ":" + env.id),
-		config,
-	};
-}
-function endpointUrl(value: unknown): string | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const url = URL.parse(value);
-	if (!url || url.port === "" || !/^\/devtools\/browser\/[\w-]+$/u.test(url.pathname)) {
-		return undefined;
-	}
-	const normalized = "ws://127.0.0.1:" + url.port + url.pathname;
-	return value === normalized ? normalized : undefined;
-}
-async function readEndpoint(machine: Machine, profileDir: string): Promise<string | undefined> {
-	const { env, context } = machine;
-	const file = await env.readTextFile(
-		await join(env, context, profileDir, "DevToolsActivePort"),
-		context,
-	);
-	if (!file.ok) {
-		if (file.error.code === "not_found" || file.error.code === "ENOENT") {
-			return undefined;
-		}
-		throw new Error(file.error.message);
-	}
-	const [port, id] = file.value.trim().split(/\r?\n/u);
-	const endpoint =
-		port !== undefined && id !== undefined ? endpointUrl("ws://127.0.0.1:" + port + id) : undefined;
-	if (endpoint === undefined) {
-		throw new Error(
-			"The shared browser's DevToolsActivePort file is incomplete. Retry the command.",
-		);
-	}
-	return endpoint;
-}
-async function request(
-	fetcher: BrowserFetcher,
-	endpoint: string,
-	path: string,
-	abortSignal?: AbortSignal,
-): Promise<Response> {
-	if (endpointUrl(endpoint) === undefined) {
-		throw new Error("Invalid local CDP endpoint.");
-	}
-	abortSignal?.throwIfAborted();
-	const base = "http://127.0.0.1:" + new URL(endpoint).port;
-	const signal = combineSignals(AbortSignal.timeout(1500), abortSignal);
-	const result = await fetcher(base + "/json/" + path, {
-		redirect: "error",
-		...(signal ? { signal } : {}),
-	});
-	if (!result.ok) {
-		await result.body?.cancel();
-		throw new Error("CDP probe failed.");
-	}
-	return result;
-}
-export async function verify(
-	machine: Machine,
-	endpoint: string,
-): Promise<"match" | "mismatch" | "dead" | "inconclusive"> {
-	try {
-		if (!machine.fetcher) {
-			return "inconclusive";
-		}
-		const info: unknown = await (
-			await request(machine.fetcher, endpoint, "version", machine.context.abortSignal)
-		).json();
-		const url = isRecord(info) ? endpointUrl(info.webSocketDebuggerUrl) : undefined;
-		if (url === undefined) {
-			return "inconclusive";
-		}
-		return url === endpoint ? "match" : "mismatch";
-	} catch (error) {
-		machine.context.abortSignal?.throwIfAborted();
-		const cause = error instanceof Error ? error.cause : undefined;
-		const refused =
-			(isRecord(cause) && cause.code === "ECONNREFUSED") ||
-			(isRecord(error) && error.code === "ECONNREFUSED");
-		return refused ? "dead" : "inconclusive";
-	}
-}
 export interface LaunchedHost {
 	readonly session: string;
+	readonly profileDir: string;
 	readonly endpoint?: string;
+	readonly configPath?: string;
 }
 export interface HostLaunchTracker {
 	readonly onLaunched: (host: LaunchedHost) => void;
@@ -149,62 +49,148 @@ function ownsLaunchedHost(marker: Marker, session: string, endpoint: string | un
 	}
 	return (marker.profileKey ?? marker.hostSession) === session;
 }
+function ownsLiveHost(
+	marker: Marker,
+	session: string,
+	endpoint: string | undefined,
+	profileDir: string | undefined,
+): boolean {
+	return (
+		ownsLaunchedHost(marker, session, endpoint) ||
+		marker.hostSession === session ||
+		(profileDir !== undefined && marker.profileDir === profileDir)
+	);
+}
+async function removeActivePortIfMatching(
+	machine: Machine,
+	profileDir: string,
+	endpoint: string | undefined,
+): Promise<void> {
+	if ((await readEndpoint(machine, profileDir).catch(() => undefined)) === endpoint) {
+		await removeActivePort(machine, profileDir).catch(() => undefined);
+	}
+}
 async function closeUnusedHost(
 	address: MarkerAddress,
 	session: string,
 	lockSignal?: AbortSignal,
 	launchedEndpoint?: string,
 	checkSelf = false,
+	launched: {
+		readonly profileDir?: string;
+		readonly configPath?: string;
+	} = {},
 ): Promise<void> {
 	const machine = cleanupMachine(address.machine, lockSignal);
 	const scoped = { ...address, machine };
+	const { profileDir, configPath } = launched;
 	if (checkSelf) {
 		const self = await current(scoped);
-		if (self && self.leases.length > 0 && ownsLaunchedHost(self, session, launchedEndpoint)) {
+		if (
+			self &&
+			self.leases.length > 0 &&
+			ownsLiveHost(self, session, launchedEndpoint, profileDir)
+		) {
 			return;
 		}
 	}
 	const { live } = await profilePeers(scoped, session, launchedEndpoint);
-	if (!live.some(({ marker }) => ownsLaunchedHost(marker, session, launchedEndpoint))) {
-		await closeDaemon(machine, session);
+	if (live.some(({ marker }) => ownsLiveHost(marker, session, launchedEndpoint, profileDir))) {
+		return;
+	}
+	await closeDaemon(machine, session, undefined, configPath);
+	if (profileDir !== undefined && launchedEndpoint !== undefined) {
+		await removeActivePortIfMatching(machine, profileDir, launchedEndpoint);
 	}
 }
 export async function cleanupOrphanedHost(
 	address: MarkerAddress,
 	launched: LaunchedHost,
 ): Promise<void> {
-	const { endpoint } = launched;
-	if (endpoint === undefined) {
-		return;
-	}
 	const machine = cleanupMachine(address.machine);
 	const scoped = { ...address, machine };
 	await withInventory(scoped, async (inventory) => {
 		const invMachine = cleanupMachine(address.machine, inventory.signal);
-		if (!(await ownsEndpoint(invMachine, launched.session, endpoint))) {
-			return;
+		const invScoped = { ...scoped, machine: invMachine };
+		let endpoint = launched.endpoint;
+		if (endpoint === undefined) {
+			endpoint = await readEndpoint(invMachine, launched.profileDir).catch(() => undefined);
 		}
-		await closeUnusedHost(scoped, launched.session, inventory.signal, endpoint, true);
+		if (endpoint !== undefined) {
+			if (!(await ownsEndpoint(invMachine, launched.session, endpoint, launched.configPath))) {
+				return;
+			}
+		}
+		await closeUnusedHost(invScoped, launched.session, inventory.signal, endpoint, true, launched);
 	});
 }
-function launchFailed(
+function launchFailureMessage(
 	proc: {
 		readonly aborted: boolean;
 		readonly timedOut: boolean;
+		readonly stderr: string;
+		readonly stdout: string;
 		readonly spawnError?: string;
-		readonly exitCode: number | null;
 	},
 	envelope: unknown,
-): boolean {
-	return (
-		proc.aborted ||
-		proc.timedOut ||
-		proc.spawnError !== undefined ||
-		proc.exitCode !== 0 ||
-		(isRecord(envelope) &&
-			(envelope.success === false || envelope.confirmation_required === true)) ||
-		readResponseData(envelope)?.confirmation_required === true
-	);
+): string {
+	if (proc.aborted) {
+		return "Failed to start the persistent shared browser: aborted.";
+	}
+	if (proc.timedOut) {
+		return "Failed to start the persistent shared browser: timed out after 60000ms.";
+	}
+	const detail = cliFailureDetail(proc, envelope);
+	return detail === undefined
+		? "Failed to start the persistent shared browser."
+		: `Failed to start the persistent shared browser: ${detail}`;
+}
+function launchArgs(
+	configPath: string | undefined,
+	session: string,
+	profileDir: string,
+	config: Host["config"],
+): string[] {
+	return [
+		...configFlags(configPath),
+		"--session",
+		session,
+		"--profile",
+		profileDir,
+		...(config.executablePath !== undefined ? ["--executable-path", config.executablePath] : []),
+		"--idle-timeout",
+		String(config.idleTimeoutMs),
+		"--json",
+		"open",
+		"about:blank",
+	];
+}
+interface FailedLaunch {
+	readonly address: MarkerAddress;
+	readonly marker: Marker;
+	readonly session: string;
+	readonly profileDir: string;
+	readonly configPath?: string;
+	readonly inventory: InventoryLease;
+	readonly sessionLock: SessionLease;
+	readonly tracker?: HostLaunchTracker;
+}
+async function cleanupFailedLaunch(failed: FailedLaunch): Promise<void> {
+	const { address, marker, session, profileDir, configPath, inventory, sessionLock, tracker } =
+		failed;
+	if (inventory.signal.aborted || sessionLock.signal.aborted) {
+		return;
+	}
+	try {
+		await closeUnusedHost(address, session, inventory.signal, undefined, false, {
+			profileDir,
+			...(configPath !== undefined ? { configPath } : {}),
+		});
+		tracker?.onCleaned();
+	} catch {
+		marker.hostSession = session;
+		tracker?.onCleaned();
+	}
 }
 async function launch(
 	address: MarkerAddress,
@@ -216,24 +202,18 @@ async function launch(
 ): Promise<string> {
 	const { machine } = address;
 	const { config, profileDir, session } = host;
-	tracker?.onLaunched({ session });
+	const configPath = marker.configPath;
+	const launched = {
+		session,
+		profileDir,
+		...(configPath !== undefined ? { configPath } : {}),
+	};
+	tracker?.onLaunched(launched);
 	try {
+		await removeActivePort(machine, profileDir);
 		const proc = await run(
 			machine,
-			[
-				"--session",
-				session,
-				"--profile",
-				profileDir,
-				...(config.executablePath !== undefined
-					? ["--executable-path", config.executablePath]
-					: []),
-				"--idle-timeout",
-				String(config.idleTimeoutMs),
-				"--json",
-				"open",
-				"about:blank",
-			],
+			launchArgs(configPath, session, profileDir, config),
 			60_000,
 			undefined,
 			{ AGENT_BROWSER_BACKGROUND: "1" },
@@ -241,23 +221,25 @@ async function launch(
 		throwIfLockLost(sessionLock, inventory);
 		const envelope = parseJsonSafe(proc.stdout);
 		if (launchFailed(proc, envelope)) {
-			throw new Error(proc.spawnError ?? "Failed to start the persistent shared browser.");
+			throw new Error(launchFailureMessage(proc, envelope));
 		}
 		const endpoint = await readEndpoint(machine, profileDir);
 		if (endpoint === undefined || (await verify(machine, endpoint)) !== "match") {
 			throw new Error("Could not verify the shared browser's CDP endpoint. Retry the call.");
 		}
-		tracker?.onLaunched({ session, endpoint });
+		tracker?.onLaunched({ ...launched, endpoint });
 		return endpoint;
 	} catch (error) {
-		if (!inventory.signal.aborted && !sessionLock.signal.aborted) {
-			try {
-				await closeUnusedHost(address, session, inventory.signal);
-				tracker?.onCleaned();
-			} catch {
-				marker.hostSession = session;
-			}
-		}
+		await cleanupFailedLaunch({
+			address,
+			marker,
+			session,
+			profileDir,
+			...(configPath !== undefined ? { configPath } : {}),
+			inventory,
+			sessionLock,
+			...(tracker !== undefined ? { tracker } : {}),
+		});
 		throw error;
 	}
 }
@@ -272,12 +254,13 @@ async function detachPrevious(
 			"Another runtime is using this browser session. Release it before switching profiles.",
 		);
 	}
-	if ((await closeLast(address, marker, false, inventory, sessionLock)) !== "closed") {
+	if ((await closeLast(address, marker, false, true, inventory, sessionLock)) !== "closed") {
 		throw new Error("Could not verify the previous shared browser. Retry the profile change.");
 	}
 	delete marker.endpoint;
 	delete marker.hostSession;
 	delete marker.profileKey;
+	delete marker.profileDir;
 	clearTargets(marker);
 }
 function clearTargets(marker: Marker): void {
@@ -288,6 +271,41 @@ function clearTargets(marker: Marker): void {
 	delete marker.targetId;
 	delete marker.pendingApproval;
 	marker.ownedTargetIds = [];
+}
+async function resolveExistingEndpoint(
+	address: MarkerAddress,
+	host: Host,
+	marker: Marker,
+	inventory: InventoryLease,
+	sessionLock: SessionLease,
+): Promise<string | undefined> {
+	const { machine } = address;
+	const endpoint = await readEndpoint(machine, host.profileDir);
+	if (endpoint === undefined) {
+		return undefined;
+	}
+	const status = await verify(machine, endpoint);
+	if (status === "inconclusive") {
+		throw new Error("Shared browser probe was inconclusive. Retry the call.");
+	}
+	if (status !== "dead" && status !== "mismatch") {
+		return endpoint;
+	}
+	if (status === "dead") {
+		await closeUnusedHost(
+			address,
+			host.session,
+			combineSignals(sessionLock.signal, inventory.signal),
+			endpoint,
+			false,
+			{
+				profileDir: host.profileDir,
+				...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
+			},
+		).catch(() => undefined);
+	}
+	clearTargets(marker);
+	return undefined;
 }
 export async function ensureHost(
 	address: MarkerAddress,
@@ -303,43 +321,30 @@ export async function ensureHost(
 			"Shared mode requires a BrowserFetcher on this machine to verify CDP. Supply fetcher or use sessionMode: fresh.",
 		);
 	}
-	let endpoint = await readEndpoint(machine, host.profileDir);
 	const previous = marker.profileKey ?? marker.hostSession;
 	if (previous !== undefined && previous !== host.session) {
 		await detachPrevious(address, marker, inventory, sessionLock);
 	}
-	if (endpoint !== undefined) {
-		const status = await verify(machine, endpoint);
-		if (status === "inconclusive") {
-			throw new Error("Shared browser probe was inconclusive. Retry the call.");
-		}
-		if (status === "dead") {
-			await closeUnusedHost(
-				address,
-				host.session,
-				combineSignals(sessionLock.signal, inventory.signal),
-			).catch(() => undefined);
-			clearTargets(marker);
-		}
-		if (status !== "match") {
-			endpoint = undefined;
-		}
-	}
+	let endpoint = await resolveExistingEndpoint(address, host, marker, inventory, sessionLock);
 	if (endpoint === undefined) {
 		endpoint = await launch(address, host, marker, inventory, sessionLock, tracker);
 		marker.hostSession = host.session;
-	} else if (endpoint !== marker.endpoint) {
-		if (await managedEndpoint(address, host.session, endpoint)) {
+		if (endpoint !== marker.endpoint) {
+			clearTargets(marker);
+		}
+	} else if (endpoint !== marker.endpoint || marker.hostSession !== host.session) {
+		if (await managedEndpoint(address, host.session, endpoint, marker.configPath)) {
 			marker.hostSession = host.session;
 		} else {
 			delete marker.hostSession;
 		}
-	}
-	if (endpoint !== marker.endpoint) {
-		clearTargets(marker);
+		if (endpoint !== marker.endpoint) {
+			clearTargets(marker);
+		}
 	}
 	marker.endpoint = endpoint;
 	marker.profileKey = host.session;
+	marker.profileDir = host.profileDir;
 	return endpoint;
 }
 export async function targets(machine: Machine, endpoint: string): Promise<Set<string>> {
@@ -360,68 +365,16 @@ export async function targets(machine: Machine, endpoint: string): Promise<Set<s
 	}
 	return ids;
 }
-export async function daemonIdentity(
-	machine: Machine,
-	marker: Marker,
-): Promise<Pick<Pending, "daemonPid" | "daemonStamp" | "port" | "browserId"> | undefined> {
-	const { sessionName, endpoint } = marker;
-	if (endpoint !== undefined) {
-		const status = await verify(machine, endpoint);
-		if (status === "inconclusive") {
-			throw new Error("Browser confirmation check inconclusive. Retry the command.");
-		}
-		if (status !== "match") {
-			return undefined;
-		}
-	}
-	const data = await sessionInfo(machine, sessionName, marker.namespace);
-	if (data?.active === false) {
-		return undefined;
-	}
-	if (data?.active !== true || typeof data.pid !== "number" || typeof data.socketDir !== "string") {
-		throw new Error("Browser daemon check inconclusive. Retry the command.");
-	}
-	const daemonStamp = await pidStamp(machine, sessionName, data.socketDir, data.pid);
-	if (daemonStamp === undefined) {
-		return undefined;
-	}
-	const url = endpoint !== undefined ? new URL(endpoint) : undefined;
-	return {
-		daemonPid: data.pid,
-		daemonStamp,
-		...(url ? { port: Number(url.port), browserId: url.pathname } : {}),
-	};
-}
-async function pidStamp(
-	machine: Machine,
-	sessionName: string,
-	directory: string,
-	pid: number,
-): Promise<string | undefined> {
-	const { env, context } = machine;
-	const path = await join(env, context, directory, sessionName + ".pid");
-	const file = await env.readTextFile(path, context);
-	if (!file.ok && file.error.code !== "not_found") {
-		throw new Error("Browser PID check inconclusive. Retry the command.");
-	}
-	if (!file.ok || Number(file.value.trim()) !== pid) {
-		return undefined;
-	}
-	const stamp = await env.fileInfo(path, context);
-	if (!stamp.ok && stamp.error.code !== "not_found") {
-		throw new Error("Browser daemon timestamp check inconclusive. Retry the command.");
-	}
-	if (!stamp.ok || stamp.value.mtimeMs === undefined) {
-		return undefined;
-	}
-	return String(stamp.value.mtimeMs) + ":" + String(stamp.value.size);
-}
 async function sessionInfo(
 	machine: Machine,
 	session: string,
 	namespace?: string,
+	configPath?: string,
 ): Promise<Record<string, unknown> | undefined> {
-	const flags = namespace === undefined ? [] : ["--namespace", namespace];
+	const flags = configFlags(configPath);
+	if (namespace !== undefined) {
+		flags.push("--namespace", namespace);
+	}
 	const info = await run(
 		machine,
 		[...flags, "--session", session, "--json", "session", "info"],
@@ -447,34 +400,147 @@ async function sessionInfo(
 		? { active: false }
 		: undefined;
 }
-export async function sessionActive(
+async function sessionActive(
 	machine: Machine,
 	session: string,
 	namespace?: string,
+	configPath?: string,
 ): Promise<boolean | undefined> {
-	const info = await sessionInfo(machine, session, namespace);
+	const info = await sessionInfo(machine, session, namespace, configPath);
 	return typeof info?.active === "boolean" ? info.active : undefined;
+}
+interface DaemonPidEntry {
+	readonly pid: number;
+	readonly path: string;
+}
+async function readDaemonPidEntry(
+	machine: Machine,
+	session: string,
+	namespace: string | undefined,
+	configPath: string | undefined,
+): Promise<DaemonPidEntry | undefined> {
+	const { env, context } = machine;
+	const data = await sessionInfo(machine, session, namespace, configPath);
+	if (data?.active === false) {
+		return undefined;
+	}
+	if (data?.active !== true || typeof data.pid !== "number" || typeof data.socketDir !== "string") {
+		throw new Error("Browser daemon check inconclusive. Retry the command.");
+	}
+	const path = await join(env, context, data.socketDir, session + ".pid");
+	const file = await env.readTextFile(path, context);
+	if (!file.ok) {
+		if (file.error.code === "not_found" || file.error.code === "ENOENT") {
+			return undefined;
+		}
+		throw new Error("Browser PID check inconclusive. Retry the command.");
+	}
+	const raw = file.value.trim();
+	if (!/^\d+$/u.test(raw)) {
+		return undefined;
+	}
+	const pid = Number(raw);
+	if (!Number.isSafeInteger(pid) || pid <= 0 || pid !== data.pid) {
+		return undefined;
+	}
+	return { pid, path };
+}
+async function daemonPidStamp(
+	machine: Machine,
+	entry: DaemonPidEntry,
+): Promise<string | undefined> {
+	const { env, context } = machine;
+	const stamp = await env.fileInfo(entry.path, context);
+	if (!stamp.ok) {
+		if (stamp.error.code === "not_found" || stamp.error.code === "ENOENT") {
+			return undefined;
+		}
+		throw new Error("Browser daemon timestamp check inconclusive. Retry the command.");
+	}
+	if (stamp.value.mtimeMs === undefined) {
+		return undefined;
+	}
+	return String(stamp.value.mtimeMs) + ":" + String(stamp.value.size);
+}
+export async function daemonIdentity(
+	machine: Machine,
+	marker: Marker,
+): Promise<Pick<Pending, "daemonPid" | "daemonStamp" | "port" | "browserId"> | undefined> {
+	const { sessionName, endpoint } = marker;
+	if (endpoint !== undefined) {
+		const status = await verify(machine, endpoint);
+		if (status === "inconclusive") {
+			throw new Error("Browser confirmation check inconclusive. Retry the command.");
+		}
+		if (status !== "match") {
+			return undefined;
+		}
+	}
+	const entry = await readDaemonPidEntry(machine, sessionName, marker.namespace, marker.configPath);
+	if (entry === undefined) {
+		return undefined;
+	}
+	const stamp = await daemonPidStamp(machine, entry);
+	if (stamp === undefined) {
+		return undefined;
+	}
+	const url = endpoint !== undefined ? new URL(endpoint) : undefined;
+	return {
+		daemonPid: entry.pid,
+		daemonStamp: stamp,
+		...(url ? { port: Number(url.port), browserId: url.pathname } : {}),
+	};
+}
+export async function daemonLiveStamp(
+	machine: Machine,
+	sessionName: string,
+	namespace?: string,
+	configPath?: string,
+): Promise<string | undefined> {
+	const entry = await readDaemonPidEntry(machine, sessionName, namespace, configPath);
+	if (entry === undefined) {
+		return undefined;
+	}
+	const stamp = await daemonPidStamp(machine, entry);
+	return stamp === undefined ? undefined : String(entry.pid) + ":" + stamp;
 }
 export async function closeDaemon(
 	machine: Machine,
 	session: string,
 	namespace?: string,
+	configPath?: string,
 ): Promise<void> {
-	const flags = namespace === undefined ? [] : ["--namespace", namespace];
-	const proc = await run(machine, [...flags, "--session", session, "--json", "close"], 5000);
+	const flags: string[] = [];
+	if (namespace !== undefined) {
+		flags.push("--namespace", namespace);
+	}
+	if (configPath !== undefined) {
+		flags.push("--config", configPath);
+	}
+	flags.push("--session", session);
+	const proc = await run(machine, [...flags, "--json", "close"], 5000);
 	const envelope = parseJsonSafe(proc.stdout);
 	const data = readResponseData(envelope);
-	if (
-		proc.aborted ||
-		proc.timedOut ||
-		proc.spawnError !== undefined ||
-		data?.confirmation_required === true
-	) {
-		throw new Error("Browser daemon did not close.");
+	if (proc.aborted) {
+		throw new Error("Browser daemon did not close: aborted.");
+	}
+	if (proc.timedOut) {
+		throw new Error("Browser daemon did not close: timed out after 5000ms.");
+	}
+	if (proc.spawnError !== undefined) {
+		throw new Error(`Browser daemon did not close: ${boundedDiagnostic(proc.spawnError)}`);
+	}
+	if (data?.confirmation_required === true) {
+		throw new Error("Browser daemon did not close: confirmation required.");
 	}
 	const failed = proc.exitCode !== 0 || (isRecord(envelope) && envelope.success === false);
-	if (failed && (await sessionActive(machine, session, namespace)) !== false) {
-		throw new Error("Browser daemon did not close.");
+	if (failed && (await sessionActive(machine, session, namespace, configPath)) !== false) {
+		const detail = cliFailureDetail(proc, envelope);
+		throw new Error(
+			detail === undefined
+				? "Browser daemon did not close."
+				: `Browser daemon did not close: ${detail}`,
+		);
 	}
 }
 async function inheritPinnedTabs(
@@ -518,13 +584,7 @@ async function closeTabs(
 			if (protectedIds.has(id) || !live.has(id) || id === "." || id === "..") {
 				continue;
 			}
-			const response = await request(
-				machine.fetcher,
-				endpoint,
-				"close/" + encodeURIComponent(id),
-				machine.context.abortSignal,
-			);
-			await response.body?.cancel();
+			await closeTarget(machine.fetcher, endpoint, id, machine.context.abortSignal);
 		}
 	}
 }
@@ -536,12 +596,18 @@ async function closeWithoutEndpoint(
 	sessionLock: SessionLease,
 ): Promise<CloseStatus> {
 	const { machine, sessionName } = address;
-	await closeDaemon(machine, sessionName, marker.namespace ?? address.namespace);
+	await closeDaemon(machine, sessionName, marker.namespace ?? address.namespace, marker.configPath);
 	if (marker.hostSession !== undefined) {
 		await closeUnusedHost(
 			address,
 			marker.hostSession,
 			combineSignals(sessionLock.signal, inventory.signal),
+			undefined,
+			false,
+			{
+				...(marker.profileDir !== undefined ? { profileDir: marker.profileDir } : {}),
+				...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
+			},
 		);
 	}
 	return "closed";
@@ -553,6 +619,7 @@ async function closeLast(
 	address: MarkerAddress,
 	marker: Marker,
 	explicitClose: boolean,
+	retainExplicit: boolean,
 	inventory: InventoryLease,
 	sessionLock: SessionLease,
 ): Promise<CloseStatus> {
@@ -567,15 +634,20 @@ async function closeLast(
 	}
 	const { live: others } = await profilePeers(address, marker.profileKey ?? hostSession, endpoint);
 	const root = rootToClose(marker);
-	const ids = explicitClose
+	const closeOnlyRoot = explicitClose && retainExplicit;
+	const ids = closeOnlyRoot
 		? [root].filter((id): id is string => id !== undefined)
-		: marker.ownedTargetIds;
+		: [...new Set([...marker.ownedTargetIds, ...(root !== undefined ? [root] : [])])];
 	if (status === "match" && ids.length > 0) {
 		const sameEndpointPeers = others.filter(({ marker: peer }) => peer.endpoint === endpoint);
 		await closeTabs(address, endpoint, ids, sameEndpointPeers, inventory, sessionLock);
 	}
 	if (explicitClose) {
-		marker.ownedTargetIds = marker.ownedTargetIds.filter((id) => id !== root);
+		if (retainExplicit) {
+			marker.ownedTargetIds = marker.ownedTargetIds.filter((id) => id !== root);
+		} else {
+			marker.ownedTargetIds = [];
+		}
 		delete marker.rootTargetId;
 		delete marker.targetId;
 		delete marker.pendingApproval;
@@ -583,12 +655,12 @@ async function closeLast(
 		marker.pendingCleanup = true;
 		await saveMarker(address, marker, inventory, sessionLock);
 	}
-	await closeDaemon(machine, sessionName, marker.namespace);
-	if (explicitClose && marker.ownedTargetIds.length > 0) {
+	await closeDaemon(machine, sessionName, marker.namespace, marker.configPath);
+	if (closeOnlyRoot && marker.ownedTargetIds.length > 0) {
 		return "closed";
 	}
 	if (others.length === 0 && hostSession !== undefined) {
-		return closeHost(machine, endpoint, hostSession, status);
+		return closeHost(machine, marker, endpoint, hostSession, status);
 	}
 	return "closed";
 }
@@ -596,23 +668,33 @@ async function managedEndpoint(
 	address: MarkerAddress,
 	session: string,
 	endpoint: string,
+	configPath?: string,
 ): Promise<boolean> {
 	const { live: others } = await profilePeers(address, session);
 	if (others.some(({ marker }) => marker.hostSession === session && marker.endpoint === endpoint)) {
 		return true;
 	}
 	const { machine } = address;
-	const info = await sessionInfo(machine, session);
-	if (info?.active === false) {
+	const running = await sessionActive(machine, session, undefined, configPath);
+	if (running === false) {
 		return false;
 	}
-	if (info?.active !== true) {
+	if (running !== true) {
 		throw new Error("Shared browser ownership check was inconclusive. Retry the call.");
 	}
-	return ownsEndpoint(machine, session, endpoint);
+	return ownsEndpoint(machine, session, endpoint, configPath);
 }
-async function ownsEndpoint(machine: Machine, session: string, endpoint: string): Promise<boolean> {
-	const proc = await run(machine, ["--session", session, "--json", "get", "cdp-url"], 5000);
+async function ownsEndpoint(
+	machine: Machine,
+	session: string,
+	endpoint: string,
+	configPath?: string,
+): Promise<boolean> {
+	const proc = await run(
+		machine,
+		[...configFlags(configPath), "--session", session, "--json", "get", "cdp-url"],
+		5000,
+	);
 	const data = readResponseData(parseJsonSafe(proc.stdout));
 	const url = data?.cdpUrl ?? data?.url;
 	if (
@@ -629,26 +711,28 @@ async function ownsEndpoint(machine: Machine, session: string, endpoint: string)
 }
 async function closeHost(
 	machine: Machine,
+	marker: Marker,
 	endpoint: string,
 	hostSession: string,
 	status: "dead" | "match" | "mismatch",
 ): Promise<CloseStatus> {
+	const { profileDir, configPath } = marker;
 	if (/^pi-shared-browser-[a-f0-9]{20}$/u.test(hostSession)) {
 		if (status !== "match") {
-			await closeDaemon(machine, hostSession);
+			await closeDaemon(machine, hostSession, undefined, configPath);
 			return "closed";
 		}
-		if ((await verify(machine, endpoint)) !== "match") {
-			return "inconclusive";
-		}
-		const active = await sessionActive(machine, hostSession);
+		const active = await sessionActive(machine, hostSession, undefined, configPath);
 		if (active === false) {
 			return "closed";
 		}
-		if (active !== true || !(await ownsEndpoint(machine, hostSession, endpoint))) {
+		if (active !== true || !(await ownsEndpoint(machine, hostSession, endpoint, configPath))) {
 			return "inconclusive";
 		}
-		await closeDaemon(machine, hostSession);
+		await closeDaemon(machine, hostSession, undefined, configPath);
+		if (profileDir !== undefined) {
+			await removeActivePortIfMatching(machine, profileDir, endpoint);
+		}
 	}
 	return "closed";
 }
@@ -661,12 +745,20 @@ export interface ReleaseResult {
 export async function release(
 	address: MarkerAddress,
 	intent: "dispose" | "close" | "retry-close" = "dispose",
+	options?: { readonly retainExplicit?: boolean },
 ): Promise<ReleaseResult> {
+	const retainExplicit = options?.retainExplicit !== false;
 	return withSessionLock(address, (sessionLock) => {
 		const sessionAddress = withLockAddress(address, sessionLock.signal);
 		return withInventory(sessionAddress, async (inventoryLock) => {
 			const scoped = withLockAddress(sessionAddress, inventoryLock.signal);
-			const result = await releaseLocked(scoped, intent !== "dispose", inventoryLock, sessionLock);
+			const result = await releaseLocked(
+				scoped,
+				intent !== "dispose",
+				retainExplicit,
+				inventoryLock,
+				sessionLock,
+			);
 			throwIfLockLost(sessionLock, inventoryLock);
 			if (
 				intent === "close" &&
@@ -680,6 +772,72 @@ export async function release(
 		});
 	});
 }
+async function throwIfCleanupAborted(
+	address: MarkerAddress,
+	inventory: InventoryLease,
+	sessionLock: SessionLease,
+	error: unknown,
+): Promise<void> {
+	if (
+		inventory.signal.aborted ||
+		sessionLock.signal.aborted ||
+		address.machine.context.abortSignal?.aborted === true
+	) {
+		throw error instanceof Error ? error : new Error("Browser cleanup failed.", { cause: error });
+	}
+}
+async function closeExpiredPeerHost(
+	address: MarkerAddress,
+	marker: Marker,
+	peer: Marker,
+	live: readonly Peer[],
+	endpoint: string | undefined,
+	survivors: readonly Peer[],
+): Promise<void> {
+	const { machine } = address;
+	await closeDaemon(machine, peer.sessionName, peer.namespace, peer.configPath);
+	const { hostSession } = peer;
+	if (hostSession === undefined || hostSession === marker.hostSession || survivors.length > 0) {
+		return;
+	}
+	const sameSession = live.some(({ marker: owner }) => owner.hostSession === hostSession);
+	const liveOwnsProfile =
+		sameSession ||
+		(peer.profileDir !== undefined &&
+			live.some(({ marker: owner }) => owner.profileDir === peer.profileDir));
+	let closedHost = false;
+	if (!sameSession) {
+		await closeDaemon(machine, hostSession, undefined, peer.configPath);
+		closedHost = true;
+	}
+	if (closedHost && !liveOwnsProfile && peer.profileDir !== undefined) {
+		await removeActivePortIfMatching(machine, peer.profileDir, endpoint);
+	}
+}
+async function reapExpiredPeer(
+	address: MarkerAddress,
+	marker: Marker,
+	expiredPeer: Peer,
+	live: readonly Peer[],
+	inventory: InventoryLease,
+	sessionLock: SessionLease,
+): Promise<void> {
+	const { machine } = address;
+	const { marker: peer } = expiredPeer;
+	const { endpoint, ownedTargetIds } = peer;
+	const survivors = live.filter((owner) => owner.marker.endpoint === endpoint);
+	if (endpoint !== undefined && ownedTargetIds.length > 0) {
+		const status = await verify(machine, endpoint);
+		if (status === "inconclusive") {
+			return;
+		}
+		if (status === "match") {
+			await closeTabs(address, endpoint, ownedTargetIds, survivors, inventory, sessionLock);
+		}
+	}
+	await closeExpiredPeerHost(address, marker, peer, live, endpoint, survivors);
+	await deleteMarker(peerAddress(address, expiredPeer), inventory, sessionLock);
+}
 async function reapExpiredPeers(
 	address: MarkerAddress,
 	marker: Marker,
@@ -690,39 +848,19 @@ async function reapExpiredPeers(
 	if (key === undefined) {
 		return;
 	}
-	const { machine } = address;
 	const { live, expired } = await profilePeers(address, key, marker.endpoint);
 	for (const expiredPeer of expired) {
-		const { marker: peer } = expiredPeer;
-		const { endpoint, ownedTargetIds } = peer;
-		const survivors = live.filter((owner) => owner.marker.endpoint === endpoint);
-		if (endpoint !== undefined && ownedTargetIds.length > 0) {
-			const status = await verify(machine, endpoint);
-			if (status === "inconclusive") {
-				throw new Error("Could not verify the expired browser session. Retry cleanup.");
-			}
-			if (status === "match") {
-				await closeTabs(address, endpoint, ownedTargetIds, survivors, inventory, sessionLock);
-			}
+		try {
+			await reapExpiredPeer(address, marker, expiredPeer, live, inventory, sessionLock);
+		} catch (error) {
+			await throwIfCleanupAborted(address, inventory, sessionLock, error);
 		}
-		await closeDaemon(machine, peer.sessionName, peer.namespace);
-		const { hostSession } = peer;
-		if (hostSession !== undefined && hostSession !== marker.hostSession && survivors.length === 0) {
-			const sameSession = live.some(({ marker: owner }) => owner.hostSession === hostSession);
-			// A restarted browser can reuse the session name with a different endpoint.
-			if (
-				!sameSession ||
-				(endpoint !== undefined && (await managedEndpoint(address, hostSession, endpoint)))
-			) {
-				await closeDaemon(machine, hostSession);
-			}
-		}
-		await deleteMarker(peerAddress(address, expiredPeer), inventory, sessionLock);
 	}
 }
 async function releaseLocked(
 	address: MarkerAddress,
 	explicitClose: boolean,
+	retainExplicit: boolean,
 	inventory: InventoryLease,
 	sessionLock: SessionLease,
 ): Promise<ReleaseResult> {
@@ -747,18 +885,28 @@ async function releaseLocked(
 	}
 	if (
 		explicitClose &&
+		retainExplicit &&
 		marker.rootTargetClosed === true &&
 		marker.pendingCleanup !== true &&
 		marker.ownedTargetIds.length > 0
 	) {
 		return { status: "closed", retain: true, marker };
 	}
-	return finishRelease(address, marker, explicitClose, mine, inventory, sessionLock);
+	return finishRelease(
+		address,
+		marker,
+		explicitClose,
+		retainExplicit,
+		mine,
+		inventory,
+		sessionLock,
+	);
 }
 async function finishRelease(
 	address: MarkerAddress,
 	marker: Marker,
 	explicitClose: boolean,
+	retainExplicit: boolean,
 	mine: boolean,
 	inventory: InventoryLease,
 	sessionLock: SessionLease,
@@ -767,19 +915,24 @@ async function finishRelease(
 	if (mine) {
 		marker.ownerInstanceId = ownerInstanceId;
 	}
-	const status = await closeLast(address, marker, explicitClose, inventory, sessionLock).catch(
-		(error: unknown): CloseStatus => {
-			if (
-				inventory.signal.aborted ||
-				sessionLock.signal.aborted ||
-				address.machine.context.abortSignal?.aborted === true
-			) {
-				throw error;
-			}
-			return "failed";
-		},
-	);
-	const retain = explicitClose && marker.ownedTargetIds.length > 0;
+	const status = await closeLast(
+		address,
+		marker,
+		explicitClose,
+		retainExplicit,
+		inventory,
+		sessionLock,
+	).catch((error: unknown): CloseStatus => {
+		if (
+			inventory.signal.aborted ||
+			sessionLock.signal.aborted ||
+			address.machine.context.abortSignal?.aborted === true
+		) {
+			throw error;
+		}
+		return "failed";
+	});
+	const retain = explicitClose && retainExplicit && marker.ownedTargetIds.length > 0;
 	if (!explicitClose || (status === "closed" && !retain)) {
 		marker.leases = [];
 	}

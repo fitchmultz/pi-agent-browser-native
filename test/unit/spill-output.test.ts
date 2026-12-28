@@ -259,12 +259,24 @@ nodeDescribe("spill JSON windows and envelope metadata", () => {
 			for (const key of ["e0", "e64", "e199"]) {
 				const ref = doc.field(root, key);
 				assert.ok(ref);
-				assert.equal([...doc.json(ref)].join(""), '{"role":"button","token":"[REDACTED]"}');
+				assert.equal(
+					[...doc.json(ref)].join(""),
+					'{"role":"button","token":"[REDACTED]","lifecycle":{"launched":false}}',
+				);
 			}
 			assert.equal(
 				[...doc.json(root)].join(""),
 				JSON.stringify(
-					Object.fromEntries(refs.map(([key]) => [key, { role: "button", token: "[REDACTED]" }])),
+					Object.fromEntries(
+						refs.map(([key]) => [
+							key,
+							{
+								role: "button",
+								token: "[REDACTED]",
+								lifecycle: { launched: false },
+							},
+						]),
+					),
 				),
 			);
 		});
@@ -337,7 +349,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 			PI_AGENT_BROWSER_BIN: makeFakeBinary(dir, join(dir, "calls.jsonl")),
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const ctx = await createTestToolContext(dir);
 		const snapshot = '- button "Go" [ref=e1]';
 		const e1 = { role: "button", name: "Go" };
@@ -427,7 +439,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 				PI_AGENT_BROWSER_BIN: makeFakeBinary(dir, join(dir, "calls.jsonl")),
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const data = {
 				origin: "https://example.com",
@@ -489,7 +501,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 
 			const cookiesRes = await tool.execute("c5", { args: ["cookies"] }, undefined, undefined, ctx);
@@ -545,7 +557,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 				PI_AGENT_BROWSER_BIN: makeFakeBinary(dir, join(dir, "calls")),
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const path = join(dir, "out.json");
 			const res = await tool.execute(
@@ -625,7 +637,7 @@ console.log(JSON.stringify([
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 
 			const inlineErr = await tool.execute(
@@ -759,7 +771,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 
 			const plainRes = await tool.execute(
@@ -966,7 +978,7 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
 
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const createdSpills: string[] = [];
 
@@ -1201,7 +1213,7 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			PI_AGENT_BROWSER_BIN: bin,
 			PI_AGENT_BROWSER_MODE: "ephemeral",
 		});
-		const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+		const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 		const ctx = await createTestToolContext(dir);
 		const timeouts: number[] = [];
 		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
@@ -1302,7 +1314,7 @@ console.log(JSON.stringify({
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(workDir);
 
 			const ok = await tool.execute(
@@ -1756,7 +1768,7 @@ console.log(JSON.stringify({ success: true, data: { text: "INLINE-ATOMIC" }, err
 				PI_AGENT_BROWSER_BIN: bin,
 				PI_AGENT_BROWSER_MODE: "ephemeral",
 			});
-			const tool = createBrowserTool(createTestEventsPi(), { freshSessions: new Set() }, { env });
+			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
 			const target = join(dir, "artifact.txt");
 			const sentinel = "PRE-EXISTING ARTIFACT BYTES\n\0binary-ish";
