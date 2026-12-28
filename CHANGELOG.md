@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.9.99 - 2026-12-28
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: harden replay safety, argv parsing, and vanished cwd handling (#532) ([aa56d7e](https://github.com/fitchmultz/pi-agent-browser-native/commit/aa56d7e3940908c3c0d064c2cdcb5300341f3d83))
+
+### What's Changed
+
+- fix: harden replay safety, argv parsing, and vanished cwd handling by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/532
+- chore: migrate to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/534
+- feat: add Pi Durable and Pi Roam compatibility across Official and Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/535
+- feat(durable): adopt ExecutionEnv ShellExecOptions.stdin with Official 1.12.0 fallback by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/536
+- fix(durable): use caller watchdog timeout for ExecutionEnv stdin probe by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/537
+- refactor(durable): use AbortSignal.timeout with combineSignals in sharedStdinProbe by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/538
+- fix(durable): preflight machine capabilities before cross-machine browser cleanup by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/539
+- fix: end-to-end audit remediation across Pi, Durable, and Roam by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/541
+- fix: post-merge review follow-ups from #541 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/542
+- fix(roam): migrate shipped v1 settings stores safely by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/543
+- feat(roam): move agent_browser behind code mode while keeping web search direct by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/540
+- ci: qualify Node 26 instead of Node 24 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/544
+- refactor(roam): read recorded settings table through typed store by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/545
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.98...v0.9.99
+
 ## 0.9.98 - 2026-12-27
 
 <!-- npm-release:unreleased:start -->

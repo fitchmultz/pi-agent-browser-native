@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "fitchmultz.agent-browser",
-	"version": "1.0.0",
+	"version": "0.9.99",
 	"title": "Browser",
 	"description": "Browser automation and web search tools with persistent shared sign-in profiles for Pi Roam.",
 	"icon": "public"
