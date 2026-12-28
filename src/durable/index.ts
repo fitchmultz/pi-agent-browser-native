@@ -34,6 +34,7 @@ import {
 	BROWSER_TOOL_OUTPUT_SCHEMA,
 	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
 	WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
+	isRecord,
 	parseBrowserToolArgs,
 	parseWebSearchToolArgs,
 } from "../portable/schemas.js";
@@ -94,14 +95,51 @@ function compact(value: string, max: number): string {
 	}
 	return prefix;
 }
-function browserSubject(args: unknown): JsonObject {
+function confirmationSubject(details: unknown): JsonObject | undefined {
+	if (!isRecord(details)) {
+		return undefined;
+	}
+	const required = details.confirmationRequired === true;
+	const action =
+		typeof details.confirmationAction === "string"
+			? nonEmptyString(details.confirmationAction)
+			: undefined;
+	const id =
+		typeof details.confirmationId === "string" ? nonEmptyString(details.confirmationId) : undefined;
+	if (!required && action === undefined && id === undefined) {
+		return undefined;
+	}
+	const message =
+		typeof details.confirmationMessage === "string"
+			? nonEmptyString(details.confirmationMessage)
+			: undefined;
+	return {
+		...(required ? { confirmationRequired: true } : {}),
+		...(action !== undefined ? { confirmationAction: compact(action, 100) } : {}),
+		...(id !== undefined ? { confirmationId: compact(id, 70) } : {}),
+		...(message !== undefined ? { confirmationMessage: compact(message, 240) } : {}),
+	};
+}
+export function browserSubject(
+	args: unknown,
+	outcome?: { readonly details?: unknown },
+): JsonObject {
 	const { args: argv, profile, sessionMode } = parseBrowserToolArgs(args);
 	const command = parseArgv(argv).command ?? "browser";
-	return {
-		command: compact(command, 450),
-		...(profile !== undefined ? { profile: compact(profile, 450) } : {}),
-		...(sessionMode !== undefined ? { sessionMode } : {}),
+	const confirmation = confirmationSubject(outcome?.details);
+	const subject = (commandLimit: number, profileLimit: number): JsonObject => {
+		const base: JsonObject = {
+			command: compact(command, commandLimit),
+			...(profile !== undefined ? { profile: compact(profile, profileLimit) } : {}),
+			...(sessionMode !== undefined ? { sessionMode } : {}),
+		};
+		return confirmation === undefined ? base : { ...base, ...confirmation };
 	};
+	const normal = subject(450, 450);
+	if (confirmation === undefined || JSON.stringify(normal).length <= 1024) {
+		return normal;
+	}
+	return subject(220, 140);
 }
 function searchSubject(args: unknown): JsonObject {
 	const { query, provider } = parseWebSearchToolArgs(args);

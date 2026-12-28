@@ -8,7 +8,7 @@ import {
 import { redactArgv, redactText } from "../portable/redact.js";
 import { isRecord } from "../portable/schemas.js";
 import { resolveBatchCommand } from "../portable/tab-sync.js";
-import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "../portable/text.js";
+import { DEFAULT_MAX_BYTES, formatSize, sliceUtf8Head, truncateHead } from "../portable/text.js";
 import type {
 	BrowserProcessResult,
 	DurableToolResult,
@@ -72,6 +72,48 @@ function bound(structured: JsonObject): JsonObject {
 	}
 	return { ok: structured.ok ?? false, exitCode: structured.exitCode ?? 1 };
 }
+interface DisplayFailure {
+	readonly prefix: string;
+	readonly notice: string;
+}
+function fallbackStructured(
+	structured: JsonObject,
+	{ prefix, notice }: DisplayFailure,
+): JsonObject {
+	const fits = (value: JsonObject) => Buffer.byteLength(stringify(value)) <= DEFAULT_MAX_BYTES;
+	const candidate = { ...structured, text: prefix + notice };
+	if (fits(candidate)) {
+		return candidate;
+	}
+	if (
+		structured.text === undefined &&
+		(structured.data !== undefined || structured.error !== undefined)
+	) {
+		const withNotice = { ...structured, text: notice };
+		if (fits(withNotice)) {
+			return withNotice;
+		}
+	}
+	const { data: _data, error: _error, text: _text, ...base } = structured;
+	const withText = (text: string): JsonObject => ({ ...base, text });
+	if (!fits(withText(notice))) {
+		return bound(base);
+	}
+	if (fits(withText(prefix + notice))) {
+		return withText(prefix + notice);
+	}
+	let low = 0;
+	let high = Buffer.byteLength(prefix);
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (fits(withText(sliceUtf8Head(prefix, mid) + notice))) {
+			low = mid;
+		} else {
+			high = mid - 1;
+		}
+	}
+	return withText(sliceUtf8Head(prefix, low) + notice);
+}
 async function save(machine: Machine, full: string, path?: string): Promise<string> {
 	const { env, context } = machine;
 	if (path === undefined || path.length === 0) {
@@ -84,7 +126,11 @@ async function save(machine: Machine, full: string, path?: string): Promise<stri
 async function display(
 	call: BrowserCall,
 	rendered: ReturnType<typeof renderBrowser>,
-): Promise<{ readonly text: string; readonly spilled: boolean }> {
+): Promise<{
+	readonly text: string;
+	readonly spilled: boolean;
+	readonly failure?: DisplayFailure;
+}> {
 	const { full, inline, structured } = rendered;
 	const truncated = truncateHead(inline);
 	const explicit = call.params.outputPath;
@@ -107,9 +153,11 @@ async function display(
 		const budget = Math.max(0, DEFAULT_MAX_BYTES - Buffer.byteLength(notice));
 		const prefix = Buffer.alloc(budget);
 		const written = prefix.write(truncated.content.length > 0 ? truncated.content : inline);
+		const text = prefix.toString("utf8", 0, written);
 		return {
-			text: prefix.toString("utf8", 0, written) + notice,
+			text: text + notice,
 			spilled: true,
+			failure: { prefix: text, notice },
 		};
 	}
 }
@@ -136,7 +184,10 @@ export async function browserResult(
 	return {
 		isError: !rendered.ok,
 		output: [{ type: "text", text }, ...images],
-		structuredOutput: bound(structured),
+		structuredOutput:
+			displayed.failure === undefined
+				? bound(structured)
+				: fallbackStructured(structured, displayed.failure),
 		details: {
 			args: redactArgv(call.params.args),
 			timedOut: proc.timedOut,

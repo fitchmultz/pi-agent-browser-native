@@ -165,8 +165,22 @@ await test("requires a stable store namespace; exposes configured tools, bounded
 			/snapshot/u,
 		);
 		const long = "\u0000".repeat(2000);
+		const confirmed = ext.tools[0].subject(
+			{ args: ["click", long], profile: long },
+			{
+				structuredOutput: undefined,
+				details: {
+					confirmationRequired: true,
+					confirmationAction: long,
+					confirmationId: long,
+					confirmationMessage: long,
+				},
+			},
+		);
+		assert.equal(confirmed.confirmationRequired, true);
 		for (const subject of [
 			ext.tools[0].subject({ args: ["open", long], profile: long }),
+			confirmed,
 			ext.tools[1].subject({ query: long }),
 		]) {
 			assert.ok(JSON.stringify(subject).length <= 1024);

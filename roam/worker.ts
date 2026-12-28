@@ -49,6 +49,7 @@ import {
 	WEB_SEARCH_TOOL_DESCRIPTION,
 	WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
 	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
+	browserSubject,
 	createEnvBrowserRuntime,
 	createAgentBrowserStateDoc,
 	isRecord,
@@ -77,11 +78,24 @@ type MachineReadiness = {
 	readonly key: string;
 	readonly offline: readonly string[];
 };
+const BROWSER_NAMESPACE = {
+	name: "fitchmultz__agent_browser",
+	description: "Control a browser with `tools.agent_browser()`.",
+	instructions: [
+		BROWSER_PROMPT_SNIPPET,
+		...BROWSER_PROMPT_GUIDELINES,
+		"Show screenshots with `for (const block of result.images ?? []) image(block)` instead of printing base64.",
+	].join("\n"),
+} as const;
 const browser = {
+	// Roam keeps the bare name of a direct part tool. Durable's callers keep it script-only.
+	callers: ["tools"],
+	namespace: BROWSER_NAMESPACE,
 	name: "agent_browser",
 	description: BROWSER_TOOL_DESCRIPTION,
 	parameters: BROWSER_TOOL_PARAMETERS_SCHEMA,
 	structuredOutputSchema: BROWSER_TOOL_OUTPUT_SCHEMA,
+	subject: browserSubject,
 	executionMode: "sequential",
 } as const;
 const search = {
@@ -116,6 +130,14 @@ function checkAccess(tool: Tool, held: Held, inEffect: boolean) {
 		profile: profileName(use.sharedProfile.value),
 		searchProvider: use.searchProvider.value,
 	};
+}
+
+function codeModeReply(result: DurableToolResult): DurableToolResult {
+	// Nested calls receive only structuredOutput, including for batches with multiple screenshots.
+	const images = result.output.filter((block) => block.type === "image");
+	return images.length > 0 && isRecord(result.structuredOutput)
+		? { ...result, structuredOutput: { ...result.structuredOutput, images } }
+		: result;
 }
 
 type BrowserAccess = ReturnType<typeof checkAccess>;
@@ -482,7 +504,7 @@ export default defineFacet((host, facet) => {
 						return calls.run({ ...admitted, env, cwd, context }, async () => {
 							const execution = { api, context, capabilities, cwd };
 							if (tool === "browser") {
-								return forTranscript(await runtime.executeBrowser(args, execution));
+								return codeModeReply(forTranscript(await runtime.executeBrowser(args, execution)));
 							}
 							if (!(await runtime.hasWebSearchProvider(env, cwd, capabilities, context))) {
 								throw forbidden("Web search isn’t set up on this machine.");
@@ -518,17 +540,10 @@ export default defineFacet((host, facet) => {
 				prompt: [
 					{
 						key: "agent-browser",
-						render: ({ agent }) => {
-							const active = new Set(agent.tools.map((tool) => tool.name));
-							const lines: string[] = [];
-							if (active.has(browser.name)) {
-								lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
-							}
-							if (active.has(search.name)) {
-								lines.push(WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES);
-							}
-							return lines.length === 0 ? undefined : lines.join("\n");
-						},
+						render: ({ agent }) =>
+							agent.tools.some((tool) => tool.name === search.name)
+								? [WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES].join("\n")
+								: undefined,
 					},
 				],
 				again: (refresh) => {
