@@ -109,9 +109,11 @@ export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 
 export default defineFacet((host) => {
 	host.serve(AgentBrowserStore, (_params, self) => {
+		// pi-roam's things-host test runtime omits store; keep this lookup optional.
+		// oxlint-disable-next-line typescript/no-unnecessary-condition -- things-host runtime omits store
 		const recorded = self
 			.registry(ServerRuntime)
-			.value.store.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`);
+			.value.store?.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`);
 		const Rows =
 			recorded?.version === 1 && recorded.fingerprint === RowsV1Wide.fingerprint
 				? RowsWide
