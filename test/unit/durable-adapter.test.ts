@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtemp, rm, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { setImmediate } from "node:timers/promises";
+import {
+	BACKGROUND_CONTEXT as context,
+	createContextKey,
+	withAbortSignal,
+	withContextValue,
+} from "@earendil-works/chord/context";
 import {
 	createModels,
 	fauxProvider,
@@ -323,19 +331,323 @@ await test("shared read of an explicit URL needs no CDP fetcher or persistent ho
 	assert.equal(env.calls.length, 1);
 	assert.match(argument(env.calls[0]?.argv ?? [], "--session"), /^pi-root-/u);
 });
-await test("generic ExecutionEnv.exec receives argv, timeout in seconds, stdout, and stderr channels", async (t) => {
+const posixOnly = { skip: process.platform === "win32" };
+await test(
+	"generic ExecutionEnv.exec receives argv, timeout in seconds, stdout, and stderr channels",
+	posixOnly,
+	async (t) => {
+		const cwd = await temp(t);
+		const env = new NodeExecutionEnv({ cwd });
+		const binary = join(cwd, "agent-browser");
+		await writeFile(binary, '#!/bin/sh\nprintf "%s" "$AGENT_BROWSER_BACKGROUND:$*"\n', {
+			mode: 0o700,
+		});
+		const r = runtime(t, { env: { PATH: cwd } });
+		const output = await r.executeBrowser(
+			{ args: ["--session", "custom", "get", "title"], timeoutMs: 1500 },
+			{ api: { conversationId: 1, env }, context },
+		);
+		assert.equal(plain(output), "1:--json --session custom get title");
+	},
+);
+
+const evalStdin = {
+	args: ["--session", "custom", "eval", "--stdin"],
+	stdin: "const title = document.title;\ntitle",
+};
+const probeCommand = process.platform === "win32" ? "findstr" : "cat";
+async function pipingEnv(t: TestContext) {
+	const cwd = await temp(t);
+	await writeFile(
+		join(cwd, "agent-browser"),
+		"process.stdout.write('received: '); process.stdin.pipe(process.stdout);",
+	);
+	const pipe: NonNullable<adapter.DurableExecutionEnv["exec"]> = async (argv, options) => {
+		const [command, ...args] = argv[0] === "agent-browser" ? [process.execPath, ...argv] : argv;
+		assert.ok(command !== undefined);
+		const stdout = execFileSync(command, args, {
+			cwd: options.cwd,
+			env: options.env,
+			encoding: "utf8",
+			input: options.stdin,
+			timeout: options.timeout * 1000,
+		});
+		return { ok: true, value: { exitCode: 0, stdout } };
+	};
+	const exec = t.mock.fn(pipe);
+	const env = Object.assign(new NodeExecutionEnv({ cwd }), { exec });
+	const r = runtime(t, { env: { PATH: cwd } });
+	const api = { env, conversationId: 1 };
+	return {
+		env,
+		exec,
+		pipe,
+		commands: () => exec.mock.calls.map(({ arguments: [argv] }) => argv[0]),
+		run: (args: unknown = evalStdin, ctx: adapter.DurableContext = context) =>
+			r.executeBrowser(args, { api, context: ctx }),
+	};
+}
+
+for (const remote of [false, true]) {
+	await test(`Official Pi 1.12.0 dropping stdin ${remote ? "with an execStdin daemon" : "locally"} rejects before locks or launch`, async (t) => {
+		const cwd = await temp(t);
+		const env = new NodeExecutionEnv({ cwd });
+		const info = t.mock.fn(async () => ({ features: ["listFiles", "execStdin"] }));
+		if (remote) {
+			Object.assign(env, { connection: { info } });
+		}
+		const exec = t.mock.method(env, "exec");
+		const createDir = t.mock.method(env, "createDir");
+		const r = runtime(t, { profileRoot: cwd, env: { PATH: cwd } });
+		for (let i = 0; i < 2; i++) {
+			const reply = await r.executeBrowser(
+				{ args: ["batch"], stdin: '[["get","title"]]' },
+				{ api: { conversationId: 1, env }, context },
+			);
+			assert.ok(reply.isError);
+			assert.match(plain(reply), /ShellExecOptions\.stdin.*supportsStdin/u);
+		}
+		assert.deepEqual(
+			exec.mock.calls.map((call) => call.arguments[0]),
+			[process.platform === "win32" ? ["findstr", "^"] : ["cat"]],
+		);
+		assert.equal(createDir.mock.callCount(), 0);
+		assert.equal(info.mock.callCount(), remote ? 2 : 0);
+	});
+}
+
+await test("ExecutionEnv pipes batch and multiline eval to the CLI after one live stdin probe", async (t) => {
+	const { run, commands } = await pipingEnv(t);
+	const batch = { args: ["--session", "custom", "batch"], stdin: '[["get","title"]]' };
+	for (const input of [batch, evalStdin]) {
+		const reply = await run(input);
+		assert.equal(reply.isError, false, plain(reply));
+		assert.equal(plain(reply), "received: " + input.stdin);
+	}
+	assert.deepEqual(commands(), [probeCommand, "agent-browser", "agent-browser"]);
+});
+
+function isChordContext(candidate: adapter.DurableContext): candidate is typeof context {
+	return "value" in candidate && typeof candidate.value === "function" && "telemetry" in candidate;
+}
+
+await test(
+	"two runtimes share one probe while the initiating caller cancels independently",
+	{ timeout: 5_000 },
+	async (t) => {
+		const { env, exec, pipe, run, commands } = await pipingEnv(t);
+		const entered = Promise.withResolvers<adapter.DurableContext>();
+		const resume = Promise.withResolvers<boolean>();
+		exec.mock.mockImplementationOnce(async (...args) => {
+			entered.resolve(args[2]);
+			await resume.promise;
+			return pipe(...args);
+		});
+		const caller = new AbortController();
+		const other = new AbortController();
+		const key = createContextKey<string>("request");
+		const ctx = withAbortSignal(caller.signal, withContextValue(key, "shared", context));
+		const first = run(evalStdin, ctx);
+		const probeContext = await entered.promise;
+		const second = runtime(t).executeBrowser(evalStdin, {
+			api: { env, conversationId: 2 },
+			context: { abortSignal: other.signal },
+		});
+		try {
+			await setImmediate();
+			assert.deepEqual(commands(), [probeCommand]);
+			assert.ok(isChordContext(probeContext));
+			assert.equal(probeContext.value(key), "shared");
+			assert.equal(probeContext.telemetry, ctx.telemetry);
+			assert.equal(String(probeContext), String(ctx));
+			assert.equal(probeContext.abortSignal, undefined);
+			caller.abort(new Error("cancelled first call"));
+			assert.equal(plain(await first), "cancelled first call");
+		} finally {
+			resume.resolve(true);
+		}
+		assert.equal(plain(await second), "received: " + evalStdin.stdin);
+		assert.deepEqual(commands(), [probeCommand, "agent-browser"]);
+		assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+		assert.equal(getEventListeners(other.signal, "abort").length, 0);
+
+		const frozenEnv = await pipingEnv(t);
+		const frozenCaller = new AbortController();
+		const frozenCtx = Object.freeze({ abortSignal: frozenCaller.signal });
+		let seenProbeSignal: AbortSignal | undefined = frozenCaller.signal;
+		frozenEnv.exec.mock.mockImplementationOnce(async (...args) => {
+			seenProbeSignal = args[2].abortSignal;
+			return frozenEnv.pipe(...args);
+		});
+		assert.equal(plain(await frozenEnv.run(evalStdin, frozenCtx)), "received: " + evalStdin.stdin);
+		assert.equal(seenProbeSignal, undefined);
+		assert.equal(getEventListeners(frozenCaller.signal, "abort").length, 0);
+	},
+);
+
+await test("daemon stdin rechecks the live connection and probes the client once across reconnects", async (t) => {
+	const { env, run, commands } = await pipingEnv(t);
+	let info: { protocol: number; features?: string[] } = { protocol: 1 };
+	const connection = { info: t.mock.fn(async () => info) };
+	Object.assign(env, { connection });
+	await run({ args: ["--version"] });
+	assert.equal(connection.info.mock.callCount(), 0);
+	const legacy = async () => {
+		const reply = await run();
+		assert.ok(reply.isError);
+		assert.match(plain(reply), /execStdin.*supportsStdin/u);
+	};
+	await legacy();
+	assert.deepEqual(commands(), ["agent-browser"]);
+	info = { protocol: 1, features: ["listFiles", "execStdin"] };
+	assert.equal(plain(await run()), "received: " + evalStdin.stdin);
+	const checks = connection.info.mock.callCount();
+	assert.equal(plain(await run()), "received: " + evalStdin.stdin);
+	assert.ok(connection.info.mock.callCount() > checks);
+	info = { protocol: 1, features: ["listFiles"] };
+	await legacy();
+	assert.deepEqual(commands(), ["agent-browser", probeCommand, "agent-browser", "agent-browser"]);
+});
+
+await test("daemon info propagates connection failures and cancellation instead of reporting missing stdin", async (t) => {
+	const { env, run, commands } = await pipingEnv(t);
+	const controller = new AbortController();
+	Object.assign(env, {
+		connection: {
+			async info(signal?: AbortSignal) {
+				if (signal === controller.signal) {
+					controller.abort(new Error("cancelled discovery"));
+				}
+				throw new Error("connection lost");
+			},
+		},
+	});
+	assert.equal(plain(await run()), "connection lost");
+	assert.equal(
+		plain(await run(evalStdin, { abortSignal: controller.signal })),
+		"cancelled discovery",
+	);
+	assert.deepEqual(commands(), []);
+});
+
+await test("explicit stdin capabilities bypass discovery and a selected runner takes precedence", async (t) => {
+	const { env, run, commands } = await pipingEnv(t);
+	const info = t.mock.fn(async () => ({ protocol: 1 }));
+	const explicit = Object.assign(env, { supportsStdin: false, connection: { info } });
+	assert.match(plain(await run()), /ShellExecOptions\.stdin.*supportsStdin/u);
+	explicit.supportsStdin = true;
+	assert.equal(plain(await run()), "received: " + evalStdin.stdin);
+	const runner = { supportsStdin: false, run: t.mock.fn(async () => ok(null)) };
+	const blocked = await runtime(t, { processRunner: runner }).executeBrowser(evalStdin, {
+		api: { env, conversationId: 1 },
+		context,
+	});
+	assert.match(plain(blocked), /selected process runner.*supportsStdin/u);
+	assert.equal(runner.run.mock.callCount(), 0);
+	assert.equal(info.mock.callCount(), 0);
+	assert.deepEqual(commands(), ["agent-browser"]);
+});
+
+await test("aborts, timeouts, and a daemon rejecting stdin leave the probe retryable", async (t) => {
+	const { exec, run, commands } = await pipingEnv(t);
+	for (const [code, message, expected] of [
+		["aborted", "cancelled", /abort/iu],
+		["timeout", "timed out", /supportsStdin/u],
+		[
+			"spawn_error",
+			"The pi-env daemon does not support exec stdin; update it",
+			/update it.*supportsStdin/u,
+		],
+	] as const) {
+		exec.mock.mockImplementationOnce(async () => ({ ok: false, error: { code, message } }));
+		assert.match(plain(await run()), expected);
+	}
+	assert.equal(plain(await run()), "received: " + evalStdin.stdin);
+	assert.deepEqual(commands(), [
+		probeCommand,
+		probeCommand,
+		probeCommand,
+		probeCommand,
+		"agent-browser",
+	]);
+});
+
+await test(
+	"a missing cat falls back to a shell and caches both stdin delivery and empty EOF",
+	posixOnly,
+	async (t) => {
+		for (const drop of [false, true]) {
+			const { exec, pipe, run, commands } = await pipingEnv(t);
+			exec.mock.mockImplementationOnce(async () => ({
+				ok: false,
+				error: { code: "spawn_error", message: "spawn cat ENOENT" },
+			}));
+			if (drop) {
+				exec.mock.mockImplementationOnce(
+					(argv, options, ctx) => pipe(argv, { ...options, stdin: "" }, ctx),
+					1,
+				);
+				assert.match(plain(await run()), /ShellExecOptions\.stdin.*supportsStdin/u);
+				assert.match(plain(await run()), /ShellExecOptions\.stdin.*supportsStdin/u);
+				assert.deepEqual(commands(), ["cat", "/bin/sh"]);
+			} else {
+				assert.equal(plain(await run()), "received: " + evalStdin.stdin);
+				assert.deepEqual(commands(), ["cat", "/bin/sh", "agent-browser"]);
+			}
+		}
+	},
+);
+
+await test("Windows findstr exit 1 with empty output caches unsupported stdin", async (t) => {
+	const { env, exec, run } = await pipingEnv(t);
+	Object.assign(env, { os: "win32" });
+	exec.mock.mockImplementation(async () => ({
+		ok: true,
+		value: { exitCode: 1, stdout: "", stderr: "" },
+	}));
+	assert.match(plain(await run()), /ShellExecOptions\.stdin.*supportsStdin/u);
+	assert.match(plain(await run()), /ShellExecOptions\.stdin.*supportsStdin/u);
+	assert.deepEqual(
+		exec.mock.calls.map((call) => call.arguments[0]),
+		[["findstr", "^"]],
+	);
+});
+
+await test("stdin probes use the target OS or resolve relative paths on the target", async (t) => {
+	for (const [os, cwd, absolute, expected] of [
+		["linux", "//tmp", "//tmp", ["cat"]],
+		["linux", "C:\\work", "C:\\work", ["cat"]],
+		[undefined, "//tmp", "//tmp", ["cat"]],
+		[undefined, ".", "C:\\work", ["findstr", "^"]],
+		[undefined, ".", "\\\\server\\share", ["findstr", "^"]],
+	] as const) {
+		const { env, exec, run } = await pipingEnv(t);
+		Object.assign(env, { os, cwd });
+		const resolve = t.mock.method(env, "absolutePath", async () => ({ ok: true, value: absolute }));
+		exec.mock.mockImplementation(async () => ({ ok: true, value: { exitCode: 0, stdout: "" } }));
+		assert.match(plain(await run()), /ShellExecOptions\.stdin/u);
+		assert.deepEqual(
+			exec.mock.calls.map((call) => call.arguments[0]),
+			[expected],
+		);
+		assert.equal(resolve.mock.callCount(), os === undefined ? 1 : 0);
+	}
+});
+
+await test("a deleted cwd reports the working directory error without retrying in a shell or caching", async (t) => {
 	const cwd = await temp(t);
 	const env = new NodeExecutionEnv({ cwd });
-	const binary = join(cwd, "agent-browser");
-	await writeFile(binary, '#!/bin/sh\nprintf "%s" "$AGENT_BROWSER_BACKGROUND:$*"\n', {
-		mode: 0o700,
-	});
+	const exec = t.mock.method(env, "exec");
 	const r = runtime(t, { env: { PATH: cwd } });
-	const output = await r.executeBrowser(
-		{ args: ["--session", "custom", "get", "title"], timeoutMs: 1500 },
-		{ api: { conversationId: 1, env }, context },
-	);
-	assert.equal(plain(output), "1:--json --session custom get title");
+	await rm(cwd, { recursive: true });
+	const run = () => r.executeBrowser(evalStdin, { api: { env, conversationId: 1 }, context });
+	const error = plain(await run());
+	assert.match(error, /Working directory does not exist/u);
+	assert.doesNotMatch(error, /supportsStdin|BrowserProcessRunner|stdin probe/u);
+	assert.equal(exec.mock.callCount(), 1);
+	await mkdir(cwd);
+	assert.match(plain(await run()), /ShellExecOptions\.stdin/u);
+	assert.equal(exec.mock.callCount(), 2);
 });
 
 await test("inline snapshots prune only duplicate refs; saved, JSON, and structured data keep them and redact secrets", async (t) => {

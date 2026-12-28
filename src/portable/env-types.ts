@@ -30,11 +30,12 @@ interface ExecOptions {
 	cwd: string;
 	env?: Record<string, string>;
 	timeout: number;
-	stdin?: string;
-	onOutput: (text: string, context: DurableContext, info: { stream: "stdout" | "stderr" }) => void;
+	stdin?: string | Uint8Array;
+	onOutput: (text: string, context: DurableContext, info?: { stream: "stdout" | "stderr" }) => void;
 }
 export interface DurableExecutionEnv {
 	readonly id: string;
+	readonly os?: string;
 	cwd: string;
 	readonly supportsStdin?: boolean;
 	readonly readTextFile: EnvCall<[string], string>;
