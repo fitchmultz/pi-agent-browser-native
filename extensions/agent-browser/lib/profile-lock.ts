@@ -39,8 +39,6 @@ interface LockRequest {
 	readonly deadline: number;
 }
 const localQueues = new Map<string, Set<() => void>>();
-const verifiedLiveOwners = new Map<string, number>();
-const VERIFIED_LIVE_OWNER_TTL_MS = 500;
 let selfCreationTime: string | undefined;
 
 function code(error: unknown): unknown {
@@ -96,28 +94,8 @@ async function isStale(owner: LockOwner, lockPath: string): Promise<boolean> {
 	if (owner.creationTime === undefined) {
 		return false;
 	}
-	const key = `${lockPath}\0${owner.pid}\0${owner.creationTime}`;
-	const now = Date.now();
-	const verifiedAt = verifiedLiveOwners.get(key);
-	if (
-		verifiedAt !== undefined &&
-		now >= verifiedAt &&
-		now - verifiedAt < VERIFIED_LIVE_OWNER_TTL_MS
-	) {
-		return false;
-	}
 	const actual = await readProcessCreationTime(owner.pid);
-	if (actual !== undefined && actual !== owner.creationTime) {
-		verifiedLiveOwners.delete(key);
-		return true;
-	}
-	if (actual !== undefined) {
-		if (verifiedLiveOwners.size > 128) {
-			verifiedLiveOwners.clear();
-		}
-		verifiedLiveOwners.set(key, Date.now());
-	}
-	return false;
+	return actual !== undefined && actual !== owner.creationTime;
 }
 
 function removeEmptyLock(lockPath: string): void {

@@ -430,10 +430,10 @@ function machinePart(value: unknown): value is MachineHarness {
 
 async function invoke(
 	part: HarnessPart,
-	dir: string,
+	location: string | sdk.NodeExecutionEnv,
 	tool: string,
 	args: Record<string, string | string[]>,
-	cwd = dir,
+	cwd?: string,
 	restart?: { file: string; remote: boolean },
 ) {
 	const models = sdk.createModels();
@@ -442,7 +442,7 @@ async function invoke(
 	const registry = sdk.createRegistry();
 	registry.install({ name: "test-browser", tools: part.tools ?? [], sections: part.prompt ?? [] });
 	const Env = restart?.remote === true ? Remote : sdk.NodeExecutionEnv;
-	const env = new Env({ cwd: dir });
+	const env = typeof location === "string" ? new Env({ cwd: location }) : location;
 	const harness = await sdk.Harness.open(
 		restart ? await openNodeSqliteStorage(restart.file) : new sdk.MemoryStorage(),
 		{ models, registry, env: () => env },
@@ -451,7 +451,7 @@ async function invoke(
 	try {
 		const model = faux.getModel();
 		const conversation = await harness.root(context, {
-			agent: { cwd, model: { provider: model.provider, modelId: model.id } },
+			agent: { cwd: cwd ?? env.cwd, model: { provider: model.provider, modelId: model.id } },
 		});
 		faux.setResponses([
 			sdk.fauxAssistantMessage(sdk.fauxToolCall(tool, args), { stopReason: "toolUse" }),
@@ -611,6 +611,35 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			}
 			await kit.refused(kit.runTool(initial, "agent_browser_web_search", {}, ctx));
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
+			await t.test(
+				"browser calls honor mode changes and revocation during machine setup",
+				async () => {
+					const duringSetup = (change: () => Promise<unknown>) => {
+						const env = new sdk.NodeExecutionEnv({ cwd: dir });
+						const resolve = env.absolutePath.bind(env);
+						env.absolutePath = async (path, callContext) => {
+							if (path === "~") {
+								env.absolutePath = resolve;
+								await change();
+							}
+							return resolve(path, callContext);
+						};
+						return invoke(give(), env, "agent_browser", { args: ["get", "title"] });
+					};
+					await store.setSettings({ thing, change: { defaultMode: "shared" } }, ctx);
+					const switched = await duringSetup(() =>
+						store.setSettings({ thing, change: { defaultMode: "ephemeral" } }, ctx),
+					);
+					assert.equal(switched.state?.mode, "ephemeral");
+					const before = machine.calls.length;
+					const revoked = await duringSetup(() =>
+						store.switchTool({ thing, change: { tool: "browser", on: false } }, ctx),
+					);
+					assert.match(revoked.output, /no longer available/u);
+					assert.equal(machine.calls.length, before);
+					await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
+				},
+			);
 			for (const sharedProfile of ["work", ""]) {
 				const home = join(dir, ".pi", "agent-browser");
 				const profile =

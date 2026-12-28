@@ -334,7 +334,7 @@ function withLaunchStderr(error: unknown, spawned: SpawnedBrowser): Error {
 	if (stderr.length === 0 || message.includes("Stderr:")) {
 		return error instanceof Error ? error : new Error(message);
 	}
-	return new Error(`${message} Stderr: ${sliceUtf8Head(stderr, 2000)}`, { cause: error });
+	return new Error(`${message} Stderr: ${stderr}`, { cause: error });
 }
 
 async function spawnDetachedBrowser(
