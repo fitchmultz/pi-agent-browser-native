@@ -138,6 +138,10 @@ export interface DurableToolResult {
 	readonly structuredOutput?: JsonValue;
 	readonly details?: JsonValue;
 }
+export type DurableToolOutcome = {
+	readonly structuredOutput: JsonValue | undefined;
+	readonly details: JsonValue | undefined;
+};
 export interface DurableToolRegistration {
 	readonly name: string;
 	readonly description: string;
@@ -145,7 +149,7 @@ export interface DurableToolRegistration {
 	readonly structuredOutputSchema: object;
 	readonly replay: "unsafe";
 	readonly executionMode: "parallel" | "sequential";
-	readonly subject: (args: unknown) => JsonObject;
+	readonly subject: (args: unknown, outcome?: DurableToolOutcome) => JsonObject;
 	readonly execute: (
 		args: unknown,
 		api: DurableToolExecutionApi,

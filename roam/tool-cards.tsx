@@ -221,14 +221,32 @@ function detailsOf(call: CardWithDetails): unknown {
 	return "details" in call ? call.details : undefined;
 }
 
-function pending(call: CardWithDetails): boolean {
-	const details = detailRecord(detailsOf(call));
-	return (
-		details !== undefined &&
-		(details.confirmationRequired === true ||
-			nonEmptyString(details.confirmationAction) !== undefined ||
-			nonEmptyString(details.confirmationId) !== undefined)
+function confirmationOf(call: CardWithDetails): { action?: string; prompt?: string } | undefined {
+	const records = [detailRecord(detailsOf(call)), detailRecord(call.subject)];
+	const requested = records.some(
+		(entry) =>
+			entry !== undefined &&
+			(entry.confirmationRequired === true ||
+				nonEmptyString(entry.confirmationAction) !== undefined ||
+				nonEmptyString(entry.confirmationId) !== undefined),
 	);
+	if (!requested) {
+		return undefined;
+	}
+	const action = records
+		.map((entry) => nonEmptyString(entry?.confirmationAction))
+		.find((value): value is string => value !== undefined);
+	const prompt = records
+		.map((entry) => nonEmptyString(entry?.confirmationMessage))
+		.find((value): value is string => value !== undefined);
+	return {
+		...(action !== undefined ? { action } : {}),
+		...(prompt !== undefined ? { prompt } : {}),
+	};
+}
+
+function pending(call: CardWithDetails): boolean {
+	return confirmationOf(call) !== undefined;
 }
 
 function callErrorText(call: Call): string {
@@ -250,11 +268,9 @@ function failed(call: Pick<Call, "status">): boolean {
 	return call.status === "error" || call.status === "interrupted";
 }
 
-function Approval({ call }: { call: Pick<ItemCall, "details"> }) {
+function Approval({ call }: { call: CardWithDetails }) {
 	const { t } = useMessages(messages);
-	const details = detailRecord(call.details);
-	const action = nonEmptyString(details?.confirmationAction);
-	const prompt = nonEmptyString(details?.confirmationMessage);
+	const { action, prompt } = confirmationOf(call) ?? {};
 	const hasDetail = action !== undefined || prompt !== undefined;
 	return (
 		<Notice.Root semantic="warning" live={false} {...(hasDetail ? { defaultOpen: true } : {})}>
@@ -443,7 +459,7 @@ function SearchDetail({ call }: { call: Call }) {
 export const browserCard = {
 	describe: (call) => {
 		if (pending(call)) {
-			const action = nonEmptyString(detailRecord(detailsOf(call))?.confirmationAction);
+			const action = confirmationOf(call)?.action;
 			return {
 				kind: "tool",
 				verb:
@@ -460,7 +476,7 @@ export const browserCard = {
 		if (!pending(call)) {
 			return;
 		}
-		const action = nonEmptyString(detailRecord(call.details)?.confirmationAction);
+		const action = confirmationOf(call)?.action;
 		return action === undefined
 			? messages.message("approval")
 			: messages.message("approvalAction", action);

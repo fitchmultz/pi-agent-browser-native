@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { mkdtemp, rm, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -165,8 +165,22 @@ await test("requires a stable store namespace; exposes configured tools, bounded
 			/snapshot/u,
 		);
 		const long = "\u0000".repeat(2000);
+		const confirmed = ext.tools[0].subject(
+			{ args: ["click", long], profile: long },
+			{
+				structuredOutput: undefined,
+				details: {
+					confirmationRequired: true,
+					confirmationAction: long,
+					confirmationId: long,
+					confirmationMessage: long,
+				},
+			},
+		);
+		assert.equal(confirmed.confirmationRequired, true);
 		for (const subject of [
 			ext.tools[0].subject({ args: ["open", long], profile: long }),
+			confirmed,
 			ext.tools[1].subject({ query: long }),
 		]) {
 			assert.ok(JSON.stringify(subject).length <= 1024);
@@ -375,6 +389,19 @@ await test("profile paths use the target HOME and agent cwd without entering por
 	assert.equal(rejected.isError, true);
 	assert.match(plain(rejected), /live system browser profile/u);
 	assert.equal(env.calls.length, before);
+});
+
+await test("deep missing profile paths cannot hide a symlink to a live desktop profile", async (t) => {
+	const env = new Local(await temp(t));
+	const desktop = join(env.cwd, ".config", "google-chrome");
+	const alias = join(env.cwd, "alias");
+	await mkdir(desktop, { recursive: true });
+	await symlink(desktop, alias, process.platform === "win32" ? "junction" : "dir");
+	env.context.capabilities.profileRoot = join(alias, "a/".repeat(80));
+	const rejected = await runtime(t).executeBrowser({ args: ["get", "title"] }, env.context);
+	assert.equal(rejected.isError, true);
+	assert.match(plain(rejected), /live system browser profile/u);
+	assert.equal(env.calls.length, 0);
 });
 
 await test("shared read of an explicit URL needs no CDP fetcher or persistent host", async (t) => {

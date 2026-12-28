@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -51,7 +52,12 @@ import {
 	ThingHarnessParts,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import * as web from "@earendil-works/pi-roam/v1/web";
-import type { CardCall, Label } from "@earendil-works/pi-roam/v1/web/transcript";
+import type {
+	CardCall,
+	Label,
+	NestedCall,
+	ToolCall,
+} from "@earendil-works/pi-roam/v1/web/transcript";
 import { createElement as h, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as durable from "../../dist/durable/index.js";
@@ -221,13 +227,16 @@ await test("the commit checks current policy before initial writes, switch chang
 const loopback = "http://127.0.0.1:9888/json/";
 const endpoint = "ws://127.0.0.1:9888/devtools/browser/fixture";
 
-function machines() {
+function machines(dir = "") {
 	const calls: string[][] = [];
 	const requests: string[] = [];
 	const writes: string[] = [];
 	const tabs = new Set<string>();
 	const cleanup: string[] = [];
 	function browserReply(argv: readonly string[]) {
+		if (argv.includes("click")) {
+			return { confirmation_required: true, confirmation_id: "approval-3", action: "click" };
+		}
 		if (argv.includes("screenshot")) {
 			return { path: argv.at(-1) };
 		}
@@ -239,6 +248,13 @@ function machines() {
 			return { cdpUrl: endpoint };
 		}
 		if (argv.includes("info")) {
+			if (dir !== "") {
+				const sessionName = argv[argv.indexOf("--session") + 1];
+				if (sessionName !== undefined) {
+					writeFileSync(join(dir, `${sessionName}.pid`), "4242");
+					return { active: true, pid: 4242, socketDir: dir };
+				}
+			}
 			return { active: true };
 		}
 		return argv.includes("close") ? { closed: true } : { title: "Browser fixture" };
@@ -343,7 +359,7 @@ async function packagedBrowser(t: TestContext) {
 
 async function loadedWorker(t: TestContext) {
 	const { plugin, dir, config } = await packagedBrowser(t);
-	const machine = machines();
+	const machine = machines(dir);
 	let machineControl: MachineControl | undefined;
 	const facet = defineFacet((host) => {
 		host.serve(MachineProcesses, { compose: () => machine.processes });
@@ -511,10 +527,10 @@ function machinePart(value: unknown): value is MachineHarness {
 
 async function invoke(
 	part: HarnessPart,
-	dir: string,
+	location: string | sdk.NodeExecutionEnv,
 	tool: "codemode" | "agent_browser_web_search",
 	args: Record<string, string>,
-	cwd = dir,
+	cwd?: string,
 	restart?: { file: string; remote: boolean },
 ) {
 	const models = sdk.createModels();
@@ -532,7 +548,7 @@ async function invoke(
 		sections: part.prompt ?? [],
 	});
 	const Env = restart?.remote === true ? Remote : sdk.NodeExecutionEnv;
-	const env = new Env({ cwd: dir });
+	const env = typeof location === "string" ? new Env({ cwd: location }) : location;
 	const harness = await sdk.Harness.open(
 		restart ? await openNodeSqliteStorage(restart.file) : new sdk.MemoryStorage(),
 		{ models, registry, env: () => env },
@@ -541,7 +557,7 @@ async function invoke(
 	try {
 		const model = faux.getModel();
 		const conversation = await harness.root(context, {
-			agent: { cwd, model: { provider: model.provider, modelId: model.id } },
+			agent: { cwd: cwd ?? env.cwd, model: { provider: model.provider, modelId: model.id } },
 		});
 		faux.setResponses([
 			sdk.fauxAssistantMessage(sdk.fauxToolCall(tool, args), { stopReason: "toolUse" }),
@@ -561,6 +577,7 @@ async function invoke(
 				.map((block) => block.text)
 				.join(""),
 			images: result.content.filter((block) => block.type === "image"),
+			details: result.details,
 			state: durable.parseLogicalState(saved?.state),
 		};
 	} finally {
@@ -712,6 +729,37 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			}
 			await kit.refused(kit.runTool(initial, "agent_browser_web_search", {}, ctx));
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
+			await t.test(
+				"browser calls honor mode changes and revocation during machine setup",
+				async () => {
+					const duringSetup = (change: () => Promise<unknown>) => {
+						const env = new sdk.NodeExecutionEnv({ cwd: dir });
+						const resolve = env.absolutePath.bind(env);
+						env.absolutePath = async (path, callContext) => {
+							if (path === "~") {
+								env.absolutePath = resolve;
+								await change();
+							}
+							return resolve(path, callContext);
+						};
+						return invoke(give(), env, "codemode", {
+							code: 'return await tools.agent_browser({ args: ["get", "title"] });',
+						});
+					};
+					await store.setSettings({ thing, change: { defaultMode: "shared" } }, ctx);
+					const switched = await duringSetup(() =>
+						store.setSettings({ thing, change: { defaultMode: "ephemeral" } }, ctx),
+					);
+					assert.equal(switched.state?.mode, "ephemeral");
+					const before = machine.calls.length;
+					const revoked = await duringSetup(() =>
+						store.switchTool({ thing, change: { tool: "browser", on: false } }, ctx),
+					);
+					assert.match(revoked.output, /no longer available/u);
+					assert.equal(machine.calls.length, before);
+					await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
+				},
+			);
 			for (const sharedProfile of ["work", ""]) {
 				const home = join(dir, ".pi", "agent-browser");
 				const profile =
@@ -770,6 +818,93 @@ await test("real worker facet follows live switches, routes Durable calls to the
 	assert.deepEqual(worker.errors, []);
 	assert.ok(machine.cleanup.slice(beforeClosing).includes(loopback + "close/target"));
 	assert.ok(machine.calls.some((argv) => argv.includes("close")));
+});
+
+await test("settled nested browser approval keeps its pending approval card", async (t) => {
+	const { n, workspace } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", { ...DEFAULTS, defaultMode: "ephemeral" });
+	const { start, dir } = await loadedWorker(t);
+	const worker = await start();
+	t.after(() => worker.close(context));
+	const entry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
+		Kind.name,
+	)?.value;
+	assert.ok(entry && entry.kind === Kind.name && browserPart(entry.part));
+	const part = entry.part;
+	const render = await page(t);
+	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
+		const here = await ctx.get(Workspace, { workspace });
+		const objects = {
+			here,
+			get agent(): never {
+				throw new Error("no agent");
+			},
+			given: async (): Promise<never> => {
+				throw new Error("no harness");
+			},
+		};
+		const held = {
+			thing,
+			workspace,
+			ref,
+			depth: 0,
+			kind: Kind.name,
+			implements: AgentTools.name,
+			granted: ref.granted,
+		};
+		const initial = part([held], objects);
+		await initial.ready?.(ctx);
+		const result = await invoke(initial, dir, "codemode", {
+			code: 'return await tools.agent_browser({ args: ["click", "@e3"] });',
+		});
+		assert.ok(durable.isRecord(result.details));
+		const listed = result.details.calls;
+		assert.ok(Array.isArray(listed) && listed.length === 1);
+		const call: unknown = listed[0];
+		assert.ok(durable.isRecord(call));
+		assert.equal(call.name, "agent_browser");
+		assert.equal(call.status, "ok");
+		assert.equal("details" in call, false, "code mode drops settled nested details");
+		assert.equal(call.args, '{"args":["click","@e3"]}');
+		assert.match(result.output, /Confirmation required/u);
+		const subject = call.subject;
+		assert.ok(durable.isRecord(subject));
+		assert.equal(subject.confirmationRequired, true);
+		assert.equal(subject.confirmationAction, "click");
+		assert.equal(subject.confirmationId, "approval-3");
+		assert.ok(typeof subject.confirmationMessage === "string");
+		assert.match(subject.confirmationMessage, /confirm approval-3.*deny approval-3/u);
+		// Roam's settledNested() keeps subject, not details, from code mode's listed call.
+		const nested: NestedCall = {
+			name: call.name,
+			args: { kind: "object", value: { args: ["click", "@e3"] } },
+			status: "done",
+			session,
+			toolCall: "call/c1",
+			depth: 1,
+			subject: {
+				command: "click",
+				confirmationRequired: true,
+				confirmationAction: "click",
+				confirmationId: "approval-3",
+				confirmationMessage: subject.confirmationMessage,
+			},
+		};
+		const toolCall: ToolCall = { ...nested, output: "", images: [], diagnostics: [] };
+		const label = browserCard.describe(nested);
+		assert.equal(words(label), "Approval requested: click");
+		assert.notEqual(words(label), "Clicked element");
+		assert.equal(browserCard.hasResult(toolCall), true);
+		assert.equal(
+			words(browserCard.describe({ ...nested, subject: { command: "click" } })),
+			"Clicked element",
+		);
+		const html = render(h(browserCard.callDetail, { call: nested }));
+		assert.match(html, /Approval requested/u);
+		assert.match(html, /Action: click/u);
+		assert.match(html, /confirm approval-3/u);
+		assert.match(html, /did not run/u);
+	});
 });
 
 await test("machine readiness toggles web search across disconnect and reconnect", async (t) => {
