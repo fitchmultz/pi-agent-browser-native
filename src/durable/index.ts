@@ -17,6 +17,7 @@ import type {
 	DurableContext,
 	DurableExtension,
 	DurableStateDocHandle,
+	DurableToolOutcome,
 	DurableToolRegistration,
 	JsonObject,
 	JsonValue,
@@ -88,6 +89,9 @@ export function createAgentBrowserStateDoc<T extends DurableStateDocHandle>(
 	});
 }
 function compact(value: string, max: number): string {
+	if (max < 2) {
+		return "";
+	}
 	const safe = redactText(value);
 	let prefix = safe.slice(0, max);
 	while (JSON.stringify(prefix).length > max) {
@@ -141,9 +145,25 @@ export function browserSubject(
 	}
 	return subject(220, 140);
 }
-export function searchSubject(args: unknown): JsonObject {
+export function searchSubject(args: unknown, outcome?: DurableToolOutcome): JsonObject {
 	const { query, provider } = parseWebSearchToolArgs(args);
-	return { query: compact(query, 950), ...(provider !== undefined ? { provider } : {}) };
+	const details = isRecord(outcome?.details) ? outcome.details : undefined;
+	const outputPath = nonEmptyString(details?.outputPath);
+	const base = {
+		query: "",
+		...(provider !== undefined ? { provider } : {}),
+		...(details?.truncated === true ? { truncated: true } : {}),
+	};
+	const subjectLimit = 950;
+	let subject = outputPath === undefined ? base : { ...base, outputPath };
+	let queryRoom = subjectLimit - JSON.stringify(subject).length;
+	if (queryRoom < 2) {
+		subject = base;
+		queryRoom = subjectLimit - JSON.stringify(subject).length;
+	}
+	// The serialized subject already counts the empty query's quotes.
+	subject.query = compact(query, queryRoom + 2);
+	return subject;
 }
 export function createAgentBrowserDurableExtension(
 	options: AgentBrowserDurableOptions,
@@ -189,6 +209,11 @@ export function createAgentBrowserDurableExtension(
 				key: "agent-browser",
 				render({ agent }) {
 					const active = new Set(agent.tools.map((tool) => tool.name));
+					if (active.has("codemode")) {
+						for (const tool of agent.callable) {
+							active.add(tool.name);
+						}
+					}
 					const lines: string[] = [];
 					if (active.has("agent_browser")) {
 						lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
