@@ -312,23 +312,7 @@ nodeIt(
 		const cdp = await startMockCdpServer();
 		const chromeBin = join(dir, "chrome");
 		symlinkSync(process.execPath, chromeBin);
-		const fakeChromeJs = join(dir, "fake-chrome.cjs");
-		writeFileSync(
-			fakeChromeJs,
-			`const fs = require("node:fs");
-const path = require("node:path");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
-const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
-const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
-if (args.includes("--remote-debugging-port=0") && dataDir) {
-	fs.mkdirSync(dataDir, { recursive: true });
-	fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser/fixture\\n");
-}
-process.on("SIGTERM", () => process.exit(0));
-setInterval(() => {}, 60_000);
-`,
-		);
+		const fakeChromeJs = makeFakeBrowser(dir, log, cdp.port);
 		const wrapper = join(dir, "google-chrome");
 		writeFileSync(
 			wrapper,
