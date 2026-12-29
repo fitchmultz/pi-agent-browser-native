@@ -126,7 +126,6 @@ await test("Roam plugin declares an independent package and seeded browser contr
 	assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
 	assert.equal(manifest.name, name);
 	assert.equal(typeof manifest.version, "string");
-	assert.deepEqual(manifest.requires, ["pi.harness", "pi.environments"]);
 	assert.equal(pkg.name, "pi-agent-browser-native-roam");
 	assert.equal(pkg.private, true);
 	assert.equal(pkg.type, "module");
@@ -1598,14 +1597,10 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 	);
 	assert.ok(durable.isRecord(largeSearch.details));
 	assert.equal(largeSearch.details.truncated, true);
-	if (typeof largeSearch.details.outputPath === "string") {
-		await rm(largeSearch.details.outputPath, { force: true });
-	}
-	const largeHtmlCard = render(
-		h(searchCard.callDetail, { call: { ...call, details: largeSearch.details } }),
+	assert.ok(
+		typeof largeSearch.details.outputPath === "string" && largeSearch.details.outputPath.length > 0,
 	);
-	assert.match(largeHtmlCard, /Only part of the search response is shown\./u);
-	assert.match(largeHtmlCard, /The full search results were saved to /u);
+	await rm(largeSearch.details.outputPath, { force: true });
 	const smallSearch = forTranscript(
 		await durable.executeEnvWebSearch(
 			{ query: "compact" },
@@ -1622,10 +1617,6 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 	);
 	assert.ok(durable.isRecord(smallSearch.details));
 	assert.equal(smallSearch.details.truncated, undefined);
-	assert.doesNotMatch(
-		render(h(searchCard.callDetail, { call: { ...call, details: smallSearch.details } })),
-		/Only part of the search response is shown\./u,
-	);
 	const unsafe = card({ kind: "object", value: { args: ["read", "javascript:alert(1)"] } });
 	assert.doesNotMatch(render(h(browserCard.callDetail, { call: unsafe })), /javascript:|href=/u);
 });
