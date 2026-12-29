@@ -763,6 +763,188 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 	);
 
 	nodeIt(
+		"preserves active profile on unrelated close and scopes restored profile overrides per daemon inventory",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-ledger-profile-scope-"));
+			tempDirs.push(dir);
+			const tracker = createSharedFixtureTracker();
+			t.after(tracker.cleanup);
+			const workCdp = await tracker.startMockCdpServer();
+			const personalCdp = await tracker.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...(await tracker.fakeRootEnv(dir, join(dir, "calls"), workCdp.port)),
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing"),
+			});
+			const workDir = join(dir, "profiles", "work");
+			const personalDir = join(dir, "profiles", "personal");
+			for (const [profilePath, port] of [
+				[workDir, workCdp.port],
+				[personalDir, personalCdp.port],
+			] as const) {
+				mkdirSync(profilePath, { recursive: true });
+				writeFileSync(
+					join(profilePath, "DevToolsActivePort"),
+					`${port}\n/devtools/browser/fixture\n`,
+				);
+			}
+			const ledger = new LogicalLedger({});
+			const tool = createBrowserTool(createTestEventsPi(), { ledger }, { env });
+			const ctx = await createTestToolContext(dir);
+			const rootSessionId = ctx.sessionManager.getSessionId();
+			const baseRootSession = buildRootSessionName(rootSessionId);
+			const workSession = buildRootSessionName(rootSessionId, "work");
+			const personalSession = buildRootSessionName(rootSessionId, "personal");
+
+			// Case 1: select "work", then explicitly close unrelated "personal" -> stays on "work".
+			const onWork = await tool.execute(
+				"select-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(onWork.isError, false);
+			assert.equal(onWork.details.session, workSession);
+			assert.equal(ledger.current?.profileOverride, "work");
+
+			await tool.execute(
+				"close-unrelated-personal",
+				{ args: ["close"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(ledger.current.profileOverride, "work");
+			const stillWork = await tool.execute(
+				"unprofiled-still-work",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(stillWork.isError, false);
+			assert.equal(stillWork.details.session, workSession);
+
+			// Case 2: switch "work" -> "personal", then explicitly close "work" -> stays on "personal".
+			const onPersonal = await tool.execute(
+				"select-personal",
+				{ args: ["get", "title"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(onPersonal.isError, false);
+			assert.equal(onPersonal.details.session, personalSession);
+			assert.equal(ledger.current.profileOverride, "personal");
+
+			await tool.execute(
+				"close-unrelated-work",
+				{ args: ["close"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(ledger.current.profileOverride, "personal");
+			const stillPersonal = await tool.execute(
+				"unprofiled-still-personal",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(stillPersonal.isError, false);
+			assert.equal(stillPersonal.details.session, personalSession);
+
+			// Case 3: cross-namespace and cross-socketDir inventory scoping — selecting "work" in
+			// inventory A must NOT override inventory B's persisted "personal" sidecar, and returning
+			// to inventory A still uses "work".
+			writeFileSync(
+				join(workDir, "DevToolsActivePort"),
+				`${workCdp.port}\n/devtools/browser/fixture\n`,
+			);
+			const sharedRuntime = { ledger };
+			const envNsA = { ...env, AGENT_BROWSER_NAMESPACE: "ns-a" };
+			const envNsB = { ...env, AGENT_BROWSER_NAMESPACE: "ns-b" };
+			const toolNsA = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envNsA });
+			const toolNsB = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envNsB });
+			writeRootProfileSelection(baseRootSession, daemonInventory(dir, envNsB), envNsB, "personal");
+
+			const nsAWork = await toolNsA.execute(
+				"ns-a-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(nsAWork.isError, false);
+			assert.equal(nsAWork.details.session, workSession);
+			assert.equal(ledger.current.profileOverride, "work");
+			assert.equal(ledger.current.profileOverrideNamespace, "ns-a");
+
+			const nsBUnprofiled = await toolNsB.execute(
+				"ns-b-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(nsBUnprofiled.isError, false);
+			assert.equal(nsBUnprofiled.details.session, personalSession);
+
+			const backToNsA = await toolNsA.execute(
+				"ns-a-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(backToNsA.isError, false);
+			assert.equal(backToNsA.details.session, workSession);
+
+			const envSockA = { ...env, AGENT_BROWSER_SOCKET_DIR: join(dir, "sock-a") };
+			const envSockB = { ...env, AGENT_BROWSER_SOCKET_DIR: join(dir, "sock-b") };
+			const toolSockA = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envSockA });
+			writeRootProfileSelection(
+				baseRootSession,
+				daemonInventory(dir, envSockB),
+				envSockB,
+				"personal",
+			);
+			const sockAWork = await toolSockA.execute(
+				"sock-a-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(sockAWork.isError, false);
+			assert.equal(sockAWork.details.session, workSession);
+			assert.ok(ledger.current.profileOverrideInventory !== undefined);
+
+			// Reconstructing a brand-new runtime from the persisted ledger still keeps the override
+			// scoped to sock-a so sock-b uses its own persisted "personal" sidecar.
+			const rebuiltLedger = new LogicalLedger({});
+			rebuiltLedger.current = ledger.current;
+			const rebuiltSockB = createBrowserTool(
+				createTestEventsPi(),
+				{ ledger: rebuiltLedger },
+				{ env: envSockB },
+			);
+			const sockBUnprofiled = await rebuiltSockB.execute(
+				"sock-b-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(sockBUnprofiled.isError, false);
+			assert.equal(sockBUnprofiled.details.session, personalSession);
+		},
+	);
+
+	nodeIt(
 		"reaps a watched host when marker owners only reference a recycled owner PID",
 		{ skip: process.platform === "win32" },
 		async (t) => {

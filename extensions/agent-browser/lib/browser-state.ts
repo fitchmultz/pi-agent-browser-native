@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	createInitialLogicalState,
 	reduceLogicalState,
@@ -9,6 +10,7 @@ import { sanitizeProfileName, type BrowserConfig } from "./config.js";
 import type { BrowserToolRuntime } from "./managed-sessions.js";
 import { getLocalMachineId } from "./machine-id.js";
 import type { SessionRoute } from "./session.js";
+import type { DaemonInventory } from "./shared-session.js";
 import { getOwnedTargets, readLocalSessionMarker, type SharedSessionRecord } from "./tab-sync.js";
 import type { TabSyncAction } from "../../../src/portable/tab-sync.js";
 
@@ -19,22 +21,47 @@ interface BrowserStateContext {
 	readonly config: BrowserConfig;
 	readonly parsed: ParsedArgv;
 	readonly route: SessionRoute;
+	readonly inventory?: DaemonInventory;
 	readonly profileOverride: string | undefined;
 	readonly profileCleared: boolean;
 	readonly projectTrusted: boolean;
+}
+
+function inventoryScopeHash(inventory: DaemonInventory): string {
+	return createHash("sha256")
+		.update(`${inventory.socketDir}\0${inventory.namespace}`)
+		.digest("hex")
+		.slice(0, 16);
 }
 
 export function restoredSharedProfile(
 	runtime: BrowserToolRuntime,
 	sessionId: string,
 	rootSessionId: string,
+	inventory?: DaemonInventory,
 ): string | undefined {
 	const state = runtime.ledger?.current;
-	return state?.mode === "shared" &&
-		state.sessionNamespace === sessionId &&
-		state.rootId === rootSessionId
-		? state.profileOverride
-		: undefined;
+	if (
+		state?.mode !== "shared" ||
+		state.sessionNamespace !== sessionId ||
+		state.rootId !== rootSessionId ||
+		state.profileOverride === undefined
+	) {
+		return undefined;
+	}
+	if (inventory !== undefined && inventory.socketDir !== "") {
+		const storedNamespace = state.profileOverrideNamespace ?? "";
+		if (storedNamespace !== inventory.namespace) {
+			return undefined;
+		}
+		if (
+			state.profileOverrideInventory !== undefined &&
+			state.profileOverrideInventory !== inventoryScopeHash(inventory)
+		) {
+			return undefined;
+		}
+	}
+	return state.profileOverride;
 }
 
 function logicalProfile(ctx: BrowserStateContext): string | null {
@@ -79,26 +106,69 @@ function sharedSummary(
 	};
 }
 
+function profileOverrideUpdate(
+	ctx: BrowserStateContext,
+	temporary: boolean,
+	options: BrowserStateOptions,
+): Pick<
+	LogicalStateUpdate,
+	"profileOverride" | "profileOverrideNamespace" | "profileOverrideInventory"
+> {
+	if (options.preserveProfileOverride === true) {
+		return {};
+	}
+	if (options.clearProfileOverride === true) {
+		return {
+			profileOverride: null,
+			profileOverrideNamespace: null,
+			profileOverrideInventory: null,
+		};
+	}
+	if (temporary) {
+		return ctx.profileCleared
+			? {
+					profileOverride: null,
+					profileOverrideNamespace: null,
+					profileOverrideInventory: null,
+				}
+			: {};
+	}
+	if (ctx.profileOverride === undefined) {
+		return {
+			profileOverride: null,
+			profileOverrideNamespace: null,
+			profileOverrideInventory: null,
+		};
+	}
+	const namespace = ctx.inventory?.namespace;
+	const inventoryHash =
+		ctx.inventory !== undefined && ctx.inventory.socketDir !== ""
+			? inventoryScopeHash(ctx.inventory)
+			: null;
+	return {
+		profileOverride: ctx.profileOverride,
+		profileOverrideNamespace: namespace !== undefined && namespace.length > 0 ? namespace : null,
+		profileOverrideInventory: inventoryHash,
+	};
+}
+
 function nextRoute(
 	ctx: BrowserStateContext,
 	current: AgentBrowserLogicalState,
-	clearProfileOverride: boolean | undefined,
+	options: BrowserStateOptions,
 ): LogicalStateUpdate {
 	const temporary = ctx.route.isFresh || ctx.route.effectiveMode === "bypass";
-	const mode = temporary ? current.mode : ctx.route.effectiveMode;
-	const effectiveCtx = clearProfileOverride === true ? { ...ctx, profileOverride: undefined } : ctx;
-	const profile = temporary ? (current.profile ?? null) : logicalProfile(effectiveCtx);
-	let profileOverride: Pick<LogicalStateUpdate, "profileOverride"> = {
-		profileOverride: effectiveCtx.profileOverride ?? null,
-	};
-	if (temporary) {
-		profileOverride = ctx.profileCleared ? { profileOverride: null } : {};
-	}
+	const preserve = options.preserveProfileOverride === true;
+	const mode = temporary || preserve ? current.mode : ctx.route.effectiveMode;
+	const effectiveCtx =
+		options.clearProfileOverride === true ? { ...ctx, profileOverride: undefined } : ctx;
+	const profile = temporary || preserve ? (current.profile ?? null) : logicalProfile(effectiveCtx);
+	const overrideUpdate = profileOverrideUpdate(effectiveCtx, temporary, options);
 	const machine = getLocalMachineId();
 	return {
 		mode,
 		profile,
-		...profileOverride,
+		...overrideUpdate,
 		lastMachineId: machine,
 		incrementGeneration:
 			current.mode !== mode ||
@@ -161,6 +231,7 @@ type BrowserStateOptions = {
 	readonly closed?: boolean;
 	readonly cleared?: boolean;
 	readonly clearProfileOverride?: boolean;
+	readonly preserveProfileOverride?: boolean;
 	readonly tabAction?: TabSyncAction;
 };
 
@@ -266,7 +337,7 @@ export function publishBrowserState(ctx: BrowserStateContext, options: BrowserSt
 		return;
 	}
 	const current = forSession(ctx);
-	const update = nextRoute(ctx, current, options.clearProfileOverride);
+	const update = nextRoute(ctx, current, options);
 	if (options.cleared === true) {
 		publishClearedState(ledger, current, update);
 		return;

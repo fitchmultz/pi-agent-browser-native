@@ -182,3 +182,26 @@ export async function clearRootProfileSelectionIfMatches(options: {
 	}
 	return matchedSidecar || matchedLegacy;
 }
+
+export async function reconcileClosedProfileSelection(options: {
+	readonly baseRootSession: string;
+	readonly inventory: DaemonInventory;
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly closedProfile: string | undefined;
+	readonly restoredProfile: string | undefined;
+	readonly profileExplicit: boolean;
+	readonly signal?: AbortSignal;
+}): Promise<{
+	readonly clearProfileOverride: boolean;
+	readonly preserveProfileOverride: boolean;
+}> {
+	const selectionCleared = await clearRootProfileSelectionIfMatches(options);
+	const clearProfileOverride =
+		selectionCleared ||
+		(hasText(options.closedProfile) && options.restoredProfile === options.closedProfile.trim());
+	return {
+		clearProfileOverride,
+		preserveProfileOverride: !clearProfileOverride && options.profileExplicit,
+	};
+}

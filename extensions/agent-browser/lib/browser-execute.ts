@@ -69,8 +69,8 @@ import {
 	scopedMarkerPath,
 } from "./shared-session.js";
 import {
-	clearRootProfileSelectionIfMatches,
 	readPersistedRootProfile,
+	reconcileClosedProfileSelection,
 	resolveRootProfileSelection,
 	syncRootProfileSelection,
 } from "./root-profile.js";
@@ -156,20 +156,22 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
 	if (closed.closed) {
-		const selectionCleared = await clearRootProfileSelectionIfMatches({
+		const reconciled = await reconcileClosedProfileSelection({
 			baseRootSession: buildRootSessionName(ctx.rootSessionId),
 			inventory: ctx.inventory,
 			cwd: ctx.cwd,
 			env: ctx.env,
 			closedProfile: ctx.profileOverride,
+			restoredProfile: restoredSharedProfile(
+				ctx.runtime,
+				ctx.sessionId,
+				ctx.rootSessionId,
+				ctx.inventory,
+			),
+			profileExplicit: ctx.profileExplicit,
 			...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 		});
-		const clearProfileOverride =
-			selectionCleared ||
-			(hasText(ctx.profileOverride) &&
-				restoredSharedProfile(ctx.runtime, ctx.sessionId, ctx.rootSessionId) ===
-					ctx.profileOverride.trim());
-		publishBrowserState(ctx, { closed: true, clearProfileOverride });
+		publishBrowserState(ctx, { closed: true, ...reconciled });
 	}
 	const rawText = formatSharedCloseRawText(sessionName, closed);
 	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
@@ -517,7 +519,7 @@ function buildCallContext(options: {
 	const baseRootMarker = readMarker();
 	const { profileOverride, profileExplicit, profileCleared } = resolveRootProfileSelection({
 		profileParam: params.profile,
-		restoredProfile: restoredSharedProfile(runtime, sessionId, rootSessionId),
+		restoredProfile: restoredSharedProfile(runtime, sessionId, rootSessionId, inventory),
 		persistedProfile: readPersistedRootProfile(
 			baseRootSession,
 			inventory,
