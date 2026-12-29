@@ -17,6 +17,7 @@ import {
 import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import {
 	chord,
+	CODEMODE_TOOL_NAME,
 	defineDoc,
 	type ExecutionEnv,
 	WorkerRuntime,
@@ -50,6 +51,7 @@ import {
 	WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
 	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
 	browserSubject,
+	searchSubject,
 	createEnvBrowserRuntime,
 	createAgentBrowserStateDoc,
 	isRecord,
@@ -103,6 +105,7 @@ const search = {
 	description: WEB_SEARCH_TOOL_DESCRIPTION,
 	parameters: WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
 	structuredOutputSchema: WEB_SEARCH_TOOL_OUTPUT_SCHEMA,
+	subject: searchSubject,
 	executionMode: "parallel",
 } as const;
 const browserThingFrom = `\`thing\` from ${agentTool(Workspace.name, "things")}({ kind: "${agentKind(AgentBrowserKind.name)}" })`;
@@ -540,10 +543,21 @@ export default defineFacet((host, facet) => {
 				prompt: [
 					{
 						key: "agent-browser",
-						render: ({ agent }) =>
-							agent.tools.some((tool) => tool.name === search.name)
-								? [WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES].join("\n")
-								: undefined,
+						render: ({ agent }) => {
+							const offered = new Set(agent.tools.map((tool) => tool.name));
+							const scripts = offered.has(CODEMODE_TOOL_NAME)
+								? new Set(agent.callable.map((tool) => tool.name))
+								: undefined;
+							const active = (name: string) => offered.has(name) || scripts?.has(name) === true;
+							const lines: string[] = [];
+							if (active(browser.name)) {
+								lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);
+							}
+							if (active(search.name)) {
+								lines.push(WEB_SEARCH_PROMPT_SNIPPET, ...WEB_SEARCH_PROMPT_GUIDELINES);
+							}
+							return lines.length > 0 ? lines.join("\n") : undefined;
+						},
 					},
 				],
 				again: (refresh) => {
