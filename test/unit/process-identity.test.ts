@@ -819,6 +819,50 @@ nodeIt(
 			false,
 			"exact browser and profile do not override a different birth",
 		);
+
+		// A shell launcher running the recorded executable with matching --user-data-dir is transient ("unknown"),
+		// never a verified match and never confused with unrelated scripts, wrong profiles, or recycled births.
+		const wrapper = join(dir, "google-chrome");
+		writeFileSync(wrapper, "#!/bin/bash\n", { mode: 0o755 });
+		for (const shellCmd of [
+			`/bin/bash ${wrapper} --user-data-dir=${profile} --headless=new`,
+			`/usr/bin/env bash ${wrapper} --user-data-dir=${profile} --headless=new`,
+		]) {
+			mockPs(shellCmd);
+			assert.equal(
+				(await inspectProfileBrowserProcess({ pid, executablePath: wrapper }, profile, psEnv)).kind,
+				"unknown",
+			);
+			assert.equal(
+				(
+					await inspectProfileBrowserProcess(
+						{ pid, executablePath: wrapper, creationTime: "previous browser" },
+						profile,
+						psEnv,
+					)
+				).kind,
+				"mismatch",
+			);
+		}
+		assert.equal(
+			matchesProfileBrowserArgv(
+				["/bin/bash", wrapper, `--user-data-dir=${profile}`],
+				profile,
+				pid,
+				wrapper,
+			),
+			false,
+		);
+		mockPs(`/bin/bash ${wrapper} --user-data-dir=${join(dir, "other-profile")} --headless=new`);
+		assert.equal(
+			(await inspectProfileBrowserProcess({ pid, executablePath: wrapper }, profile, psEnv)).kind,
+			"mismatch",
+		);
+		mockPs(`/bin/bash /tmp/unrelated-chrome --user-data-dir=${profile} --headless=new`);
+		assert.equal(
+			(await inspectProfileBrowserProcess({ pid, executablePath: wrapper }, profile, psEnv)).kind,
+			"mismatch",
+		);
 	},
 );
 

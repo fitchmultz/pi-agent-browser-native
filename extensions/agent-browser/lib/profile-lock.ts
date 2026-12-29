@@ -177,6 +177,11 @@ async function waitForWake(
 }
 
 function watchLock(path: string, wake: () => void): FSWatcher | undefined {
+	// macOS FSEvents coalesces directory events and uv__fsevents_close can block
+	// the event loop for hundreds of milliseconds while tearing down the stream.
+	if (process.platform === "darwin") {
+		return undefined;
+	}
 	try {
 		const watcher = watch(dirname(path), () => {
 			if (!existsSync(path)) {
@@ -191,7 +196,12 @@ function watchLock(path: string, wake: () => void): FSWatcher | undefined {
 	}
 }
 
-async function waitForRelease(request: LockRequest, delay: number, error: unknown): Promise<void> {
+async function waitForRelease(
+	request: LockRequest,
+	delay: number,
+	error: unknown,
+	setWake: (wake: (() => void) | undefined) => void,
+): Promise<void> {
 	const { path, signal } = request;
 	const occupied = existsSync(path);
 	if (occupied) {
@@ -201,7 +211,7 @@ async function waitForRelease(request: LockRequest, delay: number, error: unknow
 	}
 	const timeout = Math.min(delay, remainingMs(request, error));
 	const turn: PromiseWithResolvers<void> = Promise.withResolvers();
-	const watcher = watchLock(path, turn.resolve);
+	setWake(turn.resolve);
 	try {
 		// Reclamation or a release before the watcher was installed needs no sleep.
 		if (!existsSync(path) && (occupied || ["EEXIST", "ENOTEMPTY"].includes(String(code(error))))) {
@@ -209,21 +219,30 @@ async function waitForRelease(request: LockRequest, delay: number, error: unknow
 		}
 		await waitForWake(turn, timeout, signal);
 	} finally {
-		watcher?.close();
+		setWake(undefined);
 	}
 }
 
 async function acquireLock(stage: string, request: LockRequest): Promise<void> {
 	let attempt = 0;
-	for (;;) {
-		request.signal?.throwIfAborted();
-		try {
-			renameSync(stage, request.path);
-			return;
-		} catch (error) {
-			await waitForRelease(request, LOCK_RETRY_MS[attempt] ?? 100, error);
-			attempt += 1;
+	let watcher: FSWatcher | undefined;
+	let wake: (() => void) | undefined;
+	try {
+		for (;;) {
+			request.signal?.throwIfAborted();
+			try {
+				renameSync(stage, request.path);
+				return;
+			} catch (error) {
+				watcher ??= watchLock(request.path, () => wake?.());
+				await waitForRelease(request, LOCK_RETRY_MS[attempt] ?? 100, error, (next) => {
+					wake = next;
+				});
+				attempt += 1;
+			}
 		}
+	} finally {
+		watcher?.close();
 	}
 }
 

@@ -23,6 +23,7 @@ interface ProcessCmdline {
 const SCRIPT_INTERPRETERS = new Set(["env", "node", "sh", "bash", "dash", "zsh"]);
 // Chromium's shell launchers must exec the browser, not be recorded as the owner.
 const BROWSER_SCRIPT_INTERPRETERS = new Set(["env", "node"]);
+const SHELL_LAUNCH_INTERPRETERS = new Set(["sh", "bash", "dash", "zsh"]);
 const execFileAsync = promisify(execFile);
 
 function errorCode(error: unknown): unknown {
@@ -295,21 +296,10 @@ function readSingletonOwner(
 	return probeProcess(targetPid) === "dead" ? "missing" : "other";
 }
 
-function matchesRecordedFlattenedCommand(
-	title: string,
+function matchesFlattenedExecutable(
+	command: string,
 	executableVariants: readonly string[],
 ): boolean {
-	if (executableVariants.length === 0) {
-		return false;
-	}
-	let command = title;
-	for (let i = 0; i < 3; i++) {
-		const first = command.split(/\s/u, 1)[0] ?? "";
-		if (!BROWSER_SCRIPT_INTERPRETERS.has(basename(first))) {
-			break;
-		}
-		command = command.slice(first.length).trimStart();
-	}
 	if (
 		executableVariants.some((variant) => command === variant || command.startsWith(`${variant} `))
 	) {
@@ -324,6 +314,41 @@ function matchesRecordedFlattenedCommand(
 		}
 	}
 	return false;
+}
+
+function matchesRecordedFlattenedCommand(
+	title: string,
+	executableVariants: readonly string[],
+): boolean {
+	if (executableVariants.length === 0) {
+		return false;
+	}
+	let command = title;
+	for (let i = 0; i < 3; i++) {
+		const first = command.split(/\s/u, 1)[0] ?? "";
+		if (!BROWSER_SCRIPT_INTERPRETERS.has(basename(first).toLowerCase())) {
+			break;
+		}
+		command = command.slice(first.length).trimStart();
+	}
+	return matchesFlattenedExecutable(command, executableVariants);
+}
+
+function isFlattenedShellLauncher(title: string, executableVariants: readonly string[]): boolean {
+	if (executableVariants.length === 0) {
+		return false;
+	}
+	let command = title;
+	const first = command.split(/\s/u, 1)[0] ?? "";
+	if (basename(first).toLowerCase() === "env") {
+		command = command.slice(first.length).trimStart();
+	}
+	const shell = command.split(/\s/u, 1)[0] ?? "";
+	if (!SHELL_LAUNCH_INTERPRETERS.has(basename(shell).toLowerCase())) {
+		return false;
+	}
+	command = command.slice(shell.length).trimStart();
+	return matchesFlattenedExecutable(command, executableVariants);
 }
 
 function hasFlattenedBrowserCommand(title: string, executableVariants: readonly string[]): boolean {
@@ -682,23 +707,56 @@ export async function readProcessCreationTime(
 	}
 }
 
+function inspectShellLauncherArgs(args: readonly string[], profileDir: string): ProfileArgument {
+	return inspectProfileArgs(args, profileDir) === "match" ? "unknown" : "mismatch";
+}
+
+function inspectInterpretedUnixArgv(
+	argv: readonly string[],
+	profileDir: string,
+	variants: readonly string[],
+): ProfileArgument {
+	const [first = "", second, third] = argv;
+	const firstBase = basename(first).toLowerCase();
+	if (second === undefined) {
+		return "mismatch";
+	}
+	if (SHELL_LAUNCH_INTERPRETERS.has(firstBase)) {
+		return matchesRecordedExecutable(second, variants)
+			? inspectShellLauncherArgs(argv.slice(2), profileDir)
+			: "mismatch";
+	}
+	if (!BROWSER_SCRIPT_INTERPRETERS.has(firstBase)) {
+		return "mismatch";
+	}
+	if (matchesRecordedExecutable(second, variants)) {
+		return inspectProfileArgs(argv.slice(2), profileDir);
+	}
+	if (firstBase !== "env" || third === undefined || !matchesRecordedExecutable(third, variants)) {
+		return "mismatch";
+	}
+	const secondBase = basename(second).toLowerCase();
+	if (BROWSER_SCRIPT_INTERPRETERS.has(secondBase)) {
+		return inspectProfileArgs(argv.slice(3), profileDir);
+	}
+	return SHELL_LAUNCH_INTERPRETERS.has(secondBase)
+		? inspectShellLauncherArgs(argv.slice(3), profileDir)
+		: "mismatch";
+}
+
 function inspectUnixArgv(
 	argv: readonly string[],
 	profileDir: string,
 	variants: readonly string[],
 ): ProfileArgument {
-	const [first, script] = argv;
+	const first = argv[0];
 	if (first === undefined) {
 		return "unknown";
 	}
 	if (isBrowserCommand(first, variants)) {
 		return inspectProfileArgs(argv.slice(1), profileDir);
 	}
-	return BROWSER_SCRIPT_INTERPRETERS.has(basename(first)) &&
-		script !== undefined &&
-		matchesRecordedExecutable(script, variants)
-		? inspectProfileArgs(argv.slice(2), profileDir)
-		: "mismatch";
+	return inspectInterpretedUnixArgv(argv, profileDir, variants);
 }
 
 function inspectUnixCommand(
@@ -716,9 +774,14 @@ function inspectUnixCommand(
 	if (title.length === 0) {
 		return "unknown";
 	}
-	return hasFlattenedBrowserCommand(title, variants)
-		? inspectFlattenedProfile(title, profileDir, argv === undefined || ownsLock)
-		: "mismatch";
+	if (hasFlattenedBrowserCommand(title, variants)) {
+		return inspectFlattenedProfile(title, profileDir, argv === undefined || ownsLock);
+	}
+	if (isFlattenedShellLauncher(title, variants)) {
+		const profile = inspectFlattenedProfile(title, profileDir, argv === undefined || ownsLock);
+		return profile === "match" || profile === "unknown" ? "unknown" : "mismatch";
+	}
+	return "mismatch";
 }
 
 export function matchesProfileBrowserArgv(

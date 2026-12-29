@@ -392,8 +392,12 @@ async function checkLauncher(
 
 type LaunchedBrowser = VerifiedMarker & { readonly executablePath: string };
 
+function hasChildExited(child: ChildProcess): boolean {
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
 async function captureLaunchedProcess(
-	pid: number,
+	spawned: SpawnedBrowser,
 	executablePath: string,
 	markerPath: string,
 	deadline: number,
@@ -401,19 +405,30 @@ async function captureLaunchedProcess(
 	unverifiedError: (pid: number) => Error = (targetPid) =>
 		unverifiedMarkerError(markerPath, targetPid),
 ): Promise<LaunchedBrowser> {
+	const { child, pid } = spawned;
 	signal?.throwIfAborted();
+	if (hasChildExited(child)) {
+		throw new Error(
+			`Browser executable (${executablePath}) did not leave a live, verified profile owner (PID ${pid}).`,
+		);
+	}
 	const ownership = await inspectProfileBrowserProcess(
 		{ pid, executablePath },
 		dirname(markerPath),
 	);
 	signal?.throwIfAborted();
+	if (hasChildExited(child)) {
+		throw new Error(
+			`Browser executable (${executablePath}) did not leave a live, verified profile owner (PID ${pid}).`,
+		);
+	}
 	if (ownership.kind === "unknown" && probeProcess(pid) === "live") {
 		if (Date.now() >= deadline) {
 			throw unverifiedError(pid);
 		}
 		await sleepRef(POLL_MS, undefined, { signal });
 		return captureLaunchedProcess(
-			pid,
+			spawned,
 			executablePath,
 			markerPath,
 			deadline,
@@ -543,7 +558,7 @@ export async function startDirectHeadlessHost(options: {
 		startHostWatch(options, pid);
 		await checkLauncher(spawned, options.executablePath, options.signal);
 		const browser = await captureLaunchedProcess(
-			pid,
+			spawned,
 			options.executablePath,
 			markerPath,
 			deadline,
@@ -739,7 +754,7 @@ async function openDirectCleanAuthWindow(options: {
 	try {
 		await checkLauncher(spawned, options.directBin);
 		const captured = await captureLaunchedProcess(
-			pid,
+			spawned,
 			options.directBin,
 			markerPath,
 			deadline,

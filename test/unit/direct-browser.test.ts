@@ -301,6 +301,98 @@ nodeIt(
 );
 
 nodeIt(
+	"waits for a bash wrapper launcher to exec Chrome and still rejects a wrapper that execs an unrelated process",
+	{ skip: process.platform === "win32" },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-bash-wrapper-"));
+		tempDirs.push(dir);
+		const profileDir = join(dir, "profile");
+		mkdirSync(profileDir);
+		const log = join(dir, "chrome.log");
+		const cdp = await startMockCdpServer();
+		const chromeBin = join(dir, "chrome");
+		symlinkSync(process.execPath, chromeBin);
+		const fakeChromeJs = join(dir, "fake-chrome.cjs");
+		writeFileSync(
+			fakeChromeJs,
+			`const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const dataArg = args.find((a) => a.startsWith("--user-data-dir="));
+const dataDir = dataArg ? dataArg.slice("--user-data-dir=".length) : "";
+if (args.includes("--remote-debugging-port=0") && dataDir) {
+	fs.mkdirSync(dataDir, { recursive: true });
+	fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${cdp.port}\\n/devtools/browser/fixture\\n");
+}
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60_000);
+`,
+		);
+		const wrapper = join(dir, "google-chrome");
+		writeFileSync(
+			wrapper,
+			`#!/bin/bash
+sleep 0.25
+exec ${JSON.stringify(chromeBin)} ${JSON.stringify(fakeChromeJs)} "$@"
+`,
+			{ mode: 0o755 },
+		);
+		const env = makeIsolatedTestEnv(dir, { PI_AGENT_BROWSER_PROFILE_ROOT: dir });
+		try {
+			const endpoint = await startDirectHeadlessHost({
+				cwd: dir,
+				profileDir,
+				executablePath: wrapper,
+				env,
+			});
+			assert.equal(endpoint.port, cdp.port);
+			const [launch] = await waitForLaunchEntries(log, 1);
+			assert.ok(launch);
+			const marker = await readLiveProcessMarker(join(profileDir, ".pi-host.json"));
+			assert.equal(marker?.identity, "match");
+			assert.equal(marker.pid, launch.pid);
+			await stopSharedHost({
+				cwd: dir,
+				config: { mode: "shared", idleTimeoutMs: 0, executablePath: wrapper },
+				env,
+			});
+			assert.equal(probeProcess(launch.pid), "dead");
+		} finally {
+			killLoggedPids(log);
+		}
+
+		// A bash wrapper that execs an unrelated non-browser process must still fail and be cleaned up.
+		const badProfile = join(dir, "bad-profile");
+		mkdirSync(badProfile);
+		const badPidFile = join(dir, "bad.pid");
+		const badWrapper = join(dir, "bad-google-chrome");
+		writeFileSync(
+			badWrapper,
+			`#!/bin/bash
+printf '%s\\n' "$$" > ${JSON.stringify(badPidFile)}
+sleep 0.25
+exec ${JSON.stringify(process.execPath)} -e "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 60_000);"
+`,
+			{ mode: 0o755 },
+		);
+		await assert.rejects(
+			startDirectHeadlessHost({
+				cwd: dir,
+				profileDir: badProfile,
+				executablePath: badWrapper,
+				env,
+			}),
+			/did not leave a live, verified profile owner/u,
+		);
+		const badPid = Number(readFileSync(badPidFile, "utf8").trim());
+		assert.ok(badPid > 0);
+		assert.equal(probeProcess(badPid), "dead");
+		assert.equal(existsSync(join(badProfile, ".pi-host.json")), false);
+	},
+);
+
+nodeIt(
 	"aborting an unverified launch terminates only its child and retires its watcher",
 	{ skip: process.platform === "win32" },
 	async () => {
