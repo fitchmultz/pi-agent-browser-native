@@ -28,7 +28,10 @@ import {
 	inventoryDirectory,
 	inventoryEnv,
 	isLiveOwnerPid,
+	isSharedHandoff,
+	matchesLegacyInventory,
 } from "./shared-session.js";
+import { matchesRootSessionName } from "./session-identity.js";
 import {
 	isLocalMachine,
 	probeProcess,
@@ -42,6 +45,8 @@ import {
 	type ApprovalAttachment,
 	type AttachedSessionRecord,
 	getOwnedTargets,
+	markerPath,
+	readLocalSessionMarker,
 	readSessionMarker,
 	type SharedSessionRecord,
 } from "./tab-sync.js";
@@ -139,12 +144,14 @@ export async function disconnectDaemon(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
 ): Promise<CloseResult> {
 	const result = await runAgentBrowser({
 		args: ["--session", sessionName, "--json", "close"],
 		cwd,
 		env,
 		timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
+		...(signal !== undefined ? { signal } : {}),
 	});
 	return {
 		closed: closeSucceeded(result),
@@ -197,12 +204,15 @@ export function closeUnsharedTargets<T>(
 	path: string,
 	env: NodeJS.ProcessEnv,
 	close: (targets: AttachedSessionRecord) => Promise<T>,
+	signal?: AbortSignal,
 ): Promise<T> {
 	if (getOwnedTargets(record).length === 0) {
 		return close(record);
 	}
-	return withTabProfileLock(record.profileDir, async () =>
-		close(await unsharedTargets(record, path, env)),
+	return withTabProfileLock(
+		record.profileDir,
+		async () => close(await unsharedTargets(record, path, env)),
+		signal,
 	);
 }
 
@@ -303,19 +313,119 @@ export function listTabMarkerFiles(env: NodeJS.ProcessEnv): readonly string[] {
 	}
 }
 
-export function markerPrefetchPids(
+export function readClosingRecord(
+	location: string,
+	sessionName: string,
+	cwd: string,
 	env: NodeJS.ProcessEnv,
-	extraPaths: Iterable<string> = [],
-	extraPids: Iterable<number> = [],
-): number[] {
-	const pids = [...extraPids];
-	for (const filePath of new Set([...listTabMarkerFiles(env), ...extraPaths])) {
-		const record = readSessionMarker(filePath);
-		if (record !== undefined) {
-			pids.push(...collectSharedRecordPids(record));
+): SharedSessionRecord | undefined {
+	const record = readLocalSessionMarker(location);
+	if (record === undefined || location !== markerPath(getSharedProfilesRoot(env), sessionName)) {
+		return record;
+	}
+	return matchesLegacyInventory(record, cwd, env) ? record : undefined;
+}
+
+interface PendingRootOwnerCheck {
+	readonly location: string;
+	readonly session: string;
+	readonly record: SharedSessionRecord;
+}
+
+function classifyOwnedRootMarker(options: {
+	readonly location: string;
+	readonly rootDir: string;
+	readonly sessionName: string;
+	readonly cwd: string;
+	readonly ownerPid: number;
+	readonly env: NodeJS.ProcessEnv;
+	readonly sessionId: string | undefined;
+}):
+	| { readonly kind: "match"; readonly session: string }
+	| { readonly kind: "verify"; readonly check: PendingRootOwnerCheck }
+	| undefined {
+	const record = readLocalSessionMarker(options.location);
+	const recordSession = record?.sessionName;
+	if (
+		record === undefined ||
+		recordSession === undefined ||
+		!matchesRootSessionName(options.sessionName, recordSession) ||
+		(options.location === markerPath(options.rootDir, recordSession) &&
+			!matchesLegacyInventory(record, options.cwd, options.env))
+	) {
+		return undefined;
+	}
+	if (
+		record.owners.length === 0 ||
+		record.sharedClaims?.some((entry) => isSharedHandoff(entry, options.sessionId)) === true
+	) {
+		return { kind: "match", session: recordSession };
+	}
+	if ((record.sharedOwners ?? record.owners).includes(options.ownerPid)) {
+		return {
+			kind: "verify",
+			check: { location: options.location, session: recordSession, record },
+		};
+	}
+	return undefined;
+}
+
+export async function resolveReleaseTargets(options: {
+	readonly cwd: string;
+	readonly path: string;
+	readonly sessionName: string;
+	readonly ownerPid: number | undefined;
+	readonly env: NodeJS.ProcessEnv;
+	readonly sessionId: string | undefined;
+	readonly markerFiles?: readonly string[];
+}): Promise<Map<string, string>> {
+	const { cwd, path, sessionName, ownerPid, env, sessionId } = options;
+	const targets = new Map<string, string>();
+	const rootDir = getSharedProfilesRoot(env);
+	const legacy = markerPath(rootDir, sessionName);
+	if (readClosingRecord(legacy, sessionName, cwd, env) !== undefined) {
+		targets.set(legacy, sessionName);
+	}
+	if (existsSync(path) || existsSync(`${path}.lock`)) {
+		targets.set(path, sessionName);
+	}
+	if (ownerPid === undefined) {
+		return targets;
+	}
+	const pending: PendingRootOwnerCheck[] = [];
+	for (const location of options.markerFiles ?? listTabMarkerFiles(env)) {
+		if (targets.has(location)) {
+			continue;
+		}
+		const classified = classifyOwnedRootMarker({
+			location,
+			rootDir,
+			sessionName,
+			cwd,
+			ownerPid,
+			env,
+			sessionId,
+		});
+		if (classified?.kind === "match") {
+			targets.set(location, classified.session);
+		} else if (classified?.kind === "verify") {
+			pending.push(classified.check);
 		}
 	}
-	return pids;
+	if (pending.length > 0) {
+		await runWithProcessIdentityPassAsync(
+			[ownerPid],
+			() => {
+				for (const item of pending) {
+					if (isLiveOwnerPid(item.record, ownerPid)) {
+						targets.set(item.location, item.session);
+					}
+				}
+			},
+			env,
+		);
+	}
+	return targets;
 }
 
 function matchesHostIdentity(
@@ -360,6 +470,7 @@ export interface ReapCallbacks {
 		sessionName: string,
 		cwd: string,
 		env: NodeJS.ProcessEnv,
+		signal?: AbortSignal,
 	) => Promise<{ readonly closed: boolean }>;
 }
 
@@ -405,11 +516,12 @@ interface DeadMarkerOptions {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
+	readonly signal?: AbortSignal;
 }
 
 async function closeDeadOwnerSession(
 	current: SharedSessionRecord,
-	{ filePath, sessionName, cwd, env, callbacks }: DeadMarkerOptions,
+	{ filePath, sessionName, cwd, env, callbacks, signal }: DeadMarkerOptions,
 ): Promise<boolean> {
 	// Legacy pending markers no longer own the name. Retire only the Pi marker.
 	if (current.fresh === "pendingCleanup") {
@@ -417,7 +529,8 @@ async function closeDeadOwnerSession(
 	}
 	if (
 		current.port !== undefined &&
-		!(await closeUnsharedTargets(current, filePath, env, callbacks.closeRecordedTarget)).closed
+		!(await closeUnsharedTargets(current, filePath, env, callbacks.closeRecordedTarget, signal))
+			.closed
 	) {
 		return false;
 	}
@@ -426,36 +539,41 @@ async function closeDeadOwnerSession(
 	const daemon = await callbacks.inspectActiveDaemonPid(name, cwd, daemonEnv);
 	return (
 		daemon.status === "dead" ||
-		(daemon.status === "live" && (await callbacks.disconnectDaemon(name, cwd, daemonEnv)).closed)
+		(daemon.status === "live" &&
+			(await callbacks.disconnectDaemon(name, cwd, daemonEnv, signal)).closed)
 	);
 }
 
 async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMarkerOutcome> {
 	const { filePath } = options;
-	return withSessionLock(`${filePath}.lock`, async () => {
-		const current = readSessionMarker(filePath);
-		if (current === undefined) {
-			return { status: "reaped" };
-		}
-		if (!isLocalMachine(current)) {
-			rmSync(filePath, { force: true });
-			return { status: "reaped" };
-		}
-		const live = await runWithProcessIdentityPassAsync(
-			collectSharedRecordPids(current),
-			() => hasLiveSessionOwner(current),
-			options.env,
-			process.platform,
-		);
-		if (live) {
-			return { status: "live" };
-		}
-		if (!(await closeDeadOwnerSession(current, options))) {
-			return { status: "kept", record: current };
-		}
-		removeClosedSession(filePath, current);
-		return { status: "reaped", record: current };
-	});
+	return withSessionLock(
+		`${filePath}.lock`,
+		async () => {
+			const current = readSessionMarker(filePath);
+			if (current === undefined) {
+				return { status: "reaped" };
+			}
+			if (!isLocalMachine(current)) {
+				rmSync(filePath, { force: true });
+				return { status: "reaped" };
+			}
+			const live = await runWithProcessIdentityPassAsync(
+				collectSharedRecordPids(current),
+				() => hasLiveSessionOwner(current),
+				options.env,
+				process.platform,
+			);
+			if (live) {
+				return { status: "live" };
+			}
+			if (!(await closeDeadOwnerSession(current, options))) {
+				return { status: "kept", record: current };
+			}
+			removeClosedSession(filePath, current);
+			return { status: "reaped", record: current };
+		},
+		options.signal,
+	);
 }
 
 export type HostReference = Pick<
@@ -486,6 +604,7 @@ async function processDeadMarker(options: {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
+	readonly signal?: AbortSignal;
 }): Promise<DeadMarkerOutcome> {
 	const sessionName = basename(options.filePath, ".json");
 	try {
@@ -495,6 +614,7 @@ async function processDeadMarker(options: {
 			cwd: options.cwd,
 			env: options.env,
 			callbacks: options.callbacks,
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	} catch {
 		return { status: "kept" };
@@ -507,7 +627,11 @@ export async function reapDeadTabMarkers(options: {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
+	readonly signal?: AbortSignal;
 }): Promise<ReapSummary> {
+	if (options.signal?.aborted === true) {
+		return { reapedRecords: [], unreapedRecords: [], hasUnknownUnreaped: true };
+	}
 	const reapedRecords: HostReference[] = [];
 	const unreapedRecords: SharedSessionRecord[] = [];
 	let hasUnknownUnreaped = false;
@@ -733,8 +857,12 @@ async function tryStopCandidateHost(options: {
 	readonly reap: ReapSummary;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
 }): Promise<boolean> {
-	const { candidate, reap, cwd, env } = options;
+	const { candidate, reap, cwd, env, signal } = options;
+	if (signal?.aborted === true) {
+		return false;
+	}
 	const { profileDir, expectedEndpoints } = candidate;
 	const endpoint = await verifiedProfileEndpoint(profileDir);
 	if (
@@ -746,8 +874,10 @@ async function tryStopCandidateHost(options: {
 		return false;
 	}
 	try {
-		return await withProfileLock(`${profileDir}.lock`, () =>
-			stopUnusedHostLocked({ candidate, cwd, env }),
+		return await withProfileLock(
+			`${profileDir}.lock`,
+			() => stopUnusedHostLocked({ candidate, cwd, env }),
+			signal,
 		);
 	} catch {
 		return false;
@@ -794,13 +924,15 @@ export async function maybeStopUnusedSharedHost(options: {
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly lockedPath?: string;
+	readonly signal?: AbortSignal;
 }): Promise<boolean> {
-	const { excludeProfileDir, cwd, env } = options;
+	const { excludeProfileDir, cwd, env, signal } = options;
 	const reap = await reapDeadTabMarkers({
 		cwd,
 		env,
 		callbacks: REAP_CALLBACKS,
 		...(options.lockedPath !== undefined ? { lockedPath: options.lockedPath } : {}),
+		...(signal !== undefined ? { signal } : {}),
 	});
 	const releasedRecords = [...(options.released ?? []), ...reap.reapedRecords];
 	const candidates = collectStopHostCandidates(releasedRecords).filter(
@@ -808,7 +940,15 @@ export async function maybeStopUnusedSharedHost(options: {
 	);
 	let stoppedAny = false;
 	for (const candidate of candidates) {
-		if (await tryStopCandidateHost({ candidate, reap, cwd, env })) {
+		if (
+			await tryStopCandidateHost({
+				candidate,
+				reap,
+				cwd,
+				env,
+				...(signal !== undefined ? { signal } : {}),
+			})
+		) {
 			stoppedAny = true;
 		}
 	}

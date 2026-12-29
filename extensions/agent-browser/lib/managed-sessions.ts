@@ -302,7 +302,12 @@ export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	return result;
 }
 
-async function shutdownClose(name: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+async function shutdownClose(
+	name: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
+): Promise<void> {
 	const status = await inspectActiveDaemonPid(name, cwd, env);
 	if (status.status === "dead") {
 		return;
@@ -315,6 +320,7 @@ async function shutdownClose(name: string, cwd: string, env: NodeJS.ProcessEnv):
 		env,
 		cwd,
 		timeoutMs: SHUTDOWN_CLOSE_TIMEOUT_MS,
+		...(signal !== undefined ? { signal } : {}),
 	});
 	if (!closeSucceeded(result)) {
 		throw new Error(`Could not close browser session ${name}; cleanup is still pending.`);
@@ -339,6 +345,8 @@ interface Shutdown extends LeaseOwner {
 	readonly env: NodeJS.ProcessEnv;
 	readonly root: string;
 	readonly event: ShutdownEvent;
+	readonly signal?: AbortSignal;
+	readonly markerFiles?: readonly string[];
 }
 
 function keepSession(record: SharedSessionRecord, event: ShutdownEvent): boolean {
@@ -396,7 +404,7 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 		return;
 	}
 	try {
-		await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env));
+		await shutdownClose(record.sessionName, cwd, inventoryEnv(record, env), options.signal);
 	} catch (error) {
 		if (event.reason === "reload") {
 			writeSessionMarker(path, plan.handoffRecord);
@@ -411,7 +419,7 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 	const { runtime, env, root } = options;
 	const paths = new Set(runtime.managed.keys());
 	const managedRoot = buildRootSessionName(root);
-	for (const path of listTabMarkerFiles(env)) {
+	for (const path of options.markerFiles ?? listTabMarkerFiles(env)) {
 		const record = readSessionMarker(path);
 		if (
 			record?.managedRoot === managedRoot &&
@@ -421,7 +429,9 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 		}
 	}
 	const results = await Promise.allSettled(
-		[...paths].map((path) => withSessionLock(`${path}.lock`, () => releaseLocked(path, options))),
+		[...paths].map((path) =>
+			withSessionLock(`${path}.lock`, () => releaseLocked(path, options), options.signal),
+		),
 	);
 	return results.flatMap((result) =>
 		result.status === "rejected"

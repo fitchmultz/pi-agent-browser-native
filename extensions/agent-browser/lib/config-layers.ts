@@ -270,6 +270,13 @@ export function expandHome(input: string): string {
 	return input;
 }
 
+export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
+	if (hasText(env.PI_AGENT_BROWSER_PROFILE_ROOT)) {
+		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_PROFILE_ROOT));
+	}
+	return join(homedir(), ".pi", "agent-browser");
+}
+
 function readLayer(filePath: string): ReadLayerResult {
 	if (!existsSync(filePath)) {
 		return { ok: true, layer: undefined };

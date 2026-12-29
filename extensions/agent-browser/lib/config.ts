@@ -11,11 +11,11 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { isLiveSystemBrowserDir as isLiveSystemBrowserDirPath } from "../../../src/portable/config-shared.js";
 import {
 	expandHome,
+	getSharedProfilesRoot,
 	resolvePathSafe,
 	resolveWorkingDirectory,
 	sanitizeProfileName,
@@ -28,6 +28,7 @@ export {
 	expandHome,
 	getGlobalConfigPath,
 	getProjectConfigPath,
+	getSharedProfilesRoot,
 	isExistingDirectory,
 	loadConfig,
 	resolveNativePath,
@@ -130,13 +131,6 @@ function runShellSecretCommand(
 		// Match synchronous stdio:"ignore" so helpers probing stdin receive immediate EOF instead of hanging.
 		child.stdin?.end();
 	});
-}
-
-export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
-	if (hasText(env.PI_AGENT_BROWSER_PROFILE_ROOT)) {
-		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_PROFILE_ROOT));
-	}
-	return join(homedir(), ".pi", "agent-browser");
 }
 
 /**
