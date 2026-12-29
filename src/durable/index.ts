@@ -17,6 +17,7 @@ import type {
 	DurableContext,
 	DurableExtension,
 	DurableStateDocHandle,
+	DurableToolOutcome,
 	DurableToolRegistration,
 	JsonObject,
 	JsonValue,
@@ -141,9 +142,19 @@ export function browserSubject(
 	}
 	return subject(220, 140);
 }
-export function searchSubject(args: unknown): JsonObject {
+export function searchSubject(args: unknown, outcome?: DurableToolOutcome): JsonObject {
 	const { query, provider } = parseWebSearchToolArgs(args);
-	return { query: compact(query, 950), ...(provider !== undefined ? { provider } : {}) };
+	const details = isRecord(outcome?.details) ? outcome.details : undefined;
+	const outputPath = nonEmptyString(details?.outputPath);
+	const subject = {
+		query: "",
+		...(provider !== undefined ? { provider } : {}),
+		...(details?.truncated === true ? { truncated: true } : {}),
+		...(outputPath !== undefined && JSON.stringify(outputPath).length <= 240 ? { outputPath } : {}),
+	};
+	// Leave room under Durable's 1024-char subject limit without shortening spill paths.
+	subject.query = compact(query, 950 - JSON.stringify(subject).length);
+	return subject;
 }
 export function createAgentBrowserDurableExtension(
 	options: AgentBrowserDurableOptions,
@@ -189,6 +200,11 @@ export function createAgentBrowserDurableExtension(
 				key: "agent-browser",
 				render({ agent }) {
 					const active = new Set(agent.tools.map((tool) => tool.name));
+					if (active.has("codemode")) {
+						for (const tool of agent.callable) {
+							active.add(tool.name);
+						}
+					}
 					const lines: string[] = [];
 					if (active.has("agent_browser")) {
 						lines.push(BROWSER_PROMPT_SNIPPET, ...BROWSER_PROMPT_GUIDELINES);

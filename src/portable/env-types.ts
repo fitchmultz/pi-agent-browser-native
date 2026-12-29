@@ -159,7 +159,12 @@ export interface DurableToolRegistration {
 export interface DurablePromptSection {
 	readonly key: string;
 	readonly render: (
-		input: { readonly agent: { readonly tools: readonly { readonly name: string }[] } },
+		input: {
+			readonly agent: {
+				readonly tools: readonly { readonly name: string }[];
+				readonly callable: readonly { readonly name: string }[];
+			};
+		},
 		context: DurableContext,
 	) => string | undefined;
 }

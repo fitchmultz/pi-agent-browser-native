@@ -235,10 +235,17 @@ await test("search cards render safe links, notes, and a note for finished scrip
 		}),
 	);
 	assert.doesNotMatch(running, /Search results from this script aren’t saved/u);
-	const settled = nestedSearch({ kind: "object", value: { query: "how to browse" } });
+	const query = `how to browse with ${"agent-browser ".repeat(18).trimEnd()}`;
+	const settled = nestedSearch(
+		{ kind: "cut", text: JSON.stringify({ query }).slice(0, 200) },
+		{ subject: { query, truncated: true, outputPath: "/tmp/search-output.txt" } },
+	);
+	assert.equal(searchCard.describe(settled).object, query);
 	const settledHtml = render(h(searchCard.callDetail, { call: settled }));
-	assert.match(settledHtml, /Query: &quot;how to browse&quot;/u);
+	assert.ok(settledHtml.includes(`Query: &quot;${query}&quot;`));
 	assert.match(settledHtml, /Search results from this script aren’t saved in the conversation\./u);
+	assert.match(settledHtml, /Only part of the search response is shown\./u);
+	assert.match(settledHtml, /The full search results were saved to \/tmp\/search-output\.txt\./u);
 	const success = searchCall(
 		{ kind: "object", value: { query: "guide" } },
 		{

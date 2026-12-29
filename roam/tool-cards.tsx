@@ -198,9 +198,15 @@ function browserLabel(call: CardCall, running: boolean): Label {
 	return { kind: "tool", verb: messages.message(keys[running ? 0 : 1]) };
 }
 
+function searchQuery(call: CardCall): string {
+	const query =
+		nonEmptyString(argument(call.args, "query")) ??
+		nonEmptyString(detailRecord(call.subject)?.query);
+	return query?.replace(/\s+/gu, " ") ?? "";
+}
+
 function searchLabel(call: CardCall, running: boolean): Label {
-	const raw = argument(call.args, "query");
-	const query = typeof raw === "string" ? raw.replace(/\s+/gu, " ").trim() : "";
+	const query = searchQuery(call);
 	if (query === "") {
 		return { kind: "search", verb: messages.message(running ? "searching" : "searched") };
 	}
@@ -380,23 +386,25 @@ function ranked(raw: unknown) {
 
 function SettledSearch({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
-	const raw = argument(call.args, "query");
-	const query = typeof raw === "string" ? raw.replace(/\s+/gu, " ").trim() : "";
+	const query = searchQuery(call);
 	return (
 		<Stack align="stretch" gap="xxSmall">
 			{query === "" ? null : <Text className={styles.notice}>{t("searchQuery", query)}</Text>}
 			<Text className={styles.notice}>{t("searchResultsNotKept")}</Text>
+			<SearchNotes call={call} />
 		</Stack>
 	);
 }
 
-function SearchNotes({ details }: { details: Record<string, unknown> | undefined }) {
+function SearchNotes({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
+	const details = detailRecord(call.details);
+	const subject = detailRecord(call.subject);
 	const notices = stringList(details?.notices);
-	const outputPath = nonEmptyString(details?.outputPath);
+	const outputPath = nonEmptyString(details?.outputPath) ?? nonEmptyString(subject?.outputPath);
 	const lines = [
 		...notices,
-		...(details?.truncated === true ? [t("searchTruncated")] : []),
+		...((details?.truncated ?? subject?.truncated) === true ? [t("searchTruncated")] : []),
 		...(outputPath === undefined ? [] : [t("searchSaved", outputPath)]),
 	];
 	return lines.length === 0 ? null : <Text className={styles.notice}>{lines.join("\n")}</Text>;
@@ -442,7 +450,7 @@ function SearchDetail({ call }: { call: Call }) {
 		return (
 			<>
 				{summary}
-				<SearchNotes details={details} />
+				<SearchNotes call={call} />
 				<Output call={call} />
 			</>
 		);
@@ -450,7 +458,7 @@ function SearchDetail({ call }: { call: Call }) {
 	return (
 		<Stack align="stretch" gap="small">
 			{summary}
-			<SearchNotes details={details} />
+			<SearchNotes call={call} />
 			<SearchResults results={results} />
 		</Stack>
 	);

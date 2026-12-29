@@ -159,10 +159,18 @@ await test("requires a stable store namespace; exposes configured tools, bounded
 		} finally {
 			await enabled.dispose();
 		}
-		assert.equal(ext.sections[0]?.render({ agent: { tools: [] } }, context), undefined);
-		assert.match(
-			ext.sections[0]?.render({ agent: { tools: ext.tools } }, context) ?? "",
-			/snapshot/u,
+		const section = ext.sections[0];
+		assert.ok(section);
+		const callable = ext.tools;
+		const scriptsOnly = { tools: [{ name: "codemode" }], callable };
+		const directGuidance = section.render({ agent: { tools: callable, callable } }, context) ?? "";
+		assert.match(directGuidance, /snapshot/u);
+		assert.match(directGuidance, /agent_browser_web_search/u);
+		assert.equal(section.render({ agent: scriptsOnly }, context), directGuidance);
+		assert.equal(section.render({ agent: { tools: [], callable } }, context), undefined);
+		assert.doesNotMatch(
+			section.render({ agent: { ...scriptsOnly, callable: callable.slice(0, 1) } }, context) ?? "",
+			/agent_browser_web_search/u,
 		);
 		const long = "\u0000".repeat(2000);
 		const confirmed = ext.tools[0].subject(
@@ -188,6 +196,27 @@ await test("requires a stable store namespace; exposes configured tools, bounded
 	} finally {
 		await ext.dispose();
 	}
+});
+
+await test("nested search subjects keep the truncation flag and only whole spill paths that fit", () => {
+	const args = { query: 'browser "docs" '.repeat(100), provider: "exa" };
+	const outputPath = "/tmp/search-output.txt";
+	const subject = adapter.searchSubject(args, {
+		structuredOutput: undefined,
+		details: { truncated: true, outputPath },
+	});
+	assert.equal(subject.truncated, true);
+	assert.equal(subject.outputPath, outputPath);
+	assert.ok(typeof subject.query === "string");
+	assert.match(subject.query, /^browser "docs"/u);
+	assert.ok(JSON.stringify(subject).length <= 950);
+
+	const longPath = adapter.searchSubject(args, {
+		structuredOutput: undefined,
+		details: { truncated: true, outputPath: "/tmp/" + "x".repeat(1000) },
+	});
+	assert.equal(longPath.truncated, true);
+	assert.equal(longPath.outputPath, undefined);
 });
 
 await test("task-owned children share the owner, an ownerless history fork is independent even with rootSessionId", async (t) => {
