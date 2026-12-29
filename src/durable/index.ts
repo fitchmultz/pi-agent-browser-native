@@ -141,7 +141,7 @@ export function browserSubject(
 	}
 	return subject(220, 140);
 }
-function searchSubject(args: unknown): JsonObject {
+export function searchSubject(args: unknown): JsonObject {
 	const { query, provider } = parseWebSearchToolArgs(args);
 	return { query: compact(query, 950), ...(provider !== undefined ? { provider } : {}) };
 }

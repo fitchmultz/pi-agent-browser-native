@@ -126,6 +126,7 @@ await test("Roam plugin declares an independent package and seeded browser contr
 	assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
 	assert.equal(manifest.name, name);
 	assert.equal(typeof manifest.version, "string");
+	assert.deepEqual(manifest.requires, ["pi.harness", "pi.environments"]);
 	assert.equal(pkg.name, "pi-agent-browser-native-roam");
 	assert.equal(pkg.private, true);
 	assert.equal(pkg.type, "module");
@@ -586,6 +587,7 @@ async function invoke(
 		const doc = durable.createAgentBrowserStateDoc((definition) => sdk.defineDoc(definition));
 		const saved = await harness.snapshot(doc, conversation.id, context);
 		const entries = await conversation.entries({}, 100, undefined, context);
+		const system = entries.items.find((item) => sdk.SystemEntry.is(item))?.model?.[0];
 		const result = entries.items.find((item) => sdk.ToolResultEntry.is(item))?.model?.[0];
 		assert.equal(result?.role, "toolResult");
 		return {
@@ -596,11 +598,33 @@ async function invoke(
 				.join(""),
 			images: result.content.filter((block) => block.type === "image"),
 			details: result.details,
+			sections: system?.role === "system" ? system.sections : undefined,
 			state: durable.parseLogicalState(saved?.state),
 		};
 	} finally {
 		await harness.close(context);
 		await sandbox?.close();
+	}
+}
+
+async function assertMatchesDurableTools(part: HarnessPart, sessionId: string) {
+	const extension = durable.createAgentBrowserDurableExtension({
+		sessionId,
+		webSearch: { enabled: true },
+	});
+	try {
+		for (const { execute: _execute, subject, ...tool } of extension.tools) {
+			const actual = part.tools?.find((item) => item.name === tool.name);
+			assert.partialDeepStrictEqual(actual, tool);
+			assert.ok(typeof actual?.subject === "function");
+			const sample =
+				tool.name === "agent_browser"
+					? { args: ["open", "https://example.org"] }
+					: { query: "pi roam", provider: "exa" };
+			assert.deepEqual(actual.subject(sample), subject(sample));
+		}
+	} finally {
+		await extension.dispose();
 	}
 }
 
@@ -653,16 +677,7 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			await disconnected.ready?.(ctx);
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
 			initial = give();
-			const options = { sessionId: session, webSearch: { enabled: true } };
-			const extension = durable.createAgentBrowserDurableExtension(options);
-			try {
-				for (const { execute: _execute, subject: _subject, ...tool } of extension.tools) {
-					const actual = initial.tools?.find((item) => item.name === tool.name);
-					assert.partialDeepStrictEqual(actual, tool);
-				}
-			} finally {
-				await extension.dispose();
-			}
+			await assertMatchesDurableTools(initial, session);
 			const stdin = "document.title";
 			const file = join(dir, "session.sqlite");
 			const evaluate = {
@@ -670,10 +685,31 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			};
 			const local = { file, remote: false };
 			const first = await invoke(initial, dir, "codemode", evaluate, dir, local);
+			assert.equal(
+				first.sections?.["agent-browser"],
+				[
+					"<agent-browser>",
+					durable.BROWSER_PROMPT_SNIPPET,
+					...durable.BROWSER_PROMPT_GUIDELINES,
+					durable.WEB_SEARCH_PROMPT_SNIPPET,
+					...durable.WEB_SEARCH_PROMPT_GUIDELINES,
+					"</agent-browser>",
+				].join("\n"),
+			);
 			assert.match(first.output, /Browser fixture/u);
 			assert.doesNotMatch(first.output, /"images":/u);
 			assert.equal(first.state?.sessionNamespace, session);
 			assert.deepEqual(machine.writes, [stdin]);
+			const browserOnly = await invoke(disconnected, dir, "codemode", { code: "return 1;" }, dir);
+			assert.equal(
+				browserOnly.sections?.["agent-browser"],
+				[
+					"<agent-browser>",
+					durable.BROWSER_PROMPT_SNIPPET,
+					...durable.BROWSER_PROMPT_GUIDELINES,
+					"</agent-browser>",
+				].join("\n"),
+			);
 			await worker.close(context);
 			worker = await start();
 			part = await currentPart();
@@ -719,6 +755,15 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			const query = { query: "fixture", searchType: "auto" };
 			const search = await invoke(initial, dir, "agent_browser_web_search", query, project);
 			assert.match(search.output, /Search fixture/u);
+			assert.equal(
+				search.sections?.["agent-browser"],
+				[
+					"<agent-browser>",
+					durable.WEB_SEARCH_PROMPT_SNIPPET,
+					...durable.WEB_SEARCH_PROMPT_GUIDELINES,
+					"</agent-browser>",
+				].join("\n"),
+			);
 			assert.match(machine.requests[0] ?? "", /exa\.ai/u);
 			await writeFile(
 				config,
@@ -1533,6 +1578,54 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 		outputPath: "/tmp/full.txt",
 		results: [{ url: "https://example.org/page", title: "Guide" }],
 	});
+	const searchEnv = new sdk.NodeExecutionEnv({ cwd: dir });
+	const largeSearch = forTranscript(
+		await durable.executeEnvWebSearch(
+			{ query: "oversized" },
+			{
+				env: searchEnv,
+				config: { exaApiKey: "fixture" },
+				context,
+				fetcher: async () =>
+					Response.json({
+						results: [
+							{ url: "https://example.org/kept", title: "Kept", summary: "short" },
+							{ url: "https://example.org/huge", title: "Huge", summary: "x".repeat(80_000) },
+						],
+					}),
+			},
+		),
+	);
+	assert.ok(durable.isRecord(largeSearch.details));
+	assert.equal(largeSearch.details.truncated, true);
+	if (typeof largeSearch.details.outputPath === "string") {
+		await rm(largeSearch.details.outputPath, { force: true });
+	}
+	const largeHtmlCard = render(
+		h(searchCard.callDetail, { call: { ...call, details: largeSearch.details } }),
+	);
+	assert.match(largeHtmlCard, /Only part of the search response is shown\./u);
+	assert.match(largeHtmlCard, /The full search results were saved to /u);
+	const smallSearch = forTranscript(
+		await durable.executeEnvWebSearch(
+			{ query: "compact" },
+			{
+				env: searchEnv,
+				config: { exaApiKey: "fixture" },
+				context,
+				fetcher: async () =>
+					Response.json({
+						results: [{ url: "https://example.org/kept", title: "Kept", summary: "short" }],
+					}),
+			},
+		),
+	);
+	assert.ok(durable.isRecord(smallSearch.details));
+	assert.equal(smallSearch.details.truncated, undefined);
+	assert.doesNotMatch(
+		render(h(searchCard.callDetail, { call: { ...call, details: smallSearch.details } })),
+		/Only part of the search response is shown\./u,
+	);
 	const unsafe = card({ kind: "object", value: { args: ["read", "javascript:alert(1)"] } });
 	assert.doesNotMatch(render(h(browserCard.callDetail, { call: unsafe })), /javascript:|href=/u);
 });

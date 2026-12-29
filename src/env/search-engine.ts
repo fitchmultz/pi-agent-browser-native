@@ -335,6 +335,7 @@ async function buildSearchSuccessResult(
 			...(sanitized.searchType !== undefined ? { searchType: sanitized.searchType } : {}),
 			resultCount: sanitized.results.length,
 			...(sanitized.costUsd !== undefined ? { costUsd: sanitized.costUsd } : {}),
+			...(truncated.truncated || structuredResult.truncated ? { truncated: true } : {}),
 			...(hasText(structuredResult.spillPath) ? { outputPath: structuredResult.spillPath } : {}),
 		},
 	};
