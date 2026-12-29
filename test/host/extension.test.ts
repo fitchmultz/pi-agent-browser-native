@@ -334,6 +334,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 			const browserTool = tools[0];
 			assert.ok(browserTool);
 			assert.equal(browserTool.hasOutputSchema, true);
+			assert.equal(browserTool.executionMode, "sequential");
 
 			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
 			const fullHarness = createTestExtensionHarness();
@@ -1024,7 +1025,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 
 			const firstManager = SessionManager.create(cwd, sessionsDir);
 			const root = firstManager.getSessionId();
-			const sessionName = buildRootSessionName(root);
+			const sessionName = buildRootSessionName(root, "work");
 			const marker = sessionPath(sessionName, cwd, env);
 			const workProfileDir = join(cwd, "profiles", "work");
 			const defaultProfileDir = join(cwd, "profile");

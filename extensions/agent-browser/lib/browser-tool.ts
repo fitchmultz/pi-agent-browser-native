@@ -93,6 +93,7 @@ export function createBrowserTool(
 		),
 		parameters: AgentBrowserParamsSchema,
 		outputSchema: AgentBrowserOutputSchema,
+		executionMode: "sequential",
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			execution ??= await load();

@@ -12,6 +12,7 @@ import type { AgentBrowserLogicalState } from "../../src/portable/logical-state.
 import { createBrowserTool } from "./lib/browser-tool.js";
 import {
 	createStartupConfigLoader,
+	isExistingDirectory,
 	isTrustedDirectory,
 	loadConfig,
 	resolveWorkingDirectory,
@@ -290,21 +291,24 @@ export default function agentBrowserExtension(
 				ctx.ui.notify(AUTH_COMMAND_USAGE, "info");
 				return;
 			}
-			const safeCwd = resolveWorkingDirectory(ctx.cwd);
-			const config = loadConfig({
-				cwd: safeCwd,
-				isProjectTrusted: isTrustedDirectory(ctx, safeCwd),
-				env,
-			});
 			try {
-				const { formatBrowserAuthMessage, openSharedAuthWindow } =
-					await import("./lib/shared-browser.js");
+				const [{ resolveExecutionCwd }, { formatBrowserAuthMessage, openSharedAuthWindow }] =
+					await Promise.all([import("./lib/session.js"), import("./lib/shared-browser.js")]);
+				const resolvedCwd = resolveExecutionCwd(pi, ctx);
+				if (!isExistingDirectory(resolvedCwd)) {
+					throw new Error(`Execution directory does not exist: ${resolvedCwd}`);
+				}
+				const config = loadConfig({
+					cwd: resolvedCwd,
+					isProjectTrusted: isTrustedDirectory(ctx, resolvedCwd),
+					env,
+				});
 				const result = await openSharedAuthWindow({
 					config: config.browser,
 					...(parsed.profile !== undefined ? { profileOverride: parsed.profile } : {}),
 					...(parsed.url !== undefined ? { url: parsed.url } : {}),
 					headless: parsed.headless,
-					cwd: safeCwd,
+					cwd: resolvedCwd,
 					env,
 					authSurface: "slash",
 				});
@@ -353,7 +357,9 @@ export default function agentBrowserExtension(
 			event,
 		});
 		for (const message of failures) {
-			ctx.ui.notify(message, "warning");
+			if (ctx.hasUI) {
+				ctx.ui.notify(message, "warning");
+			}
 		}
 
 		const result = await closeSharedAttachedSession({
@@ -365,7 +371,7 @@ export default function agentBrowserExtension(
 			ownerPid,
 			env,
 		});
-		if (!result.closed) {
+		if (!result.closed && ctx.hasUI) {
 			ctx.ui.notify(result.stderr.length > 0 ? result.stderr : result.stdout, "warning");
 		}
 	});

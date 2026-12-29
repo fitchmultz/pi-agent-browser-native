@@ -5,6 +5,7 @@ import {
 	renderBrowser,
 	stringify,
 } from "../portable/browser-output.js";
+import { appendLoginWallHint } from "../portable/login-hint.js";
 import { redactArgv, redactText } from "../portable/redact.js";
 import { isRecord } from "../portable/schemas.js";
 import { resolveBatchCommand } from "../portable/tab-sync.js";
@@ -177,10 +178,24 @@ export async function browserResult(
 		}
 	}
 	const displayed = await display(call, rendered);
-	const text =
+	const baseText =
 		displayed.spilled && approval
 			? displayed.text + "\n\n[" + approval.message + "]"
 			: displayed.text;
+	const text = appendLoginWallHint(baseText, {
+		surface: "host-neutral",
+		command: call.parsed.command,
+		subcommand: call.parsed.subcommand,
+		rawArgs: redactArgv(call.params.args),
+		...(call.parsed.explicitJson !== undefined ? { explicitJson: call.parsed.explicitJson } : {}),
+		isInspection: call.parsed.isInspection,
+		isStatelessLocal: call.parsed.isStatelessLocal,
+		isClose: call.parsed.isClose,
+		isCloseAll: call.parsed.isCloseAll,
+		hasApproval: approval !== undefined,
+		data: rendered.attachmentData,
+		ok: rendered.ok,
+	});
 	return {
 		isError: !rendered.ok,
 		output: [{ type: "text", text }, ...images],

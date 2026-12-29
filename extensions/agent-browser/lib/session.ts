@@ -7,6 +7,7 @@ import {
 	expandHome,
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
+	sanitizeProfileName,
 	type BrowserConfig,
 	type BrowserMode,
 } from "./config.js";
@@ -68,9 +69,22 @@ export function resolveRootSessionId(
 	return nonEmptyTrimmed(sessionId) ?? nonEmptyTrimmed(env.PI_SESSION_ID) ?? `pid-${ownerPid}`;
 }
 
-export function buildRootSessionName(rootId: string): string {
+export function buildRootSessionName(rootId: string, profile?: string): string {
 	const hash = createHash("sha256").update(rootId).digest("hex").slice(0, 20);
-	return `pi-root-${hash}`;
+	const normalized = nonEmptyTrimmed(profile);
+	if (normalized === undefined) {
+		return `pi-root-${hash}`;
+	}
+	const slug = sanitizeProfileName(normalized);
+	const profilePart =
+		slug.length <= 20
+			? slug
+			: `${slug.slice(0, 11)}-${createHash("sha256").update(slug).digest("hex").slice(0, 8)}`;
+	return `pi-root-${hash}-${profilePart}`;
+}
+
+export function matchesRootSessionName(baseRootSession: string, candidate: string): boolean {
+	return candidate === baseRootSession || candidate.startsWith(`${baseRootSession}-`);
 }
 
 function freshPrefix(rootId: string): string {
@@ -283,5 +297,14 @@ export function planSessionRoute(options: {
 	}
 
 	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
-	return planConfiguredModeRoute(mode, buildRootSessionName(rootSessionId), config, options.cwd);
+	const sharedProfile =
+		mode === "shared"
+			? (nonEmptyTrimmed(options.profileOverride) ?? nonEmptyTrimmed(config.sharedProfile))
+			: undefined;
+	return planConfiguredModeRoute(
+		mode,
+		buildRootSessionName(rootSessionId, sharedProfile),
+		config,
+		options.cwd,
+	);
 }

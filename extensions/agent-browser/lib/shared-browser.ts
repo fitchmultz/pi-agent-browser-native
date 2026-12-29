@@ -21,7 +21,15 @@ import {
 	startAgentBrowserHostProcess,
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
+	tryReleaseWindowlessDarwinAuthBrowser,
 } from "./direct-browser.js";
+import {
+	authFollowUpCommand,
+	formatBrowserAuthMessage,
+	quitBrowserHint,
+	type AuthSurface,
+} from "./auth-messages.js";
+import { matchesRootSessionName } from "./session.js";
 
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { probeProcess, runWithProcessIdentityPassAsync } from "./process-identity.js";
@@ -85,6 +93,7 @@ import {
 	type TabSyncEvent,
 } from "../../../src/portable/tab-sync.js";
 
+export { authFollowUpCommand, formatBrowserAuthMessage, quitBrowserHint };
 export { didUnexpectedlyLaunchLocalBrowser, isStaleCdpError };
 
 export interface SharedHostInfo extends BrowserEndpoint {
@@ -139,10 +148,19 @@ async function startSharedHostProcess(options: {
 	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
 	if (liveAuth !== undefined) {
 		const followUp = authFollowUpCommand("slash", options.profileFlag);
-		throw new Error(
+		const stillOpenMessage =
 			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
-				`Finish signing in and ${quitBrowserHint()}, or run ${followUp} so agents can attach.`,
-		);
+			`Finish signing in and ${quitBrowserHint()}, or run ${followUp} so agents can attach.`;
+		const released = await tryReleaseWindowlessDarwinAuthBrowser({
+			profileDir,
+			liveAuth,
+			env,
+			stillRunningMessage: stillOpenMessage,
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
+		});
+		if (!released) {
+			throw new Error(stillOpenMessage);
+		}
 	}
 
 	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
@@ -756,37 +774,60 @@ async function releaseSessionPath(options: {
 	return hostStopped ? { ...result, hostStopped: true } : result;
 }
 
-function releasePaths(
+function isOwnedRootMarker(
+	location: string,
+	record: SharedSessionRecord,
+	recordSession: string,
+	cwd: string,
+	ownerPid: number,
+	env: NodeJS.ProcessEnv,
+	sessionId: string | undefined,
+): boolean {
+	if (
+		location === markerPath(getSharedProfilesRoot(env), recordSession) &&
+		!matchesLegacyInventory(record, cwd, env)
+	) {
+		return false;
+	}
+	return (
+		record.owners.length === 0 ||
+		liveSharedOwners(record).includes(ownerPid) ||
+		record.sharedClaims?.some((entry) => isSharedHandoff(entry, sessionId)) === true
+	);
+}
+
+function releaseTargets(
 	cwd: string,
 	path: string,
 	sessionName: string,
 	ownerPid: number | undefined,
 	env: NodeJS.ProcessEnv,
 	sessionId: string | undefined,
-): Set<string> {
-	const paths = new Set<string>();
+): Map<string, string> {
+	const targets = new Map<string, string>();
 	const legacy = markerPath(getSharedProfilesRoot(env), sessionName);
 	if (readClosingRecord(legacy, sessionName, cwd, env) !== undefined) {
-		paths.add(legacy);
+		targets.set(legacy, sessionName);
 	}
 	if (existsSync(path) || existsSync(`${path}.lock`)) {
-		paths.add(path);
+		targets.set(path, sessionName);
 	}
-	if (ownerPid !== undefined) {
-		for (const location of listTabMarkerFiles(env)) {
-			const record = readClosingRecord(location, sessionName, cwd, env);
-			if (
-				record?.sessionName === sessionName &&
-				(record.owners.length === 0 ||
-					liveSharedOwners(record).includes(ownerPid) ||
-					record.sharedClaims?.some((entry) => isSharedHandoff(entry, sessionId)) === true)
-			) {
-				paths.add(location);
-			}
+	if (ownerPid === undefined) {
+		return targets;
+	}
+	for (const location of listTabMarkerFiles(env)) {
+		const record = readSessionMarker(location);
+		const recordSession = record?.sessionName;
+		if (
+			record !== undefined &&
+			recordSession !== undefined &&
+			matchesRootSessionName(sessionName, recordSession) &&
+			isOwnedRootMarker(location, record, recordSession, cwd, ownerPid, env, sessionId)
+		) {
+			targets.set(location, recordSession);
 		}
 	}
-
-	return paths;
+	return targets;
 }
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
@@ -803,16 +844,16 @@ export async function closeSharedAttachedSession(options: {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
 	const path = sessionPath(sessionName, cwd, env);
-	const paths = await runWithProcessIdentityPassAsync(
+	const targets = await runWithProcessIdentityPassAsync(
 		markerPrefetchPids(env, [path], ownerPid !== undefined ? [ownerPid] : []),
-		() => releasePaths(cwd, path, sessionName, ownerPid, env, options.sessionId),
+		() => releaseTargets(cwd, path, sessionName, ownerPid, env, options.sessionId),
 		env,
 	);
-	if (paths.size === 0 && ownerPid === undefined) {
+	if (targets.size === 0 && ownerPid === undefined) {
 		await stopReleasedHosts([], cwd, env, markerPath(getSharedProfilesRoot(env), sessionName));
 	}
 	let result = CLOSED;
-	for (const location of paths) {
+	for (const [location, targetSessionName] of targets) {
 		const closed = await releaseSessionPath({
 			path: location,
 			sessionId: options.sessionId,
@@ -821,7 +862,7 @@ export async function closeSharedAttachedSession(options: {
 			cwd,
 			env,
 			ownerPid,
-			sessionName,
+			sessionName: targetSessionName,
 			signal: options.signal,
 		});
 		if (!closed.closed || (closed.hostStopped === true && result.closed)) {
@@ -829,65 +870,6 @@ export async function closeSharedAttachedSession(options: {
 		}
 	}
 	return result;
-}
-
-type AuthSurface = "cli" | "slash";
-
-const SAFE_SHELL_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/u;
-
-function quoteCliProfile(value: string): string {
-	if (SAFE_SHELL_ARG.test(value)) {
-		return value;
-	}
-	if (process.platform === "win32") {
-		return `"${value.replaceAll('"', '\\"')}"`;
-	}
-	return `'${value.replace(/'/gu, "'\\''")}'`;
-}
-
-function quoteSlashProfile(profile: string): string {
-	if (!/[\s"']/u.test(profile)) {
-		return profile;
-	}
-	return `"${profile.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-}
-
-export function authFollowUpCommand(surface: AuthSurface, profile?: string): string {
-	const base = surface === "cli" ? "pi-agent-browser auth" : "/browser-auth";
-	if (profile === undefined || profile.length === 0) {
-		return `${base} --headless`;
-	}
-	const quoted = surface === "cli" ? quoteCliProfile(profile) : quoteSlashProfile(profile);
-	const option = profile.startsWith("-") ? `--profile=${quoted}` : `--profile ${quoted}`;
-	return `${base} ${option} --headless`;
-}
-
-export function quitBrowserHint(): string {
-	return process.platform === "darwin" ? "quit the browser (Cmd+Q)" : "quit the browser";
-}
-
-export function formatBrowserAuthMessage(
-	result: OpenSharedAuthResult,
-	profile: string | undefined,
-	mode: BrowserConfig["mode"],
-): string {
-	if (!result.headed) {
-		if (result.alreadyHeadless === true) {
-			return `Shared browser (${result.hostSession}) is already in headless mode; logins remain saved in ${result.profileDir}.`;
-		}
-		return `Switched shared browser (${result.hostSession}) back to headless mode; logins remain saved in ${result.profileDir}.`;
-	}
-	const followUp = authFollowUpCommand("slash", profile);
-	const quit = quitBrowserHint();
-	const urlSuffix = result.url !== undefined && result.url.length > 0 ? ` at ${result.url}` : "";
-	const reuse =
-		mode === "shared"
-			? " and all agents will reuse those logins"
-			: `; logins stay saved for shared mode only, and browser.mode is "${mode}" so regular calls will not use them unless you switch to shared mode or pass a shared profile`;
-	if (result.cleanAuth) {
-		return `Opened clean sign-in browser (profile ${result.profileDir}, no remote debugging)${urlSuffix}. Sign in once (Google, GitHub, WorkOS, etc.), then ${quit} or run ${followUp} when done${reuse}.`;
-	}
-	return `Opened delegated sign-in browser via agent-browser (${result.hostSession}, profile ${result.profileDir}; CDP + mock keychain, so Google Sign-In may reject it)${urlSuffix}. Use an unconfined local Brave/Chrome/Chromium with browser.idleTimeoutMs=0 and no proxy auth for clean sign-in. Run ${followUp} when done to return to headless mode.`;
 }
 
 /**

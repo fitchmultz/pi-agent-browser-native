@@ -82,12 +82,14 @@ function sharedSummary(
 function nextRoute(
 	ctx: BrowserStateContext,
 	current: AgentBrowserLogicalState,
+	clearProfileOverride: boolean | undefined,
 ): LogicalStateUpdate {
 	const temporary = ctx.route.isFresh || ctx.route.effectiveMode === "bypass";
 	const mode = temporary ? current.mode : ctx.route.effectiveMode;
-	const profile = temporary ? (current.profile ?? null) : logicalProfile(ctx);
+	const effectiveCtx = clearProfileOverride === true ? { ...ctx, profileOverride: undefined } : ctx;
+	const profile = temporary ? (current.profile ?? null) : logicalProfile(effectiveCtx);
 	let profileOverride: Pick<LogicalStateUpdate, "profileOverride"> = {
-		profileOverride: ctx.profileOverride ?? null,
+		profileOverride: effectiveCtx.profileOverride ?? null,
 	};
 	if (temporary) {
 		profileOverride = ctx.profileCleared ? { profileOverride: null } : {};
@@ -158,6 +160,7 @@ type BrowserStateOptions = {
 	readonly activeFresh?: string;
 	readonly closed?: boolean;
 	readonly cleared?: boolean;
+	readonly clearProfileOverride?: boolean;
 	readonly tabAction?: TabSyncAction;
 };
 
@@ -263,7 +266,7 @@ export function publishBrowserState(ctx: BrowserStateContext, options: BrowserSt
 		return;
 	}
 	const current = forSession(ctx);
-	const update = nextRoute(ctx, current);
+	const update = nextRoute(ctx, current, options.clearProfileOverride);
 	if (options.cleared === true) {
 		publishClearedState(ledger, current, update);
 		return;

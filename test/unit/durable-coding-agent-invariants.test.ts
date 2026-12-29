@@ -642,12 +642,19 @@ await it("restores a named shared profile ahead of the destination default until
 	await b.emit("session_start", { reason: "resume" });
 	assert.equal((await b.run(["get", "title"])).isError, false);
 	assert.equal(b.latest().profile, "work");
-	const record = readSessionMarker(dest.marker);
+	const workMarker = sessionPath(buildRootSessionName(root, "work"), dest.cwd, dest.env);
+	const record = readSessionMarker(workMarker);
 	assert.ok(record?.port !== undefined);
 	assert.equal(record.profileDir, join(dest.cwd, "profiles", "work"));
 	assert.equal(existsSync(join(dest.cwd, "profiles", "destination")), false);
 	await b.named("personal");
 	assert.equal(b.latest().profile, "personal");
+	const personalMarker = sessionPath(buildRootSessionName(root, "personal"), dest.cwd, dest.env);
+	assert.ok(readSessionMarker(workMarker)?.port !== undefined);
+	assert.ok(readSessionMarker(personalMarker)?.port !== undefined);
+	await b.emit("session_shutdown", { reason: "quit" });
+	assert.equal(existsSync(workMarker), false);
+	assert.equal(existsSync(personalMarker), false);
 });
 
 await it("rejects a same-machine restored ID whose action changed, even after redisplay", async () => {
@@ -876,7 +883,7 @@ await it("expires a restored approval when its local daemon has exited", async (
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
 });
 
-await it("does not load project config from browser-auth's fallback directory", async (t) => {
+await it("fails closed when browser-auth cwd is deleted and honors change_dir without trusting it", async (t) => {
 	const f = await setup();
 	const fallback = tempDir();
 	const projectFile = getProjectConfigPath(fallback);
@@ -886,13 +893,91 @@ await it("does not load project config from browser-auth's fallback directory", 
 	const gone = tempDir();
 	rmSync(gone, { recursive: true });
 	t.mock.method(process, "cwd", () => fallback);
+	const notices: Array<{ message: string; level: string }> = [];
 	await a.invoke("browser-auth", "--headless", {
 		cwd: gone,
+		sessionManager: a.ctx.sessionManager,
 		isProjectTrusted: () => true,
-		ui: { notify: () => undefined },
+		ui: {
+			notify: (message: string, level: string) => {
+				notices.push({ message, level });
+			},
+		},
 	});
+	assert.equal(existsSync(join(f.profileDir, ".pi-delegated.json")), false);
+	assert.equal(existsSync(join(f.cwd, "profiles", "not-trusted")), false);
+	assert.equal(notices.length, 1);
+	const initialNotice = notices.at(0);
+	assert.ok(initialNotice);
+	assert.equal(initialNotice.level, "error");
+	assert.match(initialNotice.message, /Execution directory does not exist/u);
+
+	const movedDir = tempDir();
+	const movedProjectFile = getProjectConfigPath(movedDir);
+	mkdirSync(dirname(movedProjectFile), { recursive: true });
+	writeFileSync(movedProjectFile, JSON.stringify({ browser: { sharedProfile: "not-trusted" } }));
+	let executionCwd = movedDir;
+	a.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+		expectRecord(request).result = { cwd: executionCwd };
+	});
+	notices.length = 0;
+	await a.invoke("browser-auth", "--headless", {
+		cwd: f.cwd,
+		sessionManager: a.ctx.sessionManager,
+		isProjectTrusted: () => true,
+		ui: {
+			notify: (message: string, level: string) => {
+				notices.push({ message, level });
+			},
+		},
+	});
+	const movedNotice = notices.at(0);
+	assert.equal(movedNotice?.level, "info");
 	assert.ok(existsSync(join(f.profileDir, ".pi-delegated.json")));
 	assert.equal(existsSync(join(f.cwd, "profiles", "not-trusted")), false);
+
+	executionCwd = gone;
+	notices.length = 0;
+	await a.invoke("browser-auth", "--headless", {
+		cwd: f.cwd,
+		sessionManager: a.ctx.sessionManager,
+		isProjectTrusted: () => true,
+		ui: {
+			notify: (message: string, level: string) => {
+				notices.push({ message, level });
+			},
+		},
+	});
+	const goneNotice = notices.at(0);
+	assert.ok(goneNotice);
+	assert.equal(goneNotice.level, "error");
+	assert.match(goneNotice.message, /Execution directory does not exist/u);
+});
+
+await it("guards session_shutdown ui.notify with ctx.hasUI for headless/RPC runs", async () => {
+	const f = await setup();
+	const a = await worker(f);
+	await a.run(["get", "title"]);
+	const failBin = join(f.cwd, "fail-close-bin");
+	writeFileSync(failBin, "#!/usr/bin/env node\nconsole.error('close failed'); process.exit(1);\n", {
+		mode: 0o755,
+	});
+	f.env.PI_AGENT_BROWSER_BIN = failBin;
+	let notifyCalls = 0;
+	Object.defineProperties(a.ctx, {
+		hasUI: { value: false, configurable: true },
+		ui: {
+			value: {
+				notify: () => {
+					notifyCalls += 1;
+					throw new Error("notify must not be called when hasUI is false");
+				},
+			},
+			configurable: true,
+		},
+	});
+	await a.emit("session_shutdown", { reason: "quit" });
+	assert.equal(notifyCalls, 0);
 });
 
 await it("serializes peer pin publication with the final target close decision", async () => {

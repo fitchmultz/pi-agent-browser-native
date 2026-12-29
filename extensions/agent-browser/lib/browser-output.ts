@@ -42,6 +42,7 @@ import {
 	type ApprovalGuidanceOptions,
 	type PresentedApproval,
 } from "../../../src/portable/approval.js";
+import { appendLoginWallHint } from "../../../src/portable/login-hint.js";
 
 export interface AgentBrowserDetails {
 	readonly command?: string;
@@ -62,6 +63,7 @@ export interface BrowserOutputContext {
 	readonly parsed: ParsedArgv;
 	readonly route: SessionRoute;
 	readonly cwd: string;
+	readonly sharedProfile?: string;
 	readonly outputPath?: string;
 	readonly redactedArgs: readonly string[];
 	readonly timeoutMs: number;
@@ -323,6 +325,62 @@ function buildSpillDetails(
 	};
 }
 
+function trimIncompleteTrailingEscape(raw: string): string {
+	const unicodeTail = /(\\*)(?:\\u[0-9a-fA-F]{0,3})$/u.exec(raw);
+	if (unicodeTail !== null && (unicodeTail[1]?.length ?? 0) % 2 === 0) {
+		return raw.slice(0, raw.length - (unicodeTail[0].length - (unicodeTail[1]?.length ?? 0)));
+	}
+	let trailingBackslashes = 0;
+	for (let i = raw.length - 1; i >= 0 && raw[i] === "\\"; i -= 1) {
+		trailingBackslashes += 1;
+	}
+	return trailingBackslashes % 2 === 1 ? raw.slice(0, -1) : raw;
+}
+
+function unescapeTruncatedJsonString(raw: string): string {
+	const trimmed = trimIncompleteTrailingEscape(raw);
+	try {
+		const decoded: unknown = JSON.parse(`"${trimmed}"`);
+		return typeof decoded === "string" ? decoded : trimmed;
+	} catch {
+		return trimmed.replaceAll('\\"', '"').replaceAll("\\n", "\n");
+	}
+}
+
+function extractTruncatedJsonStringField(
+	head: string,
+	keys: readonly string[],
+): string | undefined {
+	const pattern = new RegExp(`"(?:${keys.join("|")})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`, "u");
+	const match = pattern.exec(head);
+	return match?.[1] !== undefined && match[1].length > 0
+		? unescapeTruncatedJsonString(match[1])
+		: undefined;
+}
+
+function spillLoginData(spill: NonNullable<RunProcessResult["spill"]>): unknown {
+	if (!spill.ok) {
+		return undefined;
+	}
+	if (spill.hasStructuredData === true) {
+		return spill.structuredData;
+	}
+	if (!spill.head.trimStart().startsWith("{")) {
+		return undefined;
+	}
+	const url = extractTruncatedJsonStringField(spill.head, ["url", "origin"]);
+	const title = extractTruncatedJsonStringField(spill.head, ["title"]);
+	const snapshot = extractTruncatedJsonStringField(spill.head, ["snapshot"]);
+	if (url === undefined && title === undefined && snapshot === undefined) {
+		return undefined;
+	}
+	return {
+		...(url !== undefined ? { url } : {}),
+		...(title !== undefined ? { title } : {}),
+		...(snapshot !== undefined ? { snapshot } : {}),
+	};
+}
+
 export function buildSpillResult(
 	proc: RunProcessResult,
 	spill: NonNullable<RunProcessResult["spill"]>,
@@ -338,21 +396,29 @@ export function buildSpillResult(
 	const resolvedStructured = resolveSpillStructured(proc, spill, ctx, paths, saveWarning, approval);
 	const effectivePath = resolvedStructured?.spillPath ?? spill.path;
 	const warning = saveWarning ?? resolvedStructured?.spillWarning;
-	const text = formatSpillText(spill, ctx, effectivePath, approval);
+	const formatted = formatSpillText(spill, ctx, effectivePath, approval);
+	const body =
+		approval !== undefined && ctx.parsed.explicitJson !== true
+			? `${formatted}\n\n${approval.message}`
+			: formatted;
+	const text = appendLoginWallHint(prependWarning(warning, body), {
+		surface: "coding-agent",
+		command: ctx.parsed.command,
+		subcommand: ctx.parsed.subcommand,
+		rawArgs: ctx.redactedArgs,
+		...(ctx.parsed.explicitJson !== undefined ? { explicitJson: ctx.parsed.explicitJson } : {}),
+		isInspection: ctx.parsed.isInspection,
+		isStatelessLocal: ctx.parsed.isStatelessLocal,
+		isClose: ctx.parsed.isClose,
+		isCloseAll: ctx.parsed.isCloseAll,
+		hasApproval: approval !== undefined,
+		data: spillLoginData(spill),
+		ok: spill.ok,
+		...(hasText(ctx.sharedProfile) ? { profile: ctx.sharedProfile } : {}),
+	});
 	return {
 		isError: !spill.ok,
-		content: [
-			{
-				type: "text",
-				text: prependWarning(
-					warning,
-					approval !== undefined && ctx.parsed.explicitJson !== true
-						? `${text}\n\n${approval.message}`
-						: text,
-				),
-			},
-			...loadImageAttachments(paths),
-		],
+		content: [{ type: "text", text }, ...loadImageAttachments(paths)],
 		...(resolvedStructured !== undefined
 			? { structuredContent: resolvedStructured.structured }
 			: {}),
@@ -413,9 +479,23 @@ export function buildPlainTextResult(
 		effectivePath,
 	);
 	const fallbackText = isError ? `Command exited ${proc.exitCode}` : "OK";
+	const text = appendLoginWallHint(pickNonEmpty(finalVisibleText, fallbackText), {
+		surface: "coding-agent",
+		command: ctx.parsed.command,
+		subcommand: ctx.parsed.subcommand,
+		rawArgs: ctx.redactedArgs,
+		...(ctx.parsed.explicitJson !== undefined ? { explicitJson: ctx.parsed.explicitJson } : {}),
+		isInspection: ctx.parsed.isInspection,
+		isStatelessLocal: ctx.parsed.isStatelessLocal,
+		isClose: ctx.parsed.isClose,
+		isCloseAll: ctx.parsed.isCloseAll,
+		data: undefined,
+		ok: !isError,
+		...(hasText(ctx.sharedProfile) ? { profile: ctx.sharedProfile } : {}),
+	});
 	return {
 		isError,
-		content: [{ type: "text", text: pickNonEmpty(finalVisibleText, fallbackText) }],
+		content: [{ type: "text", text }],
 		...(resolvedStructured !== undefined
 			? { structuredContent: resolvedStructured.structured }
 			: {}),
@@ -551,7 +631,7 @@ export function buildJsonEnvelopeResult(
 	});
 	const effectivePath = resolvedStructured?.spillPath ?? savedPath;
 	const warning = saveWarning ?? resolvedStructured?.spillWarning;
-	const text = formatFinalEnvelopeText({
+	const formattedText = formatFinalEnvelopeText({
 		ctx,
 		approval,
 		envelope,
@@ -561,6 +641,21 @@ export function buildJsonEnvelopeResult(
 		savedPath,
 		effectivePath,
 		warning,
+	});
+	const text = appendLoginWallHint(formattedText, {
+		surface: "coding-agent",
+		command: ctx.parsed.command,
+		subcommand: ctx.parsed.subcommand,
+		rawArgs: ctx.redactedArgs,
+		...(ctx.parsed.explicitJson !== undefined ? { explicitJson: ctx.parsed.explicitJson } : {}),
+		isInspection: ctx.parsed.isInspection,
+		isStatelessLocal: ctx.parsed.isStatelessLocal,
+		isClose: ctx.parsed.isClose,
+		isCloseAll: ctx.parsed.isCloseAll,
+		hasApproval: approval !== undefined,
+		data: redactedData,
+		ok,
+		...(hasText(ctx.sharedProfile) ? { profile: ctx.sharedProfile } : {}),
 	});
 	const content: (TextContent | ImageContent)[] = [
 		{ type: "text", text },

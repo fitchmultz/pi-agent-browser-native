@@ -1,12 +1,14 @@
 export const browserTiming: {
 	readonly cdpProbeMs: number;
 	readonly sigtermGraceMs: number;
+	readonly authWindowGraceMs: number;
 	readonly hostWatchEnabled: boolean;
 	readonly hostWatchIntervalMs: number;
 	readonly hostWatchGraceMs: number;
 } = {
 	cdpProbeMs: 1_000,
 	sigtermGraceMs: 3_000,
+	authWindowGraceMs: 2_000,
 	hostWatchEnabled: true,
 	hostWatchIntervalMs: 30_000,
 	hostWatchGraceMs: 60_000,
