@@ -1597,9 +1597,10 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 	);
 	assert.ok(durable.isRecord(largeSearch.details));
 	assert.equal(largeSearch.details.truncated, true);
-	if (typeof largeSearch.details.outputPath === "string") {
-		await rm(largeSearch.details.outputPath, { force: true });
-	}
+	assert.ok(
+		typeof largeSearch.details.outputPath === "string" && largeSearch.details.outputPath.length > 0,
+	);
+	await rm(largeSearch.details.outputPath, { force: true });
 	const smallSearch = forTranscript(
 		await durable.executeEnvWebSearch(
 			{ query: "compact" },
