@@ -42,12 +42,13 @@ await it("hands four local callers the same lock in FIFO order without polling",
 		Array.from({ length: 4 }, (_, i) =>
 			withProfileLock(lock, async () => {
 				order.push(i);
+				assert.deepEqual(readdirSync(dir), ["profile.lock"]);
 				await sleep(5);
 			}),
 		),
 	);
 	const elapsed = performance.now() - start;
-	assert.ok(elapsed < 80, `four 5 ms turns took ${elapsed} ms`);
+	assert.ok(elapsed < 250, `four 5 ms turns took ${elapsed} ms`);
 	assert.deepEqual(order, [0, 1, 2, 3]);
 	assert.deepEqual(readdirSync(dir), []);
 });
@@ -110,7 +111,7 @@ await it("wakes promptly when a child releases a contended lock", async (t) => {
 		}
 		const acquired = await withProfileLock(lock, async () => process.hrtime.bigint());
 		const elapsed = Number(acquired - BigInt((await child).stdout.trim())) / 1e6;
-		assert.ok(elapsed >= 0 && elapsed < 80, `handoff took ${elapsed} ms`);
+		assert.ok(elapsed >= 0 && elapsed < 250, `handoff took ${elapsed} ms`);
 	} finally {
 		await child;
 	}

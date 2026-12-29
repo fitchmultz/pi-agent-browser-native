@@ -72,7 +72,7 @@ export interface RecordedToolInfo {
 	readonly description: string;
 	readonly promptSnippet?: string;
 	readonly promptGuidelines?: readonly string[];
-	readonly executionMode?: "sequential" | "parallel";
+	readonly executionMode?: NonNullable<ToolDefinition["executionMode"]>;
 	readonly parametersSchemaBytes: number;
 	readonly hasOutputSchema: boolean;
 }

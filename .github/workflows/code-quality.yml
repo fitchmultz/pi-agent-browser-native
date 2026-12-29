@@ -114,6 +114,7 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies and upstream agent-browser
         if: needs.scope.outputs.docs-only != 'true'
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           npm install --global "$(node -p 'require("./package.json").packageManager')"
@@ -121,11 +122,26 @@ jobs:
           UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.TARGET_AGENT_BROWSER_VERSION))')"
           npm install --global "agent-browser@${UPSTREAM_VERSION}"
           # Hosted Ubuntu already supplies Chrome's system libraries.
+          with_deps=false
           if google-chrome --version; then
-            agent-browser install
+            install_args=(install)
           else
-            agent-browser install --with-deps
+            with_deps=true
+            printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\n' \
+              | sudo tee /etc/apt/apt.conf.d/99ci-timeout >/dev/null
+            install_args=(install --with-deps)
           fi
+          attempt=1
+          until timeout --kill-after=15 150 agent-browser "${install_args[@]}"; do
+            if [ "$attempt" -ge 2 ]; then
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            if [ "$with_deps" = true ]; then
+              sudo dpkg --configure -a || true
+            fi
+            echo "agent-browser ${install_args[*]} failed or timed out; retrying..." >&2
+          done
       - name: Run real upstream browser lifecycle integration tests
         if: needs.scope.outputs.docs-only != 'true'
         run: |
