@@ -796,8 +796,21 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			const baseRootSession = buildRootSessionName(rootSessionId);
 			const workSession = buildRootSessionName(rootSessionId, "work");
 			const personalSession = buildRootSessionName(rootSessionId, "personal");
+			const workMarker = sessionPath(workSession, dir, env);
+			const personalMarker = sessionPath(personalSession, dir, env);
 
-			// Case 1: select "work", then explicitly close unrelated "personal" -> stays on "work".
+			// Case 1: attach "personal", switch to "work", then explicitly close live "personal"
+			// -> close actually tears down "personal" while keeping "work" selected and alive.
+			const seedPersonal = await tool.execute(
+				"seed-personal",
+				{ args: ["get", "title"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(seedPersonal.isError, false);
+			assert.equal(existsSync(personalMarker), true);
+
 			const onWork = await tool.execute(
 				"select-work",
 				{ args: ["get", "title"], profile: "work" },
@@ -807,15 +820,21 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			);
 			assert.equal(onWork.isError, false);
 			assert.equal(onWork.details.session, workSession);
+			assert.equal(existsSync(workMarker), true);
 			assert.equal(ledger.current?.profileOverride, "work");
 
-			await tool.execute(
+			const closePersonal = await tool.execute(
 				"close-unrelated-personal",
 				{ args: ["close"], profile: "personal" },
 				undefined,
 				undefined,
 				ctx,
 			);
+			assert.equal(closePersonal.isError, false);
+			assert.equal(existsSync(personalMarker), false);
+			assert.equal(existsSync(join(personalDir, "DevToolsActivePort")), false);
+			assert.equal(existsSync(workMarker), true);
+			assert.equal(existsSync(join(workDir, "DevToolsActivePort")), true);
 			assert.equal(ledger.current.profileOverride, "work");
 			const stillWork = await tool.execute(
 				"unprofiled-still-work",
@@ -827,7 +846,12 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			assert.equal(stillWork.isError, false);
 			assert.equal(stillWork.details.session, workSession);
 
-			// Case 2: switch "work" -> "personal", then explicitly close "work" -> stays on "personal".
+			// Case 2: re-attach "personal" as active, then explicitly close live "work"
+			// -> close actually tears down "work" while keeping "personal" selected and alive.
+			writeFileSync(
+				join(personalDir, "DevToolsActivePort"),
+				`${personalCdp.port}\n/devtools/browser/fixture\n`,
+			);
 			const onPersonal = await tool.execute(
 				"select-personal",
 				{ args: ["get", "title"], profile: "personal" },
@@ -837,15 +861,21 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			);
 			assert.equal(onPersonal.isError, false);
 			assert.equal(onPersonal.details.session, personalSession);
+			assert.equal(existsSync(personalMarker), true);
 			assert.equal(ledger.current.profileOverride, "personal");
 
-			await tool.execute(
+			const closeWork = await tool.execute(
 				"close-unrelated-work",
 				{ args: ["close"], profile: "work" },
 				undefined,
 				undefined,
 				ctx,
 			);
+			assert.equal(closeWork.isError, false);
+			assert.equal(existsSync(workMarker), false);
+			assert.equal(existsSync(join(workDir, "DevToolsActivePort")), false);
+			assert.equal(existsSync(personalMarker), true);
+			assert.equal(existsSync(join(personalDir, "DevToolsActivePort")), true);
 			assert.equal(ledger.current.profileOverride, "personal");
 			const stillPersonal = await tool.execute(
 				"unprofiled-still-personal",
