@@ -90,14 +90,22 @@ await test("browser labels describe URLs, cookies, and network subcommands", () 
 			"Reading example.org [example.org]",
 			"Read example.org [example.org]",
 		],
-		[["click", "@e3"], "Clicking element", "Clicked element"],
+		[["click", "@e3"], "Clicking an element", "Clicked an element"],
 		[["cookies"], "Reading cookies", "Read cookies"],
 		[["cookies", "get"], "Reading cookies", "Read cookies"],
 		[["cookies", "set", "sid", "value"], "Updating cookies", "Updated cookies"],
 		[["cookies", "clear"], "Clearing cookies", "Cleared cookies"],
 		[["network", "requests"], "Inspecting network traffic", "Inspected network traffic"],
-		[["network", "route", "**/api/*"], "Updating network routes", "Updated network routes"],
-		[["network", "unroute"], "Updating network routes", "Updated network routes"],
+		[
+			["network", "route", "**/api/*"],
+			"Changing rules for network requests",
+			"Changed rules for network requests",
+		],
+		[
+			["network", "unroute"],
+			"Changing rules for network requests",
+			"Changed rules for network requests",
+		],
 	] as const) {
 		const call = card({ kind: "object", value: { args: [...args] } });
 		assert.equal(words(browserCard.running(call)), running, JSON.stringify(args));
@@ -176,7 +184,7 @@ await test("pending approvals use runtime prompts and ignore replayed call args"
 	assert.ok(isRecord(result.details));
 	const replayed = card({ kind: "object", value: { args } }, { details: result.details });
 	assert.equal(browserCard.hasResult(replayed), true);
-	assert.equal(words(browserCard.describe(replayed)), "Approval requested: click");
+	assert.equal(words(browserCard.describe(replayed)), "Waiting for approval to run “click”");
 	const description = browserCard.description(replayed);
 	assert.ok(description !== undefined);
 	assert.equal(
@@ -184,15 +192,18 @@ await test("pending approvals use runtime prompts and ignore replayed call args"
 		"Action: click",
 	);
 	const html = render(h(browserCard.result, { call: replayed }));
-	assert.match(html, /Approval requested/u);
-	assert.doesNotMatch(html, /Waiting for approval/u);
+	assert.equal(html.match(/Waiting for approval/gu)?.length, 1);
+	assert.doesNotMatch(html, /Clicked an element/u);
 	assert.match(html, /Action: click/u);
 	assert.match(
 		html,
 		/Previous command pending \(click @e3\).*confirm approval-1.*deny approval-1/u,
 	);
 	assert.doesNotMatch(html, /@e5|href=/u);
-	assert.match(html, /data-semantic="warning"/u);
+	assert.match(
+		html,
+		/<div\b[^>]*data-semantic="warning"[^>]*><span\b[^>]*>(?:(?!<\/span>).)*<\/span><div\b[^>]*>Waiting for approval<\/div>/u,
+	);
 	assert.doesNotMatch(html, /role="alert"|data-live/u);
 	const detail = render(h(browserCard.callDetail, { call: replayed }));
 	assert.equal(detail.match(/click @e3/gu)?.length, 1);
@@ -205,7 +216,7 @@ await test("pending approvals use runtime prompts and ignore replayed call args"
 	assert.doesNotMatch(noPromptHtml, /href=|example\.org/u);
 });
 
-await test("search cards render safe links, notes, and completion-only settlement guidance", async (t) => {
+await test("search cards render safe links, notes, and a note for finished scripts", async (t) => {
 	const render = await cardRenderer(t);
 	const failed = searchCall(
 		{ kind: "object", value: { query: "broken" } },
@@ -223,11 +234,11 @@ await test("search cards render safe links, notes, and completion-only settlemen
 			),
 		}),
 	);
-	assert.doesNotMatch(running, /Search results aren’t kept/u);
+	assert.doesNotMatch(running, /Search results from this script aren’t saved/u);
 	const settled = nestedSearch({ kind: "object", value: { query: "how to browse" } });
 	const settledHtml = render(h(searchCard.callDetail, { call: settled }));
 	assert.match(settledHtml, /Query: &quot;how to browse&quot;/u);
-	assert.match(settledHtml, /Search results aren’t kept after the script settles\./u);
+	assert.match(settledHtml, /Search results from this script aren’t saved in the conversation\./u);
 	const success = searchCall(
 		{ kind: "object", value: { query: "guide" } },
 		{
@@ -247,8 +258,8 @@ await test("search cards render safe links, notes, and completion-only settlemen
 	const html = render(h(searchCard.detail, { call: success }));
 	assert.match(html, /role="list"/u);
 	assert.match(html, /Exa notice/u);
-	assert.match(html, /Search results were truncated to fit the context budget\./u);
-	assert.match(html, /Full search output saved to \/tmp\/search-output\.txt\./u);
+	assert.match(html, /Only part of the search response is shown\./u);
+	assert.match(html, /The full search results were saved to \/tmp\/search-output\.txt\./u);
 	assert.match(html, /href="https:\/\/example\.org\/page"/u);
 	assert.match(html, /&lt;img&gt;/u);
 	assert.doesNotMatch(html, /user:secret|secret|javascript:|alert\(1\)/u);
@@ -292,20 +303,20 @@ await test("profile names match the shared permissive rule", () => {
 });
 
 await test("profile drafts preserve raw typing and legacy search enable resets to auto", () => {
-	const held = {};
-	assert.deepEqual(ui.editProfileDraft(held, "Work ", "Work", false), {
-		held,
+	const owner = {};
+	assert.deepEqual(ui.editProfileDraft(owner, "Work ", "Work", false), {
+		owner,
 		value: "Work ",
 		base: "Work",
 	});
-	assert.equal(ui.editProfileDraft(held, "Work", "Work", false), undefined);
-	assert.equal(ui.editProfileDraft(held, "Work", "Work Account", false)?.value, "Work");
-	assert.deepEqual(ui.editProfileDraft(held, "Work", "Work", true), {
-		held,
+	assert.equal(ui.editProfileDraft(owner, "Work", "Work", false), undefined);
+	assert.equal(ui.editProfileDraft(owner, "Work", "Work Account", false)?.value, "Work");
+	assert.deepEqual(ui.editProfileDraft(owner, "Work", "Work", true), {
+		owner,
 		value: "Work",
 		base: "Work",
 	});
-	assert.equal(ui.visibleProfileValue(undefined, held, "Work"), "Work");
+	assert.equal(ui.visibleProfileValue(undefined, owner, "Work"), "Work");
 	const legacy = { ...DEFAULTS, disabled: [], searchProvider: "off" as const };
 	assert.equal(webSearchEnabled(legacy), false);
 	const enabled = ui.applyChange(legacy, { tool: "web_search", on: true });
