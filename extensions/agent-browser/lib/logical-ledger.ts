@@ -46,6 +46,7 @@ export class LogicalLedger {
 							? {
 									tabMarker: null,
 									activeFreshSession: null,
+									profileOverrideInventory: null,
 									lastMachineId: local,
 									incrementGeneration: true,
 									pendingCleanup: null,

@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { runCli } from "../../extensions/agent-browser/cli.js";
 import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
+import { darwinAuthWindowProbe } from "../../extensions/agent-browser/lib/darwin-auth-window.js";
 import {
 	buildDirectBrowserFlags,
 	readLiveProcessMarker,
@@ -32,8 +33,10 @@ import {
 } from "../../extensions/agent-browser/lib/process-identity.js";
 import {
 	ensureSharedHost,
+	formatBrowserAuthMessage,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
+	quitBrowserHint,
 	stopSharedHost,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { resolveUpstreamLaunchFlags } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
@@ -914,6 +917,116 @@ setInterval(() => {}, 60_000);
 				false,
 				`aborted startDirectHeadlessHost leaked browser PID ${spawnedPid}`,
 			);
+		},
+	);
+	nodeIt(
+		"unblocks macOS /browser-auth when the last window closes without killing active or unrelated browsers",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-darwin-auth-window-"));
+			tempDirs.push(dir);
+			mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+			const logPath = join(dir, "browser-launches.jsonl");
+			const cdp = await startMockCdpServer();
+			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
+			const env = makeIsolatedTestEnv(dir, {
+				PI_AGENT_BROWSER_BIN: join(dir, "missing-agent-browser"),
+				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+			});
+			const config = {
+				mode: "shared" as const,
+				idleTimeoutMs: 0,
+				executablePath: fakeBrowser,
+			};
+			const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000);"], {
+				stdio: "ignore",
+			});
+			const unrelatedPid = unrelated.pid;
+			assert.ok(typeof unrelatedPid === "number" && unrelatedPid > 0);
+
+			t.mock.method(darwinAuthWindowProbe, "platform", () => "darwin");
+			let windowState: "open" | "none" | "unknown" = "open";
+			const probedPids: number[] = [];
+			t.mock.method(darwinAuthWindowProbe, "probe", async (pid: number) => {
+				probedPids.push(pid);
+				return windowState;
+			});
+
+			try {
+				const auth = await openSharedAuthWindow({
+					config,
+					cwd: dir,
+					env,
+					url: "https://accounts.google.com",
+				});
+				const authPid = auth.pid;
+				assert.ok(typeof authPid === "number" && authPid > 0);
+				const markerFile = join(auth.profileDir, ".pi-auth.json");
+				const firstMarker = expectRecord(JSON.parse(readFileSync(markerFile, "utf8")));
+				const firstLaunchedAt = Number(firstMarker.launchedAt);
+				assert.ok(Number.isFinite(firstLaunchedAt) && firstLaunchedAt > 0);
+
+				// Running /browser-auth a second time while active atomically refreshes the marker (no EEXIST).
+				await sleep(10);
+				const secondAuth = await openSharedAuthWindow({
+					config,
+					cwd: dir,
+					env,
+					url: "https://github.com/login",
+				});
+				assert.equal(secondAuth.pid, authPid);
+				const refreshedMarker = expectRecord(JSON.parse(readFileSync(markerFile, "utf8")));
+				assert.ok(Number(refreshedMarker.launchedAt) >= firstLaunchedAt);
+
+				// Within startup grace window, even a "none" probe must NOT terminate the browser.
+				windowState = "none";
+				const graceMock = t.mock.property(browserTiming, "authWindowGraceMs", 60_000);
+				await assert.rejects(
+					() => ensureSharedHost({ config, cwd: dir, env }),
+					/sign-in window is currently open/iu,
+				);
+				assert.equal(probeProcess(authPid), "live");
+
+				// Past grace: "open" and "unknown" keep the sign-in window blocked and alive.
+				graceMock.mock.restore();
+				t.mock.property(browserTiming, "authWindowGraceMs", 0);
+				for (const state of ["open", "unknown"] as const) {
+					windowState = state;
+					await assert.rejects(
+						() => ensureSharedHost({ config, cwd: dir, env }),
+						process.platform === "darwin"
+							? /sign-in window is currently open.*close the sign-in window or quit the browser \(Cmd\+Q\)/iu
+							: /sign-in window is currently open/iu,
+					);
+					assert.equal(probeProcess(authPid), "live");
+				}
+				const authMessage = formatBrowserAuthMessage(auth, undefined, "shared");
+				if (process.platform === "darwin") {
+					assert.match(
+						quitBrowserHint(),
+						/close the sign-in window or quit the browser \(Cmd\+Q\)/u,
+					);
+					assert.match(authMessage, /close the sign-in window or quit the browser \(Cmd\+Q\)/u);
+				}
+
+				// Past grace with "none" (user closed last window with Cmd+W/red X): releases cleanly and starts host.
+				windowState = "none";
+				const host = await ensureSharedHost({ config, cwd: dir, env });
+				assert.equal(host.port, cdp.port);
+				assert.equal(existsSync(markerFile), false);
+				assert.equal(probeProcess(authPid), "dead");
+				assert.ok(probedPids.includes(authPid));
+				assert.equal(probedPids.includes(unrelatedPid), false);
+				assert.equal(probeProcess(unrelatedPid), "live");
+			} finally {
+				await stopSharedHost({ config, cwd: dir, env }).catch(() => undefined);
+				killLoggedPids(logPath);
+				try {
+					unrelated.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
 		},
 	);
 });

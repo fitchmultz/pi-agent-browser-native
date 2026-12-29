@@ -57,6 +57,8 @@ export interface AgentBrowserLogicalState {
 	readonly mode: LogicalBrowserMode;
 	readonly profile?: string;
 	readonly profileOverride?: string;
+	readonly profileOverrideNamespace?: string;
+	readonly profileOverrideInventory?: string;
 	readonly routeGeneration: number;
 	readonly activeFreshSession?: string;
 	readonly expiredApprovalId?: string;
@@ -73,6 +75,8 @@ export interface LogicalStateUpdate {
 	readonly mode?: LogicalBrowserMode;
 	readonly profile?: string | null;
 	readonly profileOverride?: string | null;
+	readonly profileOverrideNamespace?: string | null;
+	readonly profileOverrideInventory?: string | null;
 	readonly incrementGeneration?: boolean;
 	readonly activeFreshSession?: string | null;
 	readonly expiredApprovalId?: string | null;
@@ -274,6 +278,8 @@ function parseOptionalNested(
 interface ParsedOptionalScalars {
 	readonly profile?: string;
 	readonly profileOverride?: string;
+	readonly profileOverrideNamespace?: string;
+	readonly profileOverrideInventory?: string;
 	readonly activeFreshSession?: string;
 	readonly expiredApprovalId?: string;
 	readonly pendingCleanup?: boolean;
@@ -283,34 +289,30 @@ interface ParsedOptionalScalars {
 function parseOptionalScalars(
 	record: Record<string, unknown>,
 ): { readonly ok: true; readonly fields: ParsedOptionalScalars } | { readonly ok: false } {
-	const profile = parseOptionalStringField(record.profile);
-	const profileOverride = parseOptionalStringField(record.profileOverride);
-	const fresh = parseOptionalStringField(record.activeFreshSession);
-	const expired = parseOptionalStringField(record.expiredApprovalId);
-	const machine = parseOptionalStringField(record.lastMachineId);
+	const entries = [
+		["profile", parseOptionalStringField(record.profile)],
+		["profileOverride", parseOptionalStringField(record.profileOverride)],
+		["profileOverrideNamespace", parseOptionalStringField(record.profileOverrideNamespace)],
+		["profileOverrideInventory", parseOptionalStringField(record.profileOverrideInventory)],
+		["activeFreshSession", parseOptionalStringField(record.activeFreshSession)],
+		["expiredApprovalId", parseOptionalStringField(record.expiredApprovalId)],
+		["lastMachineId", parseOptionalStringField(record.lastMachineId)],
+	] as const;
 	const validCleanup =
 		record.pendingCleanup === undefined || typeof record.pendingCleanup === "boolean";
-	if (
-		!profile.ok ||
-		!profileOverride.ok ||
-		!fresh.ok ||
-		!expired.ok ||
-		!machine.ok ||
-		!validCleanup
-	) {
+	if (!validCleanup || entries.some(([, parsed]) => !parsed.ok)) {
 		return { ok: false };
 	}
-	return {
-		ok: true,
-		fields: {
-			...(profile.value !== undefined ? { profile: profile.value } : {}),
-			...(profileOverride.value !== undefined ? { profileOverride: profileOverride.value } : {}),
-			...(fresh.value !== undefined ? { activeFreshSession: fresh.value } : {}),
-			...(expired.value !== undefined ? { expiredApprovalId: expired.value } : {}),
-			...(record.pendingCleanup === true ? { pendingCleanup: true } : {}),
-			...(machine.value !== undefined ? { lastMachineId: machine.value } : {}),
-		},
-	};
+	const fields: Record<string, string | boolean> = {};
+	for (const [key, parsed] of entries) {
+		if (parsed.ok && parsed.value !== undefined) {
+			fields[key] = parsed.value;
+		}
+	}
+	if (record.pendingCleanup === true) {
+		fields.pendingCleanup = true;
+	}
+	return { ok: true, fields };
 }
 
 export function parseLogicalState(raw: unknown): AgentBrowserLogicalState | undefined {
@@ -377,15 +379,40 @@ function resolveUpdatedRequiredString(
 	return readOptionalNonEmptyString(updateValue) ?? currentValue;
 }
 
+function resolveProfileOverrideFields(
+	current: AgentBrowserLogicalState,
+	update: LogicalStateUpdate,
+): Pick<
+	AgentBrowserLogicalState,
+	"profileOverride" | "profileOverrideNamespace" | "profileOverrideInventory"
+> {
+	const profileOverride = resolveUpdatedOptionalString(
+		update.profileOverride,
+		current.profileOverride,
+	);
+	if (profileOverride === undefined) {
+		return {};
+	}
+	const profileOverrideNamespace = resolveUpdatedOptionalString(
+		update.profileOverrideNamespace,
+		current.profileOverrideNamespace,
+	);
+	const profileOverrideInventory = resolveUpdatedOptionalString(
+		update.profileOverrideInventory,
+		current.profileOverrideInventory,
+	);
+	return {
+		profileOverride,
+		...(profileOverrideNamespace !== undefined ? { profileOverrideNamespace } : {}),
+		...(profileOverrideInventory !== undefined ? { profileOverrideInventory } : {}),
+	};
+}
+
 export function reduceLogicalState(
 	current: AgentBrowserLogicalState,
 	update: LogicalStateUpdate,
 ): AgentBrowserLogicalState {
 	const nextProfile = resolveUpdatedOptionalString(update.profile, current.profile);
-	const nextProfileOverride = resolveUpdatedOptionalString(
-		update.profileOverride,
-		current.profileOverride,
-	);
 	const nextFresh = resolveUpdatedOptionalString(
 		update.activeFreshSession,
 		current.activeFreshSession,
@@ -410,7 +437,7 @@ export function reduceLogicalState(
 		rootId: resolveUpdatedRequiredString(update.rootId, current.rootId),
 		mode: update.mode ?? current.mode,
 		...(nextProfile !== undefined ? { profile: nextProfile } : {}),
-		...(nextProfileOverride !== undefined ? { profileOverride: nextProfileOverride } : {}),
+		...resolveProfileOverrideFields(current, update),
 		routeGeneration: nextGeneration,
 		...(nextFresh !== undefined ? { activeFreshSession: nextFresh } : {}),
 		...(nextExpired !== undefined ? { expiredApprovalId: nextExpired } : {}),
@@ -482,6 +509,8 @@ function logicalStateIdentityEqual(
 		left.mode === right.mode &&
 		left.profile === right.profile &&
 		left.profileOverride === right.profileOverride &&
+		left.profileOverrideNamespace === right.profileOverrideNamespace &&
+		left.profileOverrideInventory === right.profileOverrideInventory &&
 		left.routeGeneration === right.routeGeneration
 	);
 }

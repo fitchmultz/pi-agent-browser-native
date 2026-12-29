@@ -67,8 +67,13 @@ import {
 	recordCommandApproval,
 	runSharedConfirmation,
 	scopedMarkerPath,
-	setSharedProfileSelection,
 } from "./shared-session.js";
+import {
+	readPersistedRootProfile,
+	reconcileClosedProfileSelection,
+	resolveRootProfileSelection,
+	syncRootProfileSelection,
+} from "./root-profile.js";
 import {
 	coalesceFreshVerification,
 	isApprovalResolutionCommand,
@@ -93,6 +98,7 @@ import {
 
 interface CallContext extends BrowserOutputContext {
 	readonly profileOverride: string | undefined;
+	readonly profileExplicit: boolean;
 	readonly profileCleared: boolean;
 	readonly runtime: BrowserToolRuntime;
 	readonly projectTrusted: boolean;
@@ -150,7 +156,22 @@ async function executeSharedClose(ctx: CallContext): Promise<AgentToolResult<Age
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 	});
 	if (closed.closed) {
-		publishBrowserState(ctx, { closed: true });
+		const reconciled = await reconcileClosedProfileSelection({
+			baseRootSession: buildRootSessionName(ctx.rootSessionId),
+			inventory: ctx.inventory,
+			cwd: ctx.cwd,
+			env: ctx.env,
+			closedProfile: ctx.profileOverride,
+			restoredProfile: restoredSharedProfile(
+				ctx.runtime,
+				ctx.sessionId,
+				ctx.rootSessionId,
+				ctx.inventory,
+			),
+			profileExplicit: ctx.profileExplicit,
+			...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+		});
+		publishBrowserState(ctx, { closed: true, ...reconciled });
 	}
 	const rawText = formatSharedCloseRawText(sessionName, closed);
 	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
@@ -458,28 +479,6 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 	);
 }
 
-function resolveProfileSelection(
-	params: AgentBrowserParams,
-	runtime: BrowserToolRuntime,
-	sessionId: string,
-	rootSessionId: string,
-	rootMarker: ReturnType<typeof readLocalSessionMarker>,
-): { readonly profileOverride: string | undefined; readonly profileCleared: boolean } {
-	// Fresh and explicit upstream routes take precedence over any profile override.
-	const hasProfileParam = params.profile !== undefined;
-	const trimmed = params.profile?.trim();
-	const explicitProfile = hasText(trimmed) ? trimmed : undefined;
-	const profileCleared = hasProfileParam && explicitProfile === undefined;
-	if (profileCleared) {
-		return { profileOverride: undefined, profileCleared: true };
-	}
-	const profileOverride =
-		explicitProfile ??
-		restoredSharedProfile(runtime, sessionId, rootSessionId) ??
-		rootMarker?.sharedProfile;
-	return { profileOverride, profileCleared: false };
-}
-
 function buildCallContext(options: {
 	readonly cwd: string;
 	readonly params: AgentBrowserParams;
@@ -510,19 +509,28 @@ function buildCallContext(options: {
 					parsed.namespace,
 				);
 	const freshKey = sessionKey(rootSessionId, inventory);
-	const rootMarker =
+	const baseRootSession = buildRootSessionName(rootSessionId);
+	const readMarker = (profile?: string) =>
 		inventory.socketDir === ""
 			? undefined
 			: readLocalSessionMarker(
-					scopedMarkerPath(buildRootSessionName(rootSessionId), inventory, env),
+					scopedMarkerPath(buildRootSessionName(rootSessionId, profile), inventory, env),
 				);
-	const { profileOverride, profileCleared } = resolveProfileSelection(
-		params,
-		runtime,
-		sessionId,
-		rootSessionId,
-		rootMarker,
-	);
+	const baseRootMarker = readMarker();
+	const { profileOverride, profileExplicit, profileCleared } = resolveRootProfileSelection({
+		profileParam: params.profile,
+		restoredProfile: restoredSharedProfile(runtime, sessionId, rootSessionId, inventory),
+		persistedProfile: readPersistedRootProfile(
+			baseRootSession,
+			inventory,
+			env,
+			baseRootMarker?.sharedProfile,
+		),
+	});
+	const effectiveSharedProfile = (profileOverride ?? config.browser.sharedProfile)?.trim();
+	const rootMarker = hasText(effectiveSharedProfile)
+		? readMarker(effectiveSharedProfile)
+		: baseRootMarker;
 	const fresh = resolveFreshCallState({
 		params,
 		parsed,
@@ -548,7 +556,11 @@ function buildCallContext(options: {
 		runtime,
 		projectTrusted,
 		profileOverride,
+		profileExplicit,
 		profileCleared,
+		...(route.kind === "shared" && hasText(effectiveSharedProfile)
+			? { sharedProfile: effectiveSharedProfile }
+			: {}),
 		parsed,
 		route,
 		params,
@@ -884,23 +896,6 @@ function resolveCallCwd(
 	return cwd;
 }
 
-async function clearProfileSelection(callCtx: CallContext): Promise<void> {
-	if (
-		!callCtx.profileCleared ||
-		callCtx.route.kind === "shared" ||
-		callCtx.parsed.explicitSession !== undefined
-	) {
-		return;
-	}
-	await setSharedProfileSelection(
-		buildRootSessionName(callCtx.rootSessionId),
-		callCtx.cwd,
-		callCtx.env,
-		undefined,
-		callCtx.signal,
-	);
-}
-
 function freshApprovalOutcome(
 	callCtx: CallContext,
 	routed: RoutedRunResult,
@@ -954,7 +949,19 @@ async function executePreparedBrowserCall(
 		if (!(await managedHostReady(ctx))) {
 			return errorToolResult("Browser ownership was not transferred to this worker.", callCtx);
 		}
-		await clearProfileSelection(current);
+		await syncRootProfileSelection({
+			baseRootSession: buildRootSessionName(current.rootSessionId),
+			inventory: current.inventory,
+			cwd: current.cwd,
+			env: current.env,
+			profileOverride: current.profileOverride,
+			profileExplicit: current.profileExplicit,
+			profileCleared: current.profileCleared,
+			isSharedRoute: current.route.kind === "shared",
+			isClose: current.parsed.isClose,
+			explicitSession: current.parsed.explicitSession !== undefined,
+			...(current.signal !== undefined ? { signal: current.signal } : {}),
+		});
 		if (isSharedCloseRoute(current)) {
 			return await executeSharedClose(current);
 		}

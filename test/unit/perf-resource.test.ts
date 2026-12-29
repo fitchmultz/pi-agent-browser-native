@@ -17,6 +17,13 @@ import { basename, join } from "node:path";
 import { once } from "node:events";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { LogicalLedger } from "../../extensions/agent-browser/lib/logical-ledger.js";
+import {
+	clearRootProfileSelectionIfMatches,
+	readRootProfileSelection,
+	syncRootProfileSelection,
+	writeRootProfileSelection,
+} from "../../extensions/agent-browser/lib/root-profile.js";
 import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { buildSync } from "esbuild";
@@ -29,7 +36,10 @@ import {
 	probeProcess,
 	readProcessCreationTimeSync,
 } from "../../extensions/agent-browser/lib/process-identity.js";
-import { planSessionRoute } from "../../extensions/agent-browser/lib/session.js";
+import {
+	buildRootSessionName,
+	planSessionRoute,
+} from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSessionAttachedLocked,
@@ -37,7 +47,11 @@ import {
 	stopSharedHost,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
-import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import {
+	daemonInventory,
+	scopedMarkerPath,
+	sessionPath,
+} from "../../extensions/agent-browser/lib/shared-session.js";
 import {
 	reapDeadSessionsForEnsure,
 	reapDeadTabMarkers,
@@ -497,7 +511,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 	);
 
 	nodeIt(
-		"stops the old host when switching profiles and ignores a stale headed generation",
+		"keeps prior profile socket alive when switching profiles and ignores a stale headed generation on close",
 		async (t) => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-switch-"));
 			tempDirs.push(dir);
@@ -530,6 +544,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			);
 			const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 			const ctx = await createTestToolContext(dir);
+			const sessions: string[] = [];
 			for (const name of ["", "work"]) {
 				const result = await tool.execute(
 					"switch",
@@ -539,11 +554,423 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 					ctx,
 				);
 				assert.equal(result.isError, false);
+				sessions.push(String(result.details.session));
 			}
+			assert.notEqual(sessions[0], sessions[1]);
+			assert.deepEqual(first.closedTargets, []);
+			assert.equal(existsSync(join(profile, "DevToolsActivePort")), true);
+			assert.equal(existsSync(join(work, "DevToolsActivePort")), true);
+
+			// A subagent worker sharing rootSessionId without runtime.ledger inherits "work" from the
+			// persisted root profile selection, and explicit profile="" clears it back to default.
+			const subagentEnv = {
+				...env,
+				PI_SUBAGENT_CHILD: "1",
+				PI_SUBAGENT_ROOT_SESSION_ID: ctx.sessionManager.getSessionId(),
+			};
+			const subagentTool = createBrowserTool(createTestEventsPi(), {}, { env: subagentEnv });
+			const subagentCtx = await createTestToolContext(dir);
+			const staleWorker = createBrowserTool(
+				createTestEventsPi(),
+				{ ledger: new LogicalLedger({}) },
+				{ env: subagentEnv },
+			);
+			const seededStale = await staleWorker.execute(
+				"seed-stale",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(seededStale.isError, false);
+			assert.equal(seededStale.details.session, sessions[1]);
+
+			const inherited = await subagentTool.execute(
+				"subagent-inherit",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(inherited.isError, false);
+			assert.equal(inherited.details.session, sessions[1]);
+
+			const cleared = await tool.execute(
+				"clear-profile",
+				{ args: ["get", "title"], profile: "" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(cleared.isError, false);
+			assert.equal(cleared.details.session, sessions[0]);
+
+			// An inherited call (no explicit profile) with stale ledger state must NOT recreate the
+			// cleared root profile sidecar on disk for other subagents.
+			const staleCall = await staleWorker.execute(
+				"stale-inherited",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(staleCall.isError, false);
+			assert.equal(staleCall.details.session, sessions[1]);
+
+			const afterClear = await subagentTool.execute(
+				"subagent-after-clear",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(afterClear.isError, false);
+			assert.equal(afterClear.details.session, sessions[0]);
+
+			// Closing the default unprofiled session (closedProfile === undefined) must NOT clear a
+			// selected named profile ("work").
+			await tool.execute(
+				"reselect-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			const baseRootSession = buildRootSessionName(ctx.sessionManager.getSessionId());
+			const inv = daemonInventory(dir, env);
+			assert.equal(readRootProfileSelection(baseRootSession, inv, env), "work");
+			await clearRootProfileSelectionIfMatches({
+				baseRootSession,
+				inventory: inv,
+				cwd: dir,
+				env,
+				closedProfile: undefined,
+			});
+			assert.equal(readRootProfileSelection(baseRootSession, inv, env), "work");
+			const stillWork = await subagentTool.execute(
+				"subagent-still-work",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(stillWork.isError, false);
+			assert.equal(stillWork.details.session, sessions[1]);
+
+			// Scoped --namespace inventory clears legacy baseRootMarker.sharedProfile via inventoryEnv,
+			// and selecting/closing a new profile never resurrects stale legacy baseRootMarker.sharedProfile.
+			const nsInv = daemonInventory(dir, env, "scoped-ns");
+			const nsBasePath = scopedMarkerPath(baseRootSession, nsInv, env);
+			writeSessionMarker(nsBasePath, {
+				sessionName: baseRootSession,
+				owners: [process.pid],
+				daemonOnly: true,
+				sharedProfile: "legacy-work",
+			});
+			await syncRootProfileSelection({
+				baseRootSession,
+				inventory: nsInv,
+				cwd: dir,
+				env,
+				profileOverride: "personal",
+				profileExplicit: true,
+				profileCleared: false,
+				isSharedRoute: true,
+				isClose: false,
+				explicitSession: false,
+			});
+			assert.equal(readSessionMarker(nsBasePath)?.sharedProfile, undefined);
+			assert.equal(readRootProfileSelection(baseRootSession, nsInv, env), "personal");
+
+			// Even if a stale legacy sharedProfile ("legacy-work") coexists with a "personal" sidecar,
+			// closing "personal" clears BOTH so "legacy-work" can never resurrect.
+			writeSessionMarker(nsBasePath, {
+				sessionName: baseRootSession,
+				owners: [process.pid],
+				daemonOnly: true,
+				sharedProfile: "legacy-work",
+			});
+			writeRootProfileSelection(baseRootSession, nsInv, env, "personal");
+			const clearedPersonal = await clearRootProfileSelectionIfMatches({
+				baseRootSession,
+				inventory: nsInv,
+				cwd: dir,
+				env,
+				closedProfile: "personal",
+			});
+			assert.equal(clearedPersonal, true);
+			assert.equal(readRootProfileSelection(baseRootSession, nsInv, env), undefined);
+			assert.equal(readSessionMarker(nsBasePath)?.sharedProfile, undefined);
+
+			// Explicit profile="" under scoped --namespace inventory also clears legacy sharedProfile.
+			writeSessionMarker(nsBasePath, {
+				sessionName: baseRootSession,
+				owners: [process.pid],
+				daemonOnly: true,
+				sharedProfile: "legacy-ns",
+			});
+			await syncRootProfileSelection({
+				baseRootSession,
+				inventory: nsInv,
+				cwd: dir,
+				env,
+				profileOverride: undefined,
+				profileExplicit: false,
+				profileCleared: true,
+				isSharedRoute: true,
+				isClose: false,
+				explicitSession: false,
+			});
+			assert.equal(readSessionMarker(nsBasePath)?.sharedProfile, undefined);
+
+			// Explicit close on default profile closes first and ignores its stale headed hold,
+			// while keeping the isolated "work" profile host alive.
+			await tool.execute("switch", { args: ["close"], profile: "" }, undefined, undefined, ctx);
 			assert.deepEqual(first.closedTargets, ["T2"]);
 			assert.equal(existsSync(join(profile, "DevToolsActivePort")), false);
 			assert.equal(existsSync(join(work, "DevToolsActivePort")), true);
-			await tool.execute("switch", { args: ["close"] }, undefined, undefined, ctx);
+
+			// Closing "work" on a ledger-backed worker clears ledger.current.profileOverride and
+			// the "work" sidecar so its next unprofiled call routes back to default instead of
+			// resurrecting closed "work".
+			const ledgerWorkerLedger = new LogicalLedger({});
+			const ledgerWorker = createBrowserTool(
+				createTestEventsPi(),
+				{ ledger: ledgerWorkerLedger },
+				{ env: subagentEnv },
+			);
+			const openWork = await ledgerWorker.execute(
+				"ledger-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(openWork.details.session, sessions[1]);
+			assert.equal(ledgerWorkerLedger.current?.profileOverride, "work");
+			assert.equal(readRootProfileSelection(baseRootSession, inv, env), "work");
+			await ledgerWorker.execute(
+				"ledger-close-work",
+				{ args: ["close"], profile: "work" },
+				undefined,
+				undefined,
+				subagentCtx,
+			);
+			assert.equal(ledgerWorkerLedger.current.profileOverride, undefined);
+			assert.equal(readRootProfileSelection(baseRootSession, inv, env), undefined);
+			assert.equal(existsSync(join(work, "DevToolsActivePort")), false);
+		},
+	);
+
+	nodeIt(
+		"preserves active profile on unrelated close and scopes restored profile overrides per daemon inventory",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-ledger-profile-scope-"));
+			tempDirs.push(dir);
+			const tracker = createSharedFixtureTracker();
+			t.after(tracker.cleanup);
+			const workCdp = await tracker.startMockCdpServer();
+			const personalCdp = await tracker.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...(await tracker.fakeRootEnv(dir, join(dir, "calls"), workCdp.port)),
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing"),
+			});
+			const workDir = join(dir, "profiles", "work");
+			const personalDir = join(dir, "profiles", "personal");
+			for (const [profilePath, port] of [
+				[workDir, workCdp.port],
+				[personalDir, personalCdp.port],
+			] as const) {
+				mkdirSync(profilePath, { recursive: true });
+				writeFileSync(
+					join(profilePath, "DevToolsActivePort"),
+					`${port}\n/devtools/browser/fixture\n`,
+				);
+			}
+			const ledger = new LogicalLedger({});
+			const tool = createBrowserTool(createTestEventsPi(), { ledger }, { env });
+			const ctx = await createTestToolContext(dir);
+			const rootSessionId = ctx.sessionManager.getSessionId();
+			const baseRootSession = buildRootSessionName(rootSessionId);
+			const workSession = buildRootSessionName(rootSessionId, "work");
+			const personalSession = buildRootSessionName(rootSessionId, "personal");
+			const workMarker = sessionPath(workSession, dir, env);
+			const personalMarker = sessionPath(personalSession, dir, env);
+
+			// Case 1: attach "personal", switch to "work", then explicitly close live "personal"
+			// -> close actually tears down "personal" while keeping "work" selected and alive.
+			const seedPersonal = await tool.execute(
+				"seed-personal",
+				{ args: ["get", "title"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(seedPersonal.isError, false);
+			assert.equal(existsSync(personalMarker), true);
+
+			const onWork = await tool.execute(
+				"select-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(onWork.isError, false);
+			assert.equal(onWork.details.session, workSession);
+			assert.equal(existsSync(workMarker), true);
+			assert.equal(ledger.current?.profileOverride, "work");
+
+			const closePersonal = await tool.execute(
+				"close-unrelated-personal",
+				{ args: ["close"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(closePersonal.isError, false);
+			assert.equal(existsSync(personalMarker), false);
+			assert.equal(existsSync(join(personalDir, "DevToolsActivePort")), false);
+			assert.equal(existsSync(workMarker), true);
+			assert.equal(existsSync(join(workDir, "DevToolsActivePort")), true);
+			assert.equal(ledger.current.profileOverride, "work");
+			const stillWork = await tool.execute(
+				"unprofiled-still-work",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(stillWork.isError, false);
+			assert.equal(stillWork.details.session, workSession);
+
+			// Case 2: re-attach "personal" as active, then explicitly close live "work"
+			// -> close actually tears down "work" while keeping "personal" selected and alive.
+			writeFileSync(
+				join(personalDir, "DevToolsActivePort"),
+				`${personalCdp.port}\n/devtools/browser/fixture\n`,
+			);
+			const onPersonal = await tool.execute(
+				"select-personal",
+				{ args: ["get", "title"], profile: "personal" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(onPersonal.isError, false);
+			assert.equal(onPersonal.details.session, personalSession);
+			assert.equal(existsSync(personalMarker), true);
+			assert.equal(ledger.current.profileOverride, "personal");
+
+			const closeWork = await tool.execute(
+				"close-unrelated-work",
+				{ args: ["close"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(closeWork.isError, false);
+			assert.equal(existsSync(workMarker), false);
+			assert.equal(existsSync(join(workDir, "DevToolsActivePort")), false);
+			assert.equal(existsSync(personalMarker), true);
+			assert.equal(existsSync(join(personalDir, "DevToolsActivePort")), true);
+			assert.equal(ledger.current.profileOverride, "personal");
+			const stillPersonal = await tool.execute(
+				"unprofiled-still-personal",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(stillPersonal.isError, false);
+			assert.equal(stillPersonal.details.session, personalSession);
+
+			// Case 3: cross-namespace and cross-socketDir inventory scoping — selecting "work" in
+			// inventory A must NOT override inventory B's persisted "personal" sidecar, and returning
+			// to inventory A still uses "work".
+			writeFileSync(
+				join(workDir, "DevToolsActivePort"),
+				`${workCdp.port}\n/devtools/browser/fixture\n`,
+			);
+			const sharedRuntime = { ledger };
+			const envNsA = { ...env, AGENT_BROWSER_NAMESPACE: "ns-a" };
+			const envNsB = { ...env, AGENT_BROWSER_NAMESPACE: "ns-b" };
+			const toolNsA = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envNsA });
+			const toolNsB = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envNsB });
+			writeRootProfileSelection(baseRootSession, daemonInventory(dir, envNsB), envNsB, "personal");
+
+			const nsAWork = await toolNsA.execute(
+				"ns-a-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(nsAWork.isError, false);
+			assert.equal(nsAWork.details.session, workSession);
+			assert.equal(ledger.current.profileOverride, "work");
+			assert.equal(ledger.current.profileOverrideNamespace, "ns-a");
+
+			const nsBUnprofiled = await toolNsB.execute(
+				"ns-b-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(nsBUnprofiled.isError, false);
+			assert.equal(nsBUnprofiled.details.session, personalSession);
+
+			const backToNsA = await toolNsA.execute(
+				"ns-a-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(backToNsA.isError, false);
+			assert.equal(backToNsA.details.session, workSession);
+
+			const envSockA = { ...env, AGENT_BROWSER_SOCKET_DIR: join(dir, "sock-a") };
+			const envSockB = { ...env, AGENT_BROWSER_SOCKET_DIR: join(dir, "sock-b") };
+			const toolSockA = createBrowserTool(createTestEventsPi(), sharedRuntime, { env: envSockA });
+			writeRootProfileSelection(
+				baseRootSession,
+				daemonInventory(dir, envSockB),
+				envSockB,
+				"personal",
+			);
+			const sockAWork = await toolSockA.execute(
+				"sock-a-work",
+				{ args: ["get", "title"], profile: "work" },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(sockAWork.isError, false);
+			assert.equal(sockAWork.details.session, workSession);
+			assert.ok(ledger.current.profileOverrideInventory !== undefined);
+
+			// Reconstructing a brand-new runtime from the persisted ledger still keeps the override
+			// scoped to sock-a so sock-b uses its own persisted "personal" sidecar.
+			const rebuiltLedger = new LogicalLedger({});
+			rebuiltLedger.current = ledger.current;
+			const rebuiltSockB = createBrowserTool(
+				createTestEventsPi(),
+				{ ledger: rebuiltLedger },
+				{ env: envSockB },
+			);
+			const sockBUnprofiled = await rebuiltSockB.execute(
+				"sock-b-unprofiled",
+				{ args: ["get", "title"] },
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(sockBUnprofiled.isError, false);
+			assert.equal(sockBUnprofiled.details.session, personalSession);
 		},
 	);
 

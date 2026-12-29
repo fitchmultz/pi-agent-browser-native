@@ -39,6 +39,7 @@ import {
 import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText, sliceUtf8Head } from "../../../src/portable/text.js";
 import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
+import { darwinAuthWindowProbe } from "./darwin-auth-window.js";
 import {
 	type BrowserConfig,
 	detectPreferredBrowserExecutable,
@@ -80,9 +81,10 @@ interface ProcessMarkerRecord {
 	readonly creationTime?: string;
 	readonly executablePath?: string;
 	readonly endpoint?: BrowserEndpoint;
+	readonly launchedAt?: number;
 }
 
-type VerifiedMarker = ProcessMarkerRecord & {
+export type VerifiedMarker = ProcessMarkerRecord & {
 	readonly identity: "match";
 	readonly creationTime: string;
 };
@@ -182,6 +184,9 @@ function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined
 			: {}),
 		...(endpoint === undefined ? {} : { endpoint }),
 		...(typeof raw.executablePath === "string" ? { executablePath: raw.executablePath } : {}),
+		...(typeof raw.launchedAt === "number" && Number.isFinite(raw.launchedAt) && raw.launchedAt > 0
+			? { launchedAt: raw.launchedAt }
+			: {}),
 	};
 }
 
@@ -253,9 +258,10 @@ function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
 			pid: record.pid,
 			creationTime: record.creationTime,
 			executablePath: record.executablePath,
+			...(record.launchedAt !== undefined ? { launchedAt: record.launchedAt } : {}),
 			...record.endpoint,
 		}),
-		{ flag: "wx", mode: 0o600 },
+		{ mode: 0o600 },
 	);
 	try {
 		renameSync(temp, path);
@@ -712,6 +718,10 @@ async function openDirectCleanAuthWindow(options: {
 	];
 	if (options.existingAuth !== undefined) {
 		await spawnDetachedBrowser(options.directBin, authArgs, options.env);
+		writeProcessMarker(authMarkerPath(options.profileDir), {
+			...options.existingAuth,
+			launchedAt: Date.now(),
+		});
 		return {
 			hostSession: options.hostSession,
 			profileDir: options.profileDir,
@@ -739,7 +749,7 @@ async function openDirectCleanAuthWindow(options: {
 					`Cannot verify sign-in browser process (PID ${targetPid}). Quit the browser using this profile, then retry.`,
 				),
 		);
-		writeProcessMarker(markerPath, captured);
+		writeProcessMarker(markerPath, { ...captured, launchedAt: Date.now() });
 		markerWritten = true;
 		return {
 			hostSession: options.hostSession,
@@ -943,6 +953,53 @@ export async function runSharedAuthWindowLocked(options: {
 		};
 	}
 	return launchFallbackAuthWindow({ ...options, url: options.requestedUrl ?? "about:blank" });
+}
+
+function readMarkerMtimeMs(path: string): number | undefined {
+	try {
+		return statSync(path).mtimeMs;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * On macOS, closing the last browser window leaves Chromium running with zero windows, blocking
+ * agent attachment until Cmd+Q. When a verified `/browser-auth` browser is past its startup grace
+ * and confirmed to have no open windows, terminate it cleanly so profile data flushes and the
+ * headless host can start.
+ */
+export async function tryReleaseWindowlessDarwinAuthBrowser(options: {
+	readonly profileDir: string;
+	readonly liveAuth: VerifiedMarker;
+	readonly env: NodeJS.ProcessEnv;
+	readonly stillRunningMessage: string;
+	readonly signal?: AbortSignal;
+}): Promise<boolean> {
+	if (darwinAuthWindowProbe.platform() !== "darwin") {
+		return false;
+	}
+	const authPath = authMarkerPath(options.profileDir);
+	const launchedAt = options.liveAuth.launchedAt ?? readMarkerMtimeMs(authPath);
+	if (launchedAt !== undefined && Date.now() - launchedAt < browserTiming.authWindowGraceMs) {
+		return false;
+	}
+	const state = await darwinAuthWindowProbe.probe(
+		options.liveAuth.pid,
+		options.env,
+		options.signal,
+	);
+	if (state !== "none") {
+		return false;
+	}
+	await terminateMarkedBrowser(
+		authPath,
+		options.liveAuth,
+		PROCESS_EXIT_TIMEOUT_MS,
+		options.stillRunningMessage,
+		options.env,
+	);
+	return true;
 }
 
 export async function startAgentBrowserHostProcess(options: {
