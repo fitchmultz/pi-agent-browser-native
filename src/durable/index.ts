@@ -89,6 +89,9 @@ export function createAgentBrowserStateDoc<T extends DurableStateDocHandle>(
 	});
 }
 function compact(value: string, max: number): string {
+	if (max < 2) {
+		return "";
+	}
 	const safe = redactText(value);
 	let prefix = safe.slice(0, max);
 	while (JSON.stringify(prefix).length > max) {
@@ -146,14 +149,20 @@ export function searchSubject(args: unknown, outcome?: DurableToolOutcome): Json
 	const { query, provider } = parseWebSearchToolArgs(args);
 	const details = isRecord(outcome?.details) ? outcome.details : undefined;
 	const outputPath = nonEmptyString(details?.outputPath);
-	const subject = {
+	const base = {
 		query: "",
 		...(provider !== undefined ? { provider } : {}),
 		...(details?.truncated === true ? { truncated: true } : {}),
-		...(outputPath !== undefined && JSON.stringify(outputPath).length <= 240 ? { outputPath } : {}),
 	};
-	// Leave room under Durable's 1024-char subject limit without shortening spill paths.
-	subject.query = compact(query, 950 - JSON.stringify(subject).length);
+	const subjectLimit = 950;
+	let subject = outputPath === undefined ? base : { ...base, outputPath };
+	let queryRoom = subjectLimit - JSON.stringify(subject).length;
+	if (queryRoom < 2) {
+		subject = base;
+		queryRoom = subjectLimit - JSON.stringify(subject).length;
+	}
+	// The serialized subject already counts the empty query's quotes.
+	subject.query = compact(query, queryRoom + 2);
 	return subject;
 }
 export function createAgentBrowserDurableExtension(

@@ -200,7 +200,7 @@ await test("requires a stable store namespace; exposes configured tools, bounded
 
 await test("nested search subjects keep the truncation flag and only whole spill paths that fit", () => {
 	const args = { query: 'browser "docs" '.repeat(100), provider: "exa" };
-	const outputPath = "/tmp/search-output.txt";
+	const outputPath = `/tmp/${"x".repeat(241)}.txt`;
 	const subject = adapter.searchSubject(args, {
 		structuredOutput: undefined,
 		details: { truncated: true, outputPath },
