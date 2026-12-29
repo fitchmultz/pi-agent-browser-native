@@ -19,7 +19,6 @@ import {
 	useMakeState,
 	useMessages,
 	useOverriddenStart,
-	useWatch,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
 import { ManageRow } from "@earendil-works/pi-roam/v1/web/harness";
@@ -50,7 +49,7 @@ import {
 import { messages } from "./messages.ts";
 
 type Make = MakeProps<BrowserInput>;
-type Settings = ThingSettingsProps<typeof AgentBrowserKind>;
+type Settings = ThingSettingsProps<typeof AgentBrowserKind, typeof FIELDS>;
 type Change = SettingsChange | Static<typeof SwitchChange>;
 type Actions = Record<BrowserSwitch | keyof SettingsChange, Action>;
 type Update = (change: Change) => void;
@@ -62,50 +61,49 @@ type ProfileEditor = {
 };
 
 type ProfileDraft =
-	| { readonly held: object; readonly value: string; readonly base: string }
+	| { readonly owner: object; readonly value: string; readonly base: string }
 	| undefined;
 
 export function visibleProfileValue(
 	draft: ProfileDraft,
-	held: object,
+	owner: object,
 	sharedProfile: string,
 ): string {
-	return draft?.held === held ? draft.value : sharedProfile;
+	return draft?.owner === owner ? draft.value : sharedProfile;
 }
 
 export function editProfileDraft(
-	held: object,
+	owner: object,
 	next: string,
 	sharedProfile: string,
 	pending: boolean,
 ): ProfileDraft {
 	return !pending && next === sharedProfile
 		? undefined
-		: { held, value: next, base: sharedProfile };
+		: { owner, value: next, base: sharedProfile };
 }
 
 export function settleProfileDraft(
 	current: ProfileDraft,
-	held: object,
+	owner: object,
 	saved: boolean,
 	submitted: string | undefined,
 	live: string | undefined,
 ): ProfileDraft {
 	const match = saved ? submitted : live;
-	return current?.held === held && current.value === match ? undefined : current;
+	return current?.owner === owner && current.value === match ? undefined : current;
 }
 
 function staleProfileDraft(
 	draft: ProfileDraft,
-	held: object,
-	sharedProfile: string | undefined,
+	owner: object,
+	sharedProfile: string,
 	pending: boolean,
 ): boolean {
 	return (
 		draft !== undefined &&
-		draft.held === held &&
+		draft.owner === owner &&
 		!pending &&
-		sharedProfile !== undefined &&
 		draft.base !== sharedProfile &&
 		profileName(draft.value) === sharedProfile
 	);
@@ -192,16 +190,14 @@ export function BrowserSettings({
 
 function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">) {
 	const [draft, setDraft] = useState<ProfileDraft>();
-	const read = held.can.read;
-	const disabled = useWatch(read?.disabled);
-	const defaultMode = useWatch(read?.defaultMode);
-	const sharedProfile = useWatch(read?.sharedProfile);
+	const { disabled, defaultMode, sharedProfile, searchProvider } = held.data;
 	const latestProfile = useRef(sharedProfile);
 	useLayoutEffect(() => {
 		latestProfile.current = sharedProfile;
 	}, [sharedProfile]);
-	const searchProvider = useWatch(read?.searchProvider);
 	const edit = readOnly ? undefined : held.can.edit;
+	// The settings snapshot changes with every value; a draft belongs to the edit grant.
+	const draftOwner = edit ?? held.plain;
 	const actions: Actions = {
 		browser: useAction(held),
 		web_search: useAction(held),
@@ -212,16 +208,8 @@ function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">
 	};
 	const profileAction = actions.sharedProfile;
 	const [dismissedProfileError, setDismissedProfileError] = useState<string>();
-	if (staleProfileDraft(draft, held, sharedProfile, profileAction.pending)) {
+	if (staleProfileDraft(draft, draftOwner, sharedProfile, profileAction.pending)) {
 		setDraft(undefined);
-	}
-	if (
-		!disabled ||
-		defaultMode === undefined ||
-		sharedProfile === undefined ||
-		searchProvider === undefined
-	) {
-		return null;
 	}
 	const profileError =
 		profileAction.error !== undefined && profileAction.error === dismissedProfileError
@@ -236,17 +224,17 @@ function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">
 			actions={shownActions}
 			edit={edit}
 			draft={{
-				value: visibleProfileValue(draft, held, sharedProfile),
+				value: visibleProfileValue(draft, draftOwner, sharedProfile),
 				edit: (next) => {
 					if (profileAction.error !== undefined) {
 						setDismissedProfileError(profileAction.error);
 					}
-					setDraft(editProfileDraft(held, next, sharedProfile, profileAction.pending));
+					setDraft(editProfileDraft(draftOwner, next, sharedProfile, profileAction.pending));
 				},
 				started: () => setDismissedProfileError(undefined),
 				settled: (saved) => {
 					const live = latestProfile.current;
-					setDraft((current) => settleProfileDraft(current, held, saved, draft?.value, live));
+					setDraft((current) => settleProfileDraft(current, draftOwner, saved, draft?.value, live));
 				},
 			}}
 			input={{ disabled, defaultMode, sharedProfile, searchProvider }}

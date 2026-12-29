@@ -17,9 +17,15 @@ import {
 	collectedByKey,
 	collectedByPlugin,
 	contribute,
+	createLanguage,
 	defineFacet,
+	type IdOf,
 	type InterfaceRef,
+	memoryLinkPair,
+	type PiRoamPrincipal,
 	type RefState,
+	Translations,
+	translationsFacet,
 	type Watchable,
 	type Writable,
 	until,
@@ -52,6 +58,7 @@ import {
 	ThingHarnessParts,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import * as web from "@earendil-works/pi-roam/v1/web";
+import { ThingPages } from "@earendil-works/pi-roam/v1/web/kit";
 import type {
 	CardCall,
 	Label,
@@ -65,6 +72,7 @@ import {
 	AgentBrowserKind as Kind,
 	BROWSER_SWITCHES,
 	DEFAULTS,
+	FIELDS,
 	messages,
 } from "../../roam/contract.ts";
 import { browserResult } from "../../src/env/browser-result.ts";
@@ -74,7 +82,10 @@ import server, { AgentBrowserStore } from "../../roam/server.ts";
 import * as ui from "../../roam/settings.tsx";
 import { forTranscript, searchAvailable } from "../../roam/worker.ts";
 import { installedTool } from "../../node_modules/@earendil-works/pi-roam/dist/plugins/harness/installed-tool.js";
-import { heldOf } from "../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/access.js";
+import {
+	heldStoreOf,
+	paramsKey,
+} from "../../node_modules/@earendil-works/pi-roam/dist/src/api/v1/web/held-store.js";
 
 // Node has no CSS loader. Keep the real card components and Elanor markup in these server renders.
 const hooks = registerHooks({
@@ -88,6 +99,7 @@ const hooks = registerHooks({
 const { browserCard, searchCard } = await import("../../roam/tool-cards.tsx").finally(() =>
 	hooks.deregister(),
 );
+const { default: browserWeb } = await import("../../roam/web.tsx");
 
 const root = fileURLToPath(new URL("../../roam/", import.meta.url));
 const name = "fitchmultz.agent-browser";
@@ -837,7 +849,7 @@ await test("settled nested browser approval keeps its pending approval card", as
 	)?.value;
 	assert.ok(entry && entry.kind === Kind.name && browserPart(entry.part));
 	const part = entry.part;
-	const render = await page(t);
+	const { render } = await page(t);
 	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
 		const here = await ctx.get(Workspace, { workspace });
 		const objects = {
@@ -894,15 +906,15 @@ await test("settled nested browser approval keeps its pending approval card", as
 		};
 		const toolCall: ToolCall = { ...nested, output: "", images: [], diagnostics: [] };
 		const label = browserCard.describe(nested);
-		assert.equal(words(label), "Approval requested: click");
-		assert.notEqual(words(label), "Clicked element");
+		assert.equal(words(label), "Waiting for approval to run “click”");
+		assert.notEqual(words(label), "Clicked an element");
 		assert.equal(browserCard.hasResult(toolCall), true);
 		assert.equal(
 			words(browserCard.describe({ ...nested, subject: { command: "click" } })),
-			"Clicked element",
+			"Clicked an element",
 		);
 		const html = render(h(browserCard.callDetail, { call: nested }));
-		assert.match(html, /Approval requested/u);
+		assert.match(html, /Waiting for approval/u);
 		assert.match(html, /Action: click/u);
 		assert.match(html, /confirm approval-3/u);
 		assert.match(html, /did not run/u);
@@ -1294,18 +1306,18 @@ await test("localized card headlines never expose form data, references, approva
 			"Opening docs.example.com",
 			"Opened docs.example.com",
 		],
-		[["click", "@e3"], "Clicking element", "Clicked element"],
+		[["click", "@e3"], "Clicking an element", "Clicked an element"],
 		[
 			["--headed", "--timeout", "5000", "fill", "@e1", "sensitive"],
 			"Filling a field",
 			"Filled a field",
 		],
-		[["snapshot"], "Inspecting page", "Inspected page"],
-		[["screenshot"], "Taking screenshot", "Took screenshot"],
+		[["snapshot"], "Inspecting the page", "Inspected the page"],
+		[["screenshot"], "Taking a screenshot", "Took a screenshot"],
 		[["read", "https://example.com"], "Reading example.com", "Read example.com"],
-		[["close"], "Closing browser tab", "Closed browser tab"],
-		[["confirm", "private"], "Confirming browser action", "Confirmed browser action"],
-		[["deny", "private"], "Denying browser action", "Denied browser action"],
+		[["close"], "Closing a browser tab", "Closed a browser tab"],
+		[["confirm", "private"], "Confirming a browser action", "Confirmed a browser action"],
+		[["deny", "private"], "Denying a browser action", "Denied a browser action"],
 	] as const) {
 		const call = card({ kind: "object", value: { args: [...args] } });
 		assert.equal(words(browserCard.running(call)), running);
@@ -1319,24 +1331,31 @@ await test("localized card headlines never expose form data, references, approva
 		card({ kind: "object", value: { args: ["open", null], query: 42 } }),
 		card({ kind: "object", value: { args: ["constructor"] } }),
 	]) {
-		assert.equal(words(browserCard.describe(malformed)), "Used browser");
+		assert.equal(words(browserCard.describe(malformed)), "Used the browser");
 		assert.equal(words(searchCard.describe(malformed)), "Searched the web");
 	}
 });
 
 async function page(t: TestContext) {
-	const host = createHost({ onError: (error) => assert.fail(error.kind) });
+	type Server = Extract<PiRoamPrincipal, { kind: "server" }>;
+	const host = createHost<Server>({ onError: (error) => assert.fail(error.kind) });
 	t.after(() => host.close(context));
 	// Read what the settings form hands to Roam's row tokens, without a browser layout engine.
-	const rows = hostFacet((target, self) => {
+	const rows = hostFacet<Server>((target, self) => {
 		target.serve(web.Components, {
 			compose: (table, ctx) =>
 				collectedByKey(table, (item) => item.token.name, ctx.report.bind(ctx)),
+		});
+		target.serve(ThingPages, {
+			compose: (table, ctx) => collectedByKey(table, (item) => item.kind, ctx.report.bind(ctx)),
 		});
 		self.contribute(web.Components, [
 			web.componentOf(web.RowHeading, ({ children }) => h("h3", null, children)),
 			web.componentOf(web.RowList, ({ children }) => h("ul", null, children)),
 			web.componentOf(web.CheckRow, ({ label, checked, onChange }) =>
+				h("li", { "data-checked": checked, "data-editable": onChange !== undefined }, label),
+			),
+			web.componentOf(web.SwitchRow, ({ label, checked, onChange }) =>
 				h("li", { "data-checked": checked, "data-editable": onChange !== undefined }, label),
 			),
 			web.componentOf(web.ChoiceRow, ({ name: label, current, onChoose }) =>
@@ -1357,12 +1376,45 @@ async function page(t: TestContext) {
 			),
 		]);
 	});
-	assert.deepEqual((await host.load([{ name: "test.rows", facet: rows }], context)).failed, []);
-	return (children: ReactNode) => renderToStaticMarkup(h(HostProvider, { host }, children));
+	const { failed } = await host.load(
+		[
+			{ name: "test.rows", facet: rows },
+			{ name: "chord.translations", facet: translationsFacet() },
+			{ name, facet: hostFacet<Server>(browserWeb.setup) },
+		],
+		context,
+	);
+	assert.deepEqual(failed, []);
+	return {
+		host,
+		render: (children: ReactNode) =>
+			renderToStaticMarkup(h(HostProvider<Server>, { host }, children)),
+	};
 }
 
+await test("the web facet registers a complete German catalog", async (t) => {
+	const { host } = await page(t);
+	const { value } = await host.registry(Translations, context);
+	const catalogs = value.catalogs.get(messages.namespace);
+	const en = catalogs?.get("en")?.value.messages;
+	const de = catalogs?.get("de")?.value.messages;
+	assert.ok(en && de);
+	assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+
+	const german = messages.in(createLanguage("de", value, (report) => assert.fail(report.kind)));
+	assert.equal(german("profile"), "Profilname");
+	assert.equal(
+		german.render(messages.message("approvalFor", "click")),
+		"Wartet auf Freigabe für „click“",
+	);
+	assert.equal(german("browserRuns", 2, "first"), "Browser 2-mal verwendet");
+	assert.equal(german("searchRuns", 1, "first"), "Einmal im Web gesucht");
+	assert.equal(german("searchRuns", 1, "later"), "einmal im Web gesucht");
+	assert.equal(german("searchingFor", "Wetter Berlin"), "Sucht im Web nach „Wetter Berlin“");
+});
+
 await test("search cards use only HTTP links, escape snippets, and keep approval details below their badge", async (t) => {
-	const render = await page(t);
+	const { render } = await page(t);
 	const dir = await fixture(t);
 	const call = card({ kind: "object", value: { args: ["open", "https://example.org/guide"] } });
 	const results = [
@@ -1459,7 +1511,7 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 	const approval = render(
 		h(browserCard.callDetail, { call: { ...call, details: bounded.details } }),
 	);
-	assert.match(approval, /Approval requested/u);
+	assert.match(approval, /Waiting for approval/u);
 	assert.match(approval, /Action: click/u);
 	assert.match(approval, /confirm approval-3/u);
 	assert.match(approval, /did not run/u);
@@ -1486,22 +1538,22 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 });
 
 await test("make form honors prefill, switches, blocked controls, and shared-only profile editing", async (t) => {
-	const render = await page(t);
+	const { render } = await page(t);
 	const props = { workspace: kit.ids.workspace("test"), blocked: false, onState: () => {} };
 	const start = render(h(ui.BrowserMake, props));
-	assert.match(start, /Shared profile name: Default profile/u);
+	assert.match(start, /Profile name: Default profile/u);
 	const draft = { value: "work", edit: () => {} };
 	const input = { sharedProfile: "work" };
 	const profile = (pending: boolean) => {
 		const actions = { sharedProfile: { pending, error: undefined } };
 		return render(h(ui.Profile, { input, actions, draft, update: () => {} }));
 	};
-	assert.match(profile(true), /Shared profile name: work.*aria-busy="true".*Save/u);
+	assert.match(profile(true), /Profile name: work.*aria-busy="true".*Save/u);
 	assert.doesNotMatch(profile(false), /Save/u);
 	assert.match(start, /data-checked="true" data-editable="true">Browser/u);
 	assert.match(start, /data-editable="true">Auto/u);
 	const blocked = render(h(ui.BrowserMake, { ...props, blocked: true }));
-	assert.match(blocked, /data-value="true">Shared profile name: Default/u);
+	assert.match(blocked, /data-value="true">Profile name: Default/u);
 	assert.doesNotMatch(blocked, /inert|data-input="true"/u);
 	const prefill = render(
 		h(ui.BrowserMake, {
@@ -1511,9 +1563,9 @@ await test("make form honors prefill, switches, blocked controls, and shared-onl
 		}),
 	);
 	assert.match(prefill, /aria-busy="true"/u);
-	assert.doesNotMatch(prefill, /Shared profile name|data-editable="true"/u);
+	assert.doesNotMatch(prefill, /Profile name|data-editable="true"/u);
 	assert.match(prefill, /data-checked="false" data-editable="false">Web search/u);
-	assert.match(prefill, /data-current="true" data-editable="false">Fresh isolated session/u);
+	assert.match(prefill, /data-current="true" data-editable="false">Start fresh each session/u);
 	assert.doesNotMatch(prefill, /Brave/u);
 });
 
@@ -1532,30 +1584,66 @@ await test("profile drafts follow their browser and preserve edits made while sa
 	assert.equal(ui.settleProfileDraft(draft, a, true, "work-draft", "work"), undefined);
 });
 
-await test("editable and read-only settings render live values and isolate browser drafts", async (t) => {
-	const { n } = await world(t);
-	const render = await page(t);
-	const person = await n.person("Reader");
-	const keys = new Set<string | null>();
-	for (const sharedProfile of ["one", "two"]) {
-		const workspace = await n.workspace(kit.ids.session(sharedProfile));
-		const thing = await n.thingIn(workspace, sharedProfile, { ...DEFAULTS, sharedProfile });
-		await n.holding(person, workspace, thing, async (ref) => {
-			const held = heldOf(Kind.contract, ref, ref.granted, [], "", [], { last: undefined });
-			assert.ok(isBrowserHeld(held));
-			const rows = ui.BrowserSettings({ held, thing, readOnly: true });
+await test(
+	"the registered settings render saved values on the first ready hold and remount between Browser things",
+	{ timeout: 5000 },
+	async (t) => {
+		const { n, workspace } = await world(t);
+		const { host, render } = await page(t);
+		const person = await n.person("Editor");
+		const [client, serverLink] = memoryLinkPair();
+		n.host.accept(serverLink, { principal: person }, context);
+		host.connect(client, { principal: { kind: "server" } }, context);
+
+		const { value: pages } = await host.registry(ThingPages, context);
+		const Settings = pages.get(Kind.name)?.value.settings;
+		assert.ok(Settings);
+		const store = heldStoreOf(host);
+		const keys = new Set<string | null>();
+		function CaptureSettingsKey(params: { workspace: typeof workspace; thing: IdOf<typeof Kind> }) {
+			const hold = web.useHeld(Kind.contract, params, FIELDS);
+			assert.equal(hold.kind, "ready");
+			const rows = ui.BrowserSettings({ held: hold.held, thing: params.thing, readOnly: false });
 			assert.ok(isValidElement(rows));
 			keys.add(rows.key);
-			assert.ok(render(rows).includes('data-value="true">Shared profile name: ' + sharedProfile));
-			const editable = render(h(ui.BrowserSettings, { held, thing, readOnly: false }));
-			assert.ok(editable.includes('data-input="true">Shared profile name: ' + sharedProfile));
-			assert.match(editable, /data-editable="true">Auto/u);
-		});
-	}
-	assert.equal(keys.size, 2);
-});
-function isBrowserHeld(
-	value: ReturnType<typeof heldOf>,
-): value is Parameters<typeof ui.BrowserSettings>[0]["held"] {
-	return "read" in value.can;
-}
+			return null;
+		}
+		const other = await n.workspace(kit.ids.session("other-browser"));
+		for (const [where, sharedProfile] of [
+			[workspace, "work"],
+			[other, "home"],
+		] as const) {
+			const thing = await n.thingIn(where, sharedProfile, {
+				...DEFAULTS,
+				disabled: ["browser"],
+				sharedProfile,
+				searchProvider: "brave",
+			});
+			const params = { workspace: where, thing };
+			// Preload only the reference for SSR. The registered Settings part chooses which fields to read.
+			const take = store.take(Kind.contract, params, paramsKey(params));
+			assert.equal(take.kind, "held");
+			try {
+				await until(
+					take.ref.state,
+					(state) => state.kind !== "loading",
+					withAbortSignal(t.signal, context),
+				);
+				assert.equal(take.ref.state.value.kind, "live");
+				const readonly = render(h(Settings, { ...params, readOnly: true, kept: null }));
+				assert.ok(readonly.includes(`data-value="true">Profile name: ${sharedProfile}`));
+				assert.match(readonly, /data-checked="false" data-editable="false">Browser/u);
+				assert.match(readonly, /data-current="true" data-editable="false">Reuse a saved profile/u);
+				assert.match(readonly, /data-editable="false">Brave/u);
+				const editable = render(h(Settings, { ...params, readOnly: false, kept: null }));
+				assert.ok(editable.includes(`data-input="true">Profile name: ${sharedProfile}`));
+				assert.match(editable, /data-editable="true">Brave/u);
+				render(h(CaptureSettingsKey, params));
+			} finally {
+				take.give();
+				store.drain();
+			}
+		}
+		assert.equal(keys.size, 2);
+	},
+);

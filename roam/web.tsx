@@ -1,7 +1,7 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { PublicIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
-import { AgentBrowserKind, messages } from "./contract.ts";
+import { AgentBrowserKind, FIELDS, messages } from "./contract.ts";
 import { BrowserMake, BrowserSettings } from "./settings.tsx";
 import { browserCard, searchCard } from "./tool-cards.tsx";
 
@@ -12,7 +12,7 @@ export default defineFacet((_host, self) => {
 		views: [],
 		configuration: true,
 		make: { component: BrowserMake },
-		settings: { component: BrowserSettings },
+		settings: { component: BrowserSettings, read: FIELDS },
 		hiddenLine: messages.message("hiddenLine"),
 	});
 	toolCard(self, "agent_browser", browserCard);
