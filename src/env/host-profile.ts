@@ -8,15 +8,16 @@ import type { BrowserFetcher } from "../portable/env-types.js";
 import { isRecord } from "../portable/schemas.js";
 import { redactText } from "../portable/redact.js";
 import { readResponseData } from "../portable/tab-sync.js";
+import { sanitizeDisplayText, sliceUtf8Head } from "../portable/text.js";
 import { combineSignals, type Machine } from "./browser-process.js";
 import { join, resolveTargetPath, targetHome, unwrap } from "./files.js";
+import { isNotFoundError } from "./locks.js";
 import { hash } from "./markers.js";
 
 const DEVTOOLS_PORT = "DevToolsActivePort";
 const CDP_CLOSE_STATUSS = new Set([404, 410]);
 export interface Host {
 	readonly profileDir: string;
-	readonly profileKey: string;
 	readonly session: string;
 	readonly config: BrowserConfig;
 }
@@ -50,13 +51,19 @@ async function canonicalMachinePath(machine: Machine, absolute: string): Promise
 	let candidate = absolute;
 	while (true) {
 		const canonical = await env.canonicalPath(candidate, context);
-		if (canonical.ok && canonical.value.length > 0) {
+		context.abortSignal?.throwIfAborted();
+		if (canonical.ok) {
+			if (canonical.value.length === 0) {
+				throw new Error("Browser profile canonical path is empty.");
+			}
 			if (suffix.length === 0) {
 				return canonical.value;
 			}
 			return await join(env, context, canonical.value, ...suffix);
 		}
-		context.abortSignal?.throwIfAborted();
+		if (!isNotFoundError(canonical.error.code)) {
+			throw new Error(canonical.error.message);
+		}
 		const next = parentPath(candidate);
 		if (next === undefined) {
 			break;
@@ -77,29 +84,21 @@ export async function hostFor(
 	profile?: string,
 ): Promise<Host> {
 	const { env, context, cwd } = machine;
-	const home = await targetHome(env, context, machine.homeDir, machine.envVars);
-	let rawProfileDir: string;
-	if (profile !== undefined) {
-		rawProfileDir = await join(
-			env,
-			context,
-			root,
-			"profiles",
-			canonicalProfileDirectoryName(profile),
-		);
-	} else {
-		const sharedProfileDir = nonEmptyString(config.sharedProfileDir);
-		rawProfileDir =
-			sharedProfileDir !== undefined
-				? await resolveTargetPath(env, context, cwd, sharedProfileDir, home)
-				: await join(env, context, root, "profile");
-	}
+	const sharedProfileDir =
+		profile === undefined ? nonEmptyString(config.sharedProfileDir) : undefined;
+	const home =
+		sharedProfileDir?.startsWith("~") === true
+			? await targetHome(env, context, machine.homeDir, machine.envVars)
+			: undefined;
+	const rawProfileDir =
+		profile === undefined
+			? (sharedProfileDir ?? (await join(env, context, root, "profile")))
+			: await join(env, context, root, "profiles", canonicalProfileDirectoryName(profile));
 	const absolute = await resolveTargetPath(env, context, cwd, rawProfileDir, home);
 	const canonical = await canonicalMachinePath(machine, absolute);
 	assertIsolatedProfileDirPath(absolute, canonical);
 	return {
 		profileDir: absolute,
-		profileKey: canonical,
 		session: "pi-shared-browser-" + hash(canonical + ":" + env.id),
 		config,
 	};
@@ -126,7 +125,7 @@ export async function readEndpoint(
 	const { env, context } = machine;
 	const file = await env.readTextFile(await join(env, context, profileDir, DEVTOOLS_PORT), context);
 	if (!file.ok) {
-		if (file.error.code === "not_found" || file.error.code === "ENOENT") {
+		if (isNotFoundError(file.error.code)) {
 			return undefined;
 		}
 		throw new Error(file.error.message);
@@ -191,12 +190,14 @@ export async function verify(
 	endpoint: string,
 ): Promise<"match" | "mismatch" | "dead" | "inconclusive"> {
 	try {
+		machine.context.abortSignal?.throwIfAborted();
 		if (!machine.fetcher) {
 			return "inconclusive";
 		}
 		const info: unknown = await (
 			await request(machine.fetcher, endpoint, "version", machine.context.abortSignal)
 		).json();
+		machine.context.abortSignal?.throwIfAborted();
 		const url = isRecord(info) ? endpointUrl(info.webSocketDebuggerUrl) : undefined;
 		if (url === undefined) {
 			return "inconclusive";
@@ -214,8 +215,10 @@ export async function verify(
 
 const CLI_DIAGNOSTIC_LIMIT = 240;
 export function boundedDiagnostic(text: string): string {
-	const safe = redactText(text).replace(/\s+/gu, " ").trim();
-	return safe.length > CLI_DIAGNOSTIC_LIMIT ? safe.slice(0, CLI_DIAGNOSTIC_LIMIT - 1) + "…" : safe;
+	const safe = redactText(sanitizeDisplayText(text, true).toWellFormed());
+	return Buffer.byteLength(safe) > CLI_DIAGNOSTIC_LIMIT
+		? sliceUtf8Head(safe, CLI_DIAGNOSTIC_LIMIT - Buffer.byteLength("…")) + "…"
+		: safe;
 }
 export function cliFailureDetail(
 	proc: {

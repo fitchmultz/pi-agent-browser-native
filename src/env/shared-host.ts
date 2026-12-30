@@ -2,6 +2,7 @@ import { isRecord } from "../portable/schemas.js";
 import { parseJsonSafe, readResponseData } from "../portable/tab-sync.js";
 import { cleanupMachine, combineSignals, run, type Machine } from "./browser-process.js";
 import { join } from "./files.js";
+import { isNotFoundError } from "./locks.js";
 import {
 	type Host,
 	boundedDiagnostic,
@@ -43,24 +44,7 @@ export interface HostLaunchTracker {
 	readonly onLaunched: (host: LaunchedHost) => void;
 	readonly onCleaned: () => void;
 }
-function ownsLaunchedHost(marker: Marker, session: string, endpoint: string | undefined): boolean {
-	if (endpoint !== undefined) {
-		return marker.endpoint === endpoint;
-	}
-	return (marker.profileKey ?? marker.hostSession) === session;
-}
-function ownsLiveHost(
-	marker: Marker,
-	session: string,
-	endpoint: string | undefined,
-	profileDir: string | undefined,
-): boolean {
-	return (
-		ownsLaunchedHost(marker, session, endpoint) ||
-		marker.hostSession === session ||
-		(profileDir !== undefined && marker.profileDir === profileDir)
-	);
-}
+const MANAGED_HOST_SESSION = /^pi-shared-browser-[a-f0-9]{20}$/u;
 async function removeActivePortIfMatching(
 	machine: Machine,
 	profileDir: string,
@@ -84,18 +68,26 @@ async function closeUnusedHost(
 	const machine = cleanupMachine(address.machine, lockSignal);
 	const scoped = { ...address, machine };
 	const { profileDir, configPath } = launched;
+	const ownsHost = (marker: Marker): boolean => {
+		if (checkSelf && launchedEndpoint !== undefined) {
+			return marker.endpoint === launchedEndpoint;
+		}
+		return (
+			(launchedEndpoint === undefined
+				? (marker.profileKey ?? marker.hostSession) === session
+				: marker.endpoint === launchedEndpoint) ||
+			marker.hostSession === session ||
+			(profileDir !== undefined && marker.profileDir === profileDir)
+		);
+	};
 	if (checkSelf) {
-		const self = await current(scoped);
-		if (
-			self &&
-			self.leases.length > 0 &&
-			ownsLiveHost(self, session, launchedEndpoint, profileDir)
-		) {
+		const self = await current(scoped, { preserveOwner: false });
+		if (self && self.leases.length > 0 && ownsHost(self)) {
 			return;
 		}
 	}
 	const { live } = await profilePeers(scoped, session, launchedEndpoint);
-	if (live.some(({ marker }) => ownsLiveHost(marker, session, launchedEndpoint, profileDir))) {
+	if (live.some(({ marker }) => ownsHost(marker))) {
 		return;
 	}
 	await closeDaemon(machine, session, undefined, configPath);
@@ -170,25 +162,43 @@ interface FailedLaunch {
 	readonly marker: Marker;
 	readonly session: string;
 	readonly profileDir: string;
+	readonly endpoint?: string;
 	readonly configPath?: string;
 	readonly inventory: InventoryLease;
 	readonly sessionLock: SessionLease;
 	readonly tracker?: HostLaunchTracker;
 }
 async function cleanupFailedLaunch(failed: FailedLaunch): Promise<void> {
-	const { address, marker, session, profileDir, configPath, inventory, sessionLock, tracker } =
-		failed;
-	if (inventory.signal.aborted || sessionLock.signal.aborted) {
+	const {
+		address,
+		marker,
+		session,
+		profileDir,
+		endpoint,
+		configPath,
+		inventory,
+		sessionLock,
+		tracker,
+	} = failed;
+	const signal = combineSignals(inventory.signal, sessionLock.signal);
+	const lostLock = () => signal?.aborted === true;
+	if (lostLock()) {
 		return;
 	}
 	try {
-		await closeUnusedHost(address, session, inventory.signal, undefined, false, {
+		await closeUnusedHost(address, session, signal, endpoint, false, {
 			profileDir,
 			...(configPath !== undefined ? { configPath } : {}),
 		});
-		tracker?.onCleaned();
 	} catch {
+		if (lostLock()) {
+			return;
+		}
 		marker.hostSession = session;
+		marker.profileDir = profileDir;
+		marker.profileKey = session;
+	}
+	if (!lostLock()) {
 		tracker?.onCleaned();
 	}
 }
@@ -209,6 +219,7 @@ async function launch(
 		...(configPath !== undefined ? { configPath } : {}),
 	};
 	tracker?.onLaunched(launched);
+	let endpoint: string | undefined;
 	try {
 		await removeActivePort(machine, profileDir);
 		const proc = await run(
@@ -223,11 +234,13 @@ async function launch(
 		if (launchFailed(proc, envelope)) {
 			throw new Error(launchFailureMessage(proc, envelope));
 		}
-		const endpoint = await readEndpoint(machine, profileDir);
+		endpoint = await readEndpoint(machine, profileDir);
+		if (endpoint !== undefined) {
+			tracker?.onLaunched({ ...launched, endpoint });
+		}
 		if (endpoint === undefined || (await verify(machine, endpoint)) !== "match") {
 			throw new Error("Could not verify the shared browser's CDP endpoint. Retry the call.");
 		}
-		tracker?.onLaunched({ ...launched, endpoint });
 		return endpoint;
 	} catch (error) {
 		await cleanupFailedLaunch({
@@ -235,6 +248,7 @@ async function launch(
 			marker,
 			session,
 			profileDir,
+			...(endpoint !== undefined ? { endpoint } : {}),
 			...(configPath !== undefined ? { configPath } : {}),
 			inventory,
 			sessionLock,
@@ -304,6 +318,7 @@ async function resolveExistingEndpoint(
 			},
 		).catch(() => undefined);
 	}
+	delete marker.endpoint;
 	clearTargets(marker);
 	return undefined;
 }
@@ -430,7 +445,7 @@ async function readDaemonPidEntry(
 	const path = await join(env, context, data.socketDir, session + ".pid");
 	const file = await env.readTextFile(path, context);
 	if (!file.ok) {
-		if (file.error.code === "not_found" || file.error.code === "ENOENT") {
+		if (isNotFoundError(file.error.code)) {
 			return undefined;
 		}
 		throw new Error("Browser PID check inconclusive. Retry the command.");
@@ -452,7 +467,7 @@ async function daemonPidStamp(
 	const { env, context } = machine;
 	const stamp = await env.fileInfo(entry.path, context);
 	if (!stamp.ok) {
-		if (stamp.error.code === "not_found" || stamp.error.code === "ENOENT") {
+		if (isNotFoundError(stamp.error.code)) {
 			return undefined;
 		}
 		throw new Error("Browser daemon timestamp check inconclusive. Retry the command.");
@@ -717,7 +732,7 @@ async function closeHost(
 	status: "dead" | "match" | "mismatch",
 ): Promise<CloseStatus> {
 	const { profileDir, configPath } = marker;
-	if (/^pi-shared-browser-[a-f0-9]{20}$/u.test(hostSession)) {
+	if (MANAGED_HOST_SESSION.test(hostSession)) {
 		if (status !== "match") {
 			await closeDaemon(machine, hostSession, undefined, configPath);
 			return "closed";
@@ -726,8 +741,11 @@ async function closeHost(
 		if (active === false) {
 			return "closed";
 		}
-		if (active !== true || !(await ownsEndpoint(machine, hostSession, endpoint, configPath))) {
+		if (active !== true) {
 			return "inconclusive";
+		}
+		if (!(await ownsEndpoint(machine, hostSession, endpoint, configPath))) {
+			return "closed";
 		}
 		await closeDaemon(machine, hostSession, undefined, configPath);
 		if (profileDir !== undefined) {
@@ -800,17 +818,30 @@ async function closeExpiredPeerHost(
 	if (hostSession === undefined || hostSession === marker.hostSession || survivors.length > 0) {
 		return;
 	}
-	const sameSession = live.some(({ marker: owner }) => owner.hostSession === hostSession);
-	const liveOwnsProfile =
-		sameSession ||
-		(peer.profileDir !== undefined &&
-			live.some(({ marker: owner }) => owner.profileDir === peer.profileDir));
-	let closedHost = false;
-	if (!sameSession) {
-		await closeDaemon(machine, hostSession, undefined, peer.configPath);
-		closedHost = true;
+	const liveOwnsProfile = live.some(
+		({ marker: owner }) =>
+			owner.hostSession === hostSession ||
+			(peer.profileDir !== undefined && owner.profileDir === peer.profileDir),
+	);
+	if (liveOwnsProfile || !MANAGED_HOST_SESSION.test(hostSession)) {
+		return;
 	}
-	if (closedHost && !liveOwnsProfile && peer.profileDir !== undefined) {
+	const active =
+		endpoint === undefined ||
+		(await sessionActive(machine, hostSession, undefined, peer.configPath));
+	if (active === undefined) {
+		throw new Error("Shared browser ownership check was inconclusive. Retry the call.");
+	}
+	if (active) {
+		if (
+			endpoint !== undefined &&
+			!(await ownsEndpoint(machine, hostSession, endpoint, peer.configPath))
+		) {
+			return;
+		}
+		await closeDaemon(machine, hostSession, undefined, peer.configPath);
+	}
+	if (peer.profileDir !== undefined) {
 		await removeActivePortIfMatching(machine, peer.profileDir, endpoint);
 	}
 }

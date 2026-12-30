@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir, readdir, readFile, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
@@ -22,12 +22,21 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import * as adapter from "../../src/durable/index.js";
 import { canReattach, reportsUnexpectedLaunch } from "../../src/portable/tab-sync.js";
 import { parseArgv } from "../../src/portable/argv.js";
+import { plan, runSession } from "../../src/env/browser-session.js";
+import { boundedDiagnostic, hostFor, verify } from "../../src/env/host-profile.js";
+import { withLock } from "../../src/env/locks.js";
+import { cleanupOrphanedHost, daemonIdentity, ensureHost } from "../../src/env/shared-host.js";
 import {
 	current,
 	DURABLE_TABS_DIR,
 	hash,
+	heartbeat,
 	markerAddress,
+	otherMarkers,
+	pendingCleanupPeers,
 	withInventory,
+	type Marker,
+	type SessionLease,
 } from "../../src/env/markers.js";
 
 const fixtures = await mkdtemp(join(tmpdir(), "piab-durable-"));
@@ -64,6 +73,7 @@ class Remote extends NodeExecutionEnv {
 
 	readonly tabs = new Set<string>();
 	readonly endpoint = "ws://127.0.0.1:9888/devtools/browser/fixture";
+	cdpUrl = this.endpoint;
 	readonly closed: string[] = [];
 	readonly profileRoot: string;
 	readonly context;
@@ -144,7 +154,7 @@ class Remote extends NodeExecutionEnv {
 			return ok({ targetId });
 		}
 		if (argv.includes("cdp-url")) {
-			return ok({ cdpUrl: this.endpoint });
+			return ok({ cdpUrl: this.cdpUrl });
 		}
 		if (argv.includes("info")) {
 			return ok({ active: true, pid: 1234, socketDir: this.cwd });
@@ -513,6 +523,59 @@ await test("a failed --omit-command batch still tracks opened tabs, screenshots,
 	assert.equal(r.getLogicalState()?.approval?.tabAction, "close");
 });
 
+await test("a batch-level vanished tab does not erase the replacement opened in that batch", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	env.tabs.delete("T1");
+	env.tabs.add("replacement");
+	env.response = () =>
+		result(
+			{
+				success: false,
+				code: "tab_gone",
+				data: { results: [{ index: 0, success: true, result: { targetId: "replacement" } }] },
+			},
+			1,
+		);
+	assert.equal((await r.executeBrowser({ args: ["batch", "tab new"] }, env.context)).isError, true);
+	const marker = await liveMarker(env, await r.resolveRootId(1));
+	assert.equal(marker?.targetId, "replacement");
+	assert.deepEqual(marker.ownedTargetIds, ["replacement"]);
+});
+
+await test("a parked attachment does not publish an attached daemon stamp", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	const root = await r.resolveRootId(1);
+	await writeFile(join(env.cwd, root + ".pid"), "1234");
+	const processRunner: adapter.BrowserProcessRunner = {
+		run: (machine, options, ctx) =>
+			options.argv.includes("--cdp")
+				? Promise.resolve(
+						ok({
+							confirmation_required: true,
+							confirmation_id: "attach",
+							action: "tab_new",
+						}),
+					)
+				: env.runner.run(machine, options, ctx),
+	};
+	success(
+		await r.executeBrowser(
+			{ args: ["get", "title"] },
+			{
+				...env.context,
+				capabilities: { ...env.context.capabilities, processRunner },
+			},
+		),
+	);
+	const marker = await liveMarker(env, root);
+	assert.equal(marker?.pendingApproval?.id, "attach");
+	assert.equal(marker.attachedBy, undefined);
+	assert.equal(marker.daemonStamp, undefined);
+});
+
 await test("approval replay is daemon-bound and uncertain confirmation preserves the pending command", async (t) => {
 	const env = new Remote(await temp(t));
 	const r = runtime(t, { env: { AGENT_BROWSER_SOCKET_DIR: env.cwd } });
@@ -537,7 +600,12 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 		result: {
 			id: "abc",
 			success: true,
-			data: { confirmation_required: true, confirmation_id: "abc", action: "navigate" },
+			data: {
+				confirmation_required: true,
+				confirmation_id: "abc",
+				action: "navigate",
+				targetId: "",
+			},
 		},
 	});
 	const confirm = () => r.executeBrowser({ args: ["confirm", "abc"] }, env.context);
@@ -546,6 +614,9 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 	env.refuse = false;
 	env.response = () => ({ ...nested, timedOut: true });
 	assert.ok((await confirm()).isError);
+	assert.equal(r.getLogicalState()?.approval?.id, "abc");
+	env.response = () => result({ success: true, error: "No pending confirmation" });
+	await confirm();
 	assert.equal(r.getLogicalState()?.approval?.id, "abc");
 	env.response = () => nested;
 	success(await confirm());
@@ -557,6 +628,7 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 	});
 	assert.equal(r.getLogicalState()?.expiredApprovalId, undefined);
 	assert.equal(r.getLogicalState()?.tabMarker?.tabCount, 1);
+	assert.deepEqual((await liveMarker(env, await r.resolveRootId(1)))?.ownedTargetIds, ["T1"]);
 	env.tabs.add("approved");
 	env.response = () =>
 		ok({
@@ -573,7 +645,7 @@ await test("approval replay is daemon-bound and uncertain confirmation preserves
 	await utimes(pidPath, new Date(0), new Date(0));
 	assert.match(plain(await confirm()), /No pending confirmation/u);
 	assert.equal(r.getLogicalState()?.approval, undefined);
-	assert.equal(env.calls.filter((c) => c.argv.includes("confirm")).length, 3);
+	assert.equal(env.calls.filter((c) => c.argv.includes("confirm")).length, 4);
 });
 
 await test("fresh approval cleanup survives a machine move and a dead daemon", async (t) => {
@@ -609,6 +681,51 @@ await test("fresh approval cleanup survives a machine move and a dead daemon", a
 	env.response = () => ok({ denied: true, action: "click" });
 	success(await fresh(["deny", "fresh-id"]));
 	assert.equal(r.getLogicalState()?.expiredApprovalId, undefined);
+});
+
+await test("auto-connect ignores the executable configured for browser launches", async (t) => {
+	const env = new Remote(await temp(t));
+	const config = join(env.cwd, "config.json");
+	await writeFile(config, JSON.stringify({ browser: { executablePath: "/launch-only" } }));
+	const r = runtime(t, { mode: "auto-connect", env: { PI_AGENT_BROWSER_CONFIG: config } });
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	const command = env.calls.find(({ argv }) => argv.includes("title"));
+	assert.ok(command);
+	assert.ok(command.argv.includes("--auto-connect"));
+	assert.ok(command.argv.includes("--pin-tab"));
+	assert.ok(!command.argv.includes("--executable-path"));
+});
+
+await test("approval discovery releases the inventory lock before probing CDP", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	const root = await r.resolveRootId(1);
+	await writeFile(join(env.cwd, root + ".pid"), "1234");
+	env.response = () =>
+		ok({ confirmation_required: true, confirmation_id: "pending", action: "click" });
+	success(await r.executeBrowser({ args: ["click", "@e1"] }, env.context));
+	env.response = () => ok({ denied: true, action: "click" });
+	let firstProbe = true;
+	const fetcher: adapter.BrowserFetcher = async (input, init) => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (firstProbe && url.endsWith("/json/version")) {
+			firstProbe = false;
+			await assert.rejects(readdir(join(env.directory, hash(env.id) + ".lock")), {
+				code: "ENOENT",
+			});
+		}
+		return env.fetcher(input, init);
+	};
+	success(
+		await r.executeBrowser(
+			{ args: ["deny", "pending"] },
+			{
+				...env.context,
+				capabilities: { ...env.context.capabilities, fetcher },
+			},
+		),
+	);
+	assert.equal(firstProbe, false);
 });
 
 await test("explicit close targets the root only; peer pins and retryable cleanup protect live hosts", async (t) => {
@@ -671,6 +788,16 @@ await test("leased disposal after an inconclusive close releases all owned tabs"
 });
 await test("simultaneous owners attach once; heartbeat, an expired verified owner, and PID reuse are fenced", async (t) => {
 	const env = new Remote(await temp(t));
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const published = Promise.withResolvers<boolean>();
+	const rename = env.renameFile.bind(env);
+	t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+		const moved = await rename(...args);
+		if (moved.ok && args[1].includes(".hb-")) {
+			published.resolve(true);
+		}
+		return moved;
+	});
 	const a = runtime(t, { leaseTtlMs: 600, ownerPid: 44, ownerCreationTime: "old" });
 	const b = runtime(t);
 	const call = (r: ReturnType<typeof runtime>) =>
@@ -684,7 +811,8 @@ await test("simultaneous owners attach once; heartbeat, an expired verified owne
 	assert.equal(env.next, 1);
 	const path = await env.marker();
 	const before = await readFile(path, "utf8");
-	await delay(750);
+	t.mock.timers.tick(750);
+	await published.promise;
 	assert.equal(await readFile(path, "utf8"), before);
 	assert.ok((await readdir(env.directory)).some((name) => name.includes(".hb-")));
 	await b.dispose();
@@ -769,6 +897,8 @@ await test("a failed host launch retains the daemon for disposal when immediate 
 	assert.equal(env.hostCloses, 1);
 	const marker: unknown = JSON.parse(await readFile(await env.marker(), "utf8"));
 	assert.ok(adapter.isRecord(marker) && typeof marker.hostSession === "string");
+	assert.equal(marker.profileKey, marker.hostSession);
+	assert.equal(marker.profileDir, join(env.profileRoot, "profile"));
 	env.timeoutDaemonClose = false;
 	env.launchError = false;
 	success(await r.executeBrowser({ args: ["get", "title"], profile: "next" }, env.context));
@@ -787,6 +917,15 @@ await test("a dead endpoint cannot retire a host daemon leased by another root",
 	assert.equal((await r.executeBrowser({ args }, env.context)).isError, true);
 	assert.equal(env.hostCloses, 0);
 });
+await test("a stale endpoint is cleared from the marker even when the replacement fails", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	env.dead = true;
+	env.launchError = true;
+	assert.equal((await r.executeBrowser({ args: ["get", "title"] }, env.context)).isError, true);
+	assert.equal((await liveMarker(env, await r.resolveRootId(1)))?.endpoint, undefined);
+});
 await test("a failed initial probe and a confirmed dead browser both release their host daemon", async (t) => {
 	for (const dead of [false, true]) {
 		const env = new Remote(await temp(t));
@@ -794,6 +933,11 @@ await test("a failed initial probe and a confirmed dead browser both release the
 		env.refuse = !dead;
 		const call = await r.executeBrowser({ args: ["get", "title"] }, env.context);
 		assert.equal(call.isError, !dead);
+		if (!dead) {
+			await assert.rejects(readFile(join(env.profileRoot, "profile", "DevToolsActivePort")), {
+				code: "ENOENT",
+			});
+		}
 		env.dead = dead;
 		await r.dispose();
 		assert.equal(env.hostCloses, 1);
@@ -823,8 +967,18 @@ await test("root dispatch serializes across runtimes and preserves a newly parke
 	await writeFile(join(env.cwd, (await a.resolveRootId(1)) + ".pid"), "1234");
 	const click = a.executeBrowser({ args: ["click", "@e1"] }, execution);
 	await entered.promise;
+	const waiting = Promise.withResolvers<boolean>();
+	const rootLock = join(env.directory, (await a.resolveRootId(1)) + "." + hash(env.id) + ".lock");
+	const rename = env.renameFile.bind(env);
+	t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+		const moved = await rename(...args);
+		if (args[1] === rootLock && !moved.ok) {
+			waiting.resolve(true);
+		}
+		return moved;
+	});
 	const fill = b.executeBrowser({ args: ["fill", "@e2", "text"] }, env.context);
-	await delay(60);
+	await waiting.promise;
 	unblock.resolve(true);
 	success(await click);
 	assert.match(plain(await fill), /confirmation_required/u);
@@ -854,6 +1008,222 @@ async function liveMarker(env: Remote, root: string) {
 	);
 	return current(address);
 }
+async function markerFixture(env: Remote, sessionName: string, properties: Partial<Marker> = {}) {
+	const machine = { env, context, cwd: env.cwd, processRunner: env.runner, fetcher: env.fetcher };
+	const address = await markerAddress(machine, env.profileRoot, sessionName, sessionName, "owner");
+	const marker = {
+		machineId: env.id,
+		rootId: sessionName,
+		sessionName,
+		ownerInstanceId: "owner",
+		leases: [],
+		ownedTargetIds: [],
+		...properties,
+	} satisfies Marker;
+	await mkdir(address.directory, { recursive: true });
+	await writeFile(address.path, JSON.stringify(marker));
+	return { address, marker };
+}
+
+await test("confirmation refuses a colliding foreign slot and reports known expiry without a local slot", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address, marker } = await markerFixture(env, "approval-root");
+	const { machine, rootId } = address;
+	await writeFile(join(env.cwd, rootId + ".pid"), "1234");
+	const approval = { id: "abc", action: "click", machineId: env.id };
+	const identity = await daemonIdentity(machine, marker);
+	assert.ok(identity);
+	await writeFile(
+		address.path,
+		JSON.stringify({ ...marker, pendingApproval: { ...approval, ...identity } }),
+	);
+	const params = { args: ["confirm", approval.id] };
+	const call = { machine, parsed: parseArgv(params.args), params, rootId };
+	const config = { mode: "profile", idleTimeoutMs: 1000 } as const;
+	const initial = adapter.createInitialLogicalState({ sessionNamespace: "fixture", rootId });
+	const run = (logicalState: adapter.AgentBrowserLogicalState) =>
+		runSession({
+			...call,
+			config,
+			address,
+			onLeaseAcquired() {},
+			plan: plan(call, config),
+			logicalState,
+			profileRoot: env.profileRoot,
+		});
+	await assert.rejects(
+		run({
+			...initial,
+			approval: { ...approval, sessionName: "a-different-session" },
+		}),
+		/expired.*Deny it/u,
+	);
+	await rm(await env.marker());
+	await assert.rejects(
+		run({ ...initial, expiredApprovalId: approval.id }),
+		/expired.*Retry the original/u,
+	);
+	assert.ok(!env.calls.some(({ argv }) => argv.includes("confirm")));
+});
+
+await test("losing a lock during failed launch cleanup leaves the orphan tracked", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address: initial, marker } = await markerFixture(env, "orphan");
+	const session = "pi-shared-browser-" + hash("failed-launch");
+	const profileDir = join(env.profileRoot, "profile");
+	const host = { session, profileDir, config: { mode: "shared", idleTimeoutMs: 1000 } } as const;
+	const controller = new AbortController();
+	const sessionLock: SessionLease = {
+		kind: "session",
+		fence: 1,
+		signal: controller.signal,
+		assertOwned: () => Promise.resolve(),
+		nextSeq: () => 1,
+	};
+	let cleanupAttempts = 0;
+	const processRunner: adapter.BrowserProcessRunner = {
+		run: (envArg, options, ctx) => {
+			if (options.argv.includes("close") && ++cleanupAttempts === 1) {
+				controller.abort();
+				return Promise.resolve({ ...ok({}), aborted: true });
+			}
+			return env.runner.run(envArg, options, ctx);
+		},
+	};
+	const address = { ...initial, machine: { ...initial.machine, processRunner } };
+	env.refuse = true;
+	const launches: Parameters<typeof cleanupOrphanedHost>[1][] = [];
+	await withInventory(address, async (inventory) => {
+		await assert.rejects(
+			ensureHost(address, host, marker, inventory, sessionLock, {
+				onLaunched(launched) {
+					launches.push(launched);
+				},
+				onCleaned() {
+					launches.length = 0;
+				},
+			}),
+			/Could not verify/u,
+		);
+	});
+	assert.equal(cleanupAttempts, 1);
+	const tracked = launches.at(-1);
+	assert.equal(tracked?.endpoint, env.endpoint);
+	await cleanupOrphanedHost(address, tracked);
+	assert.equal(cleanupAttempts, 2);
+});
+
+await test("orphan cleanup ignores stale endpoint claims and an expired self lease", async (t) => {
+	const env = new Remote(await temp(t));
+	const session = "pi-shared-browser-" + hash("host");
+	const profileDir = join(env.profileRoot, "profile");
+	await mkdir(profileDir, { recursive: true });
+	const portFile = join(profileDir, "DevToolsActivePort");
+	await writeFile(portFile, "9888\n/devtools/browser/fixture");
+	const previous = "ws://127.0.0.1:9888/devtools/browser/previous";
+	const launched = { session, profileDir, endpoint: env.endpoint };
+	const { address } = await markerFixture(env, "self", {
+		endpoint: env.endpoint,
+		profileDir,
+		hostSession: session,
+		leases: [{ id: "owner", expiresAt: 1 }],
+	});
+	const { address: peer, marker } = await markerFixture(env, "peer", {
+		endpoint: env.endpoint,
+		profileDir,
+		hostSession: session,
+		leases: [{ id: "live", expiresAt: Date.now() + 60_000 }],
+	});
+	await cleanupOrphanedHost(address, launched);
+	assert.equal(env.hostCloses, 0);
+	await writeFile(peer.path, JSON.stringify({ ...marker, endpoint: previous }));
+	await cleanupOrphanedHost(address, launched);
+	assert.equal(env.hostCloses, 1);
+	await assert.rejects(readFile(portFile), { code: "ENOENT" });
+});
+
+await test("a verified host ownership mismatch completes close without touching the successor", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	env.cdpUrl = "ws://127.0.0.1:9888/devtools/browser/successor";
+	success(await r.executeBrowser({ args: ["close"] }, env.context));
+	assert.equal(env.hostCloses, 0);
+	assert.deepEqual(await env.markerFiles(), []);
+	assert.equal(r.getLogicalState()?.pendingCleanup, undefined);
+});
+
+await test("expired peer cleanup does not close an active daemon at a different endpoint", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	const active = await liveMarker(env, await r.resolveRootId(1));
+	assert.ok(active?.profileKey !== undefined);
+	const expired = "pi-shared-browser-" + hash("expired");
+	const { address } = await markerFixture(env, "expired", {
+		hostSession: expired,
+		profileKey: active.profileKey,
+		endpoint: "ws://127.0.0.1:9888/devtools/browser/old",
+	});
+	await r.dispose();
+	assert.ok(env.calls.some(({ argv }) => argv.includes(expired) && argv.includes("cdp-url")));
+	assert.ok(!env.calls.some(({ argv }) => argv.includes(expired) && argv.includes("close")));
+	assert.equal(await current(address), undefined);
+	assert.equal(env.hostCloses, 1);
+});
+
+await test("profile canonicalization only ascends missing paths and avoids unneeded home lookups", async (t) => {
+	const env = new Remote(await temp(t));
+	const machine = { env, context, cwd: env.cwd };
+	const selected = join(env.cwd, "configured");
+	const calls: string[] = [];
+	const absolute = env.absolutePath.bind(env);
+	t.mock.method(env, "absolutePath", async (...args: Parameters<typeof absolute>) => {
+		calls.push(args[0]);
+		return absolute(...args);
+	});
+	let error = "ENOENT";
+	let base = env.cwd;
+	t.mock.method(env, "canonicalPath", async (path: string) =>
+		path === selected
+			? { ok: false, error: { code: error, message: error } }
+			: { ok: true, value: base },
+	);
+	const config = { mode: "shared", idleTimeoutMs: 1000, sharedProfileDir: selected } as const;
+	const host = await hostFor(machine, env.profileRoot, config);
+	assert.equal(host.profileDir, selected);
+	assert.deepEqual(calls, [selected]);
+	for (const code of ["permission_denied", "EACCES", "EPERM", "ELOOP"]) {
+		error = code;
+		await assert.rejects(hostFor(machine, env.profileRoot, config), { message: code });
+	}
+	error = "ENOENT";
+	base = "";
+	await assert.rejects(hostFor(machine, env.profileRoot, config), /canonical path is empty/u);
+});
+
+await test("CDP verification honors cancellation before probing and after parsing, and diagnostics stay display-safe", async (t) => {
+	const env = new Remote(await temp(t));
+	const abort = new AbortController();
+	const reason = new Error("cancelled by caller");
+	const machine = { env, cwd: env.cwd, context: { ...context, abortSignal: abort.signal } };
+	const response = Response.json({ webSocketDebuggerUrl: env.endpoint });
+	t.mock.method(response, "json", async () => {
+		abort.abort(reason);
+		return { webSocketDebuggerUrl: env.endpoint };
+	});
+	await assert.rejects(
+		verify({ ...machine, fetcher: () => Promise.resolve(response) }, env.endpoint),
+		reason,
+	);
+	await assert.rejects(verify(machine, env.endpoint), reason);
+	const diagnostic = boundedDiagnostic("\x1b[31mboom\x1b[0m\u202e\uD800 " + "🧪".repeat(100));
+	assert.match(diagnostic, /^boom� 🧪/u);
+	assert.doesNotMatch(diagnostic, /[\x1b\u202e]/u);
+	assert.ok(diagnostic.isWellFormed() && Buffer.byteLength(diagnostic) <= 240);
+	assert.ok(diagnostic.endsWith("…"));
+});
+
 await test("lost inventory renewal cancels a tab command and fences its finally write", async (t) => {
 	const env = new Remote(await temp(t));
 	const first = runtime(t),
@@ -1225,7 +1595,7 @@ await test("stale and corrupt inventory locks recover; a live foreign lease stay
 	const owner = join(lock, "owner-crashed.json");
 	const r = runtime(t, { mode: "ephemeral" });
 	const call = () => r.executeBrowser({ args: ["get", "title"] }, env.context);
-	for (const raw of ["{", JSON.stringify({ machineId: env.id, expiresAt: 1 })]) {
+	for (const raw of ["{", "{}", '"bad"', '{"expiresAt":1e400}', '{"expiresAt":1}']) {
 		await mkdir(lock, { recursive: true });
 		await writeFile(owner, raw);
 		await utimes(owner, new Date(0), new Date(0));
@@ -1233,12 +1603,401 @@ await test("stale and corrupt inventory locks recover; a live foreign lease stay
 	}
 	await mkdir(lock, { recursive: true });
 	await writeFile(owner, JSON.stringify({ machineId: "other", expiresAt: Date.now() + 60000 }));
+	const contenderRead = Promise.withResolvers<boolean>();
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "readTextFile", async (...args: Parameters<typeof read>) => {
+		const content = await read(...args);
+		if (args[0] === owner) {
+			contenderRead.resolve(content.ok);
+		}
+		return content;
+	});
 	const pending = call();
-	await delay(80);
+	assert.equal(await contenderRead.promise, true);
 	assert.match(await readFile(owner, "utf8"), /other/u);
 	await rm(owner);
 	await utimes(lock, new Date(0), new Date(0));
 	success(await pending);
 });
 
-await rm(fixtures, { recursive: true, force: true });
+await test("lock recovery ages corrupt owners and empty directories without mtimes", async (t) => {
+	const env = new Remote(await temp(t));
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const lock = join(env.directory, "test.lock");
+	const owner = join(lock, "owner-crashed.json");
+	const list = env.listDir.bind(env);
+	const info = env.fileInfo.bind(env);
+	const rename = env.renameFile.bind(env);
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "listDir", async (...args: Parameters<typeof list>) => {
+		const listed = await list(...args);
+		if (!listed.ok || args[0] !== lock) {
+			return listed;
+		}
+		return {
+			ok: true,
+			value: listed.value.map(({ name, path, kind, size }) => ({ name, path, kind, size })),
+		};
+	});
+	t.mock.method(env, "fileInfo", async (...args: Parameters<typeof info>) => {
+		const stat = await info(...args);
+		if (!stat.ok || args[0] !== lock) {
+			return stat;
+		}
+		const { name, path, kind, size } = stat.value;
+		t.mock.timers.tick(61_000);
+		return { ok: true, value: { name, path, kind, size } };
+	});
+	t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+		if (args[1] === lock) {
+			if ((await info(lock, context)).ok) {
+				return { ok: false, error: { code: "EEXIST", message: "already exists" } };
+			}
+		}
+		return rename(...args);
+	});
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) => {
+		if (args[0] === owner) {
+			t.mock.timers.tick(2_001);
+		}
+		return read(...args);
+	});
+	const machine = { env, context, cwd: env.cwd };
+	await mkdir(lock, { recursive: true });
+	await writeFile(owner, '{"expiresAt":1e400}');
+	await withLock(machine, env.directory, "test", async () => undefined, 180_000);
+	await mkdir(lock);
+	await withLock(machine, env.directory, "test", async () => undefined, 180_000);
+	await assert.rejects(readdir(lock), { code: "ENOENT" });
+});
+
+await test("lock contention throttles live-owner reads and stops on caller abort", async (t) => {
+	const env = new Remote(await temp(t));
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const lock = join(env.directory, "busy.lock");
+	const owner = join(lock, "owner-live.json");
+	await mkdir(lock, { recursive: true });
+	await writeFile(owner, JSON.stringify({ expiresAt: Date.now() + 60_000 }));
+	const abort = new AbortController();
+	const reason = new Error("wait cancelled");
+	let attempts = 0;
+	let ownerReads = 0;
+	const rename = env.renameFile.bind(env);
+	t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+		if (args[1] === lock && ++attempts === 4) {
+			abort.abort(reason);
+		}
+		return rename(...args);
+	});
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) => {
+		if (args[0] === owner) {
+			ownerReads += 1;
+		}
+		return read(...args);
+	});
+	const machine = { env, context: { ...context, abortSignal: abort.signal }, cwd: env.cwd };
+	await assert.rejects(
+		withLock(machine, env.directory, "busy", async () => undefined),
+		reason,
+	);
+	assert.equal(attempts, 4);
+	assert.equal(ownerReads, 1);
+	assert.deepEqual(await readdir(lock), ["owner-live.json"]);
+	assert.ok(!(await readdir(env.directory)).some((name) => name.includes(".pending-")));
+});
+
+await test("a lost owner never tries to remove its successor's lock directory", async (t) => {
+	const env = new Remote(await temp(t));
+	const lock = join(env.directory, "handoff.lock");
+	const remove = env.remove.bind(env);
+	const directoryRemovals: string[] = [];
+	t.mock.method(env, "remove", (...args: Parameters<typeof remove>) => {
+		if (args[0] === lock) {
+			directoryRemovals.push(args[0]);
+		}
+		return remove(...args);
+	});
+	await assert.rejects(
+		withLock({ env, context, cwd: env.cwd }, env.directory, "handoff", async (lease) => {
+			await rm(lock, { recursive: true });
+			await mkdir(lock);
+			await writeFile(
+				join(lock, `owner-f${lease.fence + 1}-successor-0.json`),
+				JSON.stringify({
+					expiresAt: Date.now() + 60_000,
+				}),
+			);
+		}),
+		/lock lease lost/u,
+	);
+	assert.deepEqual(directoryRemovals, []);
+});
+
+await test("assertOwned and generation renewal never overlap their owner reads", async (t) => {
+	const env = new Remote(await temp(t));
+	const lock = join(env.directory, "renew.lock");
+	const list = env.listDir.bind(env);
+	const entered = Promise.withResolvers<boolean>();
+	const resume = Promise.withResolvers<boolean>();
+	let verifying = false;
+	let lists = 0;
+	t.mock.method(env, "listDir", async (...args: Parameters<typeof list>) => {
+		if (verifying && args[0] === lock) {
+			lists += 1;
+			entered.resolve(true);
+			await resume.promise;
+		}
+		return list(...args);
+	});
+	t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+	await withLock({ env, context, cwd: env.cwd }, env.directory, "renew", async (lease) => {
+		verifying = true;
+		const assertion = lease.assertOwned();
+		await entered.promise;
+		try {
+			t.mock.timers.tick(15_000);
+			assert.equal(lists, 1);
+		} finally {
+			resume.resolve(true);
+			await assertion;
+		}
+		assert.equal(lease.signal.aborted, false);
+	});
+});
+
+await test("filesystem ENOENT does not require a second marker-existence query", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address } = await markerFixture(env, "reader");
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) =>
+		args[0] === address.path
+			? Promise.resolve({ ok: false, error: { code: "ENOENT", message: "gone" } })
+			: read(...args),
+	);
+	t.mock.method(env, "exists", () => {
+		throw new Error("unexpected existence query");
+	});
+	assert.equal(await current(address), undefined);
+});
+
+await test("corrupt marker versions are rejected locally and skipped in cross-session scans", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address } = await markerFixture(env, "current");
+	await markerFixture(env, "healthy", { rootId: "current", pendingCleanup: true });
+	const { address: corrupt, marker: original } = await markerFixture(env, "corrupt", {
+		rootId: "current",
+	});
+	const good = JSON.stringify(original);
+	for (const raw of [
+		"{",
+		JSON.stringify({ ...original, sessionName: "impersonated" }),
+		JSON.stringify({ ...original, attachedBy: 4 }),
+		JSON.stringify({ ...original, daemonStamp: true }),
+		JSON.stringify({ ...original, rootTargetClosed: "false" }),
+		JSON.stringify({ ...original, pendingCleanup: "true" }),
+		JSON.stringify({
+			...original,
+			pendingApproval: { id: "id", action: "open", machineId: env.id, port: "bad" },
+		}),
+		good.replace('"leases":[]', '"leases":[{"id":"forever","expiresAt":1e400}]'),
+	]) {
+		await writeFile(corrupt.path, raw);
+		await assert.rejects(current({ ...corrupt, rootId: address.rootId }), /marker/u);
+		assert.deepEqual(
+			(await otherMarkers(address)).map(({ marker }) => marker.sessionName),
+			["healthy"],
+		);
+		assert.deepEqual(
+			(await pendingCleanupPeers(address)).map(({ marker }) => marker.sessionName),
+			["healthy"],
+		);
+	}
+});
+
+await test("non-finite lease TTLs and failed heartbeat unlinks do not wedge the marker", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t, { leaseTtlMs: Infinity });
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	const active = await liveMarker(env, await r.resolveRootId(1));
+	assert.equal(active?.leases.length, 1);
+	assert.ok(Number.isFinite(active.leases[0]?.expiresAt));
+	const { address } = await markerFixture(env, "heartbeat", {
+		leases: [
+			{ id: "stale", expiresAt: 1 },
+			{ id: "bad", expiresAt: 1 },
+		],
+	});
+	await writeFile(address.path + ".hb-stale", "1");
+	await writeFile(address.path + ".hb-bad", "Infinity");
+	const remove = env.remove.bind(env);
+	t.mock.method(env, "remove", (...args: Parameters<typeof remove>) => {
+		if (args[0].endsWith(".hb-bad")) {
+			return Promise.reject(new Error("temporarily unavailable"));
+		}
+		if (args[0].includes(".hb-")) {
+			return Promise.resolve({ ok: false, error: { code: "EBUSY", message: "temporarily busy" } });
+		}
+		return remove(...args);
+	});
+	assert.deepEqual((await current(address))?.leases, []);
+	const stop = heartbeat(address);
+	await stop();
+	await r.dispose();
+});
+
+await test("config reads each path once at its highest precedence and ignores undefined overrides", async (t) => {
+	const env = new Remote(await temp(t));
+	const home = join(env.cwd, "home");
+	const suffix = [".pi", "config", "pi-agent-browser-native"];
+	for (const [dir, preferredProvider] of [
+		[home, "exa"],
+		[env.cwd, "brave"],
+	] as const) {
+		const directory = join(dir, ...suffix);
+		await mkdir(directory, { recursive: true });
+		await writeFile(
+			join(directory, "config.json"),
+			JSON.stringify({ webSearch: { preferredProvider } }),
+		);
+	}
+	const global = join(home, ...suffix, "config.json");
+	const project = join(env.cwd, ...suffix, "config.json");
+	const reads: string[] = [];
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) => {
+		reads.push(args[0]);
+		return read(...args);
+	});
+	const override = Object.defineProperty({}, "preferredProvider", {
+		value: undefined,
+		enumerable: true,
+	});
+	const config = await adapter.loadEnvConfig({
+		env,
+		homeDir: home,
+		trust: true,
+		envVars: { PI_AGENT_BROWSER_CONFIG: global },
+		webSearch: override,
+	});
+	assert.deepEqual(config.sources, [project, global]);
+	assert.deepEqual(reads, [project, global]);
+	assert.equal(config.webSearch.preferredProvider, "exa");
+	reads.length = 0;
+	assert.deepEqual((await adapter.loadEnvConfig({ env, homeDir: env.cwd, trust: true })).sources, [
+		project,
+	]);
+	assert.deepEqual(reads, [project]);
+});
+
+await test("config loading propagates caller cancellation and host aborts", async (t) => {
+	const env = new Remote(await temp(t));
+	const read = t.mock.method(env, "readTextFile", async () => ({
+		ok: false,
+		error: { code: "aborted", message: "host cancelled config read" },
+	}));
+	const reason = new Error("caller cancelled config read");
+	await assert.rejects(
+		adapter.loadEnvConfig({
+			env,
+			homeDir: env.cwd,
+			context: { ...context, abortSignal: AbortSignal.abort(reason) },
+		}),
+		reason,
+	);
+	assert.equal(read.mock.callCount(), 0);
+	await assert.rejects(
+		adapter.loadEnvConfig({ env, homeDir: env.cwd }),
+		/host cancelled config read/u,
+	);
+});
+
+await test("search reports malformed secrets and falls back only during automatic key resolution", async () => {
+	const config = {
+		exaApiKey: "!get-exa",
+		braveApiKey: "test-brave",
+		preferredProvider: "exa",
+	} as const;
+	const fetcher: adapter.BrowserFetcher = async (input, init) => {
+		assert.equal(
+			new URL(input instanceof Request ? input.url : input).hostname,
+			"api.search.brave.com",
+		);
+		assert.equal(new Headers(init?.headers).get("x-subscription-token"), "test-brave");
+		return Response.json({ web: { results: [] } });
+	};
+	assert.equal(
+		success(await adapter.executeEnvWebSearch({ query: "test" }, { config, fetcher })).provider,
+		"brave",
+	);
+	const runSecretCommand = async () => {
+		throw new Error("secret command failed privately");
+	};
+	assert.equal(
+		success(
+			await adapter.executeEnvWebSearch(
+				{ query: "test" },
+				{
+					config,
+					fetcher,
+					runSecretCommand,
+				},
+			),
+		).provider,
+		"brave",
+	);
+	const bothFail = await adapter.executeEnvWebSearch(
+		{ query: "test" },
+		{
+			config: { ...config, braveApiKey: "!get-brave" },
+			fetcher,
+			runSecretCommand,
+		},
+	);
+	assert.match(plain(bothFail), /Could not resolve EXA_API_KEY/u);
+	assert.deepEqual(bothFail.details, { provider: "exa", resultCount: 0 });
+	for (const exaApiKey of ["${BROKEN", "!"]) {
+		const malformed = await adapter.executeEnvWebSearch(
+			{ query: "test", provider: "exa" },
+			{
+				config: { ...config, exaApiKey },
+				fetcher,
+			},
+		);
+		assert.match(plain(malformed), /Malformed secret source/u);
+	}
+});
+
+await test("search spill storage aborts retain inline results, while caller aborts cancel", async (t) => {
+	const env = new Remote(await temp(t));
+	const controller = new AbortController();
+	let callerAborts = false;
+	t.mock.method(env, "createTempFile", async () => {
+		if (callerAborts) {
+			controller.abort();
+		}
+		return { ok: false, error: { code: "aborted", message: "aborted while writing host file" } };
+	});
+	const fetcher: adapter.BrowserFetcher = async () =>
+		Response.json({
+			results: [{ url: "https://example.org", summary: "x".repeat(80_000) }],
+		});
+	const search = () =>
+		adapter.executeEnvWebSearch(
+			{ query: "test" },
+			{
+				env,
+				config: { exaApiKey: "test" },
+				fetcher,
+				context: { ...context, abortSignal: controller.signal },
+			},
+		);
+	const inline = await search();
+	assert.equal(success(inline).outputPath, undefined);
+	assert.match(plain(inline), /Could not save the full search output/u);
+	callerAborts = true;
+	assert.match(plain(await search()), /Search aborted/u);
+});
+
+// Register after the awaited top-level tests so the hook cannot run between tests.
+after(() => rm(fixtures, { recursive: true, force: true }));
