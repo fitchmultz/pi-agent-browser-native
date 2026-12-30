@@ -1,8 +1,14 @@
 import { parseArgv } from "./argv.js";
-import { splitBatchCommand } from "./argv-tables.js";
+import {
+	BOOLEAN_OPTIONS,
+	OPTIONAL_BOOL_FLAGS,
+	TOP_LEVEL_COMMANDS,
+	VALUE_TAKING_OPTIONS,
+	splitBatchCommand,
+} from "./argv-tables.js";
 
 export const SENSITIVE_KEY_PATTERN =
-	/^(?:capabilities|cookie|cookies|set-cookie|authorization|proxy-authorization|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|private[_-]?key|session[_-]?key|csrf[_-]?token|xsrf[_-]?token|samlrequest|samlresponse|relaystate|x-api-key|x-auth-token)$/iu;
+	/^(?:capabilities|cookie|cookies|set-cookie|authorization|proxy-authorization|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|private[_-]?key|session[_-]?key|csrf[_-]?token|xsrf[_-]?token|samlrequest|samlresponse|relaystate|x-api-key|x-auth-token|x-subscription-token)$/iu;
 
 const SENSITIVE_QUERY_KEYS = new Set([
 	"access_token",
@@ -22,6 +28,12 @@ const SENSITIVE_QUERY_KEYS = new Set([
 	"samlrequest",
 	"samlresponse",
 	"relaystate",
+	"session_key",
+	"csrf_token",
+	"xsrf_token",
+	"private_key",
+	"x_api_key",
+	"x_auth_token",
 ]);
 
 const SENSITIVE_VALUE_FLAGS = new Set([
@@ -33,15 +45,113 @@ const SENSITIVE_VALUE_FLAGS = new Set([
 	"--capabilities",
 ]);
 
+const SUBCOMMAND_VALUE_FLAGS = new Set([
+	"--url",
+	"--domain",
+	"--path",
+	"--expires",
+	"--same-site",
+	"--sameSite",
+	"--curl",
+]);
+
+const SUBCOMMAND_BOOL_FLAGS = new Set(["--http-only", "--httpOnly", "--secure"]);
+
+const NON_SECRET_VALUE_FLAGS = new Set(
+	[...VALUE_TAKING_OPTIONS, ...SUBCOMMAND_VALUE_FLAGS].filter(
+		(flag) => !SENSITIVE_VALUE_FLAGS.has(flag),
+	),
+);
+
+const KNOWN_BOOL_FLAGS = new Set([...BOOLEAN_OPTIONS, ...SUBCOMMAND_BOOL_FLAGS]);
+
 const REDACTED = "[REDACTED]";
 
-/** Redact credential-bearing query params and basic-auth userinfo inside a URL string. */
+const URL_SCHEME_PATTERN = "(?:https?|wss?|socks5h?):\\/\\/";
+const BEARER_PREFIX_PATTERN = "\\b(?:[Bb][Ee][Aa][Rr][Ee][Rr]|Basic)";
+const CREDENTIAL_HEADER_PREFIX_PATTERN =
+	"\\b(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key|api-key|x-auth-token|x-subscription-token)";
+
+const BEARER_TEXT_RE = /\b([Bb][Ee][Aa][Rr][Ee][Rr]|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gu;
+const URL_TEXT_RE = new RegExp(`(${URL_SCHEME_PATTERN}[^\\s"'<>]+)`, "giu");
+const CREDENTIAL_HEADER_TEXT_RE = new RegExp(
+	`(${CREDENTIAL_HEADER_PREFIX_PATTERN}[ \\t]*:[ \\t]*)([^\\r\\n \\t][^\\r\\n]*)`,
+	"giu",
+);
+
+const STAGE_TAIL_CHARS = 24;
+const STAGE_FILL_CHARS = 48;
+
+function isSensitiveQueryKey(key: string): boolean {
+	return SENSITIVE_QUERY_KEYS.has(key.toLowerCase().replace(/-/gu, "_"));
+}
+
+function redactUrlHash(parsed: URL): boolean {
+	if (!parsed.hash.includes("=")) {
+		return false;
+	}
+	const fragment = parsed.hash.slice(1);
+	const queryIndex = fragment.indexOf("?");
+	const eqIndex = fragment.indexOf("=");
+	const hasRoutePrefix = queryIndex >= 0 && queryIndex < eqIndex;
+	const prefix = hasRoutePrefix ? fragment.slice(0, queryIndex + 1) : "";
+	const paramsPart = hasRoutePrefix ? fragment.slice(queryIndex + 1) : fragment;
+	const hashParams = new URLSearchParams(paramsPart);
+	let changed = false;
+	for (const key of Array.from(hashParams.keys())) {
+		if (isSensitiveQueryKey(key)) {
+			hashParams.set(key, REDACTED);
+			changed = true;
+		}
+	}
+	if (changed) {
+		parsed.hash = `#${prefix}${hashParams.toString()}`;
+	}
+	return changed;
+}
+
+function decodeKeyBestEffort(rawKey: string): string {
+	try {
+		return decodeURIComponent(rawKey);
+	} catch {
+		return rawKey;
+	}
+}
+
+function redactMalformedUrl(raw: string): string {
+	let out = raw.replace(
+		/^([a-z][a-z0-9+.-]*:\/\/)([^/?#@\s]+)@/iu,
+		(_match, scheme: string, userinfo: string) => {
+			const colon = userinfo.indexOf(":");
+			if (colon === -1) {
+				return `${scheme}${REDACTED}@`;
+			}
+			const user = colon > 0 ? REDACTED : "";
+			const pass = colon + 1 < userinfo.length ? REDACTED : "";
+			return `${scheme}${user}:${pass}@`;
+		},
+	);
+	const suffixStart = out.search(/[?#]/u);
+	if (suffixStart === -1) {
+		return out;
+	}
+	const head = out.slice(0, suffixStart);
+	const tail = out
+		.slice(suffixStart)
+		.replace(/([?&#])([^=&#?\s]+)=([^&#\s]*)/gu, (match, sep: string, rawKey: string) =>
+			isSensitiveQueryKey(decodeKeyBestEffort(rawKey)) ? `${sep}${rawKey}=${REDACTED}` : match,
+		);
+	out = head + tail;
+	return out;
+}
+
+/** Redact credential-bearing query params, OAuth fragments, and userinfo inside a URL string. */
 export function redactUrl(raw: string): string {
 	let parsed: URL;
 	try {
 		parsed = new URL(raw);
 	} catch {
-		return raw;
+		return redactMalformedUrl(raw);
 	}
 	let changed = false;
 	if (parsed.username.length > 0 || parsed.password.length > 0) {
@@ -50,10 +160,13 @@ export function redactUrl(raw: string): string {
 		changed = true;
 	}
 	for (const key of Array.from(parsed.searchParams.keys())) {
-		if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+		if (isSensitiveQueryKey(key)) {
 			parsed.searchParams.set(key, REDACTED);
 			changed = true;
 		}
+	}
+	if (redactUrlHash(parsed)) {
+		changed = true;
 	}
 	return changed ? parsed.toString() : raw;
 }
@@ -61,12 +174,9 @@ export function redactUrl(raw: string): string {
 /** Redact bearer/basic tokens, cookie headers, and sensitive query params from free text. */
 export function redactText(text: string): string {
 	return text
-		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gu, `$1 ${REDACTED}`)
-		.replace(/(https?:\/\/[^\s"'<>]+)/gu, (match) => redactUrl(match))
-		.replace(
-			/(\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)([^\r\n]+)/giu,
-			`$1${REDACTED}`,
-		);
+		.replace(BEARER_TEXT_RE, `$1 ${REDACTED}`)
+		.replace(URL_TEXT_RE, (match) => redactUrl(match))
+		.replace(CREDENTIAL_HEADER_TEXT_RE, `$1${REDACTED}`);
 }
 
 /** Redact an unbounded string without treating pipe, UTF-8, or JSON escape boundaries as delimiters. */
@@ -78,12 +188,12 @@ type RedactStageName = "bearer" | "url" | "header";
 
 function stagePrefix(stage: RedactStageName): RegExp {
 	if (stage === "bearer") {
-		return /\b(?:Bearer|Basic)/gu;
+		return new RegExp(BEARER_PREFIX_PATTERN, "gu");
 	}
 	if (stage === "url") {
-		return /https?:\/\//gu;
+		return new RegExp(URL_SCHEME_PATTERN, "giu");
 	}
-	return /\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)/giu;
+	return new RegExp(CREDENTIAL_HEADER_PREFIX_PATTERN, "giu");
 }
 
 class ChunkCursor {
@@ -169,13 +279,13 @@ function* redactBearerMatch(cursor: ChunkCursor, word: string): Generator<string
 
 function* redactHeaderMatch(cursor: ChunkCursor, word: string): Generator<string> {
 	yield word;
-	yield* cursor.until(/\S/u);
+	yield* cursor.until(/[^ \t]/u);
 	if (!cursor.buf.startsWith(":")) {
 		return;
 	}
 	yield cursor.take(1);
-	yield* cursor.until(/\S/u);
-	if (cursor.buf.length === 0) {
+	yield* cursor.until(/[^ \t]/u);
+	if (cursor.buf.length === 0 || cursor.buf.startsWith("\r") || cursor.buf.startsWith("\n")) {
 		return;
 	}
 	for (const _ of cursor.until(/[\r\n]/u)) {
@@ -188,13 +298,13 @@ function* redactStage(chunks: Iterable<string>, stage: RedactStageName): Generat
 	const cursor = new ChunkCursor(chunks);
 	const prefix = stagePrefix(stage);
 	while (true) {
-		cursor.fill(32);
+		cursor.fill(STAGE_FILL_CHARS);
 		if (cursor.buf.length === 0) {
 			return;
 		}
 		prefix.lastIndex = cursor.previous.length;
 		const match = prefix.exec(cursor.previous + cursor.buf);
-		const safe = cursor.done ? cursor.buf.length : cursor.buf.length - 16;
+		const safe = cursor.done ? cursor.buf.length : cursor.buf.length - STAGE_TAIL_CHARS;
 		const index = match ? match.index - cursor.previous.length : safe;
 		if (!match || index >= safe) {
 			yield cursor.take(safe);
@@ -268,20 +378,65 @@ function redactInlineSecretFlag(token: string): string | undefined {
 	return SENSITIVE_VALUE_FLAGS.has(flag) ? `${flag}=${REDACTED}` : undefined;
 }
 
-function isPositionalSecretArg(recent: readonly string[], prefix: string): boolean {
-	if (prefix.startsWith("-")) {
+type RedactCommandState =
+	| { readonly kind: "start" }
+	| { readonly kind: "cookies" }
+	| { readonly kind: "storage" }
+	| { readonly kind: "storage-scope" }
+	| { readonly kind: "set" }
+	| { readonly kind: "secret-slot"; readonly secretIndex: number; readonly positionalIndex: number }
+	| { readonly kind: "done" };
+
+function isInlineKnownFlag(prefix: string): boolean {
+	const eqIdx = prefix.indexOf("=");
+	if (eqIdx === -1) {
 		return false;
 	}
-	const len = recent.length;
-	if (len >= 3 && recent[len - 3] === "cookies" && recent[len - 2] === "set") {
-		return true;
+	const flag = prefix.slice(0, eqIdx);
+	return NON_SECRET_VALUE_FLAGS.has(flag) || KNOWN_BOOL_FLAGS.has(flag);
+}
+
+function transitionNonSlotState(
+	kind: Exclude<RedactCommandState["kind"], "secret-slot" | "done">,
+	token: string,
+): RedactCommandState {
+	if (kind === "start") {
+		return token === "cookies" || token === "storage" || token === "set"
+			? { kind: token }
+			: { kind: "done" };
 	}
-	return (
-		len >= 4 &&
-		recent[len - 4] === "storage" &&
-		(recent[len - 3] === "local" || recent[len - 3] === "session") &&
-		recent[len - 2] === "set"
-	);
+	if (kind === "cookies" || kind === "storage-scope") {
+		return token === "set"
+			? { kind: "secret-slot", secretIndex: 1, positionalIndex: 0 }
+			: { kind: "done" };
+	}
+	if (kind === "storage") {
+		return token === "local" || token === "session" ? { kind: "storage-scope" } : { kind: "done" };
+	}
+	if (token === "credentials") {
+		return { kind: "secret-slot", secretIndex: 1, positionalIndex: 0 };
+	}
+	if (token === "headers") {
+		return { kind: "secret-slot", secretIndex: 0, positionalIndex: 0 };
+	}
+	return { kind: "done" };
+}
+
+function transitionCommandState(
+	state: RedactCommandState,
+	token: string,
+	isComplete: boolean,
+): { readonly next: RedactCommandState; readonly redact: boolean } {
+	if (state.kind === "secret-slot") {
+		return {
+			next: { ...state, positionalIndex: state.positionalIndex + 1 },
+			redact: state.positionalIndex === state.secretIndex,
+		};
+	}
+	if (!isComplete || state.kind === "done") {
+		return { next: { kind: "done" }, redact: false };
+	}
+	return { next: transitionNonSlotState(state.kind, token), redact: false };
 }
 
 export type ArgvTokenDecision =
@@ -292,38 +447,84 @@ export type ArgvTokenDecision =
 export class ArgvRedactor {
 	private afterEndOfOptions = false;
 	private redactNext = false;
-	private readonly recent: string[] = [];
+	private skipNextOptionValue = false;
+	private optionalBoolPending = false;
+	private restoreKeyPending = false;
+	private commandState: RedactCommandState = { kind: "start" };
 
-	private record(token: string): void {
-		this.recent.push(token);
-		if (this.recent.length > 4) {
-			this.recent.shift();
+	private consumePendingOperand(
+		prefix: string,
+		isComplete: boolean,
+	): ArgvTokenDecision | undefined {
+		if (this.redactNext) {
+			this.redactNext = false;
+			return { kind: "replace", value: REDACTED };
 		}
+		if (this.skipNextOptionValue) {
+			this.skipNextOptionValue = false;
+			return { kind: "stream" };
+		}
+		if (this.optionalBoolPending) {
+			this.optionalBoolPending = false;
+			if (isComplete && (prefix === "true" || prefix === "false")) {
+				return { kind: "stream" };
+			}
+		}
+		if (this.restoreKeyPending) {
+			this.restoreKeyPending = false;
+			if (!prefix.startsWith("-") && !(isComplete && TOP_LEVEL_COMMANDS.has(prefix))) {
+				return { kind: "stream" };
+			}
+		}
+		return undefined;
 	}
 
-	private replace(value: string): ArgvTokenDecision {
-		this.record(value);
-		return { kind: "replace", value };
+	private stepKnownNonSecretFlag(
+		prefix: string,
+		isComplete: boolean,
+	): ArgvTokenDecision | undefined {
+		if (isComplete && NON_SECRET_VALUE_FLAGS.has(prefix)) {
+			this.skipNextOptionValue = true;
+			return { kind: "stream" };
+		}
+		if (isComplete && KNOWN_BOOL_FLAGS.has(prefix)) {
+			if (prefix === "--restore" && this.commandState.kind === "start") {
+				this.restoreKeyPending = true;
+			} else if (prefix.startsWith("--") && OPTIONAL_BOOL_FLAGS.has(prefix.slice(2))) {
+				this.optionalBoolPending = true;
+			}
+			return { kind: "stream" };
+		}
+		if (
+			isInlineKnownFlag(prefix) ||
+			(this.commandState.kind === "start" && prefix.startsWith("-"))
+		) {
+			return { kind: "stream" };
+		}
+		return undefined;
 	}
 
 	private stepOptionToken(prefix: string, isComplete: boolean): ArgvTokenDecision | undefined {
 		if (isComplete && prefix === "--") {
 			this.afterEndOfOptions = true;
-			return this.replace("--");
+			return { kind: "replace", value: "--" };
 		}
 		if (isComplete && SENSITIVE_VALUE_FLAGS.has(prefix)) {
 			this.redactNext = true;
-			return this.replace(prefix);
+			return { kind: "replace", value: prefix };
 		}
 		const redactedInline = redactInlineSecretFlag(prefix);
-		return redactedInline !== undefined ? this.replace(redactedInline) : undefined;
+		if (redactedInline !== undefined) {
+			return { kind: "replace", value: redactedInline };
+		}
+		return this.stepKnownNonSecretFlag(prefix, isComplete);
 	}
 
 	/** Classify one string token using only its decoded prefix (handles arbitrarily long tokens). */
 	stepString(prefix: string, isComplete: boolean): ArgvTokenDecision {
-		if (this.redactNext) {
-			this.redactNext = false;
-			return this.replace(REDACTED);
+		const pending = this.consumePendingOperand(prefix, isComplete);
+		if (pending !== undefined) {
+			return pending;
 		}
 		if (!this.afterEndOfOptions) {
 			const optionDecision = this.stepOptionToken(prefix, isComplete);
@@ -331,21 +532,26 @@ export class ArgvRedactor {
 				return optionDecision;
 			}
 		}
-		if (isPositionalSecretArg(this.recent, prefix)) {
-			return this.replace(REDACTED);
-		}
-		this.record(isComplete ? prefix : "");
-		return { kind: "stream" };
+		const transition = transitionCommandState(this.commandState, prefix, isComplete);
+		this.commandState = transition.next;
+		return transition.redact ? { kind: "replace", value: REDACTED } : { kind: "stream" };
 	}
 
 	/** Advance state for a non-string JSON array element without silently dropping it. */
 	stepNonString(): ArgvTokenDecision {
-		if (this.redactNext || isPositionalSecretArg(this.recent, "")) {
+		if (this.redactNext) {
 			this.redactNext = false;
-			return this.replace(REDACTED);
+			return { kind: "replace", value: REDACTED };
 		}
-		this.record("");
-		return { kind: "stream" };
+		this.optionalBoolPending = false;
+		this.restoreKeyPending = false;
+		if (this.skipNextOptionValue) {
+			this.skipNextOptionValue = false;
+			return { kind: "stream" };
+		}
+		const transition = transitionCommandState(this.commandState, "", false);
+		this.commandState = transition.next;
+		return transition.redact ? { kind: "replace", value: REDACTED } : { kind: "stream" };
 	}
 }
 
