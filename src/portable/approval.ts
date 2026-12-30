@@ -44,7 +44,9 @@ export type PresentedApproval = Approval & Guidance;
 const UNSAFE_FLAG_VALUE = /[\s"'`\\$|&;<>()*?[\]{}~!#\u0000-\u001f\u007f]/u;
 
 function formatFlagValue(value: string): string {
-	return value.length === 0 || UNSAFE_FLAG_VALUE.test(value) ? JSON.stringify(value) : value;
+	return value.length === 0 || UNSAFE_FLAG_VALUE.test(value)
+		? `'${value.replaceAll("'", "'\\''")}'`
+		: value;
 }
 
 function pushFlagToken(tokens: string[], flag: string, value: string | undefined): void {

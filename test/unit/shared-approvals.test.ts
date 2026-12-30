@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import {
 	existsSync,
@@ -842,28 +843,60 @@ nodeDescribe("portable logical-state, approval, and tab-sync invariants (D2)", (
 	nodeIt(
 		"formats approval guidance safely, unifies confirm/batch slots, blocks eval spoofing, and strips superseded summaries",
 		() => {
+			const configArg = "/tmp/$HOME/cfg;1'$(uname)`id`.json";
 			const guidance = approvalGuidanceFields(
 				{ id: "id-1", action: "click" },
 				{
-					configArg: "/tmp/$HOME/cfg;1.json",
+					configArg,
 					namespaceArg: "",
 					sessionArg: "-leading-dash",
 				},
 			);
 			assert.equal(
 				guidance.confirm,
-				'--config "/tmp/$HOME/cfg;1.json" --namespace "" --session=-leading-dash confirm id-1',
+				`--config '/tmp/$HOME/cfg;1'\\''$(uname)\`id\`.json' --namespace '' --session=-leading-dash confirm id-1`,
 			);
 			assert.equal(
 				guidance.deny,
-				'--config "/tmp/$HOME/cfg;1.json" --namespace "" --session=-leading-dash deny id-1',
+				`--config '/tmp/$HOME/cfg;1'\\''$(uname)\`id\`.json' --namespace '' --session=-leading-dash deny id-1`,
 			);
 
 			const dashWithSpace = approvalGuidanceFields(
 				{ id: "id-2", action: "fill" },
-				{ sessionArg: "-bad name" },
+				{ sessionArg: "-bad 'name' $HOME" },
 			);
-			assert.equal(dashWithSpace.confirm, '--session="-bad name" confirm id-2');
+			assert.equal(dashWithSpace.confirm, "--session='-bad '\\''name'\\'' $HOME' confirm id-2");
+			assert.deepEqual(splitBatchCommand(dashWithSpace.confirm), [
+				"--session=-bad 'name' $HOME",
+				"confirm",
+				"id-2",
+			]);
+			if (process.platform !== "win32") {
+				const parsedByShell = execFileSync(
+					"/bin/sh",
+					["-c", `printf '%s\\0' ${guidance.confirm}`],
+					{ encoding: "utf8" },
+				)
+					.split("\0")
+					.slice(0, -1);
+				assert.deepEqual(parsedByShell, [
+					"--config",
+					configArg,
+					"--namespace",
+					"",
+					"--session=-leading-dash",
+					"confirm",
+					"id-1",
+				]);
+				const dashByShell = execFileSync(
+					"/bin/sh",
+					["-c", `printf '%s\\0' ${dashWithSpace.confirm}`],
+					{ encoding: "utf8" },
+				)
+					.split("\0")
+					.slice(0, -1);
+				assert.deepEqual(dashByShell, ["--session=-bad 'name' $HOME", "confirm", "id-2"]);
+			}
 
 			// Top-level confirm requires confirmed === true.
 			assert.equal(
@@ -1117,6 +1150,27 @@ nodeDescribe("portable logical-state, approval, and tab-sync invariants (D2)", (
 				}),
 				true,
 			);
+			// Outer envelope outcome_unknown and failure stderr remain authoritative even when batch data.results is present/empty.
+			const emptyBatchOutcomeUnknown = {
+				...baseProc,
+				stdout: JSON.stringify({
+					success: false,
+					code: "outcome_unknown",
+					error: "Failed to connect to CDP: disconnected",
+					data: { results: [] },
+				}),
+			};
+			assert.equal(canReattach(batchRead, emptyBatchOutcomeUnknown), false);
+			assert.equal(canReattach(batchRead, emptyBatchOutcomeUnknown, "pre-dispatch"), false);
+			const stderrBatchOutcomeUnknown = {
+				...baseProc,
+				stdout: JSON.stringify([
+					{ success: false, error: "Failed to connect to CDP: disconnected" },
+				]),
+				stderr: "outcome_unknown: daemon socket closed before reply",
+			};
+			assert.equal(canReattach(batchRead, stderrBatchOutcomeUnknown), false);
+			assert.equal(canReattach(batchRead, stderrBatchOutcomeUnknown, "pre-dispatch"), false);
 
 			// D2-12: success: true with code/error "tab_gone" does not report tab_gone.
 			assert.equal(

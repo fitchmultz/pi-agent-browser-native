@@ -420,58 +420,6 @@ function resolveProfileOverrideFields(
 	};
 }
 
-function canonicalizeTabMarker(marker: LogicalTabMarkerState): LogicalTabMarkerState | undefined {
-	const sessionName = readOptionalNonEmptyString(marker.sessionName);
-	if (sessionName === undefined || !Number.isSafeInteger(marker.tabCount) || marker.tabCount < 0) {
-		return undefined;
-	}
-	if (marker.tabAction !== undefined && !VALID_TAB_ACTIONS.has(marker.tabAction)) {
-		return undefined;
-	}
-	return {
-		sessionName,
-		hasAttachedTab: marker.hasAttachedTab,
-		tabCount: marker.tabCount,
-		...(marker.tabAction !== undefined ? { tabAction: marker.tabAction } : {}),
-	};
-}
-
-function canonicalizeApproval(approval: LogicalApprovalState): LogicalApprovalState | undefined {
-	const id = readOptionalNonEmptyString(approval.id);
-	const action = readOptionalNonEmptyString(approval.action);
-	if (id === undefined || action === undefined) {
-		return undefined;
-	}
-	if (approval.tabAction !== undefined && !VALID_TAB_ACTIONS.has(approval.tabAction)) {
-		return undefined;
-	}
-	const machineId = readOptionalNonEmptyString(approval.machineId);
-	const sessionName = readOptionalNonEmptyString(approval.sessionName);
-	return {
-		id,
-		action,
-		...(approval.tabAction !== undefined ? { tabAction: approval.tabAction } : {}),
-		...(machineId !== undefined ? { machineId } : {}),
-		...(sessionName !== undefined ? { sessionName } : {}),
-	};
-}
-
-function resolveUpdatedTabMarker(
-	updateValue: LogicalTabMarkerState | null | undefined,
-	currentValue: LogicalTabMarkerState | undefined,
-): LogicalTabMarkerState | undefined {
-	const value = resolveUpdatedOptional(updateValue, currentValue);
-	return value === undefined ? undefined : canonicalizeTabMarker(value);
-}
-
-function resolveUpdatedApproval(
-	updateValue: LogicalApprovalState | null | undefined,
-	currentValue: LogicalApprovalState | undefined,
-): LogicalApprovalState | undefined {
-	const value = resolveUpdatedOptional(updateValue, currentValue);
-	return value === undefined ? undefined : canonicalizeApproval(value);
-}
-
 export function reduceLogicalState(
 	current: AgentBrowserLogicalState,
 	update: LogicalStateUpdate,
@@ -485,8 +433,16 @@ export function reduceLogicalState(
 		update.expiredApprovalId,
 		current.expiredApprovalId,
 	);
-	const nextTabMarker = resolveUpdatedTabMarker(update.tabMarker, current.tabMarker);
-	const nextApproval = resolveUpdatedApproval(update.approval, current.approval);
+	const nextTabMarker = parseTabMarker(resolveUpdatedOptional(update.tabMarker, current.tabMarker));
+	const rawApproval = resolveUpdatedOptional(update.approval, current.approval);
+	const nextApproval =
+		rawApproval === undefined
+			? undefined
+			: parseApproval({
+					...rawApproval,
+					machineId: readOptionalNonEmptyString(rawApproval.machineId),
+					sessionName: readOptionalNonEmptyString(rawApproval.sessionName),
+				});
 	const nextSurfaceGating = resolveUpdatedOptional(update.surfaceGating, current.surfaceGating);
 	const nextPendingCleanup = resolveUpdatedOptional(update.pendingCleanup, current.pendingCleanup);
 	const nextMachineId = resolveUpdatedOptionalString(update.lastMachineId, current.lastMachineId);

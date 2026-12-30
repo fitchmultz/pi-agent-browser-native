@@ -337,14 +337,18 @@ function hasOutcomeUnknown(proc: ReplayResult, command?: string): boolean {
 		return true;
 	}
 	const parsed = parseProcessJson(proc);
-	const steps = command === undefined || command === "batch" ? batchSteps(parsed) : undefined;
-	if (steps !== undefined) {
-		return steps.some(hasOutcomeUnknownRecord);
-	}
 	if (hasOutcomeUnknownRecord(parsed)) {
 		return true;
 	}
-	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
+	const steps = command === undefined || command === "batch" ? batchSteps(parsed) : undefined;
+	if (steps?.some(hasOutcomeUnknownRecord) === true) {
+		return true;
+	}
+	if (proc.exitCode === 0) {
+		return false;
+	}
+	const text = parsed === undefined ? `${proc.stderr}\n${proc.stdout}` : proc.stderr;
+	return /\boutcome_unknown\b/u.test(text);
 }
 
 function matchesPreDispatchRecord(record: unknown): boolean {
