@@ -92,13 +92,13 @@ nodeIt(
 		);
 		assert.deepEqual(await once(watcher, "exit"), [0, null]);
 		assert.equal(existsSync(marker), true);
-		assert.equal(existsSync(pidFile), false);
+		assert.equal(readFileSync(pidFile, "utf8"), String(watcher.pid));
 	},
 );
 
 for (const replaced of [true, false]) {
 	nodeIt(
-		`terminates the reaper child on TERM and ${replaced ? "preserves a replacement" : "removes its own"} PID file`,
+		`terminates the reaper child on TERM and preserves ${replaced ? "a replacement" : "its own"} PID file`,
 		{
 			skip: process.platform === "win32",
 			timeout: 3_000,
@@ -139,11 +139,7 @@ setInterval(() => {}, 1000);
 			await waitForFile(stopped);
 			childStopped = true;
 			assert.deepEqual(await exited, [0, null]);
-			if (replaced) {
-				assert.equal(readFileSync(pidFile, "utf8"), String(process.pid));
-			} else {
-				assert.equal(existsSync(pidFile), false);
-			}
+			assert.equal(readFileSync(pidFile, "utf8"), String(replaced ? process.pid : watcher.pid));
 		},
 	);
 }

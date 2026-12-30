@@ -13,10 +13,9 @@ const label = (dir: string, pid: number) => `pi-agent-browser-watch:${pid}:${dir
 // JSON emitted by writeSessionMarker is compact and owners is always a numeric array.
 export const HOST_WATCH_SCRIPT = `
 host=$1 profile=$2 session=$3 interval=$4 grace=$5 tabs=$6 needle=$7 node=$8 cli=$9
-watch_file="$profile/.pi-host-watch.pid"
-child=
-trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; fi; exit 0' TERM
-trap 'if [ -f "$watch_file" ] && [ "$(cat "$watch_file" 2>/dev/null)" = "$$" ]; then rm -f "$watch_file"; fi' 0
+sleep_pid= reap_pid=
+trap 'if [ -n "$reap_pid" ]; then kill "$reap_pid" 2>/dev/null; fi; exit 0' TERM
+trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null; fi' 0
 set -f
 has_identity() {
   pid=$1
@@ -91,9 +90,9 @@ has_owner() {
 }
 while kill -0 "$host" 2>/dev/null; do
   sleep "$interval" &
-  child=$!
-  wait "$child"
-  child=
+  sleep_pid=$!
+  wait "$sleep_pid"
+  sleep_pid=
   kill -0 "$host" 2>/dev/null || exit 0
   grace=$((grace - 1))
   if has_owner; then
@@ -103,10 +102,10 @@ while kill -0 "$host" 2>/dev/null; do
     [ "$grace" -gt 0 ] || exit 0
   elif [ "$found" = 1 ] || [ "$grace" -le 0 ]; then
     PI_AGENT_BROWSER_WATCH_PID=$$ "$node" "$cli" _reap-host "$profile" "$session" &
-    child=$!
-    wait "$child"
+    reap_pid=$!
+    wait "$reap_pid"
     status=$?
-    child=
+    reap_pid=
     [ "$status" -ne 0 ] || exit 0
     grace=$5
   fi

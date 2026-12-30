@@ -237,10 +237,20 @@ export async function ensureSharedHost(options: {
 				return { ...rechecked.endpoint, profileDir, hostSession, profileLabel };
 			}
 			if (rechecked.kind === "inconclusive") {
-				throw new Error(
-					rechecked.error ??
-						"The shared browser CDP endpoint did not respond cleanly. Please retry.",
-				);
+				if (rechecked.error !== undefined) {
+					throw new Error(rechecked.error);
+				}
+				// An inconclusive CDP probe must not hide a live process whose identity is unknown.
+				try {
+					for (const marker of [authMarkerPath(profileDir), hostMarkerPath(profileDir)]) {
+						await readVerifiedProcessMarker(marker, env);
+						signal?.throwIfAborted();
+					}
+				} catch (error) {
+					signal?.throwIfAborted();
+					throw error;
+				}
+				throw new Error("The shared browser CDP endpoint did not respond cleanly. Please retry.");
 			}
 			const endpoint = await startSharedHostProcess({
 				hostSession,

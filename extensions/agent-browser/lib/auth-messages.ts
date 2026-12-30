@@ -6,12 +6,8 @@ export type AuthSurface = "cli" | "slash";
 const SAFE_SHELL_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/u;
 
 function quoteCliProfile(value: string): string {
-	const windows = process.platform === "win32";
-	if (SAFE_SHELL_ARG.test(value) && !(windows && value.includes("%"))) {
+	if (SAFE_SHELL_ARG.test(value)) {
 		return value;
-	}
-	if (windows) {
-		return `"${value.replace(/(\\*)"/gu, '$1$1\\"').replace(/\\+$/u, "$&$&")}"`;
 	}
 	return `'${value.replace(/'/gu, "'\\''")}'`;
 }
@@ -24,6 +20,17 @@ function quoteSlashProfile(profile: string): string {
 }
 
 export function authFollowUpCommand(surface: AuthSurface, profile?: string): string {
+	if (surface === "cli" && process.platform === "win32") {
+		// Use the npm PowerShell shim explicitly so the command never goes through cmd.exe.
+		const base = "pi-agent-browser.ps1 auth";
+		if (profile === undefined || profile.length === 0) {
+			return `${base} --headless`;
+		}
+		const assigned = profile.startsWith("-");
+		const prefix = assigned ? "" : "--profile ";
+		const literal = assigned ? `--profile=${profile}` : profile;
+		return `${base} ${prefix}'${literal.replace(/['\u2018\u2019]/gu, "$&$&")}' --headless`;
+	}
 	const base = surface === "cli" ? "pi-agent-browser auth" : "/browser-auth";
 	if (profile === undefined || profile.length === 0) {
 		return `${base} --headless`;

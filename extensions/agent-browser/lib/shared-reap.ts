@@ -20,7 +20,7 @@ import {
 	readRecordedHostEndpoint,
 	stopSharedHostLocked,
 } from "./direct-browser.js";
-import { watcherPid } from "./host-watch.js";
+import { stopHostWatch, watcherPid } from "./host-watch.js";
 import { runAgentBrowser } from "./process.js";
 import {
 	closeSucceeded,
@@ -485,13 +485,13 @@ export function removeClosedSession(path: string, record: SharedSessionRecord | 
 	rmSync(path, { force: true });
 }
 
-type DeadMarkerOptions = DaemonCloseTiming & {
+type DeadMarkerFile = {
 	readonly filePath: string;
-	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
 };
+type DeadMarkerOptions = DaemonCloseTiming & DeadMarkerFile & { readonly sessionName: string };
 
 async function closeDeadOwnerSession(
 	current: SharedSessionRecord,
@@ -581,12 +581,7 @@ export interface ReapSummary {
 }
 
 async function processDeadMarker(
-	options: DaemonCloseTiming & {
-		readonly filePath: string;
-		readonly cwd: string;
-		readonly env: NodeJS.ProcessEnv;
-		readonly callbacks: ReapCallbacks;
-	},
+	options: DaemonCloseTiming & DeadMarkerFile,
 ): Promise<DeadMarkerOutcome> {
 	const sessionName = basename(options.filePath, ".json");
 	try {
@@ -953,6 +948,10 @@ export async function reapWatchedHost(
 	const { profileDir } = watch;
 	const reap = await reapDeadTabMarkers({ profileDir, cwd, env, callbacks: REAP_CALLBACKS });
 	return withProfileLock(`${profileDir}.lock`, async () => {
+		if (watcherPid(profileDir) !== Number(env.PI_AGENT_BROWSER_WATCH_PID)) {
+			return true;
+		}
+		const hostPid = Number(env.PI_AGENT_BROWSER_WATCH_HOST_PID);
 		let marker: Awaited<ReturnType<typeof readLiveProcessMarker>>;
 		try {
 			marker = await readUnprunedProcessMarker(hostMarkerPath(profileDir), env);
@@ -961,10 +960,10 @@ export async function reapWatchedHost(
 		}
 		if (
 			marker === undefined ||
-			marker.pid !== Number(env.PI_AGENT_BROWSER_WATCH_HOST_PID) ||
-			watcherPid(profileDir) !== Number(env.PI_AGENT_BROWSER_WATCH_PID) ||
+			marker.pid !== hostPid ||
 			(await hasHeadedOrDebugHold(profileDir, env))
 		) {
+			await stopHostWatch(profileDir, hostPid);
 			return true;
 		}
 		if (

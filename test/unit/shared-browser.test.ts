@@ -355,6 +355,60 @@ nodeDescribe("shared host recovery", () => {
 	);
 
 	nodeIt(
+		"preserves the unverified marker diagnosis when the browser endpoint responds inconclusively",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const cdp = await fixtures.startMockCdpServer();
+			cdp.versionStatus = 503;
+			const endpoint = { port: cdp.port, browserId: fixtureBrowserId };
+			const marker = join(profileDir, ".pi-host.json");
+			const body = JSON.stringify({ ...endpoint, pid: process.pid });
+			writeFileSync(marker, body);
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdp.port}\n${fixtureBrowserId}\n`);
+			t.mock.property(process, "platform", "darwin");
+			const options = { cwd, env: { ...env, PATH: cwd }, config: sharedConfig };
+			await assert.rejects(
+				ensureSharedHost(options),
+				new RegExp(
+					`points to PID ${process.pid}, but its process identity could not be verified`,
+					"u",
+				),
+			);
+			assert.equal(readFileSync(marker, "utf8"), body);
+			rmSync(marker);
+			await assert.rejects(ensureSharedHost(options), /CDP endpoint did not respond cleanly/u);
+		},
+	);
+
+	nodeIt(
+		"removes a retired watcher registration only if it still matches under the profile lock",
+		async () => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const file = join(profileDir, ".pi-host-watch.pid");
+			const watch = { profileDir, hostSession: "pi-shared-browser" };
+			const watchEnv = { ...env, PI_AGENT_BROWSER_WATCH_HOST_PID: String(process.pid) };
+			writeFileSync(file, String(process.pid));
+			assert.equal(
+				await reapWatchedHost(watch, cwd, {
+					...watchEnv,
+					PI_AGENT_BROWSER_WATCH_PID: String(process.pid + 1),
+				}),
+				true,
+			);
+			assert.equal(readFileSync(file, "utf8"), String(process.pid));
+			assert.equal(
+				await reapWatchedHost(watch, cwd, {
+					...watchEnv,
+					PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
+				}),
+				true,
+			);
+			assert.equal(existsSync(file), false);
+		},
+	);
+
+	nodeIt(
 		"retries a watched host if a root marker arrives after the reap snapshot",
 		{
 			skip: process.platform === "win32",
@@ -901,17 +955,23 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 		);
 	});
 
-	nodeIt("quotes Windows command line profile arguments without dropping backslashes", (t) => {
+	nodeIt("quotes Windows auth profiles as PowerShell literals", (t) => {
 		const win32 = t.mock.property(process, "platform", "win32");
-		const profile = 'C:\\some dir\\"name\\';
-		const quoted = '"C:\\some dir' + "\\".repeat(3) + '"name' + "\\".repeat(2) + '"';
 		assert.equal(
-			authFollowUpCommand("cli", profile),
-			`pi-agent-browser auth --profile ${quoted} --headless`,
+			authFollowUpCommand("cli", "%USERNAME%"),
+			"pi-agent-browser.ps1 auth --profile '%USERNAME%' --headless",
 		);
 		assert.equal(
-			authFollowUpCommand("cli", "%PROFILE%"),
-			'pi-agent-browser auth --profile "%PROFILE%" --headless',
+			authFollowUpCommand("cli", "O'Brien $name"),
+			"pi-agent-browser.ps1 auth --profile 'O''Brien $name' --headless",
+		);
+		assert.equal(
+			authFollowUpCommand("cli", "-O’Brien"),
+			"pi-agent-browser.ps1 auth '--profile=-O’’Brien' --headless",
+		);
+		assert.equal(
+			authFollowUpCommand("slash", "O'Brien $name"),
+			`/browser-auth --profile "O'Brien $name" --headless`,
 		);
 		win32.mock.restore();
 		t.mock.property(process, "platform", "darwin");
