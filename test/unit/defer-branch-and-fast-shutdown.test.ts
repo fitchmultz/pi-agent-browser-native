@@ -152,6 +152,50 @@ function createLifecycleHarness(): LifecycleHarness {
 	return { pi, startHandlers, treeHandlers, shutdownHandlers, savedEntries };
 }
 
+async function runReplacementShutdown(
+	dir: string,
+	sessionId: string,
+	env: NodeJS.ProcessEnv,
+): Promise<void> {
+	const replacementScript = `
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "./extensions/agent-browser/index.ts";
+const shutdownHandlers = [];
+const pi = {
+	registerTool() {},
+	registerCommand() {},
+	events: createEventBus(),
+	on(event, handler) {
+		if (event === "session_shutdown") shutdownHandlers.push(handler);
+		return () => {};
+	},
+};
+agentBrowserExtension(pi, { env: process.env });
+await shutdownHandlers[0](
+	{ type: "session_shutdown", reason: "quit", disposition: "release" },
+	{
+		cwd: ${JSON.stringify(dir)},
+		hasUI: false,
+		isProjectTrusted: () => false,
+		ui: { notify() {} },
+		sessionManager: {
+			getSessionId: () => ${JSON.stringify(sessionId)},
+			getBranch: () => [],
+		},
+		managedHost: {
+			owner: { pid: ${process.pid} },
+			ready: Promise.resolve(true),
+		},
+	},
+);
+`;
+	await execFileAsync(
+		process.execPath,
+		["--import", "tsx", "--input-type=module", "-e", replacementScript],
+		{ env, timeout: 10_000 },
+	);
+}
+
 function createNotificationSpy(ctx: ExtensionContext): Array<{
 	readonly message: string;
 	readonly level: string | undefined;
@@ -1161,43 +1205,7 @@ setTimeout(() => process.exit(0), 10_000);
 			rmSync(sharedLock, { recursive: true, force: true });
 
 			// 3. Fresh Node process (empty module-local state) sharing the SAME live owner PID quits.
-			const replacementScript = `
-import { createEventBus } from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension from "./extensions/agent-browser/index.ts";
-const shutdownHandlers = [];
-const pi = {
-	registerTool() {},
-	registerCommand() {},
-	events: createEventBus(),
-	on(event, handler) {
-		if (event === "session_shutdown") shutdownHandlers.push(handler);
-		return () => {};
-	},
-};
-agentBrowserExtension(pi, { env: process.env });
-await shutdownHandlers[0](
-	{ type: "session_shutdown", reason: "quit", disposition: "release" },
-	{
-		cwd: ${JSON.stringify(dir)},
-		hasUI: false,
-		isProjectTrusted: () => false,
-		ui: { notify() {} },
-		sessionManager: {
-			getSessionId: () => ${JSON.stringify(sessionId)},
-			getBranch: () => [],
-		},
-		managedHost: {
-			owner: { pid: ${process.pid} },
-			ready: Promise.resolve(true),
-		},
-	},
-);
-`;
-			await execFileAsync(
-				process.execPath,
-				["--import", "tsx", "--input-type=module", "-e", replacementScript],
-				{ env, timeout: 10_000 },
-			);
+			await runReplacementShutdown(dir, sessionId, env);
 
 			assert.equal(
 				existsSync(managedMarker),
@@ -1291,43 +1299,7 @@ await shutdownHandlers[0](
 
 			rmSync(defaultLock, { recursive: true, force: true });
 
-			const replacementScript = `
-import { createEventBus } from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension from "./extensions/agent-browser/index.ts";
-const shutdownHandlers = [];
-const pi = {
-	registerTool() {},
-	registerCommand() {},
-	events: createEventBus(),
-	on(event, handler) {
-		if (event === "session_shutdown") shutdownHandlers.push(handler);
-		return () => {};
-	},
-};
-agentBrowserExtension(pi, { env: process.env });
-await shutdownHandlers[0](
-	{ type: "session_shutdown", reason: "quit", disposition: "release" },
-	{
-		cwd: ${JSON.stringify(dir)},
-		hasUI: false,
-		isProjectTrusted: () => false,
-		ui: { notify() {} },
-		sessionManager: {
-			getSessionId: () => ${JSON.stringify(sessionId)},
-			getBranch: () => [],
-		},
-		managedHost: {
-			owner: { pid: ${process.pid} },
-			ready: Promise.resolve(true),
-		},
-	},
-);
-`;
-			await execFileAsync(
-				process.execPath,
-				["--import", "tsx", "--input-type=module", "-e", replacementScript],
-				{ env, timeout: 10_000 },
-			);
+			await runReplacementShutdown(dir, sessionId, env);
 
 			assert.equal(existsSync(defaultMarker), false, "first shared target must be removed");
 			assert.equal(existsSync(workMarker), false, "second shared target must be removed");
