@@ -276,11 +276,12 @@ function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
-function createShutdownBudget(budgetMs: number): {
-	readonly controller: AbortController;
-	readonly isAborted: () => boolean;
-	readonly clear: () => void;
-} {
+async function withShutdownBudget<T>(
+	budgetMs: number,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<
+	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
+> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => {
 		controller.abort(
@@ -288,11 +289,16 @@ function createShutdownBudget(budgetMs: number): {
 		);
 	}, budgetMs);
 	timer.unref();
-	return {
-		controller,
-		isAborted: () => controller.signal.aborted,
-		clear: () => clearTimeout(timer),
-	};
+	try {
+		return { ok: true, value: await run(controller.signal) };
+	} catch (error) {
+		if (!controller.signal.aborted) {
+			throw error;
+		}
+		return { ok: false, message: error instanceof Error ? error.message : String(error) };
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 async function runSessionShutdown(options: {
@@ -309,22 +315,22 @@ async function runSessionShutdown(options: {
 }): Promise<void> {
 	const { event, ctx, runtime, env, release, ownerPid, sessionId, root, rootSessionName } = options;
 	const timeoutMs = browserTiming.shutdownTimeoutMs;
-	const primary = createShutdownBudget(timeoutMs);
-	try {
-		// An intentional exit retires rollback even when the replacement never became ready.
-		if (!release && !(await managedHostReady(ctx, primary.controller.signal))) {
+	// An intentional exit retires rollback even when the replacement never became ready.
+	if (!release) {
+		const ready = await withShutdownBudget(timeoutMs, (signal) => managedHostReady(ctx, signal));
+		if (!ready.ok || !ready.value) {
 			return;
 		}
-		const [{ initRuntime, shutdownManaged, keepsRootAttachment }, { closeSharedAttachedSession }] =
-			await Promise.all([import("./lib/managed-sessions.js"), import("./lib/shared-browser.js")]);
-		if (primary.isAborted()) {
-			return;
-		}
-		const safeCwd = resolveWorkingDirectory(ctx.cwd);
-		const managed = initRuntime(runtime);
-		const markerOption =
-			options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {};
-		const failures = await shutdownManaged({
+	}
+	const [{ initRuntime, shutdownManaged, keepsRootAttachment }, { closeSharedAttachedSession }] =
+		await Promise.all([import("./lib/managed-sessions.js"), import("./lib/shared-browser.js")]);
+	const safeCwd = resolveWorkingDirectory(ctx.cwd);
+	const managed = initRuntime(runtime);
+	const markerOption =
+		options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {};
+
+	const managedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
+		shutdownManaged({
 			runtime: managed,
 			cwd: safeCwd,
 			env,
@@ -332,42 +338,37 @@ async function runSessionShutdown(options: {
 			sessionId,
 			root,
 			event,
-			signal: primary.controller.signal,
+			signal,
 			...markerOption,
-		});
-		for (const message of failures) {
+		}),
+	);
+	if (managedOutcome.ok) {
+		for (const message of managedOutcome.value) {
 			notifyShutdownWarning(ctx, message);
 		}
-		// Never let an exhausted managed phase skip healthy shared lease handoffs or releases.
-		const sharedBudget = primary.isAborted()
-			? createShutdownBudget(Math.min(1_000, timeoutMs))
-			: undefined;
-		const shared = sharedBudget ?? primary;
-		try {
-			const result = await closeSharedAttachedSession({
-				instanceId: managed.instance,
-				handoff: keepsRootAttachment(event),
-				sessionName: rootSessionName,
-				sessionId,
-				cwd: safeCwd,
-				ownerPid,
-				env,
-				signal: shared.controller.signal,
-				...markerOption,
-			});
-			if (!result.closed) {
-				notifyShutdownWarning(ctx, result.stderr.length > 0 ? result.stderr : result.stdout);
-			}
-		} catch (error) {
-			if (!shared.isAborted()) {
-				throw error;
-			}
-			notifyShutdownWarning(ctx, error instanceof Error ? error.message : String(error));
-		} finally {
-			sharedBudget?.clear();
-		}
-	} finally {
-		primary.clear();
+	} else {
+		notifyShutdownWarning(ctx, managedOutcome.message);
+	}
+
+	// Independent budget ensures a stalled managed lock never skips healthy shared handoffs/releases.
+	const sharedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
+		closeSharedAttachedSession({
+			instanceId: managed.instance,
+			handoff: keepsRootAttachment(event),
+			sessionName: rootSessionName,
+			sessionId,
+			cwd: safeCwd,
+			ownerPid,
+			env,
+			signal,
+			...markerOption,
+		}),
+	);
+	if (!sharedOutcome.ok) {
+		notifyShutdownWarning(ctx, sharedOutcome.message);
+	} else if (!sharedOutcome.value.closed) {
+		const { stderr, stdout } = sharedOutcome.value;
+		notifyShutdownWarning(ctx, stderr.length > 0 ? stderr : stdout);
 	}
 }
 

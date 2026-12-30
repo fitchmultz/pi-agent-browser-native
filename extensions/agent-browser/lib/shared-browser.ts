@@ -710,7 +710,9 @@ async function closeSessionRecordLocked(options: {
 		return { result: target };
 	}
 	const daemonEnv = inventoryEnv(record, env);
+	signal?.throwIfAborted();
 	const status = await inspectActiveDaemonPid(sessionName, cwd, daemonEnv);
+	signal?.throwIfAborted();
 	if (status.status === "unknown") {
 		return {
 			result: {

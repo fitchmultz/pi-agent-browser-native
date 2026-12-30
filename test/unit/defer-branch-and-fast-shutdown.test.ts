@@ -980,7 +980,7 @@ setTimeout(() => process.exit(0), 10_000);
 	);
 
 	nodeIt(
-		"still completes healthy shared lease handoffs even when the managed shutdown phase times out",
+		"still completes healthy shared lease handoffs and releases even when the managed shutdown phase times out",
 		async (t) => {
 			t.mock.property(browserTiming, "shutdownTimeoutMs", 80);
 			const dir = createTempDir("piab-managed-timeout-shared-healthy-");
@@ -1035,6 +1035,18 @@ setTimeout(() => process.exit(0), 10_000);
 			const ctx = await createTestExtensionContext(dir, sessionId);
 			const notices = createNotificationSpy(ctx);
 
+			// First verify reload keeps the healthy shared marker alive while reporting managed timeout.
+			await shutdown({ type: "session_shutdown", reason: "reload" }, ctx);
+			assert.ok(
+				notices.some(
+					(notice) => notice.level === "warning" && /timed out.*shutdown/iu.test(notice.message),
+				),
+				"contended managed lock should report timeout warning on reload",
+			);
+			assert.equal(existsSync(sharedMarker), true, "reload must preserve healthy shared marker");
+
+			// Then verify release still closes the healthy shared marker despite the contended managed lock.
+			notices.length = 0;
 			const started = performance.now();
 			await shutdown({ type: "session_shutdown", reason: "quit", disposition: "release" }, ctx);
 			const elapsedMs = performance.now() - started;
@@ -1044,7 +1056,7 @@ setTimeout(() => process.exit(0), 10_000);
 				notices.some(
 					(notice) => notice.level === "warning" && /timed out.*shutdown/iu.test(notice.message),
 				),
-				"contended managed lock should report timeout warning",
+				"contended managed lock should report timeout warning on release",
 			);
 			assert.equal(
 				existsSync(sharedMarker),
