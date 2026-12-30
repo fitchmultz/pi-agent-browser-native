@@ -35,27 +35,67 @@ const MIN_NODE_24 = /** @type {const} */ ([24, 22, 3]);
 const MIN_NODE_26 = /** @type {const} */ ([26, 13, 1]);
 const NODE_REQUIREMENT = `>=${MIN_NODE_24.join(".")} <25 || >=${MIN_NODE_26.join(".")}`;
 
-/** @param {RegExpExecArray | null} match */
+const BARE_VERSION_LINE = /^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]+)?\s*$/u;
+const AGENT_BROWSER_VERSION_TOKEN =
+	/\bagent-browser\s+v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s;,)]+)?(?=$|[\s;,)])/giu;
+const PI_VERSION_TOKEN = /\bpi\s+v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s;,)]+)?(?=$|[\s;,)])/giu;
+
+/** @param {RegExpExecArray | RegExpMatchArray | null} match
+ * @returns {readonly [number, number, number] | undefined}
+ */
 function toSemverTuple(match) {
 	if (!match) {
 		return;
 	}
-	return [Number(match[1]), Number(match[2]), Number(match[3])];
+	return /** @type {const} */ ([Number(match[1]), Number(match[2]), Number(match[3])]);
 }
 
-/** @param {string} raw */
+/** @param {string} raw
+ * @returns {readonly [number, number, number] | undefined}
+ */
 function parseSemver(raw) {
-	return toSemverTuple(/^v?(\d+)\.(\d+)\.(\d+)(?=$|[\s+-])/mu.exec(raw.trim()));
+	/** @type {Map<string, readonly [number, number, number]>} */
+	const candidates = new Map();
+	for (const line of raw.split(/\r?\n/u)) {
+		const match = BARE_VERSION_LINE.exec(line);
+		const tuple = toSemverTuple(match);
+		if (tuple !== undefined) {
+			candidates.set(line.trim(), tuple);
+		}
+	}
+	if (candidates.size !== 1) {
+		return;
+	}
+	return candidates.values().next().value;
+}
+
+/** @param {string} raw
+ * @param {RegExp} pattern
+ * @returns {readonly [number, number, number] | undefined}
+ */
+function parseLabeledVersion(raw, pattern) {
+	/** @type {Map<string, readonly [number, number, number]>} */
+	const candidates = new Map();
+	for (const match of raw.matchAll(pattern)) {
+		const tuple = toSemverTuple(match);
+		if (tuple !== undefined) {
+			candidates.set(match[0].trim().toLowerCase(), tuple);
+		}
+	}
+	if (candidates.size !== 1) {
+		return;
+	}
+	return candidates.values().next().value;
 }
 
 /** @param {string} raw */
 function parseAgentBrowserVersion(raw) {
-	return toSemverTuple(/\bagent-browser\s+v?(\d+)\.(\d+)\.(\d+)/iu.exec(raw)) ?? parseSemver(raw);
+	return parseLabeledVersion(raw, AGENT_BROWSER_VERSION_TOKEN) ?? parseSemver(raw);
 }
 
 /** @param {string} raw */
 function parsePiVersion(raw) {
-	return toSemverTuple(/\bpi\s+v?(\d+)\.(\d+)\.(\d+)/iu.exec(raw)) ?? parseSemver(raw);
+	return parseLabeledVersion(raw, PI_VERSION_TOKEN) ?? parseSemver(raw);
 }
 
 /** @param {readonly number[]} a
@@ -81,7 +121,7 @@ export function isSupportedNode(version) {
 	if (major === MIN_NODE_24[0]) {
 		return cmpSemver(parsed, MIN_NODE_24) >= 0;
 	}
-	if (major !== undefined && major >= MIN_NODE_26[0]) {
+	if (major >= MIN_NODE_26[0]) {
 		return cmpSemver(parsed, MIN_NODE_26) >= 0;
 	}
 	return false;

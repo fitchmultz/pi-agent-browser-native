@@ -367,6 +367,33 @@ nodeDescribe("doctor version probes", () => {
 			assert.equal(unparseable.ok, false, unparseable.lines);
 			assert.match(unparseable.lines, /unparseable version output/u);
 
+			const fourSegment = makeScript(
+				dir.path,
+				"four-segment",
+				"#!/bin/sh\necho 'agent-browser 0.45.0.1'\n",
+			);
+			const invalidBoundary = check({ PI_AGENT_BROWSER_BIN: fourSegment });
+			assert.equal(invalidBoundary.ok, false, invalidBoundary.lines);
+			assert.match(invalidBoundary.lines, /unparseable version output/u);
+
+			const trailingAlpha = makeScript(
+				dir.path,
+				"trailing-alpha",
+				"#!/bin/sh\necho 'agent-browser 0.45.0abc'\n",
+			);
+			const invalidSuffix = check({ PI_AGENT_BROWSER_BIN: trailingAlpha });
+			assert.equal(invalidSuffix.ok, false, invalidSuffix.lines);
+			assert.match(invalidSuffix.lines, /unparseable version output/u);
+
+			const ambiguousBareAb = makeScript(
+				dir.path,
+				"ambiguous-bare",
+				"#!/bin/sh\nprintf '24.22.3\\n0.44.0\\n'\n",
+			);
+			const ambiguousAbResult = check({ PI_AGENT_BROWSER_BIN: ambiguousBareAb });
+			assert.equal(ambiguousAbResult.ok, false, ambiguousAbResult.lines);
+			assert.match(ambiguousAbResult.lines, /unparseable version output/u);
+
 			const relBinDir = join(dir.path, "rel-ab");
 			mkdirSync(relBinDir);
 			makeScript(
@@ -419,6 +446,21 @@ nodeDescribe("doctor version probes", () => {
 		const unparsable = check();
 		assert.equal(unparsable.ok, false, unparsable.lines);
 		assert.match(unparsable.lines, /could not be parsed/u);
+
+		writePi("printf '24.22.3 (Node)\\n1.8.0\\n'");
+		const mixedOld = check();
+		assert.equal(mixedOld.ok, false, mixedOld.lines);
+		assert.match(mixedOld.lines, /is below >= 1\.9\.0/u);
+
+		writePi("printf '24.22.3\\n1.8.0\\n'");
+		const ambiguousPi = check();
+		assert.equal(ambiguousPi.ok, false, ambiguousPi.lines);
+		assert.match(ambiguousPi.lines, /could not be parsed/u);
+
+		writePi("echo 'pi 1.9.0.1'");
+		const piBadBoundary = check();
+		assert.equal(piBadBoundary.ok, false, piBadBoundary.lines);
+		assert.match(piBadBoundary.lines, /could not be parsed/u);
 
 		writePi("echo 'boom detail' >&2\nexit 2");
 		const nonzero = check();

@@ -378,17 +378,36 @@ export function createSharedFixtureTracker(): SharedFixtureTracker {
 	}
 
 	async function cleanup(): Promise<void> {
+		const failures: unknown[] = [];
 		const daemons = spawnedDaemons.splice(0, spawnedDaemons.length);
-		await Promise.allSettled(daemons.map((child) => stopDaemonProcess(child)));
+		const daemonResults = await Promise.allSettled(
+			daemons.map((child) => stopDaemonProcess(child)),
+		);
+		for (const result of daemonResults) {
+			if (result.status === "rejected") {
+				failures.push(result.reason);
+			}
+		}
 		const toClose = servers.splice(0, servers.length);
-		await Promise.allSettled(toClose.map((s) => closeServer(s)));
+		const serverResults = await Promise.allSettled(toClose.map((s) => closeServer(s)));
+		for (const result of serverResults) {
+			if (result.status === "rejected") {
+				failures.push(result.reason);
+			}
+		}
 		const dirs = tempDirs.splice(0, tempDirs.length);
 		for (const d of dirs) {
 			try {
 				rmSync(d, { recursive: true, force: true });
-			} catch {
-				// Best-effort temp directory cleanup.
+			} catch (error) {
+				failures.push(new Error(`Failed to remove fixture directory ${d}`, { cause: error }));
 			}
+		}
+		if (failures.length > 0) {
+			throw new AggregateError(
+				failures,
+				`Shared fixture cleanup failed (${failures.length} error${failures.length === 1 ? "" : "s"})`,
+			);
 		}
 	}
 

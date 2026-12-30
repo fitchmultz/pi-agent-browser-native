@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, posix, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { mock } from "node:test";
 
@@ -118,59 +118,63 @@ function joinPathEntries(entries) {
 		.join(delimiter);
 }
 
-/** @param {string} specifier */
-function toDeclarationSpecifier(specifier) {
-	if (/\.d\.[cm]?ts$/u.test(specifier)) {
-		return specifier;
-	}
-	if (specifier.endsWith(".mjs")) {
-		return `${specifier.slice(0, -4)}.d.mts`;
-	}
-	if (specifier.endsWith(".cjs")) {
-		return `${specifier.slice(0, -4)}.d.cts`;
-	}
-	if (specifier.endsWith(".js")) {
-		return `${specifier.slice(0, -3)}.d.ts`;
-	}
-	return `${specifier}.d.ts`;
-}
+/** @param {string} consumerDir */
+function verifyPackedDurableDeclarations(consumerDir) {
+	const tsManifest = findPackageJSON("typescript", import.meta.url);
+	assert.ok(tsManifest !== undefined, "Test host must have typescript installed");
+	const nodeTypesManifest = findPackageJSON("@types/node", import.meta.url);
+	assert.ok(nodeTypesManifest !== undefined, "Test host must have @types/node installed");
+	const tscBin = join(dirname(tsManifest), "bin", "tsc");
+	const typeRoots = [dirname(dirname(nodeTypesManifest))];
+	const entryPath = join(consumerDir, "durable-types-check.mts");
+	const tsconfigPath = join(consumerDir, "tsconfig.durable-check.json");
+	writeFileSync(
+		entryPath,
+		`import {
+	createAgentBrowserDurableExtension,
+	type AgentBrowserDurableExtension,
+	type AgentBrowserDurableOptions,
+} from "pi-agent-browser-native/durable";
 
-/** @param {string} installedPkgDir
- * @param {readonly string[]} packedFiles
- */
-function verifyPackedDurableDeclarations(installedPkgDir, packedFiles) {
-	const packed = new Set(packedFiles);
-	/** @type {Set<string>} */
-	const visited = new Set();
-	const queue = ["dist/durable/index.d.ts", "dist/types/durable/index.d.ts"];
-	while (queue.length > 0) {
-		const current = queue.shift();
-		if (current === undefined || visited.has(current)) {
-			continue;
-		}
-		visited.add(current);
-		assert.ok(packed.has(current), `Declaration missing from tarball: ${current}`);
-		const content = readFileSync(join(installedPkgDir, current), "utf8");
-		for (const match of content.matchAll(/(?:from\s+|import\s*\(\s*)["'](\.[^"']+)["']/gu)) {
-			const specifier = match[1];
-			if (specifier === undefined) {
-				continue;
-			}
-			const resolved = posix.normalize(
-				posix.join(posix.dirname(current), toDeclarationSpecifier(specifier)),
-			);
-			assert.ok(
-				packed.has(resolved),
-				`Declaration specifier "${specifier}" from ${current} resolved to missing tarball entry: ${resolved}`,
-			);
-			assert.ok(
-				existsSync(join(installedPkgDir, resolved)),
-				`Declaration target not found in installed package: ${resolved}`,
-			);
-			if (!visited.has(resolved)) {
-				queue.push(resolved);
-			}
-		}
+const options: AgentBrowserDurableOptions = {
+	sessionId: "pkg-durable-types",
+};
+const extension: AgentBrowserDurableExtension = createAgentBrowserDurableExtension(options);
+void extension;
+`,
+	);
+	writeFileSync(
+		tsconfigPath,
+		JSON.stringify(
+			{
+				compilerOptions: {
+					target: "ES2024",
+					lib: ["ES2024", "ES2025.Promise", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+					module: "NodeNext",
+					moduleResolution: "NodeNext",
+					strict: true,
+					exactOptionalPropertyTypes: true,
+					noUncheckedIndexedAccess: true,
+					noUncheckedSideEffectImports: true,
+					skipLibCheck: false,
+					noEmit: true,
+					typeRoots,
+					types: ["node"],
+				},
+				files: ["durable-types-check.mts"],
+			},
+			null,
+			2,
+		),
+	);
+	try {
+		execFileSync(process.execPath, [tscBin, "-p", tsconfigPath, "--noEmit"], {
+			cwd: consumerDir,
+			encoding: "utf8",
+		});
+	} finally {
+		rmSync(entryPath, { force: true });
+		rmSync(tsconfigPath, { force: true });
 	}
 }
 
@@ -227,14 +231,13 @@ function installConsumer(consumerDir, tarball, options = {}) {
 
 /** @param {string} workDir
  * @param {string} tarball
- * @param {readonly string[]} packedFiles
  */
-function runPackagedDurableSmoke(workDir, tarball, packedFiles) {
+function runPackagedDurableSmoke(workDir, tarball) {
 	const consumerDir = join(workDir, "durable-clean");
 	// Install with normal npm peer semantics (no --omit=peer / --legacy-peer-deps) to prove
 	// optional peerDependencies are never pulled in automatically.
 	const installedPkgDir = installConsumer(consumerDir, tarball, { omitPeers: false });
-	verifyPackedDurableDeclarations(installedPkgDir, packedFiles);
+	verifyPackedDurableDeclarations(consumerDir);
 	const fromDurable = createRequire(join(installedPkgDir, "dist/durable/index.js"));
 	for (const peer of [
 		"typebox",
@@ -550,7 +553,7 @@ function verifyPackage(workDir) {
 		console.log(files.join("\n"));
 	}
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
-	runPackagedDurableSmoke(workDir, tarball, files);
+	runPackagedDurableSmoke(workDir, tarball);
 	runPackagedRoamSmoke(workDir, tarball);
 
 	if (smokePi) {
