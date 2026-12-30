@@ -378,6 +378,7 @@ async function confirmOrDenyShared(
 			onDenied: () => {
 				approvalDenied = true;
 			},
+			...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 			run,
 		});
 	} finally {
@@ -695,6 +696,7 @@ async function runManagedFresh(
 				expired: ctx.runtime.ledger?.current?.expiredApprovalId === pending.id,
 				confirmationId: ctx.parsed.subcommand,
 				command,
+				...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 				run: baseRun,
 			});
 		}

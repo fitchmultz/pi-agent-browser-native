@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import { getProjectConfigPath } from "../../extensions/agent-browser/lib/config-layers.js";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
+import { getLocalMachineId } from "../../extensions/agent-browser/lib/machine-id.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
@@ -126,7 +127,7 @@ async function setup() {
 }
 
 async function worker(
-	{ cwd, env }: Awaited<ReturnType<typeof setup>>,
+	{ cwd, env }: Pick<Awaited<ReturnType<typeof setup>>, "cwd" | "env">,
 	options: {
 		append?: boolean;
 		ready?: Promise<boolean>;
@@ -252,6 +253,35 @@ await it("journals only logical changes, rebuilds the selected branch, and saves
 	await b.emit("working_session_save", { appendEntry: b.appendEntry });
 	assert.equal(b.entries.length, 2);
 	assert.equal(readFileSync(f.marker, "utf8"), before);
+});
+
+await it("restores a local approval using the extension's supplied machine ID", async () => {
+	const cwd = tempDir();
+	const machineId = `${getLocalMachineId()}:extension`;
+	const env = createIsolatedTestEnv({
+		HOME: cwd,
+		PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+		PI_AGENT_BROWSER_MACHINE_ID: machineId,
+	});
+	const approval = { id: "pending", action: "click", machineId };
+	const initial = createInitialLogicalState({
+		sessionNamespace: root,
+		rootId: root,
+		lastMachineId: machineId,
+	});
+	const next = await worker(
+		{ cwd, env },
+		{
+			branch: [
+				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: { ...initial, approval } },
+			],
+		},
+	);
+	await next.emit("session_start", { reason: "resume" });
+	await next.emit("working_session_save", { appendEntry: next.appendEntry });
+	assert.deepEqual(next.latest().approval, approval);
+	assert.equal(next.latest().expiredApprovalId, undefined);
+	assert.equal(next.latest().lastMachineId, machineId);
 });
 
 await it("reuses only verified live fresh sessions in the original machine and root", async () => {
@@ -811,6 +841,45 @@ await it("retains a roamed expiry across unrelated commands without a new local 
 	writeSessionMarker(f.marker, { ...local, pendingApproval: slot });
 	assert.equal((await next.run(["confirm", approval.id])).isError, true);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval?.id, approval.id);
+});
+
+await it("cancels confirmation dispatch while the profile lock is still held", async () => {
+	const f = await setup();
+	const a = await worker(f);
+	await a.run(["--confirm-actions", "click", "read", "https://example.org"]);
+	await a.run(["click", "#control"]);
+	const pending = readSessionMarker(f.marker)?.pendingApproval;
+	assert.ok(pending);
+	const before = readFileSync(f.log, "utf8");
+	const lock = `${f.profileDir}.lock`;
+	mkdirSync(lock);
+	writeFileSync(join(lock, "owner-held"), String(process.pid));
+
+	const controller = new AbortController();
+	const finished = new AbortController();
+	const result = a.run(["confirm", pending.id], controller.signal);
+	try {
+		const ready = AbortSignal.timeout(10_000);
+		while (!readdirSync(f.cwd).some((name) => name.startsWith("profile.lock.pending-"))) {
+			await delay(5, undefined, { signal: ready });
+		}
+		controller.abort();
+		const response = await Promise.race([
+			result,
+			delay(5_000, undefined, { signal: finished.signal }),
+		]);
+		assert.ok(response, "cancellation must finish before the profile lock is released");
+		assert.equal(response.isError, true);
+		assert.equal(expectRecord(response.details).aborted, true);
+		assert.deepEqual(readdirSync(lock), ["owner-held"]);
+		assert.equal(readFileSync(f.log, "utf8"), before);
+		assert.equal(readSessionMarker(f.marker)?.pendingApproval?.id, pending.id);
+	} finally {
+		finished.abort();
+		controller.abort();
+		rmSync(lock, { recursive: true, force: true });
+		await result;
+	}
 });
 
 for (const decision of ["confirm", "deny"]) {
