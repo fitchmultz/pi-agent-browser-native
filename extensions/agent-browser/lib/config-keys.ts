@@ -210,11 +210,12 @@ export function parseConfigCliValue(dottedKey: string, raw: string): unknown {
 		throw new Error(`Invalid ${dottedKey}: expected "true" or "false".`);
 	}
 	if (spec.kind === "nonNegativeInt") {
-		const parsed = Number(raw);
-		if (raw.trim().length === 0 || !Number.isFinite(parsed) || parsed < 0) {
-			throw new Error(`Invalid ${dottedKey}: expected a non-negative number of milliseconds.`);
+		const trimmed = raw.trim();
+		const parsed = Number(trimmed);
+		if (!/^\d+$/u.test(trimmed) || !Number.isSafeInteger(parsed)) {
+			throw new Error(`Invalid ${dottedKey}: expected a non-negative integer.`);
 		}
-		return Math.floor(parsed);
+		return parsed;
 	}
 	validateDefinedValue(spec, raw);
 	return raw;

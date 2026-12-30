@@ -4,6 +4,8 @@ import { Type } from "./pi-host.js";
 import {
 	EXA_MAX_DOMAINS,
 	EXA_MAX_RESULTS,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
 	type ExaSearchType,
 	type WebSearchProvider,
 } from "../../../src/portable/config-keys.js";
@@ -31,7 +33,7 @@ export const WebSearchParamsSchema = Type.Object(
 		query: Type.String({ minLength: 1 }),
 		searchType: Type.Optional(
 			stringEnum(
-				["deep", "deep-lite", "auto", "lite"],
+				VALID_SEARCH_TYPES,
 				"Exa only: configured defaultSearchType, else deep (multi-step cited synthesis). deep-lite: fast synthesis; auto: ranked URLs; lite: cached.",
 			),
 		),
@@ -82,7 +84,10 @@ export const WebSearchParamsSchema = Type.Object(
 		),
 		safesearch: Type.Optional(stringEnum(["off", "moderate", "strict"], "Safe search.")),
 		provider: Type.Optional(
-			stringEnum(["auto", "exa", "brave"], "Default: auto. For Brave omit searchType, even auto."),
+			stringEnum(
+				["auto", ...VALID_SEARCH_PROVIDERS],
+				"Default: auto. For Brave omit searchType, even auto.",
+			),
 		),
 		offset: Type.Optional(
 			Type.Integer({

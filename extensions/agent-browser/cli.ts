@@ -3,13 +3,16 @@ import {
 	CONFIG_KEY_SPECS,
 	CONFIG_PRECEDENCE_LAYERS,
 	CONFIG_SECRET_SYNTAX,
+	expandHome,
 	formatConfigKeysReference,
 	formatRedactedConfig,
 	getGlobalConfigPath,
 	getProjectConfigPath,
 	getSecretSourceState,
+	isExistingDirectory,
 	loadConfig,
 	parseConfigCliValue,
+	resolvePathSafe,
 	resolveSecretValueAsync,
 	resolveWorkingDirectory,
 	safeProcessCwd,
@@ -178,6 +181,17 @@ function loadCliConfig(runtime: CliRuntime): {
 	return { config, liveCwd };
 }
 
+function parseProfileOption(raw: string | undefined): string | undefined {
+	if (raw === undefined) {
+		return undefined;
+	}
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) {
+		throw new CliUsageError("--profile requires a non-empty profile name.");
+	}
+	return trimmed;
+}
+
 async function runAuthCommand(rest: readonly string[], runtime: CliRuntime): Promise<number> {
 	const { values, positionals } = parseOrUsage(() =>
 		parseArgs({
@@ -198,15 +212,12 @@ async function runAuthCommand(rest: readonly string[], runtime: CliRuntime): Pro
 	if (positionals.length > 1) {
 		throw new CliUsageError("auth accepts at most one URL argument.");
 	}
-	const profile = values.profile;
-	if (profile !== undefined && profile.trim().length === 0) {
-		throw new CliUsageError("--profile requires a non-empty profile name.");
-	}
+	const profile = parseProfileOption(values.profile);
 	const { config, liveCwd } = loadCliConfig(runtime);
 	const url = positionals[0];
 	const res = await openSharedAuthWindow({
 		config: config.browser,
-		...(profile !== undefined && profile.length > 0 ? { profileOverride: profile } : {}),
+		...(profile !== undefined ? { profileOverride: profile } : {}),
 		...(url !== undefined && url.length > 0 ? { url } : {}),
 		headless: values.headless,
 		cwd: resolveWorkingDirectory(liveCwd),
@@ -274,12 +285,20 @@ async function runStatusCommand(rest: readonly string[], runtime: CliRuntime): P
 		printSubcommandHelp("status", runtime.log);
 		return 0;
 	}
-	const profile = values.profile;
-	if (profile !== undefined && profile.trim().length === 0) {
-		throw new CliUsageError("--profile requires a non-empty profile name.");
-	}
-	const { config } = loadCliConfig(runtime);
-	const host = await inspectSharedHostStatus(config.browser, profile, runtime.env);
+	const profile = parseProfileOption(values.profile);
+	const { config, liveCwd } = loadCliConfig(runtime);
+	const configuredExecutable = config.browser.executablePath?.trim();
+	const hostBrowserConfig =
+		configuredExecutable !== undefined && configuredExecutable.length > 0
+			? {
+					...config.browser,
+					executablePath: resolvePathSafe(
+						expandHome(configuredExecutable, runtime.env),
+						resolveWorkingDirectory(liveCwd),
+					),
+				}
+			: config.browser;
+	const host = await inspectSharedHostStatus(hostBrowserConfig, profile, runtime.env);
 	await Promise.all([
 		resolveSecretValueAsync(config.webSearch.exaApiKey, "EXA_API_KEY", runtime.env),
 		resolveSecretValueAsync(config.webSearch.braveApiKey, "BRAVE_API_KEY", runtime.env),
@@ -355,7 +374,7 @@ function runSetUnsetCommand(
 	let targetPath = getGlobalConfigPath(runtime.env);
 	if (values.project) {
 		const liveCwd = runtime.cwd;
-		if (liveCwd === undefined) {
+		if (liveCwd === undefined || !isExistingDirectory(liveCwd)) {
 			runtime.error("Current working directory does not exist; cannot modify --project config.");
 			return 1;
 		}

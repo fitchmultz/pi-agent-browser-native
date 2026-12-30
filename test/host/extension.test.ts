@@ -24,6 +24,7 @@ import {
 	sep,
 } from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -62,7 +63,7 @@ import {
 	ensureSessionAttachedToSharedHost,
 	FAKE_DAEMON,
 } from "../shared-fixtures.js";
-import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import agentBrowserExtension, { withShutdownBudget } from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
 	getProjectConfigPath,
@@ -74,7 +75,9 @@ import {
 import { checkBrowserBinary, runDoctor } from "../../scripts/doctor.mjs";
 import {
 	createIsolatedTestEnv,
+	createTestEventsPi,
 	createTestExtensionHarness,
+	createTestToolContext,
 	getFirstText,
 	parseJsonRecord,
 } from "../helpers.js";
@@ -1114,6 +1117,212 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 			} finally {
 				await Promise.try(() => resumed.dispose());
 			}
+		},
+	);
+
+	nodeIt("validates /browser-auth argument parsing including empty quoted URLs", async () => {
+		let authHandler: unknown;
+		const { events } = createTestEventsPi();
+		agentBrowserExtension(
+			{
+				events,
+				on: () => () => undefined,
+				registerTool: () => undefined,
+				registerCommand: (name, cmd) => {
+					if (name === "browser-auth") {
+						authHandler = cmd.handler;
+					}
+				},
+			},
+			{
+				env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-auth-parse.json") },
+			},
+		);
+		assert.equal(typeof authHandler, "function");
+		const runAuth = async (args: string) => {
+			const notices: Array<{ message: string; level: string }> = [];
+			if (typeof authHandler === "function") {
+				await Reflect.apply(authHandler, undefined, [
+					args,
+					{ ui: { notify: (message: string, level: string) => notices.push({ message, level }) } },
+				]);
+			}
+			return notices;
+		};
+
+		for (const emptyArg of ['""', "''", '"   "']) {
+			const notices = await runAuth(emptyArg);
+			assert.equal(notices.length, 1);
+			const [notice] = notices;
+			assert.ok(notice !== undefined);
+			assert.equal(notice.level, "error");
+			assert.match(notice.message, /URL must not be empty\./u);
+		}
+
+		const [unknownOpt] = await runAuth("--bogus");
+		assert.ok(unknownOpt !== undefined);
+		assert.equal(unknownOpt.level, "error");
+		assert.match(unknownOpt.message, /Unknown option "--bogus"/u);
+
+		const [unterminated] = await runAuth('"https://example.com');
+		assert.ok(unterminated !== undefined);
+		assert.equal(unterminated.level, "error");
+		assert.match(unterminated.message, /Unterminated/u);
+
+		const [missingProfile] = await runAuth("--profile");
+		assert.ok(missingProfile !== undefined);
+		assert.equal(missingProfile.level, "error");
+		assert.match(missingProfile.message, /--profile requires a profile name/u);
+
+		const [help] = await runAuth("--help");
+		assert.ok(help !== undefined);
+		assert.equal(help.level, "info");
+		assert.match(help.message, /Usage: \/browser-auth/u);
+	});
+
+	nodeIt(
+		"enforces shutdown budget on hung non-signal promises without unhandled late rejections",
+		async () => {
+			let unhandled: unknown;
+			const onUnhandled = (reason: unknown): void => {
+				unhandled = reason;
+			};
+			process.on("unhandledRejection", onUnhandled);
+			try {
+				const started = performance.now();
+				const hung = await withShutdownBudget(
+					30,
+					() =>
+						new Promise<void>(() => {
+							// Intentionally never settles to verify budget enforcement.
+						}),
+				);
+				const elapsed = performance.now() - started;
+				assert.equal(hung.ok, false);
+				assert.equal(hung.message, "Timed out waiting for browser session shutdown.");
+				assert.ok(elapsed < 1500, `Expected prompt budget expiration, took ${elapsed}ms`);
+
+				let cleanedUp = false;
+				const cooperative = await withShutdownBudget(30, async (signal) => {
+					const done = Promise.withResolvers<never>();
+					signal.addEventListener("abort", () => {
+						setTimeout(() => {
+							done.reject(signal.reason);
+						}, 20);
+					});
+					try {
+						await done.promise;
+					} finally {
+						cleanedUp = true;
+					}
+				});
+				assert.equal(cooperative.ok, false);
+				assert.equal(
+					cleanedUp,
+					true,
+					"Cooperative abort cleanup must finish before withShutdownBudget returns",
+				);
+
+				const lateReject = await withShutdownBudget(
+					25,
+					() =>
+						new Promise<void>((_onResolve, onReject) => {
+							setTimeout(() => onReject(new Error("late failure")), 220);
+						}),
+				);
+				assert.equal(lateReject.ok, false);
+				await delay(120);
+				assert.equal(unhandled, undefined, "Late rejection after budget timeout must be handled");
+			} finally {
+				process.off("unhandledRejection", onUnhandled);
+			}
+		},
+	);
+
+	nodeIt(
+		"falls back to a clear shutdown warning when shared session close fails with blank output",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const fixtures = createSharedFixtureTracker();
+			t.after(fixtures.cleanup);
+			const cwd = mkdtempSync(join(tmpdir(), "piab-empty-shutdown-warn-"));
+			fixtures.tempDirs.push(cwd);
+			const cdp = await fixtures.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls.jsonl"), cdp.port)),
+				HOME: cwd,
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+				PI_AGENT_BROWSER_MODE: "shared",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
+				AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "missing-browser"),
+			});
+			const ctx = await createTestToolContext(cwd, "empty-warn-root");
+			const handlers = new Map<string, unknown>();
+			const { events } = createTestEventsPi();
+			agentBrowserExtension(
+				{
+					events,
+					on(event: string, handler: unknown) {
+						handlers.set(event, handler);
+						return () => undefined;
+					},
+					registerTool(tool) {
+						handlers.set(tool.name, tool.execute.bind(tool));
+					},
+					registerCommand(name, command) {
+						handlers.set(name, command.handler);
+					},
+				},
+				{ env },
+			);
+			const browserExec = handlers.get("agent_browser");
+			const shutdownHandler = handlers.get("session_shutdown");
+			assert.equal(typeof browserExec, "function");
+			assert.equal(typeof shutdownHandler, "function");
+			if (typeof browserExec === "function") {
+				await Reflect.apply(browserExec, undefined, [
+					"open-shared",
+					{ args: ["get", "title"] },
+					undefined,
+					undefined,
+					ctx,
+				]);
+			}
+			const fakeBin = env.PI_AGENT_BROWSER_BIN;
+			assert.ok(typeof fakeBin === "string");
+			writeFileSync(
+				fakeBin,
+				'#!/usr/bin/env node\nprocess.stdout.write("   \\n");\nprocess.stderr.write("  \\n");\nprocess.exit(1);\n',
+				{ mode: 0o755 },
+			);
+
+			const warnings: Array<{ message: string; level: string }> = [];
+			Object.defineProperties(ctx, {
+				hasUI: { value: true, configurable: true },
+				ui: {
+					value: {
+						notify: (message: string, level: string) => {
+							warnings.push({ message, level });
+						},
+					},
+					configurable: true,
+				},
+			});
+			if (typeof shutdownHandler === "function") {
+				await Reflect.apply(shutdownHandler, undefined, [
+					{ type: "session_shutdown", reason: "quit" },
+					ctx,
+				]);
+			}
+			assert.ok(
+				warnings.some(
+					(entry) =>
+						entry.level === "warning" &&
+						entry.message.trim().length > 0 &&
+						/Failed to close (?:shared browser session|browser daemon)/u.test(entry.message),
+				),
+				`Expected non-empty shutdown failure warning, got: ${JSON.stringify(warnings)}`,
+			);
 		},
 	);
 });
