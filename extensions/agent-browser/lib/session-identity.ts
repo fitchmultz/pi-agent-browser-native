@@ -34,8 +34,15 @@ export async function managedHostReady(
 	}
 }
 
+export function isValidPid(value: number): boolean;
+export function isValidPid(value: unknown): value is number;
+export function isValidPid(value: unknown): boolean {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 export function resolveOwnerPid(ctx: ManagedContext): number {
-	return ctx.managedHost?.owner?.pid ?? process.pid;
+	const pid = ctx.managedHost?.owner?.pid;
+	return isValidPid(pid) ? pid : process.pid;
 }
 
 function nonEmptyTrimmed(value: string | undefined): string | undefined {

@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isAbsolute, resolve } from "node:path";
+import os from "node:os";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
 import {
 	assertIsolatedProfileDir,
 	expandHome,
+	resolveNativePath,
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
 	type BrowserConfig,
@@ -17,6 +19,7 @@ import {
 	resolveOwnerPid,
 	resolveRootSessionId,
 } from "./session-identity.js";
+import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
 
 export {
 	buildRootSessionName,
@@ -25,6 +28,71 @@ export {
 	resolveOwnerPid,
 	resolveRootSessionId,
 };
+
+function daemonHome(env: NodeJS.ProcessEnv): string {
+	if (process.platform === "win32") {
+		return env.USERPROFILE ?? os.homedir();
+	}
+	const home = env.HOME ?? "";
+	if (home.length > 0) {
+		return home;
+	}
+	try {
+		return os.userInfo().homedir;
+	} catch {
+		return "";
+	}
+}
+
+// Mirrors the local inventory in agent-browser 0.45.0 (connection.rs:get_socket_dir).
+export interface DaemonInventory {
+	readonly socketDir: string;
+	readonly namespace: string;
+}
+
+export function daemonInventory(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	namespace?: string,
+): DaemonInventory {
+	const home = daemonHome(env);
+	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
+	const runtime = env.XDG_RUNTIME_DIR ?? "";
+	let base = override;
+	if (base.length === 0) {
+		base = runtime.length > 0 ? `${runtime}${sep}agent-browser` : `${home}${sep}.agent-browser`;
+		if (runtime.length === 0 && home.length === 0) {
+			base = `${os.tmpdir()}${sep}agent-browser`;
+		}
+	}
+	return {
+		socketDir: resolveNativePath(base, cwd),
+		namespace: namespace ?? resolveUpstreamNamespace(env, cwd, home),
+	};
+}
+
+export function inventoryEnv(
+	inventory: Partial<DaemonInventory>,
+	env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+	return {
+		...env,
+		...(inventory.socketDir !== undefined ? { AGENT_BROWSER_SOCKET_DIR: inventory.socketDir } : {}),
+		...(inventory.namespace !== undefined ? { AGENT_BROWSER_NAMESPACE: inventory.namespace } : {}),
+	};
+}
+
+export function inventoryDirectory(inventory: DaemonInventory): string {
+	const component = inventory.namespace
+		.replace(/([^\p{Alphabetic}\p{Number}])[^\p{Alphabetic}\p{Number}]*/gu, (_run, first: string) =>
+			first === "_" ? "_" : "-",
+		)
+		.replace(/^[-_]|[-_]$/gu, "");
+	const namespace = Array.from(component, (char) => char.toLowerCase()).join("");
+	return namespace.length > 0
+		? [inventory.socketDir, "namespaces", namespace, "run"].join(sep)
+		: inventory.socketDir;
+}
 
 export interface SessionRoute {
 	readonly kind: "inspection" | "stateless" | "shared" | "direct";
@@ -120,8 +188,8 @@ function buildProfileOrEphemeralRoute(
 	const flags = ["--session", rootName];
 	const executablePath = nonEmpty(config.executablePath);
 	if (mode === "profile" && config.defaultProfile?.policy === "always") {
-		let profileTarget = nonEmpty(config.defaultProfile.name);
-		const path = nonEmpty(config.defaultProfile.path);
+		let profileTarget = nonEmptyTrimmed(config.defaultProfile.name);
+		const path = nonEmptyTrimmed(config.defaultProfile.path);
 		if (profileTarget === undefined && path !== undefined) {
 			profileTarget = resolve(cwd ?? "", expandHome(path));
 			assertIsolatedProfileDir(profileTarget);
@@ -253,11 +321,10 @@ export function planSessionRoute(options: {
 		);
 	}
 
-	const mode = nonEmpty(options.profileOverride) !== undefined ? "shared" : config.mode;
+	const profileOverride = nonEmptyTrimmed(options.profileOverride);
+	const mode = profileOverride !== undefined ? "shared" : config.mode;
 	const sharedProfile =
-		mode === "shared"
-			? (nonEmptyTrimmed(options.profileOverride) ?? nonEmptyTrimmed(config.sharedProfile))
-			: undefined;
+		mode === "shared" ? (profileOverride ?? nonEmptyTrimmed(config.sharedProfile)) : undefined;
 	return planConfiguredModeRoute(
 		mode,
 		buildRootSessionName(rootSessionId, sharedProfile),

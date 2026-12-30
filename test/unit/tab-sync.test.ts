@@ -1,11 +1,30 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
-import { getOwnedTargets } from "../../extensions/agent-browser/lib/tab-sync.js";
+import {
+	collectCreationTimes,
+	getOwnedTargets,
+	ownerCreationStamps,
+	ownerHasUnstampedEntry,
+	readSessionMarker,
+	refreshOwnersMarkerIfNeeded,
+	type SharedSessionRecord,
+	withOwnerPidCreationTime,
+	writeSessionMarker,
+} from "../../extensions/agent-browser/lib/tab-sync.js";
 import { parseArgv } from "../../src/portable/argv.js";
 import {
 	DEFAULT_TIMEOUT_MS,
@@ -29,6 +48,116 @@ const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
 nodeDescribe("shared tab sync & rogue launch recovery", () => {
+	nodeIt("isolates local and foreign owner identities even when their numeric PIDs match", () => {
+		const pid = 42;
+		const env = { PI_AGENT_BROWSER_MACHINE_ID: "local" };
+		const record = {
+			daemonOnly: true,
+			owners: [pid],
+			sharedClaims: [
+				{ pid, sessionId: "local", machineId: "local", creationTime: "current" },
+				{ pid, sessionId: "foreign", machineId: "foreign", creationTime: "foreign" },
+			],
+			leases: [
+				{ pid, id: "foreign", sessionId: "foreign", machineId: "foreign" },
+				{
+					pid,
+					id: "foreign-stamped",
+					sessionId: "foreign",
+					machineId: "foreign",
+					creationTime: "other",
+				},
+			],
+		} satisfies SharedSessionRecord;
+		assert.deepEqual(ownerCreationStamps(record, pid, env), ["current"]);
+		assert.equal(ownerHasUnstampedEntry(record, pid, env), false);
+		assert.deepEqual(
+			collectCreationTimes([pid], record.leases, record.sharedClaims, undefined, env),
+			{
+				[pid]: "current",
+			},
+		);
+		assert.deepEqual(withOwnerPidCreationTime(record, pid, "current", env).leases, record.leases);
+		assert.equal(withOwnerPidCreationTime(record, pid, "recycled", env), record);
+	});
+
+	nodeIt("does not promote a recycled PID with a conflicting claim, lease, or map stamp", () => {
+		const pid = 42;
+		const base: SharedSessionRecord = { daemonOnly: true, owners: [pid] };
+		const lease = { pid, id: "legacy", sessionId: "root" };
+		const claim = { pid, sessionId: "root" };
+		const records: SharedSessionRecord[] = [
+			{ ...base, sharedClaims: [{ ...claim, creationTime: "old" }], leases: [lease] },
+			{ ...base, sharedClaims: [claim], leases: [{ ...lease, creationTime: "old" }] },
+			{ ...base, sharedClaims: [claim], leases: [lease], ownerCreationTimes: { [pid]: "old" } },
+		];
+		for (const record of records) {
+			assert.equal(withOwnerPidCreationTime(record, pid, "new"), record);
+		}
+	});
+
+	nodeIt(
+		"keeps the marker inode when only field order changes, but persists changed content",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-marker-refresh-"));
+			fixtures.tempDirs.push(dir);
+			const path = join(dir, "session.json");
+			const previous: SharedSessionRecord = {
+				owners: [42],
+				daemonOnly: true,
+				sharedClaims: [{ sessionId: "owner", pid: 42 }],
+			};
+			writeSessionMarker(path, previous);
+			const original = statSync(path).ino;
+			refreshOwnersMarkerIfNeeded(path, previous, {
+				daemonOnly: true,
+				sharedClaims: [{ pid: 42, sessionId: "owner" }],
+				owners: [42],
+			});
+			assert.equal(statSync(path).ino, original);
+			refreshOwnersMarkerIfNeeded(path, previous, { ...previous, sharedProfile: "work" });
+			assert.equal(readSessionMarker(path)?.sharedProfile, "work");
+		},
+	);
+
+	nodeIt("drops invalid PIDs at every marker boundary without dropping valid owners", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-marker-pids-"));
+		fixtures.tempDirs.push(dir);
+		const path = join(dir, "session.json");
+		const pids = [42, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "43"];
+		writeFileSync(
+			path,
+			JSON.stringify({
+				daemonOnly: true,
+				pid: 0,
+				owners: pids,
+				sharedOwners: pids,
+				leases: pids.map((pid) => ({ pid, id: "lease", sessionId: "session" })),
+				sharedClaims: pids.map((pid) => ({ pid, sessionId: "session" })),
+				ownerCreationTimes: Object.fromEntries(pids.slice(0, -1).map((pid) => [pid, "stamp"])),
+				pendingApproval: { id: "click", action: "click", daemonPid: 1.5 },
+			}),
+		);
+		assert.deepEqual(readSessionMarker(path), {
+			daemonOnly: true,
+			owners: [42],
+			sharedOwners: [42],
+			leases: [{ pid: 42, id: "lease", sessionId: "session" }],
+			sharedClaims: [{ pid: 42, sessionId: "session" }],
+			ownerCreationTimes: { 42: "stamp" },
+			pendingApproval: { id: "click", action: "click" },
+		});
+	});
+
+	nodeIt("removes the staged marker when publishing it fails", () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-marker-rename-"));
+		fixtures.tempDirs.push(dir);
+		const path = join(dir, "session.json");
+		mkdirSync(path);
+		assert.throws(() => writeSessionMarker(path, { daemonOnly: true, owners: [] }));
+		assert.deepEqual(readdirSync(dir), ["session.json"]);
+	});
+
 	nodeIt("caps derived watchdogs at the 615s ceiling and extracts gone tab events", () => {
 		assert.equal(resolveWatchdogTimeoutMs(undefined, undefined), DEFAULT_TIMEOUT_MS);
 		assert.equal(resolveWatchdogTimeoutMs(undefined, 45_000), DEFAULT_TIMEOUT_MS);
@@ -270,6 +399,10 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 				assert.equal(syncFailRes.isError, false);
 				assert.equal(typeof syncFailRes.details.tabSyncWarning, "string");
 				assert.match(syncFailRes.details.tabSyncWarning ?? "", /Tab state sync skipped:/u);
+				assert.deepEqual(
+					readdirSync(dirname(marker)).filter((name) => name.endsWith(".tmp")),
+					[],
+				);
 			} finally {
 				delete env.FAULT_MARKER_PATH;
 				rmSync(marker, { recursive: true, force: true });

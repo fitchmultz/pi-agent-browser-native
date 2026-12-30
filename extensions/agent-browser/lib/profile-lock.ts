@@ -26,6 +26,7 @@ import {
 } from "./process-identity.js";
 
 const LOCK_RETRY_MS = [4, 8, 16, 50];
+const CREATION_TIME_RECHECK_MS = 250;
 const LOCK_WAIT_MS = {
 	startup: DEFAULT_TIMEOUT_MS,
 	// The holder can be running an eval with the longest supported watchdog.
@@ -36,7 +37,14 @@ interface LockRequest {
 	readonly path: string;
 	readonly kind: LockKind;
 	readonly signal: AbortSignal | undefined;
+	readonly env: NodeJS.ProcessEnv;
 	readonly deadline: number;
+	lastLiveCheck?: {
+		readonly entry: string;
+		readonly pid: number;
+		readonly creationTime: string;
+		readonly checkedAt: number;
+	};
 }
 const localQueues = new Map<string, Set<() => void>>();
 let selfCreationTime: string | undefined;
@@ -81,21 +89,40 @@ function hasNoLocalSingleton(lockPath: string): boolean {
 	return match[1] !== hostname() || probeProcess(Number(match[2])) === "dead";
 }
 
-async function isStale(owner: LockOwner, lockPath: string): Promise<boolean> {
+async function isStale(owner: LockOwner, entry: string, request: LockRequest): Promise<boolean> {
 	// For copied machine-local profiles, only the local Chromium singleton
 	// can identify a local holder. Never probe the foreign lock's PID.
-	if (!isLocalMachine(owner)) {
-		return hasNoLocalSingleton(lockPath);
+	if (!isLocalMachine(owner, request.env)) {
+		return hasNoLocalSingleton(request.path);
 	}
 	const liveness = probeProcess(owner.pid);
 	if (liveness !== "live") {
+		delete request.lastLiveCheck;
 		return liveness === "dead";
 	}
 	if (owner.creationTime === undefined) {
 		return false;
 	}
-	const actual = await readProcessCreationTime(owner.pid);
-	return actual !== undefined && actual !== owner.creationTime;
+	const last = request.lastLiveCheck;
+	if (
+		last?.entry === entry &&
+		last.pid === owner.pid &&
+		last.creationTime === owner.creationTime &&
+		performance.now() - last.checkedAt < CREATION_TIME_RECHECK_MS
+	) {
+		return false;
+	}
+	const actual = await readProcessCreationTime(owner.pid, request.env);
+	if (actual !== undefined && actual !== owner.creationTime) {
+		return true;
+	}
+	request.lastLiveCheck = {
+		entry,
+		pid: owner.pid,
+		creationTime: owner.creationTime,
+		checkedAt: performance.now(),
+	};
+	return false;
 }
 
 function removeEmptyLock(lockPath: string): void {
@@ -109,11 +136,11 @@ function removeEmptyLock(lockPath: string): void {
 	}
 }
 
-async function reclaimLock(lockPath: string): Promise<void> {
+async function reclaimLock(request: LockRequest): Promise<void> {
 	try {
-		const stat = lstatSync(lockPath);
+		const stat = lstatSync(request.path);
 		if (stat.isDirectory()) {
-			await reclaimDirectory(lockPath);
+			await reclaimDirectory(request);
 		}
 	} catch (error) {
 		if (!["ENOENT", "ENOTDIR", "EISDIR", "EPERM", "EACCES"].includes(String(code(error)))) {
@@ -122,7 +149,8 @@ async function reclaimLock(lockPath: string): Promise<void> {
 	}
 }
 
-async function reclaimDirectory(lockPath: string): Promise<void> {
+async function reclaimDirectory(request: LockRequest): Promise<void> {
+	const { path: lockPath } = request;
 	const entries = readdirSync(lockPath);
 	const entry = entries[0];
 	if (entry === undefined) {
@@ -134,7 +162,7 @@ async function reclaimDirectory(lockPath: string): Promise<void> {
 	}
 	const ownerPath = join(lockPath, entry);
 	const owner = readOwner(ownerPath);
-	if (owner !== undefined && (await isStale(owner, lockPath))) {
+	if (owner !== undefined && (await isStale(owner, entry, request))) {
 		unlinkSync(ownerPath);
 		// Every published replacement is nonempty and has a unique owner entry.
 		// Neither this rmdir nor the unlink above can remove another generation.
@@ -206,7 +234,7 @@ async function waitForRelease(
 	const { path, signal } = request;
 	const occupied = existsSync(path);
 	if (occupied) {
-		await reclaimLock(path);
+		await reclaimLock(request);
 	} else if (!["EACCES", "EPERM", "EEXIST", "ENOTEMPTY", "ENOTDIR"].includes(String(code(error)))) {
 		throw error instanceof Error ? error : new Error(String(error));
 	}
@@ -250,13 +278,13 @@ async function acquireLock(stage: string, request: LockRequest): Promise<void> {
 async function withDiskLock<T>(request: LockRequest, fn: () => Promise<T>): Promise<T> {
 	const { path: lockPath, signal } = request;
 	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-	selfCreationTime ??= await readProcessCreationTime(process.pid);
+	selfCreationTime ??= await readProcessCreationTime(process.pid, request.env);
 	const stage = mkdtempSync(`${lockPath}.pending-`);
 	const entry = `owner-${randomUUID()}`;
 	try {
 		writeFileSync(
 			join(stage, entry),
-			`${process.pid}\n${selfCreationTime ?? ""}\n${getLocalMachineId()}\n`,
+			`${process.pid}\n${selfCreationTime ?? ""}\n${getLocalMachineId(request.env)}\n`,
 			{
 				mode: 0o600,
 			},
@@ -270,7 +298,7 @@ async function withDiskLock<T>(request: LockRequest, fn: () => Promise<T>): Prom
 		signal?.throwIfAborted();
 		return await fn();
 	} finally {
-		unlinkSync(join(lockPath, entry));
+		rmSync(join(lockPath, entry), { force: true });
 		removeEmptyLock(lockPath);
 	}
 }
@@ -279,11 +307,12 @@ async function withLock<T>(
 	lockPath: string,
 	fn: () => Promise<T>,
 	kind: LockKind,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	env: NodeJS.ProcessEnv,
 ): Promise<T> {
 	signal?.throwIfAborted();
 	const key = resolve(lockPath);
-	const request = { path: lockPath, kind, signal, deadline: Date.now() + LOCK_WAIT_MS[kind] };
+	const request = { path: lockPath, kind, signal, env, deadline: Date.now() + LOCK_WAIT_MS[kind] };
 	const queue = localQueues.get(key) ?? new Set<() => void>();
 	localQueues.set(key, queue);
 	const turn: PromiseWithResolvers<void> = Promise.withResolvers();
@@ -311,24 +340,31 @@ export function withProfileLock<T>(
 	lockPath: string,
 	fn: () => Promise<T>,
 	signal?: AbortSignal,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<T> {
-	return withLock(lockPath, fn, "startup", signal);
+	return withLock(lockPath, fn, "startup", signal, env);
 }
 
 /** Order: root session first, then the profile. Never reap or wait for
  * another root session from inside the profile critical section. */
-export function withTabProfileLock<T>(
+export async function withTabProfileLock<T>(
 	profileDir: string | undefined,
 	fn: () => Promise<T>,
 	signal?: AbortSignal,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<T> {
-	return profileDir === undefined ? fn() : withProfileLock(`${profileDir}.lock`, fn, signal);
+	if (profileDir === undefined) {
+		signal?.throwIfAborted();
+		return fn();
+	}
+	return withProfileLock(`${profileDir}.lock`, fn, signal, env);
 }
 
 export function withSessionLock<T>(
 	lockPath: string,
 	fn: () => Promise<T>,
 	signal?: AbortSignal,
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<T> {
-	return withLock(lockPath, fn, "session", signal);
+	return withLock(lockPath, fn, "session", signal, env);
 }

@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { sep } from "node:path";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
-import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
+import { getSharedProfilesRoot } from "./config.js";
 import { withSessionLock, withTabProfileLock } from "./profile-lock.js";
 import {
 	clearRetiredHandoffsForIds,
@@ -25,9 +24,10 @@ import {
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
-import { resolveUpstreamNamespace } from "./upstream-launch-flags.js";
+import { daemonInventory, inventoryDirectory, type DaemonInventory } from "./session.js";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText } from "../../../src/portable/text.js";
+import { isValidPid } from "./session-identity.js";
 import {
 	applyTabUpdates,
 	type AttachedSessionRecord,
@@ -46,6 +46,7 @@ import {
 	type SharedSessionRecord,
 	withOwnerPidCreationTime,
 	withoutOwnerPidCreationTimesWhenUnreadable,
+	writeAtomicSessionFile,
 	writeSessionMarker,
 } from "./tab-sync.js";
 import { approvalFromResult } from "../../../src/portable/approval.js";
@@ -57,70 +58,12 @@ import {
 	readResponseData,
 } from "../../../src/portable/tab-sync.js";
 
-function daemonHome(env: NodeJS.ProcessEnv): string {
-	if (process.platform === "win32") {
-		return env.USERPROFILE ?? os.homedir();
-	}
-	const home = env.HOME ?? "";
-	if (home.length > 0) {
-		return home;
-	}
-	try {
-		return os.userInfo().homedir;
-	} catch {
-		return "";
-	}
-}
-
-// Mirrors the local inventory in agent-browser 0.45.0 (connection.rs:get_socket_dir).
-export interface DaemonInventory {
-	readonly socketDir: string;
-	readonly namespace: string;
-}
-
-export function daemonInventory(
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-	namespace?: string,
-): DaemonInventory {
-	const home = daemonHome(env);
-	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
-	const runtime = env.XDG_RUNTIME_DIR ?? "";
-	let base = override;
-	if (base.length === 0) {
-		base = runtime.length > 0 ? `${runtime}${sep}agent-browser` : `${home}${sep}.agent-browser`;
-		if (runtime.length === 0 && home.length === 0) {
-			base = `${os.tmpdir()}${sep}agent-browser`;
-		}
-	}
-	return {
-		socketDir: resolveNativePath(base, cwd),
-		namespace: namespace ?? resolveUpstreamNamespace(env, cwd, home),
-	};
-}
-
-export function inventoryEnv(
-	inventory: Partial<DaemonInventory>,
-	env: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-	return {
-		...env,
-		...(inventory.socketDir !== undefined ? { AGENT_BROWSER_SOCKET_DIR: inventory.socketDir } : {}),
-		...(inventory.namespace !== undefined ? { AGENT_BROWSER_NAMESPACE: inventory.namespace } : {}),
-	};
-}
-
-export function inventoryDirectory(inventory: DaemonInventory): string {
-	const component = inventory.namespace
-		.replace(/([^\p{Alphabetic}\p{Number}])[^\p{Alphabetic}\p{Number}]*/gu, (_run, first: string) =>
-			first === "_" ? "_" : "-",
-		)
-		.replace(/^[-_]|[-_]$/gu, "");
-	const namespace = Array.from(component, (char) => char.toLowerCase()).join("");
-	return namespace.length > 0
-		? [inventory.socketDir, "namespaces", namespace, "run"].join(sep)
-		: inventory.socketDir;
-}
+export {
+	daemonInventory,
+	inventoryDirectory,
+	inventoryEnv,
+	type DaemonInventory,
+} from "./session.js";
 
 export function scopedMarkerPath(
 	sessionName: string,
@@ -145,25 +88,29 @@ export async function setSharedProfileSelection(
 	env: NodeJS.ProcessEnv,
 	sharedProfile: string | undefined,
 	signal?: AbortSignal,
+	expectedProfile?: string,
 ): Promise<void> {
 	const path = sessionPath(sessionName, cwd, env);
 	await withSessionLock(
 		`${path}.lock`,
 		async () => {
-			const record = readSessionMarker(path);
+			const record = readSessionMarker(path, env);
 			if (record === undefined) {
 				return;
 			}
-			if (sharedProfile === undefined && record.sharedProfile === undefined) {
-				return;
-			}
-			if (sharedProfile !== undefined && record.sharedProfile === sharedProfile) {
+			if (
+				record.sharedProfile === sharedProfile ||
+				(sharedProfile === undefined &&
+					expectedProfile !== undefined &&
+					record.sharedProfile !== expectedProfile)
+			) {
 				return;
 			}
 			const { sharedProfile: _previous, ...base } = record;
 			writeSessionMarker(path, sharedProfile === undefined ? base : { ...base, sharedProfile });
 		},
 		signal,
+		env,
 	);
 }
 
@@ -191,22 +138,27 @@ type Ownership = Pick<
 	| "ownerCreationTimes"
 >;
 
-function localOwner(record: SharedSessionRecord | undefined, pid: number): boolean {
-	if (!isLocalMachine(record)) {
+function localOwner(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+	env: NodeJS.ProcessEnv,
+): boolean {
+	if (!isLocalMachine(record, env)) {
 		return false;
 	}
 	const entries = [...(record?.sharedClaims ?? []), ...(record?.leases ?? [])].filter(
 		(entry) => entry.pid === pid,
 	);
-	return entries.length === 0 || entries.some(isLocalMachine);
+	return entries.length === 0 || entries.some((entry) => isLocalMachine(entry, env));
 }
 
 export function collectSharedRecordPids(
 	record: SharedSessionRecord | undefined,
 	extra: Iterable<number> = [],
+	env: NodeJS.ProcessEnv = process.env,
 ): number[] {
 	const pids = new Set(extra);
-	if (record !== undefined && isLocalMachine(record)) {
+	if (record !== undefined && isLocalMachine(record, env)) {
 		const candidates = new Set([
 			...record.owners,
 			...(record.sharedOwners ?? []),
@@ -215,7 +167,7 @@ export function collectSharedRecordPids(
 			...Object.keys(record.ownerCreationTimes ?? {}).map(Number),
 		]);
 		for (const pid of candidates) {
-			if (localOwner(record, pid)) {
+			if (localOwner(record, pid, env)) {
 				pids.add(pid);
 			}
 		}
@@ -223,7 +175,11 @@ export function collectSharedRecordPids(
 	return [...pids];
 }
 
-function isLiveProcessIdentity(pid: number, creationTime: string | undefined): boolean {
+function isLiveProcessIdentity(
+	pid: number,
+	creationTime: string | undefined,
+	env: NodeJS.ProcessEnv,
+): boolean {
 	const status = probeProcess(pid);
 	if (status === "dead") {
 		return false;
@@ -231,31 +187,42 @@ function isLiveProcessIdentity(pid: number, creationTime: string | undefined): b
 	if (status === "unknown" || creationTime === undefined) {
 		return true;
 	}
-	const actual = readProcessCreationTimeSync(pid);
+	const actual = readProcessCreationTimeSync(pid, env);
 	return actual === undefined || actual === creationTime;
 }
 
-export function liveLeases(record: SharedSessionRecord | undefined): ManagedLease[] {
+export function liveLeases(
+	record: SharedSessionRecord | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): ManagedLease[] {
 	return runWithProcessIdentityPass(() =>
 		(record?.leases ?? []).filter(
 			(lease) =>
-				isLocalMachine(record) &&
-				isLocalMachine(lease) &&
+				isLocalMachine(record, env) &&
+				isLocalMachine(lease, env) &&
 				isLiveProcessIdentity(
 					lease.pid,
 					lease.creationTime ?? record?.ownerCreationTimes?.[String(lease.pid)],
+					env,
 				),
 		),
 	);
 }
 
-export function liveSharedOwners(record: SharedSessionRecord | undefined): number[] {
+export function liveSharedOwners(
+	record: SharedSessionRecord | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): number[] {
 	const owners = record?.sharedOwners ?? record?.owners ?? [];
-	return runWithProcessIdentityPass(() => owners.filter((pid) => isLiveOwnerPid(record, pid)));
+	return runWithProcessIdentityPass(() => owners.filter((pid) => isLiveOwnerPid(record, pid, env)));
 }
 
-export function isLiveOwnerPid(record: SharedSessionRecord | undefined, pid: number): boolean {
-	if (!localOwner(record, pid)) {
+export function isLiveOwnerPid(
+	record: SharedSessionRecord | undefined,
+	pid: number,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (!localOwner(record, pid, env)) {
 		return false;
 	}
 	return runWithProcessIdentityPass(() => {
@@ -263,16 +230,17 @@ export function isLiveOwnerPid(record: SharedSessionRecord | undefined, pid: num
 		if (status === "dead") {
 			return false;
 		}
-		const stamps = ownerCreationStamps(record, pid);
+		const stamps = ownerCreationStamps(record, pid, env);
 		if (status === "unknown" || stamps.length === 0) {
 			return true;
 		}
-		const actual = readProcessCreationTimeSync(pid);
+		const actual = readProcessCreationTimeSync(pid, env);
 		if (actual === undefined || stamps.includes(actual)) {
 			return true;
 		}
 		return (
-			record?.ownerCreationTimes?.[String(pid)] === undefined && ownerHasUnstampedEntry(record, pid)
+			record?.ownerCreationTimes?.[String(pid)] === undefined &&
+			ownerHasUnstampedEntry(record, pid, env)
 		);
 	});
 }
@@ -284,14 +252,22 @@ export function ownership(
 	managedRoot: string | undefined,
 	sharedClaims?: readonly SharedClaim[],
 	ownerCreationTimes?: Readonly<Record<string, string>>,
+	env: NodeJS.ProcessEnv = process.env,
 ): Ownership {
 	const owners = [...new Set([...sharedOwners, ...leases.map((lease) => lease.pid)])];
 	const filteredClaims = filterClaimsByOwnerCreationTimes(
 		sharedClaims,
 		ownerCreationTimes,
-		readProcessCreationTimeSync,
+		(pid) => readProcessCreationTimeSync(pid, env),
+		env,
 	)?.filter((entry) => sharedOwners.includes(entry.pid));
-	const creationTimes = collectCreationTimes(owners, leases, filteredClaims, ownerCreationTimes);
+	const creationTimes = collectCreationTimes(
+		owners,
+		leases,
+		filteredClaims,
+		ownerCreationTimes,
+		env,
+	);
 	return {
 		owners,
 		sharedOwners,
@@ -311,13 +287,13 @@ function remainingSharedOwners(
 ): number[] {
 	const retiring = new Set(
 		record?.sharedClaims
-			?.filter((c) => isClaimHandoff(c, scope) && isLocalMachine(c))
+			?.filter((c) => isLocalMachine(c, scope.env) && isClaimHandoff(c, scope))
 			.map((c) => c.pid),
 	);
 	if (releasing !== undefined) {
 		retiring.add(releasing);
 	}
-	return liveSharedOwners(record).filter(
+	return liveSharedOwners(record, scope.env).filter(
 		(pid) => !retiring.has(pid) || claims?.some((c) => c.pid === pid) === true,
 	);
 }
@@ -332,16 +308,17 @@ export function claimSharedOwner(
 ): Ownership {
 	return runWithProcessIdentityPass(() => {
 		const scope = retiredClaimScope(env, location);
-		const creationTime = readProcessCreationTimeSync(pid);
+		const creationTime = readProcessCreationTimeSync(pid, env);
 		const sourceRecord = withoutOwnerPidCreationTimesWhenUnreadable(
-			isLocalMachine(record) ? record : undefined,
+			isLocalMachine(record, env) ? record : undefined,
 			pid,
 			creationTime,
+			env,
 		);
 		const verifiedRecord =
 			creationTime === undefined || sourceRecord === undefined
 				? sourceRecord
-				: withOwnerPidCreationTime(sourceRecord, pid, creationTime);
+				: withOwnerPidCreationTime(sourceRecord, pid, creationTime, env);
 		const active = updatedClaims(
 			verifiedRecord?.sharedClaims ?? [],
 			pid,
@@ -351,21 +328,28 @@ export function claimSharedOwner(
 			instanceId,
 			scope,
 		);
+		const previousTimes = verifiedRecord?.ownerCreationTimes;
+		// Without an existing map, conflicting stamps must not implicitly promote
+		// an unstamped sibling to the current process through a newly seeded map.
 		const creationTimes =
-			creationTime === undefined
-				? verifiedRecord?.ownerCreationTimes
-				: { ...verifiedRecord?.ownerCreationTimes, [String(pid)]: creationTime };
+			creationTime !== undefined &&
+			(sourceRecord === undefined ||
+				verifiedRecord !== sourceRecord ||
+				previousTimes?.[String(pid)] !== undefined)
+				? { ...previousTimes, [String(pid)]: creationTime }
+				: previousTimes;
 		const sharedOwners = [
 			...new Set([...remainingSharedOwners(verifiedRecord, active, undefined, scope), pid]),
 		];
 		const result = ownership(
 			sharedOwners,
-			liveLeases(verifiedRecord),
+			liveLeases(verifiedRecord, env),
 			verifiedRecord?.managedRoot,
 			active,
 			creationTimes,
+			env,
 		);
-		return { ...result, machineId: getLocalMachineId() };
+		return { ...result, machineId: getLocalMachineId(env) };
 	});
 }
 
@@ -378,7 +362,7 @@ export async function claimSharedOwnerWithPrefetch(
 	location?: string,
 ): Promise<Ownership> {
 	return runWithProcessIdentityPassAsync(
-		collectSharedRecordPids(record, [pid]),
+		collectSharedRecordPids(record, [pid], env),
 		() => claimSharedOwner(record, pid, sessionId, instanceId, env, location),
 		env,
 	);
@@ -397,8 +381,13 @@ function selectedClaim(
 		matches(c) && c.instanceId !== undefined && !isClaimHandoff(c, scope);
 	const own = claims.some((c) => active(c) && c.instanceId === instanceId);
 	const sibling = claims.some((c) => active(c) && c.instanceId !== instanceId);
+	// An explicit handoff transfers across launchers. Lock-free retirement only
+	// stands in for the failed handoff of a worker sharing this launcher PID.
+	const handoff = (claim: SharedClaim): boolean =>
+		claim.sessionId === sessionId &&
+		(claim.handoff === true || (claim.pid === pid && isClaimHandoff(claim, scope)));
 	return (claim: SharedClaim) =>
-		(!own && isSharedHandoff(claim, sessionId, scope.env, scope.location)) ||
+		(!own && handoff(claim)) ||
 		(matches(claim) &&
 			(instanceId === undefined ||
 				claim.instanceId === instanceId ||
@@ -415,7 +404,12 @@ function updatedClaims(
 	scope: RetiredClaimScope,
 ): readonly SharedClaim[] {
 	const valid =
-		filterClaimsByOwnerCreationTimes(claims, ownerCreationTimes, readProcessCreationTimeSync) ?? [];
+		filterClaimsByOwnerCreationTimes(
+			claims,
+			ownerCreationTimes,
+			(candidate) => readProcessCreationTimeSync(candidate, scope.env),
+			scope.env,
+		) ?? [];
 	const compatible = valid.filter(
 		(entry) =>
 			entry.pid !== pid ||
@@ -428,7 +422,7 @@ function updatedClaims(
 	}
 	if (
 		instanceId === undefined &&
-		compatible.some((c) => c.pid === pid && c.sessionId === sessionId)
+		compatible.some((c) => c.pid === pid && c.sessionId === sessionId && !isClaimHandoff(c, scope))
 	) {
 		return compatible;
 	}
@@ -438,7 +432,7 @@ function updatedClaims(
 		{
 			pid,
 			sessionId,
-			machineId: getLocalMachineId(),
+			machineId: getLocalMachineId(scope.env),
 			...(instanceId !== undefined ? { instanceId } : {}),
 			...(creationTime !== undefined ? { creationTime } : {}),
 		},
@@ -451,6 +445,7 @@ export function handoffSharedOwner(
 	pid: number,
 	sessionId: string | undefined,
 	instanceId: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
 ): void {
 	const claims = record.sharedClaims;
 	if (claims === undefined || instanceId === undefined) {
@@ -460,7 +455,7 @@ export function handoffSharedOwner(
 		claim.pid === pid &&
 		claim.sessionId === sessionId &&
 		claim.instanceId === instanceId &&
-		isLocalMachine(claim)
+		isLocalMachine(claim, env)
 			? { ...claim, handoff: true }
 			: claim,
 	);
@@ -481,7 +476,7 @@ export function releaseSharedOwner(
 ): boolean {
 	// A managed-only daemon can share the root name but has no shared claim to release.
 	if (
-		!isLocalMachine(record) ||
+		!isLocalMachine(record, env) ||
 		(record.managedRoot !== undefined && record.sharedOwners?.length === 0)
 	) {
 		return false;
@@ -491,12 +486,14 @@ export function releaseSharedOwner(
 			withoutOwnerPidCreationTimesWhenUnreadable(
 				record,
 				ownerPid,
-				readProcessCreationTimeSync(ownerPid),
+				readProcessCreationTimeSync(ownerPid, env),
+				env,
 			) ?? record;
 		const valid = filterClaimsByOwnerCreationTimes(
 			sourceRecord.sharedClaims,
 			sourceRecord.ownerCreationTimes,
-			readProcessCreationTimeSync,
+			(pid) => readProcessCreationTimeSync(pid, env),
+			env,
 		);
 		const scope = retiredClaimScope(env, location);
 		const own = selectedClaim(valid ?? [], ownerPid, sessionId, instanceId, scope);
@@ -510,10 +507,11 @@ export function releaseSharedOwner(
 		const sharedOwners = remainingSharedOwners(sourceRecord, claims, ownerPid, scope);
 		const next = ownership(
 			sharedOwners,
-			liveLeases(sourceRecord),
+			liveLeases(sourceRecord, env),
 			sourceRecord.managedRoot,
 			claims,
 			sourceRecord.ownerCreationTimes,
+			env,
 		);
 		writeSessionMarker(location, { ...omitOwnerCreationTimesRecord(sourceRecord), ...next });
 		clearRetiredHandoffsForIds(
@@ -534,7 +532,7 @@ export async function releaseSharedOwnerWithPrefetch(
 	instanceId?: string,
 ): Promise<boolean> {
 	return runWithProcessIdentityPassAsync(
-		collectSharedRecordPids(record, [ownerPid]),
+		collectSharedRecordPids(record, [ownerPid], env),
 		() => releaseSharedOwner(location, record, ownerPid, sessionId, instanceId, env),
 		env,
 	);
@@ -562,7 +560,7 @@ export function readDaemonPidFile(
 		return undefined;
 	}
 	const pid = Number(value);
-	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+	return isValidPid(pid) ? pid : undefined;
 }
 
 /** Seed a missing pinned `.target` binding before reattaching so `--pin-tab` restores `targetId` without opening an extra blank tab. */
@@ -579,9 +577,7 @@ export function ensurePinnedTargetBinding(
 	}
 	try {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const temp = `${targetPath}.tmp.${process.pid}`;
-		writeFileSync(temp, JSON.stringify({ targetId, url: "", pinned: true }), { mode: 0o600 });
-		renameSync(temp, targetPath);
+		writeAtomicSessionFile(targetPath, JSON.stringify({ targetId, url: "", pinned: true }));
 	} catch {
 		// Best-effort hint; upstream attachment still enforces `--pin-tab`.
 	}
@@ -635,11 +631,13 @@ export function closeSucceeded(proc: RunProcessResult): boolean {
 	) {
 		return false;
 	}
-	return !hasPendingConfirmation(proc);
+	const response = parseProcessJson(proc);
+	return (
+		!(isRecord(response) && response.success === false) && !hasPendingConfirmation(proc, response)
+	);
 }
 
-function hasPendingConfirmation(proc: RunProcessResult): boolean {
-	const response = parseProcessJson(proc);
+function hasPendingConfirmation(proc: RunProcessResult, response: unknown): boolean {
 	if (response === undefined) {
 		return (
 			proc.stdout.trimStart().startsWith("Confirmation required:") ||
@@ -702,7 +700,7 @@ async function persistAttachedMarker(
 		...(options.host.profileDir !== undefined ? { profileDir: options.host.profileDir } : {}),
 		...(options.host.hostSession !== undefined ? { hostSession: options.host.hostSession } : {}),
 		...options.ownership,
-		machineId: getLocalMachineId(),
+		machineId: getLocalMachineId(options.env),
 		...(hasText(options.sharedProfile) ? { sharedProfile: options.sharedProfile } : {}),
 		targetId: options.targetId,
 		ownedTargetIds: options.ownedTargetIds,
@@ -742,6 +740,11 @@ async function matchesApprovalDaemon(
 	{ sessionName, cwd, env }: RootCommandContext,
 	pending: PendingApproval,
 ): Promise<boolean> {
+	// An incomplete persisted identity can never establish that this is the
+	// same daemon. Expire the record rather than waiting for an impossible match.
+	if (pending.daemonPid === undefined || pending.daemonCreationTime === undefined) {
+		return false;
+	}
 	const daemon = await inspectActiveDaemonPid(sessionName, cwd, env);
 	if (daemon.status === "unknown") {
 		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
@@ -749,14 +752,8 @@ async function matchesApprovalDaemon(
 	if (daemon.status !== "live") {
 		return false;
 	}
-	if (pending.daemonPid === undefined) {
-		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
-	}
 	if (pending.daemonPid !== daemon.pid) {
 		return false;
-	}
-	if (pending.daemonCreationTime === undefined) {
-		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
 	}
 	let currentPid: number | undefined;
 	try {
@@ -791,7 +788,7 @@ export async function readLiveAttachmentRecord(options: RootCommandContext): Pro
 	readonly expiredAttachment?: ApprovalAttachment;
 }> {
 	const { path } = options;
-	const stored = readSessionMarker(path);
+	const stored = readSessionMarker(path, options.env);
 	const pending = stored?.pendingApproval;
 	if (stored === undefined || pending === undefined) {
 		return { record: stored, expired: false };
@@ -884,7 +881,7 @@ export async function recordCommandApproval(
 	const { path, proc } = options;
 	const approval =
 		proc.spill?.approval ?? approvalFromResult(parseProcessJson(proc), options.parsed);
-	const record = approval === undefined ? undefined : readSessionMarker(path);
+	const record = approval === undefined ? undefined : readSessionMarker(path, options.env);
 	if (approval === undefined || record === undefined) {
 		return false;
 	}
@@ -941,7 +938,7 @@ async function persistReplayTarget(
 	if (attachment === undefined) {
 		if (record.port !== undefined && pending.tabAction !== undefined) {
 			applyTabUpdates(path, record, [{ action: pending.tabAction, targetId }]);
-			return readSessionMarker(path) ?? record;
+			return readSessionMarker(path, env) ?? record;
 		}
 		return record;
 	}
@@ -950,14 +947,15 @@ async function persistReplayTarget(
 	}
 	const prev = record.port !== undefined ? record : undefined;
 	const ownerState = await runWithProcessIdentityPassAsync(
-		collectSharedRecordPids(record),
+		collectSharedRecordPids(record, [], env),
 		() =>
 			ownership(
-				liveSharedOwners(record),
-				liveLeases(record),
+				liveSharedOwners(record, env),
+				liveLeases(record, env),
 				record.managedRoot,
 				record.sharedClaims,
 				record.ownerCreationTimes,
+				env,
 			),
 		env,
 	);
@@ -976,7 +974,7 @@ async function persistReplayTarget(
 		env,
 		...(hasText(record.sharedProfile) ? { sharedProfile: record.sharedProfile } : {}),
 	});
-	return readSessionMarker(path) ?? record;
+	return readSessionMarker(path, env) ?? record;
 }
 
 async function settleApprovedReplay(
@@ -1035,6 +1033,7 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 		readonly command?: string;
 		readonly onDenied?: () => void;
 		readonly run: () => Promise<T>;
+		readonly signal?: AbortSignal;
 	},
 ): Promise<T> {
 	const { record, expired, confirmationId, run } = options;
@@ -1056,12 +1055,17 @@ export async function runSharedConfirmation<T extends { readonly proc: RunProces
 			throw new Error("The shared browser approval expired. Retry the browser command.");
 		}
 	};
-	return withTabProfileLock(profile, async () => {
-		// A replacement may have started while we waited for the profile lock.
-		await verify();
-		const result = await run();
-		// A successful replay may itself have shut down the verified daemon.
-		await settleSharedApproval({ ...options, pending, proc: result.proc });
-		return result;
-	});
+	return withTabProfileLock(
+		profile,
+		async () => {
+			// A replacement may have started while we waited for the profile lock.
+			await verify();
+			const result = await run();
+			// A successful replay may itself have shut down the verified daemon.
+			await settleSharedApproval({ ...options, pending, proc: result.proc });
+			return result;
+		},
+		options.signal,
+		options.env,
+	);
 }

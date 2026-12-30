@@ -6,12 +6,13 @@ import {
 	readFileSync,
 	renameSync,
 	rmdirSync,
-	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { removeFileQuietly } from "./atomic-write.js";
 import { getSharedProfilesRoot } from "./config-layers.js";
 import { getLocalMachineId, isLocalMachine } from "./machine-id.js";
+import { isValidPid } from "./session-identity.js";
 import { isRecord } from "../../../src/portable/schemas.js";
 
 const RETIRED_DIR_NAME = ".pi-retired-handoffs";
@@ -44,7 +45,7 @@ function retiredHandoffPath(
 }
 
 function isPidConfirmedDead(pid: number): boolean {
-	if (!Number.isSafeInteger(pid) || pid <= 0) {
+	if (!isValidPid(pid)) {
 		return true;
 	}
 	try {
@@ -101,13 +102,18 @@ function tryRemoveEmptyDir(dir: string): void {
 	}
 }
 
-function isStaleRetiredRecord(record: RetiredHandoffRecord): boolean {
+function isStaleRetiredRecord(record: RetiredHandoffRecord, env: NodeJS.ProcessEnv): boolean {
 	return (
-		!isLocalMachine(record) || isPidConfirmedDead(record.ownerPid) || !existsSync(record.markerPath)
+		!isLocalMachine(record, env) ||
+		isPidConfirmedDead(record.ownerPid) ||
+		!existsSync(record.markerPath)
 	);
 }
 
-function pruneStaleRetiredHandoffs(env: NodeJS.ProcessEnv): void {
+function scanRetiredHandoffs(
+	env: NodeJS.ProcessEnv,
+	visit?: (record: RetiredHandoffRecord) => void,
+): void {
 	const dir = retiredHandoffsDir(env);
 	let entries: string[];
 	try {
@@ -115,17 +121,23 @@ function pruneStaleRetiredHandoffs(env: NodeJS.ProcessEnv): void {
 	} catch {
 		return;
 	}
+	let pruned = entries.length === 0;
 	for (const entry of entries) {
 		if (!entry.endsWith(".json")) {
 			continue;
 		}
 		const filePath = join(dir, entry);
 		const record = readRetiredRecord(filePath);
-		if (record === undefined || isStaleRetiredRecord(record)) {
-			rmSync(filePath, { force: true });
+		if (record === undefined || isStaleRetiredRecord(record, env)) {
+			removeFileQuietly(filePath);
+			pruned = true;
+		} else {
+			visit?.(record);
 		}
 	}
-	tryRemoveEmptyDir(dir);
+	if (pruned) {
+		tryRemoveEmptyDir(dir);
+	}
 }
 
 /**
@@ -148,7 +160,7 @@ export function recordRetiredHandoff(options: {
 		markerPath: resolvedMarker,
 		sessionId: options.sessionId,
 		ownerPid: options.ownerPid,
-		machineId: getLocalMachineId(),
+		machineId: getLocalMachineId(options.env),
 		createdAt: Date.now(),
 	};
 	try {
@@ -156,9 +168,29 @@ export function recordRetiredHandoff(options: {
 		writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
 		renameSync(temp, target);
 	} catch {
-		rmSync(temp, { force: true });
+		removeFileQuietly(temp);
 	}
-	pruneStaleRetiredHandoffs(options.env);
+	scanRetiredHandoffs(options.env);
+}
+
+function findRetiredHandoff(
+	instanceId: string,
+	markerPath: string,
+	env: NodeJS.ProcessEnv,
+): RetiredHandoffRecord | undefined {
+	const filePath = retiredHandoffPath(instanceId, markerPath, env);
+	const record = readRetiredRecord(filePath);
+	if (record === undefined) {
+		return undefined;
+	}
+	if (isStaleRetiredRecord(record, env)) {
+		removeFileQuietly(filePath);
+		tryRemoveEmptyDir(retiredHandoffsDir(env));
+		return undefined;
+	}
+	return record.instanceId === instanceId && record.markerPath === resolve(markerPath)
+		? record
+		: undefined;
 }
 
 export function isRetiredHandoff(
@@ -170,29 +202,34 @@ export function isRetiredHandoff(
 	if (instanceId === undefined || markerPath === undefined) {
 		return false;
 	}
-	const filePath = retiredHandoffPath(instanceId, markerPath, env);
-	const record = readRetiredRecord(filePath);
-	if (record === undefined) {
-		return false;
-	}
-	if (!isLocalMachine(record) || isPidConfirmedDead(record.ownerPid)) {
-		rmSync(filePath, { force: true });
-		return false;
-	}
-	return (
-		record.instanceId === instanceId &&
-		record.markerPath === resolve(markerPath) &&
-		(sessionId === undefined || record.sessionId === sessionId)
-	);
+	const record = findRetiredHandoff(instanceId, markerPath, env);
+	return record !== undefined && (sessionId === undefined || record.sessionId === sessionId);
 }
 
 export interface RetiredClaimScope {
 	readonly env: NodeJS.ProcessEnv;
-	readonly location?: string;
+	readonly lookup?: (instanceId: string) => RetiredHandoffRecord | undefined;
 }
 
 export function retiredClaimScope(env: NodeJS.ProcessEnv, location?: string): RetiredClaimScope {
-	return location !== undefined ? { env, location } : { env };
+	if (location === undefined) {
+		return { env };
+	}
+	const records = new Map<string, RetiredHandoffRecord | undefined>();
+	let hasDirectory: boolean | undefined;
+	return {
+		env,
+		lookup(instanceId) {
+			hasDirectory ??= existsSync(retiredHandoffsDir(env));
+			if (!hasDirectory) {
+				return;
+			}
+			if (!records.has(instanceId)) {
+				records.set(instanceId, findRetiredHandoff(instanceId, location, env));
+			}
+			return records.get(instanceId);
+		},
+	};
 }
 
 export function isClaimHandoff(
@@ -201,7 +238,8 @@ export function isClaimHandoff(
 ): boolean {
 	return (
 		claim.handoff === true ||
-		isRetiredHandoff(claim.instanceId, scope.location, claim.sessionId, scope.env)
+		(claim.instanceId !== undefined &&
+			scope.lookup?.(claim.instanceId)?.sessionId === claim.sessionId)
 	);
 }
 
@@ -217,22 +255,10 @@ export function isSharedHandoff(
 	location?: string,
 ): boolean {
 	return (
-		isClaimHandoff(claim, retiredClaimScope(env, location)) &&
 		claim.sessionId === sessionId &&
-		isLocalMachine(claim)
+		isLocalMachine(claim, env) &&
+		isClaimHandoff(claim, retiredClaimScope(env, location))
 	);
-}
-
-export function clearRetiredHandoff(
-	instanceId: string | undefined,
-	markerPath: string | undefined,
-	env: NodeJS.ProcessEnv,
-): void {
-	if (instanceId === undefined || markerPath === undefined) {
-		return;
-	}
-	rmSync(retiredHandoffPath(instanceId, markerPath, env), { force: true });
-	tryRemoveEmptyDir(retiredHandoffsDir(env));
 }
 
 export function clearRetiredHandoffsForIds(
@@ -243,7 +269,7 @@ export function clearRetiredHandoffsForIds(
 	let cleared = false;
 	for (const id of instanceIds) {
 		if (id !== undefined) {
-			rmSync(retiredHandoffPath(id, markerPath, env), { force: true });
+			removeFileQuietly(retiredHandoffPath(id, markerPath, env));
 			cleared = true;
 		}
 	}
@@ -260,32 +286,11 @@ export function retiredMarkerPathsForSession(
 	sessionId: string,
 	env: NodeJS.ProcessEnv,
 ): ReadonlySet<string> {
-	const dir = retiredHandoffsDir(env);
-	let entries: string[];
-	try {
-		entries = readdirSync(dir);
-	} catch {
-		return new Set();
-	}
 	const matched = new Set<string>();
-	let pruned = false;
-	for (const entry of entries) {
-		if (!entry.endsWith(".json")) {
-			continue;
-		}
-		const filePath = join(dir, entry);
-		const record = readRetiredRecord(filePath);
-		if (record === undefined || isStaleRetiredRecord(record)) {
-			rmSync(filePath, { force: true });
-			pruned = true;
-			continue;
-		}
+	scanRetiredHandoffs(env, (record) => {
 		if (record.sessionId === sessionId) {
 			matched.add(record.markerPath);
 		}
-	}
-	if (pruned) {
-		tryRemoveEmptyDir(dir);
-	}
+	});
 	return matched;
 }

@@ -33,7 +33,6 @@ import {
 	readLocalSessionMarker as readSessionMarker,
 	writeSessionMarker,
 	backfillLeaseCreationTimeForPid,
-	filterClaimsByOwnerCreationTimes,
 	type ManagedLease,
 	type SharedSessionRecord,
 	withoutLeaseCreationTimeForPid,
@@ -87,19 +86,19 @@ function withLeases(
 	record: SharedSessionRecord,
 	leases: readonly ManagedLease[],
 	ownerPid: number,
+	env: NodeJS.ProcessEnv,
 ): SharedSessionRecord {
-	const verifiedCreationTime = readProcessCreationTimeSync(ownerPid);
+	const verifiedCreationTime = readProcessCreationTimeSync(ownerPid, env);
 	const cleanedRecord =
 		verifiedCreationTime === undefined
-			? withoutOwnerPidCreationTimes(record, ownerPid)
-			: withOwnerPidCreationTime(record, ownerPid, verifiedCreationTime);
-	const recordedCreationTime = record.ownerCreationTimes?.[String(ownerPid)];
+			? withoutOwnerPidCreationTimes(record, ownerPid, env)
+			: withOwnerPidCreationTime(record, ownerPid, verifiedCreationTime, env);
 	let cleanedLeases: readonly ManagedLease[];
 	if (verifiedCreationTime === undefined) {
-		cleanedLeases = withoutLeaseCreationTimeForPid(leases, ownerPid) ?? [];
-	} else if (recordedCreationTime === undefined || recordedCreationTime === verifiedCreationTime) {
+		cleanedLeases = withoutLeaseCreationTimeForPid(leases, ownerPid, env) ?? [];
+	} else if (cleanedRecord !== record) {
 		cleanedLeases =
-			backfillLeaseCreationTimeForPid(leases, ownerPid, verifiedCreationTime) ?? leases;
+			backfillLeaseCreationTimeForPid(leases, ownerPid, verifiedCreationTime, env) ?? leases;
 	} else {
 		cleanedLeases = leases;
 	}
@@ -111,15 +110,12 @@ function withLeases(
 		...base
 	} = cleanedRecord;
 	const computed = ownership(
-		liveSharedOwners(cleanedRecord),
+		liveSharedOwners(cleanedRecord, env),
 		cleanedLeases,
 		cleanedLeases.length > 0 ? managedRoot : undefined,
-		filterClaimsByOwnerCreationTimes(
-			cleanedRecord.sharedClaims,
-			cleanedRecord.ownerCreationTimes,
-			readProcessCreationTimeSync,
-		),
+		cleanedRecord.sharedClaims,
 		cleanedRecord.ownerCreationTimes,
+		env,
 	);
 	return {
 		...base,
@@ -127,12 +123,12 @@ function withLeases(
 	};
 }
 
-function hasSharedState(record: SharedSessionRecord): boolean {
+function hasSharedState(record: SharedSessionRecord, env: NodeJS.ProcessEnv): boolean {
 	return (
 		record.port !== undefined ||
 		record.pendingApproval !== undefined ||
 		record.attachingProfileDir !== undefined ||
-		liveSharedOwners(record).length > 0
+		liveSharedOwners(record, env).length > 0
 	);
 }
 
@@ -155,6 +151,29 @@ interface TrackingRequest extends LeaseOwner {
 
 let nextGeneration = 0;
 
+interface TrackingSnapshot {
+	readonly session: ManagedSession | undefined;
+	readonly freshName: string | undefined;
+	readonly freshSession: ManagedSession | undefined;
+}
+
+// A later failed waiter must not restore an earlier waiter that also failed.
+const abandonedTracking = new WeakMap<ManagedSession, TrackingSnapshot>();
+
+function trackingSnapshot(request: TrackingRequest, path: string): TrackingSnapshot {
+	const { runtime, freshKey, inventory, env, sessionName } = request;
+	const session = runtime.managed.get(path);
+	const freshName = freshKey === undefined ? undefined : runtime.activeFreshSessions.get(freshKey);
+	let freshSession: ManagedSession | undefined;
+	if (freshName !== undefined) {
+		freshSession =
+			freshName === sessionName
+				? session
+				: runtime.managed.get(scopedMarkerPath(freshName, inventory, env));
+	}
+	return { session, freshName, freshSession };
+}
+
 /** Publish a generation before waiting on the file lock: even a queued open supersedes a close. */
 function track(request: TrackingRequest, path: string): ManagedSession {
 	const { runtime, sessionName, inventory, freshKey } = request;
@@ -173,15 +192,17 @@ function track(request: TrackingRequest, path: string): ManagedSession {
 
 function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
 	return (
-		isLocalMachine(lease) && lease.pid === owner.ownerPid && lease.sessionId === owner.sessionId
+		isLocalMachine(lease, owner.env) &&
+		lease.pid === owner.ownerPid &&
+		lease.sessionId === owner.sessionId
 	);
 }
 
 function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner, path: string): boolean {
 	return (
-		(lease.handoff === true || isRetiredHandoff(lease.id, path, owner.sessionId, owner.env)) &&
-		isLocalMachine(lease) &&
-		lease.sessionId === owner.sessionId
+		lease.sessionId === owner.sessionId &&
+		isLocalMachine(lease, owner.env) &&
+		(lease.handoff === true || isRetiredHandoff(lease.id, path, owner.sessionId, owner.env))
 	);
 }
 
@@ -197,15 +218,15 @@ function leaseOwner(
 }
 
 function registerLease(request: TrackingRequest, path: string): void {
-	const { runtime, ownerPid, sessionName, inventory, root } = request;
-	const current = readSessionMarker(path);
-	const leases = liveLeases(current);
+	const { runtime, ownerPid, sessionName, inventory, root, env } = request;
+	const current = readSessionMarker(path, env);
+	const leases = liveLeases(current, env);
 	const own = leaseOwner(leases, request, path);
 	const others = leases.filter((lease) => !own(lease));
 	const replacedIds = leases
 		.filter((lease) => own(lease) && lease.id !== runtime.instance)
 		.map((lease) => lease.id);
-	const creationTime = readProcessCreationTimeSync(ownerPid);
+	const creationTime = readProcessCreationTimeSync(ownerPid, env);
 	const { ownerCreationTimes, ...currentBase } = current ?? {
 		daemonOnly: true as const,
 		owners: [],
@@ -216,7 +237,7 @@ function registerLease(request: TrackingRequest, path: string): void {
 			: ownerCreationTimes;
 	const record: SharedSessionRecord = {
 		...currentBase,
-		machineId: getLocalMachineId(),
+		machineId: getLocalMachineId(env),
 		...(nextCreationTimes !== undefined ? { ownerCreationTimes: nextCreationTimes } : {}),
 		sessionName,
 		...inventory,
@@ -231,88 +252,130 @@ function registerLease(request: TrackingRequest, path: string): void {
 				...others,
 				{
 					id: runtime.instance,
-					machineId: getLocalMachineId(),
+					machineId: getLocalMachineId(env),
 					pid: ownerPid,
 					sessionId: request.sessionId,
 					...(creationTime !== undefined ? { creationTime } : {}),
 				},
 			],
 			ownerPid,
+			env,
 		),
 	);
 	clearRetiredHandoffsForIds(replacedIds, path, request.env);
 }
 
 function finishClose(request: TrackingRequest, path: string, session: ManagedSession): void {
-	const { runtime } = request;
+	const { runtime, env } = request;
 	if (runtime.managed.get(path)?.generation !== session.generation) {
 		return;
 	}
-	const record = readSessionMarker(path);
-	const others = liveLeases(record).filter(
+	const record = readSessionMarker(path, env);
+	const others = liveLeases(record, env).filter(
 		(lease) => lease.id !== runtime.instance || !sameSession(lease, request),
 	);
-	if (record !== undefined && (others.length > 0 || hasSharedState(record))) {
-		writeSessionMarker(path, withLeases(record, others, request.ownerPid));
+	if (record !== undefined && (others.length > 0 || hasSharedState(record, env))) {
+		writeSessionMarker(path, withLeases(record, others, request.ownerPid, env));
 	} else {
 		removeClosedSession(path, record);
 	}
 	forget(runtime, path);
 }
 
+function withMarkerIdentities<T>(request: TrackingRequest, path: string, fn: () => T): Promise<T> {
+	const { env, ownerPid } = request;
+	const record = readSessionMarker(path, env);
+	return runWithProcessIdentityPassAsync(collectSharedRecordPids(record, [ownerPid], env), fn, env);
+}
+
+function restoreEntry<K, V>(map: Map<K, V>, key: K, previous: V | undefined): void {
+	if (previous === undefined) {
+		map.delete(key);
+	} else {
+		map.set(key, previous);
+	}
+}
+
+function previousTracking(
+	snapshot: TrackingSnapshot,
+	key: "session" | "freshSession",
+): TrackingSnapshot {
+	let candidate = snapshot;
+	for (;;) {
+		const previous = candidate[key];
+		const abandoned = previous === undefined ? undefined : abandonedTracking.get(previous);
+		if (abandoned === undefined) {
+			return candidate;
+		}
+		candidate = abandoned;
+	}
+}
+
+function rollbackTracking(
+	request: TrackingRequest,
+	path: string,
+	session: ManagedSession,
+	snapshot: TrackingSnapshot,
+): void {
+	const { runtime, freshKey, sessionName } = request;
+	abandonedTracking.set(session, snapshot);
+	if (runtime.managed.get(path) !== session) {
+		return;
+	}
+	restoreEntry(runtime.managed, path, previousTracking(snapshot, "session").session);
+	if (freshKey !== undefined && runtime.activeFreshSessions.get(freshKey) === sessionName) {
+		restoreEntry(
+			runtime.activeFreshSessions,
+			freshKey,
+			previousTracking(snapshot, "freshSession").freshName,
+		);
+	}
+}
+
 export async function runManaged<T extends { readonly proc: RunProcessResult }>(
 	request: TrackingRequest,
 	run: () => Promise<T>,
 ): Promise<T> {
-	const { inventory, sessionName, env } = request;
+	const { inventory, sessionName, env, freshKey, signal } = request;
 	const path = scopedMarkerPath(sessionName, inventory, env);
+	const snapshot = trackingSnapshot(request, path);
 	const session = track(request, path);
-	if (request.freshKey !== undefined) {
-		return withSessionLock(
+	const registration = { complete: false };
+	const finish = () =>
+		withMarkerIdentities(request, path, () => finishClose(request, path, session));
+	try {
+		const freshResult = await withSessionLock(
 			`${path}.lock`,
 			async () => {
-				const current = readSessionMarker(path);
-				await runWithProcessIdentityPassAsync(
-					collectSharedRecordPids(current, [request.ownerPid]),
-					() => registerLease(request, path),
-					env,
-				);
+				await withMarkerIdentities(request, path, () => {
+					signal?.throwIfAborted();
+					registerLease(request, path);
+					registration.complete = true;
+				});
+				if (freshKey === undefined) {
+					return;
+				}
 				const result = await run();
 				if (request.isClose && closeSucceeded(result.proc)) {
-					const latest = readSessionMarker(path);
-					await runWithProcessIdentityPassAsync(
-						collectSharedRecordPids(latest, [request.ownerPid]),
-						() => finishClose(request, path, session),
-						env,
-					);
+					await finish();
 				}
 				return result;
 			},
-			request.signal,
+			signal,
+			env,
 		);
+		if (freshResult !== undefined) {
+			return freshResult;
+		}
+	} catch (error) {
+		if (!registration.complete) {
+			rollbackTracking(request, path, session, snapshot);
+		}
+		throw error;
 	}
-	await withSessionLock(
-		`${path}.lock`,
-		async () => {
-			const current = readSessionMarker(path);
-			await runWithProcessIdentityPassAsync(
-				collectSharedRecordPids(current, [request.ownerPid]),
-				() => registerLease(request, path),
-				env,
-			);
-		},
-		request.signal,
-	);
 	const result = await run();
 	if (request.isClose && closeSucceeded(result.proc)) {
-		await withSessionLock(`${path}.lock`, async () => {
-			const current = readSessionMarker(path);
-			await runWithProcessIdentityPassAsync(
-				collectSharedRecordPids(current, [request.ownerPid]),
-				() => finishClose(request, path, session),
-				env,
-			);
-		});
+		await withSessionLock(`${path}.lock`, finish, signal, env);
 	}
 	return result;
 }
@@ -370,7 +433,7 @@ function keepSession(record: SharedSessionRecord, event: ShutdownEvent): boolean
 
 async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 	const { runtime, cwd, env, event } = options;
-	const record = readSessionMarker(path);
+	const record = readSessionMarker(path, env);
 	if (record?.sessionName === undefined) {
 		forget(runtime, path);
 		return;
@@ -401,9 +464,9 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 				readonly retiredIds: readonly string[];
 		  };
 	const plan = await runWithProcessIdentityPassAsync(
-		collectSharedRecordPids(record, [options.ownerPid]),
+		collectSharedRecordPids(record, [options.ownerPid], env),
 		(): ReleasePlan => {
-			const leases = liveLeases(record);
+			const leases = liveLeases(record, env);
 			const own = leaseOwner(leases, options, path);
 			const retiredIds = leases
 				.filter((entry) => own(entry) && entry.id !== runtime.instance)
@@ -412,13 +475,18 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 				record,
 				leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
 				options.ownerPid,
+				env,
 			);
 			if (keepSession(record, event)) {
 				return { kind: "keep", record: handoffRecord, retiredIds };
 			}
 			const others = leases.filter((entry) => !own(entry));
-			if (others.length > 0 || (record.fresh === undefined && hasSharedState(record))) {
-				return { kind: "others", record: withLeases(record, others, options.ownerPid), retiredIds };
+			if (others.length > 0 || (record.fresh === undefined && hasSharedState(record, env))) {
+				return {
+					kind: "others",
+					record: withLeases(record, others, options.ownerPid, env),
+					retiredIds,
+				};
 			}
 			return { kind: "close", handoffRecord, retiredIds };
 		},
@@ -453,7 +521,7 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 	const paths = new Set(runtime.managed.keys());
 	const managedRoot = buildRootSessionName(root);
 	for (const path of options.markerFiles ?? listTabMarkerFiles(env)) {
-		const record = readSessionMarker(path);
+		const record = readSessionMarker(path, env);
 		if (
 			record?.managedRoot === managedRoot &&
 			record.leases?.some((entry) => isSessionHandoff(entry, options, path)) === true
@@ -464,13 +532,17 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 	const pathList = [...paths];
 	const results = await Promise.allSettled(
 		pathList.map((path) =>
-			withSessionLock(`${path}.lock`, () => releaseLocked(path, options), options.signal),
+			withSessionLock(`${path}.lock`, () => releaseLocked(path, options), options.signal, env),
 		),
 	);
 	if (keepsRootAttachment(options.event)) {
 		for (const [index, result] of results.entries()) {
 			const failedPath = pathList[index];
-			if (result.status === "rejected" && failedPath !== undefined) {
+			if (
+				result.status === "rejected" &&
+				failedPath !== undefined &&
+				runtime.managed.has(failedPath)
+			) {
 				recordRetiredHandoff({
 					instanceId: runtime.instance,
 					markerPath: failedPath,
