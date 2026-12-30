@@ -35,7 +35,14 @@ import {
 	writeSessionMarker,
 	type SharedSessionRecord,
 } from "../../extensions/agent-browser/lib/tab-sync.js";
-import { LOGICAL_STATE_CUSTOM_TYPE, parseLogicalState } from "../../src/portable/logical-state.js";
+import {
+	createInitialLogicalState,
+	LOGICAL_STATE_CUSTOM_TYPE,
+	parseLogicalState,
+} from "../../src/portable/logical-state.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import { logicalMarker } from "../../src/env/browser-session.js";
+import type { Marker, Pending } from "../../src/env/markers.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -51,6 +58,41 @@ const root = "durable-session";
 const sessionName = buildRootSessionName(root);
 const browserId = "/devtools/browser/fixture";
 const config = { mode: "shared" as const, idleTimeoutMs: 1000 };
+
+await it("a fresh route records expiry for a matching slot from a different session", () => {
+	const pending: Pending = { id: "approval", action: "click", machineId: "fixture" };
+	const initial = createInitialLogicalState({ sessionNamespace: root, rootId: sessionName });
+	const marker: Marker = {
+		machineId: "fixture",
+		rootId: initial.rootId,
+		sessionName: "pi-fresh-fixture",
+		ownerInstanceId: "worker",
+		leases: [],
+		ownedTargetIds: [],
+		pendingApproval: pending,
+	};
+	const result = {
+		marker,
+		previousApproval: pending,
+		proc: { stdout: "", stderr: "", timedOut: false, aborted: false, exitCode: 0 },
+	};
+	const parsed = parseArgv(["get", "title"]);
+	assert.deepEqual(logicalMarker(result, { ...initial, approval: pending }, parsed, false), {
+		expiredApprovalId: pending.id,
+	});
+	assert.deepEqual(
+		logicalMarker(
+			result,
+			{
+				...initial,
+				approval: { ...pending, sessionName: marker.sessionName },
+			},
+			parsed,
+			false,
+		),
+		{},
+	);
+});
 
 function tempDir() {
 	const cwd = mkdtempSync(join(tmpdir(), "piab-invariants-"));

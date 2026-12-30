@@ -19,6 +19,7 @@ import {
 	hasConfiguredSecretSource,
 	resolveSecretDescriptor,
 	nonEmptyString as trimmed,
+	validateSecretSourceSyntax,
 } from "../portable/config-sources.js";
 import { join, resolveTargetPath, targetHome } from "./files.js";
 
@@ -62,14 +63,20 @@ async function configPaths(options: ConfigOptions): Promise<string[]> {
 	if (explicit !== undefined) {
 		paths.push(await resolveTargetPath(env, context, cwd, explicit, home));
 	}
-	return paths;
+	// Keep the last occurrence so an explicit path still overrides the project layer.
+	return [...new Set(paths.reverse())].reverse();
 }
 async function readLayer(
 	path: string,
 	{ env, context = {} }: ConfigOptions,
 ): Promise<Record<string, unknown> | undefined> {
+	context.abortSignal?.throwIfAborted();
 	const result = await env.readTextFile(path, context);
+	context.abortSignal?.throwIfAborted();
 	if (!result.ok) {
+		if (result.error.code === "aborted") {
+			throw new Error(result.error.message);
+		}
 		return undefined;
 	}
 	try {
@@ -83,9 +90,12 @@ export function effectiveWebSearch(
 	config?: ConfigOptions["webSearch"],
 	base: WebSearchConfig = DEFAULT_WEB_SEARCH_CONFIG,
 ): WebSearchConfig {
-	return config === false
-		? { ...base, enabled: false }
-		: { ...base, ...config, enabled: base.enabled && config?.enabled !== false };
+	if (config === false) {
+		return { ...base, enabled: false };
+	}
+	const entries: [string, unknown][] = Object.entries(config ?? {});
+	const overrides = Object.fromEntries(entries.filter(([, value]) => value !== undefined));
+	return { ...base, ...overrides, enabled: base.enabled && config?.enabled !== false };
 }
 export async function loadEnvConfig(options: ConfigOptions): Promise<ResolvedConfig> {
 	let browser: BrowserConfig = DEFAULT_BROWSER_CONFIG;
@@ -173,21 +183,24 @@ export async function resolveSelectedSecret(
 ): Promise<string | undefined> {
 	const { config, provider, envVars, context, runSecretCommand } = options;
 	const name = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
-	const descriptor = resolveSecretDescriptor(
-		provider === "exa" ? config.exaApiKey : config.braveApiKey,
-		name,
-		envVars,
-	);
+	const label = `${name} / webSearch.${provider}ApiKey`;
+	const configured = provider === "exa" ? config.exaApiKey : config.braveApiKey;
+	context.abortSignal?.throwIfAborted();
+	if (configured !== undefined) {
+		const problem = validateSecretSourceSyntax(configured);
+		if (problem !== undefined) {
+			throw new Error(`${label}: ${problem}`);
+		}
+	}
+	const descriptor = resolveSecretDescriptor(configured, name, envVars);
 	if (descriptor.kind === "value") {
 		if (descriptor.value === undefined) {
-			throw new Error(`${name} / webSearch.${provider}ApiKey is not configured.`);
+			throw new Error(`${label} is not configured.`);
 		}
 		return descriptor.value;
 	}
-	context.abortSignal?.throwIfAborted();
 	if (!runSecretCommand) {
 		throw new Error(`Configure runSecretCommand or supply ${name} directly.`);
 	}
-	const label = `${name} / webSearch.${provider}ApiKey`;
 	return resolveCommandSecret(label, descriptor.command, context, runSecretCommand);
 }
