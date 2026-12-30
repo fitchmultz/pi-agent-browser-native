@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
 import {
 	existsSync,
@@ -25,6 +26,33 @@ import {
 	sessionPath,
 } from "../../extensions/agent-browser/lib/shared-session.js";
 import { resolveUpstreamNamespace } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import { splitBatchCommand } from "../../src/portable/argv-tables.js";
+import {
+	approvalFromResult,
+	approvalGuidanceFields,
+	presentApprovals,
+	replayApproval,
+} from "../../src/portable/approval.js";
+import {
+	LOGICAL_STATE_CUSTOM_TYPE,
+	createInitialLogicalState,
+	extractLatestLogicalStateFromEntries,
+	isCrossMachineMove,
+	isLogicalApprovalEligibleForMachine,
+	logicalStateEqual,
+	parseLogicalState,
+	reduceLogicalState,
+} from "../../src/portable/logical-state.js";
+import {
+	applyTabSyncUpdates,
+	canReattach,
+	extractParsedTabSyncEvents,
+	isStaleCdpError,
+	readApproval,
+	reportsTabGone,
+	reportsUnexpectedLaunch,
+} from "../../src/portable/tab-sync.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -182,7 +210,7 @@ nodeDescribe("shared session approvals & native inventory", () => {
 			assert.equal(data.confirm, `${expectedPrefix} confirm ${id}`);
 			assert.equal(data.deny, `${expectedPrefix} deny ${id}`);
 			const resolveWith = flags.includes("--namespace") ? data.confirm : data.deny;
-			const resolved = await run(resolveWith.split(" "));
+			const resolved = await run(splitBatchCommand(resolveWith));
 			assert.equal(resolved.isError, false);
 			const resolvedData = expectRecord(expectRecord(resolved.structuredContent).data);
 			if (flags.includes("--namespace")) {
@@ -632,6 +660,609 @@ nodeDescribe("shared session approvals & native inventory", () => {
 			assert.ok(
 				readFileSync(log, "utf8").includes(`"--cdp","ws://127.0.0.1:${cdp.port}${host.browserId}"`),
 			);
+		},
+	);
+});
+
+nodeDescribe("portable logical-state, approval, and tab-sync invariants (D2)", () => {
+	nodeIt("extracts latest logical state authoritatively and rejects host-local marker keys", () => {
+		const validState = createInitialLogicalState({
+			sessionNamespace: "ns",
+			rootId: "root-1",
+			profile: "work",
+			lastMachineId: "machine-a",
+		});
+		const withApproval = reduceLogicalState(validState, {
+			approval: { id: "appr-1", action: "click", machineId: "machine-a" },
+		});
+
+		// Malformed latest custom entry returns undefined rather than resurrecting an older approval.
+		assert.equal(
+			extractLatestLogicalStateFromEntries([
+				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: withApproval },
+				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: { version: 999 } },
+				{ type: "custom", customType: "unrelated:type", data: { ignored: true } },
+			]),
+			undefined,
+		);
+		assert.deepEqual(
+			extractLatestLogicalStateFromEntries([
+				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: validState },
+				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: withApproval },
+				{ type: "message", text: "ignored" },
+			]),
+			withApproval,
+		);
+
+		// Host-local marker keys are rejected everywhere in logical state validation.
+		for (const forbiddenKey of [
+			"endpoint",
+			"configPath",
+			"rootTargetId",
+			"daemonStamp",
+			"ownerInstanceId",
+			"profileKey",
+			"hostSession",
+		]) {
+			assert.equal(
+				parseLogicalState({ ...validState, [forbiddenKey]: "local-value" }),
+				undefined,
+				`Expected top-level ${forbiddenKey} to be rejected`,
+			);
+			assert.equal(
+				parseLogicalState({
+					...validState,
+					tabMarker: {
+						sessionName: "pi-root-1",
+						hasAttachedTab: true,
+						tabCount: 1,
+						[forbiddenKey]: "local-value",
+					},
+				}),
+				undefined,
+				`Expected nested ${forbiddenKey} to be rejected`,
+			);
+		}
+	});
+
+	nodeIt(
+		"aligns parseLogicalState and reduceLogicalState on profileOverride and canonicalization",
+		() => {
+			const base = createInitialLogicalState({
+				sessionNamespace: "ns",
+				rootId: "root-2",
+			});
+
+			// Orphaned profileOverrideNamespace/Inventory without profileOverride are omitted like reduceLogicalState.
+			const parsedOrphan = parseLogicalState({
+				...base,
+				profileOverrideNamespace: "custom-ns",
+				profileOverrideInventory: "inv-1",
+			});
+			assert.ok(parsedOrphan !== undefined);
+			assert.equal(parsedOrphan.profileOverride, undefined);
+			assert.equal(parsedOrphan.profileOverrideNamespace, undefined);
+			assert.equal(parsedOrphan.profileOverrideInventory, undefined);
+			assert.equal(
+				parseLogicalState({ ...base, profileOverrideNamespace: "   " }),
+				undefined,
+				"Blank profileOverrideNamespace must still be rejected",
+			);
+
+			const withOverride = parseLogicalState({
+				...base,
+				profileOverride: "  work ",
+				profileOverrideNamespace: " ns-1 ",
+				profileOverrideInventory: " inv-1 ",
+			});
+			assert.deepEqual(
+				{
+					profileOverride: withOverride?.profileOverride,
+					profileOverrideNamespace: withOverride?.profileOverrideNamespace,
+					profileOverrideInventory: withOverride?.profileOverrideInventory,
+				},
+				{
+					profileOverride: "work",
+					profileOverrideNamespace: "ns-1",
+					profileOverrideInventory: "inv-1",
+				},
+			);
+
+			// reduceLogicalState trims nested tabMarker/approval fields so parseLogicalState round-trips identically.
+			const reduced = reduceLogicalState(base, {
+				tabMarker: {
+					sessionName: "  pi-root-2  ",
+					hasAttachedTab: true,
+					tabCount: 2,
+					tabAction: "new",
+				},
+				approval: {
+					id: "  appr-2  ",
+					action: "  click  ",
+					machineId: "  machine-a  ",
+					sessionName: "   ",
+					tabAction: "switch",
+				},
+			});
+			assert.deepEqual(reduced.tabMarker, {
+				sessionName: "pi-root-2",
+				hasAttachedTab: true,
+				tabCount: 2,
+				tabAction: "new",
+			});
+			assert.deepEqual(reduced.approval, {
+				id: "appr-2",
+				action: "click",
+				machineId: "machine-a",
+				tabAction: "switch",
+			});
+			assert.equal(logicalStateEqual(reduced, parseLogicalState(reduced)), true);
+
+			// Blank required fields in nested updates drop the invalid nested record cleanly.
+			const dropped = reduceLogicalState(reduced, {
+				tabMarker: { sessionName: "   ", hasAttachedTab: false, tabCount: 0 },
+				approval: { id: "   ", action: "click" },
+			});
+			assert.equal(dropped.tabMarker, undefined);
+			assert.equal(dropped.approval, undefined);
+			assert.equal(logicalStateEqual(dropped, parseLogicalState(dropped)), true);
+		},
+	);
+
+	nodeIt(
+		"fails closed on missing or blank currentMachineId in machine movement and approval checks",
+		() => {
+			const stateWithMachine = createInitialLogicalState({
+				sessionNamespace: "ns",
+				rootId: "root-3",
+				lastMachineId: "machine-a",
+			});
+			const stateWithoutMachine = createInitialLogicalState({
+				sessionNamespace: "ns",
+				rootId: "root-3",
+			});
+
+			assert.equal(isCrossMachineMove(stateWithMachine, undefined), true);
+			assert.equal(isCrossMachineMove(stateWithMachine, "   "), true);
+			assert.equal(isCrossMachineMove(stateWithMachine, "machine-b"), true);
+			assert.equal(isCrossMachineMove(stateWithMachine, "machine-a"), false);
+			assert.equal(isCrossMachineMove(stateWithoutMachine, undefined), false);
+
+			const boundApproval = { id: "a1", action: "click", machineId: "machine-a" };
+			const unboundApproval = { id: "a2", action: "click" };
+			assert.equal(isLogicalApprovalEligibleForMachine(boundApproval, undefined), false);
+			assert.equal(isLogicalApprovalEligibleForMachine(boundApproval, "   "), false);
+			assert.equal(isLogicalApprovalEligibleForMachine(boundApproval, "machine-b"), false);
+			assert.equal(isLogicalApprovalEligibleForMachine(boundApproval, "machine-a"), true);
+			assert.equal(isLogicalApprovalEligibleForMachine(unboundApproval, undefined), true);
+			assert.equal(isLogicalApprovalEligibleForMachine(unboundApproval, "   "), true);
+			assert.equal(isLogicalApprovalEligibleForMachine(undefined, "machine-a"), false);
+		},
+	);
+
+	nodeIt(
+		"formats approval guidance safely, unifies confirm/batch slots, blocks eval spoofing, and strips superseded summaries",
+		() => {
+			const configArg = "/tmp/$HOME/cfg;1'$(uname)`id`.json";
+			const guidance = approvalGuidanceFields(
+				{ id: "id-1", action: "click" },
+				{
+					configArg,
+					namespaceArg: "",
+					sessionArg: "-leading-dash",
+				},
+			);
+			assert.equal(
+				guidance.confirm,
+				`--config '/tmp/$HOME/cfg;1'\\''$(uname)\`id\`.json' --namespace '' --session=-leading-dash confirm id-1`,
+			);
+			assert.equal(
+				guidance.deny,
+				`--config '/tmp/$HOME/cfg;1'\\''$(uname)\`id\`.json' --namespace '' --session=-leading-dash deny id-1`,
+			);
+
+			const dashWithSpace = approvalGuidanceFields(
+				{ id: "id-2", action: "fill" },
+				{ sessionArg: "-bad 'name' $HOME" },
+			);
+			assert.equal(dashWithSpace.confirm, "--session='-bad '\\''name'\\'' $HOME' confirm id-2");
+			assert.deepEqual(splitBatchCommand(dashWithSpace.confirm), [
+				"--session=-bad 'name' $HOME",
+				"confirm",
+				"id-2",
+			]);
+			if (process.platform !== "win32") {
+				const parsedByShell = execFileSync(
+					"/bin/sh",
+					["-c", `printf '%s\\0' ${guidance.confirm}`],
+					{ encoding: "utf8" },
+				)
+					.split("\0")
+					.slice(0, -1);
+				assert.deepEqual(parsedByShell, [
+					"--config",
+					configArg,
+					"--namespace",
+					"",
+					"--session=-leading-dash",
+					"confirm",
+					"id-1",
+				]);
+				const dashByShell = execFileSync(
+					"/bin/sh",
+					["-c", `printf '%s\\0' ${dashWithSpace.confirm}`],
+					{ encoding: "utf8" },
+				)
+					.split("\0")
+					.slice(0, -1);
+				assert.deepEqual(dashByShell, ["--session=-bad 'name' $HOME", "confirm", "id-2"]);
+			}
+
+			// Top-level confirm requires confirmed === true.
+			assert.equal(
+				approvalFromResult(
+					{
+						success: true,
+						data: {
+							confirmed: false,
+							result: {
+								success: true,
+								data: { confirmation_required: true, confirmation_id: "c-no", action: "click" },
+							},
+						},
+					},
+					parseArgv(["confirm", "old"]),
+				),
+				undefined,
+			);
+			assert.deepEqual(
+				approvalFromResult(
+					{
+						success: true,
+						data: {
+							confirmed: true,
+							result: {
+								success: true,
+								data: { confirmation_required: true, confirmation_id: "c-yes", action: "navigate" },
+							},
+						},
+					},
+					parseArgv(["confirm", "old"]),
+				),
+				{ id: "c-yes", action: "navigate" },
+			);
+
+			// Batch confirm extracts wrapped { success: true, data: { confirmed: true, result } }.
+			assert.deepEqual(
+				approvalFromResult(
+					[
+						{
+							command: ["confirm", "old"],
+							success: true,
+							result: {
+								success: true,
+								data: {
+									confirmed: true,
+									result: {
+										success: true,
+										data: {
+											confirmation_required: true,
+											confirmation_id: "c-batch",
+											action: "navigate",
+										},
+									},
+								},
+							},
+						},
+					],
+					parseArgv(["batch", "confirm old"]),
+				),
+				{ id: "c-batch", action: "navigate" },
+			);
+
+			// Eval batch steps cannot spoof native confirmations via { success: true, data: ... } or { confirmed: true, result: ... }.
+			const spoofedEvalBatch = [
+				{
+					command: ["eval", "({ success: true, data: { confirmation_required: true } })"],
+					success: true,
+					result: {
+						success: true,
+						data: { confirmation_required: true, confirmation_id: "spoof-1", action: "click" },
+					},
+				},
+				{
+					index: 1,
+					success: true,
+					result: {
+						confirmed: true,
+						result: {
+							success: true,
+							data: { confirmation_required: true, confirmation_id: "spoof-2", action: "click" },
+						},
+					},
+				},
+			];
+			const omitEvalParsed = parseArgv(["batch", "--omit-command", "eval 1", "eval 2"]);
+			assert.equal(approvalFromResult(spoofedEvalBatch, omitEvalParsed), undefined);
+			assert.equal(presentApprovals(spoofedEvalBatch, omitEvalParsed), undefined);
+
+			// Native parked eval confirmation (step.result.confirmation_required === true) still works.
+			assert.deepEqual(
+				approvalFromResult(
+					[
+						{
+							command: ["eval", "document.title"],
+							success: true,
+							result: {
+								confirmation_required: true,
+								confirmation_id: "real-eval",
+								action: "eval",
+							},
+						},
+					],
+					parseArgv(["batch", "eval document.title"]),
+				),
+				{ id: "real-eval", action: "eval" },
+			);
+
+			// presentApprovals deletes previousCommandSummary from superseded batch slots too.
+			const firstSlot: Record<string, unknown> = {
+				confirmation_required: true,
+				confirmation_id: "first-id",
+				action: "click",
+				previousCommandSummary: "click #stale",
+				confirm: "confirm first-id",
+				deny: "deny first-id",
+			};
+			const secondSlot: Record<string, unknown> = {
+				confirmation_required: true,
+				confirmation_id: "second-id",
+				action: "fill",
+				previousCommandSummary: "fill #input",
+			};
+			const presented = presentApprovals(
+				[
+					{ command: ["click", "#a"], success: true, result: firstSlot },
+					{ command: ["fill", "#b", "val"], success: true, result: secondSlot },
+				],
+				parseArgv(["batch", "click #a", "fill #b val"]),
+			);
+			assert.equal(presented?.id, "second-id");
+			assert.equal(firstSlot.superseded, true);
+			assert.equal("previousCommandSummary" in firstSlot, false);
+			assert.equal("confirm" in firstSlot, false);
+			assert.equal("deny" in firstSlot, false);
+			assert.equal("previousCommandSummary" in secondSlot, false);
+			assert.match(String(secondSlot.message), /Previous command pending \(fill #input\)/u);
+
+			// replayApproval preserves summary differences and falls back cleanly.
+			const replayed = replayApproval({ id: "r1", action: "click" }, undefined, "get title");
+			assert.equal(replayed.exitCode, 0);
+			assert.deepEqual(parseJsonRecord(replayed.stdout), {
+				success: true,
+				data: {
+					confirmation_required: true,
+					confirmation_id: "r1",
+					action: "click",
+					previousCommandSummary: "another browser command",
+				},
+				error: null,
+			});
+			const sameSummaryReplay = replayApproval(
+				{ id: "r1", action: "click" },
+				"click #a",
+				"click #a",
+			);
+			assert.deepEqual(parseJsonRecord(sameSummaryReplay.stdout), {
+				success: true,
+				data: {
+					confirmation_required: true,
+					confirmation_id: "r1",
+					action: "click",
+				},
+				error: null,
+			});
+		},
+	);
+
+	nodeIt(
+		"enforces tab-sync approval validation, multiline CDP errors, replay safety, and empty targetId guards",
+		() => {
+			// D2-09: Reject whitespace-only and control-char/newline confirmation_id/action.
+			for (const bad of [
+				{ confirmation_required: true, confirmation_id: "   ", action: "click" },
+				{ confirmation_required: true, confirmation_id: "id-1", action: "  \t  " },
+				{ confirmation_required: true, confirmation_id: "id\n1", action: "click" },
+				{ confirmation_required: true, confirmation_id: "id-1", action: "click\r\n" },
+				{ confirmation_required: true, confirmation_id: "id\u00001", action: "click" },
+			]) {
+				assert.throws(() => readApproval(bad), /without an ID or action/u);
+			}
+			assert.deepEqual(
+				readApproval({
+					confirmation_required: true,
+					confirmation_id: "  ok-1  ",
+					action: " click ",
+				}),
+				{ id: "ok-1", action: "click" },
+			);
+
+			// D2-10: Multiline WebSocket closed detection.
+			assert.equal(isStaleCdpError("WebSocket connection error:\nunexpectedly closed"), true);
+
+			// D2-11: Command-gated reportsUnexpectedLaunch + canReplayRead spill/outcome_unknown consistency.
+			const arrayLaunch = [{ success: true, result: { lifecycle: { launched: true } } }];
+			assert.equal(reportsUnexpectedLaunch(arrayLaunch, "get"), false);
+			assert.equal(reportsUnexpectedLaunch(arrayLaunch, "batch"), true);
+			assert.equal(reportsUnexpectedLaunch(arrayLaunch), true);
+
+			const getTitle = parseArgv(["get", "title"]);
+			const batchRead = parseArgv(["batch", "get title", "get url"]);
+			const baseProc = { stdout: "", stderr: "", exitCode: 1, timedOut: false, aborted: false };
+			assert.equal(
+				canReattach(getTitle, {
+					...baseProc,
+					exitCode: 0,
+					stdout: JSON.stringify({
+						success: true,
+						data: { text: "article about outcome_unknown", lifecycle: { launched: true } },
+					}),
+				}),
+				true,
+			);
+			assert.equal(
+				canReattach(getTitle, {
+					...baseProc,
+					stdoutSpilled: true,
+					spill: { unexpectedLocalBrowser: true },
+				}),
+				true,
+			);
+			assert.equal(
+				canReattach(getTitle, {
+					...baseProc,
+					stdoutSpilled: true,
+					spill: { errorCode: "outcome_unknown", unexpectedLocalBrowser: true },
+				}),
+				false,
+			);
+			assert.equal(
+				canReattach(batchRead, {
+					...baseProc,
+					stdoutSpilled: true,
+					spill: { tabGone: true, partialBatch: true },
+				}),
+				false,
+			);
+			assert.equal(
+				canReattach(batchRead, {
+					...baseProc,
+					stdoutSpilled: true,
+					stderr: "WebSocket closed",
+				}),
+				false,
+			);
+			assert.equal(
+				canReattach(getTitle, {
+					...baseProc,
+					stdoutSpilled: true,
+					spill: { tabGone: true },
+				}),
+				true,
+			);
+			// Outer envelope outcome_unknown and failure stderr remain authoritative even when batch data.results is present/empty.
+			const emptyBatchOutcomeUnknown = {
+				...baseProc,
+				stdout: JSON.stringify({
+					success: false,
+					code: "outcome_unknown",
+					error: "Failed to connect to CDP: disconnected",
+					data: { results: [] },
+				}),
+			};
+			assert.equal(canReattach(batchRead, emptyBatchOutcomeUnknown), false);
+			assert.equal(canReattach(batchRead, emptyBatchOutcomeUnknown, "pre-dispatch"), false);
+			const stderrBatchOutcomeUnknown = {
+				...baseProc,
+				stdout: JSON.stringify([
+					{ success: false, error: "Failed to connect to CDP: disconnected" },
+				]),
+				stderr: "outcome_unknown: daemon socket closed before reply",
+			};
+			assert.equal(canReattach(batchRead, stderrBatchOutcomeUnknown), false);
+			assert.equal(canReattach(batchRead, stderrBatchOutcomeUnknown, "pre-dispatch"), false);
+
+			// D2-12: success: true with code/error "tab_gone" does not report tab_gone.
+			assert.equal(
+				reportsTabGone({
+					...baseProc,
+					exitCode: 0,
+					stdout: JSON.stringify({ success: true, code: "tab_gone", error: "tab_gone" }),
+				}),
+				false,
+			);
+			assert.equal(
+				reportsTabGone(
+					{
+						...baseProc,
+						exitCode: 0,
+						stdout: JSON.stringify([
+							{ command: ["get", "title"], success: true, code: "tab_gone", error: "tab_gone" },
+						]),
+					},
+					"batch",
+				),
+				false,
+			);
+			assert.deepEqual(
+				extractParsedTabSyncEvents(parseArgv(["batch", "get title"]), [
+					{ command: ["get", "title"], success: true, code: "tab_gone", error: "tab_gone" },
+				]),
+				[],
+			);
+
+			// D2-13: pre-dispatch rejects unsafe/partial arrays and canReplayLocal blocks partial [ok, stale] batches.
+			assert.equal(
+				canReattach(
+					parseArgv(["click", "@e1"]),
+					{
+						...baseProc,
+						stdout: JSON.stringify([{ success: false, error: "CDP connection failed: refused" }]),
+					},
+					"pre-dispatch",
+				),
+				false,
+			);
+			assert.equal(
+				canReattach(
+					parseArgv(["batch", "get title", "get url"]),
+					{
+						...baseProc,
+						stdout: JSON.stringify([
+							{ success: false, error: "CDP connection failed: refused" },
+							{ success: true, result: { title: "ok" } },
+						]),
+					},
+					"pre-dispatch",
+				),
+				false,
+			);
+			assert.equal(
+				canReattach(
+					parseArgv(["batch", "get title", "get url"]),
+					{
+						...baseProc,
+						stdout: JSON.stringify([
+							{ success: true, result: { title: "ok" } },
+							{ success: false, error: "WebSocket closed" },
+						]),
+					},
+					"pre-dispatch",
+				),
+				false,
+			);
+
+			// D2-14: applyTabSyncUpdates skips empty targetId and guards gone when targetId is empty.
+			const goneCalls: string[] = [];
+			assert.deepEqual(
+				applyTabSyncUpdates(
+					{ targetId: "T1", ownedTargetIds: ["T1"] },
+					[
+						{ action: "new", targetId: "" },
+						{ action: "switch", targetId: "" },
+						{ action: "close", targetId: "" },
+					],
+					(id) => goneCalls.push(id),
+				),
+				{ targetId: "T1", ownedTargetIds: ["T1"] },
+			);
+			assert.deepEqual(
+				applyTabSyncUpdates({ targetId: "", ownedTargetIds: ["T1"] }, [{ action: "gone" }], (id) =>
+					goneCalls.push(id),
+				),
+				{ ownedTargetIds: ["T1"] },
+			);
+			assert.deepEqual(goneCalls, []);
 		},
 	);
 });
