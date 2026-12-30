@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { describe, it } from "node:test";
 import {
 	BROWSER_MODE_DESCRIPTIONS,
 	DEFAULT_BROWSER_MODE,
@@ -52,8 +52,8 @@ import {
 	WEB_SEARCH_TOOL_DESCRIPTION,
 } from "../../src/portable/guidance.js";
 
-nodeDescribe("portable config layers", () => {
-	nodeIt("merges browser layers field by field including partial defaultProfile updates", () => {
+await describe("portable config layers", async () => {
+	await it("merges browser layers field by field including partial defaultProfile updates", () => {
 		const merged = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, {
 			mode: "profile",
 			sharedProfile: " work ",
@@ -110,7 +110,7 @@ nodeDescribe("portable config layers", () => {
 		assert.deepEqual(unchanged, merged);
 	});
 
-	nodeIt("preserves small positive idleTimeoutMs and normalizes -0 to 0", () => {
+	await it("preserves small positive idleTimeoutMs and normalizes -0 to 0", () => {
 		for (const tiny of [0.5, 0.0001, Number.MIN_VALUE]) {
 			const res = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { idleTimeoutMs: tiny });
 			assert.equal(res.idleTimeoutMs, 1, String(tiny));
@@ -135,7 +135,7 @@ nodeDescribe("portable config layers", () => {
 		}
 	});
 
-	nodeIt("rejects invalid defaultProfile names and avoids phantom defaultProfile objects", () => {
+	await it("rejects invalid defaultProfile names and avoids phantom defaultProfile objects", () => {
 		assert.equal(
 			mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: {} }).defaultProfile,
 			undefined,
@@ -197,7 +197,7 @@ nodeDescribe("portable config layers", () => {
 		);
 	});
 
-	nodeIt("parses valid browser modes strictly via parseMode", () => {
+	await it("parses valid browser modes strictly via parseMode", () => {
 		for (const mode of VALID_BROWSER_MODES) {
 			assert.equal(parseMode(mode), mode);
 		}
@@ -206,7 +206,7 @@ nodeDescribe("portable config layers", () => {
 		}
 	});
 
-	nodeIt("merges web search layers without clearing lower values on invalid input", () => {
+	await it("merges web search layers without clearing lower values on invalid input", () => {
 		const merged = mergeWebSearchLayer(DEFAULT_WEB_SEARCH_CONFIG, {
 			enabled: false,
 			preferredProvider: "brave",
@@ -238,45 +238,42 @@ nodeDescribe("portable config layers", () => {
 	});
 });
 
-nodeDescribe("portable profile canonicalization and validation", () => {
-	nodeIt(
-		"matches legacy sanitizeProfileName slugs byte-for-byte for valid and invalid names",
-		() => {
-			const validCases: readonly (readonly [string, string])[] = [
-				["work", "work"],
-				["Work", "work-104ab921"],
-				["Work Account", "work-account-f9b8d8a5"],
-				["v1..2", "v1-2-17856157"],
-				["café", "caf-850f7dc4"],
-				["work-profile", "work-profile"],
-				["a".repeat(48), "a".repeat(48)],
-				["a".repeat(49), `${"a".repeat(39)}-8f9bec6a`],
-				["a".repeat(64), `${"a".repeat(39)}-ffe054fe`],
-				["!!!", "profile-e84c538e"],
-				[" default ", "default"],
-				["Work Profile!", "work-profile-0d0b1989"],
-				["Work@Profile", "work-profile-e259d233"],
-				["ALREADY-canon_01", "already-canon_01-1a294b69"],
-			];
-			const invalidCases: readonly (readonly [string, string])[] = [
-				["", "default"],
-				["   ", "default"],
-				["work/profile", "work-profile-f5950265"],
-			];
-			for (const [raw, expected] of validCases) {
-				assert.equal(isValidProfileName(raw), true, JSON.stringify(raw));
-				assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
-				assert.equal(canonicalProfileDirectoryName(raw), expected, JSON.stringify(raw));
-			}
-			for (const [raw, expected] of invalidCases) {
-				assert.equal(isValidProfileName(raw), false, JSON.stringify(raw));
-				assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
-				assert.throws(() => canonicalProfileDirectoryName(raw), Error, JSON.stringify(raw));
-			}
-		},
-	);
+await describe("portable profile canonicalization and validation", async () => {
+	await it("matches legacy sanitizeProfileName slugs byte-for-byte for valid and invalid names", () => {
+		const validCases: readonly (readonly [string, string])[] = [
+			["work", "work"],
+			["Work", "work-104ab921"],
+			["Work Account", "work-account-f9b8d8a5"],
+			["v1..2", "v1-2-17856157"],
+			["café", "caf-850f7dc4"],
+			["work-profile", "work-profile"],
+			["a".repeat(48), "a".repeat(48)],
+			["a".repeat(49), `${"a".repeat(39)}-8f9bec6a`],
+			["a".repeat(64), `${"a".repeat(39)}-ffe054fe`],
+			["!!!", "profile-e84c538e"],
+			[" default ", "default"],
+			["Work Profile!", "work-profile-0d0b1989"],
+			["Work@Profile", "work-profile-e259d233"],
+			["ALREADY-canon_01", "already-canon_01-1a294b69"],
+		];
+		const invalidCases: readonly (readonly [string, string])[] = [
+			["", "default"],
+			["   ", "default"],
+			["work/profile", "work-profile-f5950265"],
+		];
+		for (const [raw, expected] of validCases) {
+			assert.equal(isValidProfileName(raw), true, JSON.stringify(raw));
+			assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
+			assert.equal(canonicalProfileDirectoryName(raw), expected, JSON.stringify(raw));
+		}
+		for (const [raw, expected] of invalidCases) {
+			assert.equal(isValidProfileName(raw), false, JSON.stringify(raw));
+			assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
+			assert.throws(() => canonicalProfileDirectoryName(raw), Error, JSON.stringify(raw));
+		}
+	});
 
-	nodeIt("preserves slug safety invariants across adversarial inputs", () => {
+	await it("preserves slug safety invariants across adversarial inputs", () => {
 		const adversarialInputs = [
 			"",
 			"   ",
@@ -313,136 +310,130 @@ nodeDescribe("portable profile canonicalization and validation", () => {
 		}
 	});
 
-	nodeIt(
-		"validates ordinary names with spaces and Unicode while rejecting paths and controls",
-		() => {
-			for (const valid of ["Work", "Work Account", "v1..2", "café", "work-profile", "staging_01"]) {
-				assert.equal(validateProfileName(valid), valid);
-				assert.equal(isValidProfileName(valid), true);
-			}
-			assert.equal(validateProfileName("  Work Account  "), "Work Account");
-			assert.equal(isValidProfileName("🚀 launch"), true);
-			assert.equal(canonicalProfileDirectoryName(" work "), "work");
+	await it("validates ordinary names with spaces and Unicode while rejecting paths and controls", () => {
+		for (const valid of ["Work", "Work Account", "v1..2", "café", "work-profile", "staging_01"]) {
+			assert.equal(validateProfileName(valid), valid);
+			assert.equal(isValidProfileName(valid), true);
+		}
+		assert.equal(validateProfileName("  Work Account  "), "Work Account");
+		assert.equal(isValidProfileName("🚀 launch"), true);
+		assert.equal(canonicalProfileDirectoryName(" work "), "work");
 
-			const invalidCases: readonly (readonly [string, RegExp])[] = [
-				["", /cannot be empty/u],
-				["   ", /cannot be empty/u],
-				[".", /cannot be "\." or "\.\."/u],
-				["..", /cannot be "\." or "\.\."/u],
-				[" . ", /cannot be "\." or "\.\."/u],
-				[" .. ", /cannot be "\." or "\.\."/u],
-				["../escape", /path separators/u],
-				["work/account", /path separators/u],
-				["work\\account", /path separators/u],
-				["/absolute", /path separators/u],
-				["bad\0name", /control characters/u],
-				["line\nbreak", /control characters/u],
-				["carriage\rreturn", /control characters/u],
-				["del\x7fname", /control characters/u],
-				["csi\x9bname", /control characters/u],
-				["\twork", /control characters/u],
-				["work\n", /control characters/u],
-				["\n", /control characters/u],
-			];
-			for (const [raw, pattern] of invalidCases) {
-				assert.equal(isValidProfileName(raw), false, JSON.stringify(raw));
-				assert.throws(() => validateProfileName(raw), pattern, JSON.stringify(raw));
-				assert.throws(() => canonicalProfileDirectoryName(raw), pattern, JSON.stringify(raw));
-			}
-		},
-	);
+		const invalidCases: readonly (readonly [string, RegExp])[] = [
+			["", /cannot be empty/u],
+			["   ", /cannot be empty/u],
+			[".", /cannot be "\." or "\.\."/u],
+			["..", /cannot be "\." or "\.\."/u],
+			[" . ", /cannot be "\." or "\.\."/u],
+			[" .. ", /cannot be "\." or "\.\."/u],
+			["../escape", /path separators/u],
+			["work/account", /path separators/u],
+			["work\\account", /path separators/u],
+			["/absolute", /path separators/u],
+			["bad\0name", /control characters/u],
+			["line\nbreak", /control characters/u],
+			["carriage\rreturn", /control characters/u],
+			["del\x7fname", /control characters/u],
+			["csi\x9bname", /control characters/u],
+			["\twork", /control characters/u],
+			["work\n", /control characters/u],
+			["\n", /control characters/u],
+		];
+		for (const [raw, pattern] of invalidCases) {
+			assert.equal(isValidProfileName(raw), false, JSON.stringify(raw));
+			assert.throws(() => validateProfileName(raw), pattern, JSON.stringify(raw));
+			assert.throws(() => canonicalProfileDirectoryName(raw), pattern, JSON.stringify(raw));
+		}
+	});
 });
 
-nodeDescribe("portable live desktop browser profile guard", () => {
-	nodeIt(
-		"blocks live stable, beta, dev, canary, nightly, SxS, and snap browser directories",
-		() => {
-			const livePaths = [
-				"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default",
-				"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser-Beta/Default",
-				"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser-Nightly/Default",
-				"/Users/alice/Library/Application Support/Google/Chrome",
-				"/Users/alice/Library/Application Support/Google/Chrome/Default",
-				"/Users/alice/Library/Application Support/Google/Chrome Beta/Default",
-				"/Users/alice/Library/Application Support/Google/Chrome Dev/Default",
-				"/Users/alice/Library/Application Support/Google/Chrome Canary/Default",
-				"/Users/alice/Library/Application Support/Google/Chrome SxS/Default",
-				"/Users/alice/Library/Application Support/Chromium/Default",
-				"/Users/alice/Library/Application Support/Microsoft Edge/Default",
-				"/Users/alice/Library/Application Support/Microsoft Edge Beta/Default",
-				"/Users/alice/Library/Application Support/Microsoft Edge Dev/Default",
-				"/Users/alice/Library/Application Support/Microsoft Edge Canary/Default",
-				"/Users/alice/Library/Application Support/Arc/User Data/Default",
-				"/Users/alice/Library/Application Support/Vivaldi/Default",
-				"/Users/alice/Library/Application Support/com.operasoftware.Opera",
-				"/home/alice/.config/google-chrome/Default",
-				"/home/alice/.config/google-chrome-beta/Default",
-				"/home/alice/.config/google-chrome-unstable/Default",
-				"/home/alice/.config/google-chrome-canary/Default",
-				"/home/alice/.config/chromium/Default",
-				"/home/alice/.config/bravesoftware/brave-browser/Default",
-				"/home/alice/.config/bravesoftware/brave-browser-beta/Default",
-				"/home/alice/.config/bravesoftware/brave-browser-nightly/Default",
-				"/home/alice/.config/brave-browser/Default",
-				"/home/alice/.config/brave-browser-beta/Default",
-				"/home/alice/.config/brave-browser-nightly/Default",
-				"/home/alice/.config/microsoft-edge/Default",
-				"/home/alice/.config/microsoft-edge-beta/Default",
-				"/home/alice/.config/microsoft-edge-dev/Default",
-				"/home/alice/.config/microsoft-edge-canary/Default",
-				"/home/alice/.config/vivaldi/Default",
-				"/home/alice/.config/opera",
-				"/home/alice/snap/chromium/common/chromium",
-				"/home/alice/.var/app/com.google.Chrome/config/google-chrome/Default",
-				"/home/alice/.var/app/org.chromium.Chromium/config/chromium/Default",
-				"/home/alice/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default",
-				"/home/alice/.var/app/com.microsoft.Edge/config/microsoft-edge/Default",
-				"/home/alice/.var/app/com.opera.Opera/config/opera",
-				"/home/alice/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default",
-				"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Google/Chrome Beta/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Google/Chrome Dev/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Google/Chrome Canary/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Google/Chrome SxS/User Data/Default",
-				"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser/User Data/Default",
-				"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser-Beta/User Data",
-				"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser-Nightly/User Data",
-				"C:/Users/Alice/AppData/Local/Chromium/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Microsoft/Edge Beta/User Data",
-				"C:/Users/Alice/AppData/Local/Microsoft/Edge Dev/User Data",
-				"C:/Users/Alice/AppData/Local/Microsoft/Edge SxS/User Data",
-				"C:/Users/Alice/AppData/Local/Arc/User Data/Default",
-				"C:/Users/Alice/AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/Default",
-				"C:\\Users\\Alice\\AppData\\Local\\Packages\\TheBrowserCompany.Arc_ttt1ap7aakyb4\\LocalCache\\Local\\Arc\\User Data",
-				"C:/Users/Alice/AppData/Local/Vivaldi/User Data/Default",
-				"C:/Users/Alice/AppData/Roaming/Opera Software/Opera Stable",
-				"C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default",
-				"/var/folders/test/Google/Chrome/User Data",
-				"/var/folders/test/BraveSoftware/Brave-Browser/User Data",
-				"/var/folders/test/Microsoft/Edge/User Data",
-				"/Users/alice/Library/Application Support/Google/Chrome/",
-				"~/Library/Application Support/Google/Chrome Beta/Default",
-				"/Users/alice/Library/Application Support/Google/./Chrome",
-				"/Users/alice/Library/Application Support/Google/foo/../Chrome",
-				"Library/Application Support/Google/Chrome",
-				"Library/Application Support/Google/./Chrome",
-				"./Library/Application Support/Google/Chrome",
-				"Google/Chrome/User Data",
-				"Google/foo/../Chrome/User Data",
-				".config/google-chrome/Default",
-				"C:/Users/Alice/AppData/Local/Google/foo/../Chrome/User Data",
-				"C:\\Users\\Alice\\AppData\\Local\\Google\\.\\Chrome\\User Data",
-				"/Users/alice/Library/Application Support/Google/Chrome/../../Safe",
-				"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/../../Safe",
-			];
-			for (const path of livePaths) {
-				assert.equal(isLiveSystemBrowserDir(path), true, path);
-			}
-		},
-	);
+await describe("portable live desktop browser profile guard", async () => {
+	await it("blocks live stable, beta, dev, canary, nightly, SxS, and snap browser directories", () => {
+		const livePaths = [
+			"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default",
+			"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser-Beta/Default",
+			"/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser-Nightly/Default",
+			"/Users/alice/Library/Application Support/Google/Chrome",
+			"/Users/alice/Library/Application Support/Google/Chrome/Default",
+			"/Users/alice/Library/Application Support/Google/Chrome Beta/Default",
+			"/Users/alice/Library/Application Support/Google/Chrome Dev/Default",
+			"/Users/alice/Library/Application Support/Google/Chrome Canary/Default",
+			"/Users/alice/Library/Application Support/Google/Chrome SxS/Default",
+			"/Users/alice/Library/Application Support/Chromium/Default",
+			"/Users/alice/Library/Application Support/Microsoft Edge/Default",
+			"/Users/alice/Library/Application Support/Microsoft Edge Beta/Default",
+			"/Users/alice/Library/Application Support/Microsoft Edge Dev/Default",
+			"/Users/alice/Library/Application Support/Microsoft Edge Canary/Default",
+			"/Users/alice/Library/Application Support/Arc/User Data/Default",
+			"/Users/alice/Library/Application Support/Vivaldi/Default",
+			"/Users/alice/Library/Application Support/com.operasoftware.Opera",
+			"/home/alice/.config/google-chrome/Default",
+			"/home/alice/.config/google-chrome-beta/Default",
+			"/home/alice/.config/google-chrome-unstable/Default",
+			"/home/alice/.config/google-chrome-canary/Default",
+			"/home/alice/.config/chromium/Default",
+			"/home/alice/.config/bravesoftware/brave-browser/Default",
+			"/home/alice/.config/bravesoftware/brave-browser-beta/Default",
+			"/home/alice/.config/bravesoftware/brave-browser-nightly/Default",
+			"/home/alice/.config/brave-browser/Default",
+			"/home/alice/.config/brave-browser-beta/Default",
+			"/home/alice/.config/brave-browser-nightly/Default",
+			"/home/alice/.config/microsoft-edge/Default",
+			"/home/alice/.config/microsoft-edge-beta/Default",
+			"/home/alice/.config/microsoft-edge-dev/Default",
+			"/home/alice/.config/microsoft-edge-canary/Default",
+			"/home/alice/.config/vivaldi/Default",
+			"/home/alice/.config/opera",
+			"/home/alice/snap/chromium/common/chromium",
+			"/home/alice/.var/app/com.google.Chrome/config/google-chrome/Default",
+			"/home/alice/.var/app/org.chromium.Chromium/config/chromium/Default",
+			"/home/alice/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default",
+			"/home/alice/.var/app/com.microsoft.Edge/config/microsoft-edge/Default",
+			"/home/alice/.var/app/com.opera.Opera/config/opera",
+			"/home/alice/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default",
+			"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Google/Chrome Beta/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Google/Chrome Dev/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Google/Chrome Canary/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Google/Chrome SxS/User Data/Default",
+			"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser/User Data/Default",
+			"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser-Beta/User Data",
+			"C:/Users/Alice/AppData/Local/BraveSoftware/Brave-Browser-Nightly/User Data",
+			"C:/Users/Alice/AppData/Local/Chromium/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Microsoft/Edge/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Microsoft/Edge Beta/User Data",
+			"C:/Users/Alice/AppData/Local/Microsoft/Edge Dev/User Data",
+			"C:/Users/Alice/AppData/Local/Microsoft/Edge SxS/User Data",
+			"C:/Users/Alice/AppData/Local/Arc/User Data/Default",
+			"C:/Users/Alice/AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/Default",
+			"C:\\Users\\Alice\\AppData\\Local\\Packages\\TheBrowserCompany.Arc_ttt1ap7aakyb4\\LocalCache\\Local\\Arc\\User Data",
+			"C:/Users/Alice/AppData/Local/Vivaldi/User Data/Default",
+			"C:/Users/Alice/AppData/Roaming/Opera Software/Opera Stable",
+			"C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default",
+			"/var/folders/test/Google/Chrome/User Data",
+			"/var/folders/test/BraveSoftware/Brave-Browser/User Data",
+			"/var/folders/test/Microsoft/Edge/User Data",
+			"/Users/alice/Library/Application Support/Google/Chrome/",
+			"~/Library/Application Support/Google/Chrome Beta/Default",
+			"/Users/alice/Library/Application Support/Google/./Chrome",
+			"/Users/alice/Library/Application Support/Google/foo/../Chrome",
+			"Library/Application Support/Google/Chrome",
+			"Library/Application Support/Google/./Chrome",
+			"./Library/Application Support/Google/Chrome",
+			"Google/Chrome/User Data",
+			"Google/foo/../Chrome/User Data",
+			".config/google-chrome/Default",
+			"C:/Users/Alice/AppData/Local/Google/foo/../Chrome/User Data",
+			"C:\\Users\\Alice\\AppData\\Local\\Google\\.\\Chrome\\User Data",
+			"/Users/alice/Library/Application Support/Google/Chrome/../../Safe",
+			"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/../../Safe",
+		];
+		for (const path of livePaths) {
+			assert.equal(isLiveSystemBrowserDir(path), true, path);
+		}
+	});
 
-	nodeIt("leaves paths outside the Chromium profile blocklist alone", () => {
+	await it("leaves paths outside the Chromium profile blocklist alone", () => {
 		const isolatedPaths = [
 			"/Users/alice/Library/Safari",
 			"/home/alice/.mozilla/firefox/abc.default",
@@ -505,8 +496,8 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 	});
 });
 
-nodeDescribe("portable secret source syntax validation", () => {
-	nodeIt("accepts valid env references, commands, literals, and unset values", () => {
+await describe("portable secret source syntax validation", async () => {
+	await it("accepts valid env references, commands, literals, and unset values", () => {
 		for (const value of [
 			"",
 			"   ",
@@ -528,7 +519,7 @@ nodeDescribe("portable secret source syntax validation", () => {
 		}
 	});
 
-	nodeIt("handles nonEmptyString and parseCommand edge cases", () => {
+	await it("handles nonEmptyString and parseCommand edge cases", () => {
 		assert.equal(nonEmptyString("  value  "), "value");
 		assert.equal(nonEmptyString("x"), "x");
 		for (const empty of ["", "   ", "\t\n", undefined, null, 0, false, {}]) {
@@ -543,7 +534,7 @@ nodeDescribe("portable secret source syntax validation", () => {
 		assert.equal(parseCommand(""), undefined);
 	});
 
-	nodeIt("rejects malformed $, ${...}, multi-brace, stray-brace, and empty ! commands", () => {
+	await it("rejects malformed $, ${...}, multi-brace, stray-brace, and empty ! commands", () => {
 		const invalidCases: readonly (readonly [string, RegExp])[] = [
 			["$", /\$/u],
 			["${", /closing/u],
@@ -582,7 +573,7 @@ nodeDescribe("portable secret source syntax validation", () => {
 		}
 	});
 
-	nodeIt("preserves existing secret descriptor and configured-source behavior", () => {
+	await it("preserves existing secret descriptor and configured-source behavior", () => {
 		const env = {
 			EXA_API_KEY: "fallback",
 			MY_KEY: "from-env",
@@ -651,8 +642,8 @@ nodeDescribe("portable secret source syntax validation", () => {
 	});
 });
 
-nodeDescribe("portable config-keys, guidance, and env-types invariants", () => {
-	nodeIt("keeps config-keys value lists, defaults, and profile policy descriptions aligned", () => {
+await describe("portable config-keys, guidance, and env-types invariants", async () => {
+	await it("keeps config-keys value lists, defaults, and profile policy descriptions aligned", () => {
 		assert.equal(new Set(VALID_BROWSER_MODES).size, VALID_BROWSER_MODES.length);
 		assert.equal(new Set(VALID_PROFILE_POLICIES).size, VALID_PROFILE_POLICIES.length);
 		assert.equal(new Set(VALID_SEARCH_PROVIDERS).size, VALID_SEARCH_PROVIDERS.length);
@@ -673,7 +664,7 @@ nodeDescribe("portable config-keys, guidance, and env-types invariants", () => {
 		assert.match(DEFAULT_PROFILE_PATH_DESCRIPTION, /browser\.defaultProfile\.policy.*"always"/u);
 	});
 
-	nodeIt("keeps guidance text non-empty and clarifies batch stdin format", () => {
+	await it("keeps guidance text non-empty and clarifies batch stdin format", () => {
 		for (const text of [
 			BROWSER_TOOL_DESCRIPTION,
 			BROWSER_PROMPT_SNIPPET,
@@ -696,7 +687,7 @@ nodeDescribe("portable config-keys, guidance, and env-types invariants", () => {
 		);
 	});
 
-	nodeIt("exports public env-types supporting interfaces and widened replay type", () => {
+	await it("exports public env-types supporting interfaces and widened replay type", () => {
 		const errSample: EnvError = { code: "not_found", message: "missing" };
 		const fileSample: FileInfo = {
 			name: "profile",

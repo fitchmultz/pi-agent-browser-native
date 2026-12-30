@@ -31,6 +31,7 @@ Shared portable core, Durable adapter, and Roam plugin:
 
 ## Invariants and gotchas
 
+- Before writing new code, search the repository for existing functions that already do what you need, and call them instead of writing your own.
 - Keep sign-in and headless launches on compatible keychains. Never reuse a live desktop profile. Shared calls need JSON for approval tracking. Fresh calls reuse the isolated browser within the root session while it is running. Headless fresh browsers default to a five-minute idle timeout unless overridden. Close it to start over sooner.
 - Pi shutdown releases one owner's lease; explicit close targets the root tab. Don't close a host still in use. See `test/unit/perf-resource.test.ts`.
 - Respect Pi project trust and hidden search exposure. Don't resolve an unselected provider's secret command or retry an HTTP failure with a different provider.

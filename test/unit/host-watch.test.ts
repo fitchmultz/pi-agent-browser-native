@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it as nodeIt, type TestContext } from "node:test";
+import { it, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
 	HOST_WATCH_SCRIPT,
@@ -74,7 +74,7 @@ async function waitForFile(path: string): Promise<void> {
 	assert.fail(`watcher did not create ${path}`);
 }
 
-nodeIt(
+await it(
 	"ignores numeric values outside a well-formed owners field",
 	{
 		skip: process.platform === "win32",
@@ -97,7 +97,7 @@ nodeIt(
 );
 
 for (const replaced of [true, false]) {
-	nodeIt(
+	await it(
 		`terminates the reaper child on TERM and preserves ${replaced ? "a replacement" : "its own"} PID file`,
 		{
 			skip: process.platform === "win32",
@@ -144,7 +144,7 @@ setInterval(() => {}, 1000);
 	);
 }
 
-nodeIt("selects an executable Android shell in fallback order", () => {
+await it("selects an executable Android shell in fallback order", () => {
 	const prefix = "/termux/usr";
 	const env = { PREFIX: prefix };
 	const paths = [`${prefix}/bin/sh`, "/system/bin/sh", "/bin/sh"];
@@ -163,7 +163,7 @@ nodeIt("selects an executable Android shell in fallback order", () => {
 	);
 });
 
-nodeIt(
+await it(
 	"does not fail startup or leave a watcher running when its PID file cannot be written",
 	{
 		skip: process.platform === "win32",
@@ -189,6 +189,7 @@ nodeIt(
 		const watcher = kill.mock.calls[0]?.this;
 		assert.ok(watcher instanceof ChildProcess);
 		assert.deepEqual(kill.mock.calls[0]?.arguments, ["SIGTERM"]);
+		watcher.ref();
 		await once(watcher, "exit");
 		assert.deepEqual(
 			readdirSync(profile),
@@ -198,7 +199,7 @@ nodeIt(
 	},
 );
 
-nodeIt(
+await it(
 	"matches ownerCreationTimes without crossing into later JSON fields",
 	{ skip: process.platform === "win32" },
 	async (t) => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { describe, it } from "node:test";
 import {
 	checkAgentBrowser,
 	checkBrowserBinary,
@@ -43,131 +43,125 @@ function writeWindowsExe(path: string): void {
 	writeFileSync(path, buffer);
 }
 
-nodeDescribe("doctor browser executable checks", () => {
-	nodeIt(
-		"resolves global, project, and explicit config layers and treats invalid values as unset",
-		() => {
-			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-config-"));
-			const globalPath = join(dir.path, "global.json");
-			const projectDir = join(dir.path, ".pi", "config", "pi-agent-browser-native");
-			mkdirSync(projectDir, { recursive: true });
-			const projectPath = join(projectDir, "config.json");
-			const explicitPath = join(dir.path, "explicit.json");
-			const first = browserFixture(dir.path, "first");
-			const second = browserFixture(dir.path, "second");
-			const third = browserFixture(dir.path, "third");
-			writeConfig(globalPath, { browser: { executablePath: first } });
-			writeConfig(projectPath, { browser: { executablePath: second } });
-			writeConfig(explicitPath, { browser: { executablePath: third } });
-			const clean = {
-				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalPath,
-				PI_AGENT_BROWSER_CONFIG: "",
-			};
-			const check = (env: NodeJS.ProcessEnv) => {
-				const lines: string[] = [];
-				const ok = checkBrowserBinary({
-					env,
-					cwd: dir.path,
-					platform: "linux",
-					log: (line) => lines.push(line),
-				});
-				return { ok, lines: lines.join("\n") };
-			};
+await describe("doctor browser executable checks", async () => {
+	await it("resolves global, project, and explicit config layers and treats invalid values as unset", () => {
+		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-config-"));
+		const globalPath = join(dir.path, "global.json");
+		const projectDir = join(dir.path, ".pi", "config", "pi-agent-browser-native");
+		mkdirSync(projectDir, { recursive: true });
+		const projectPath = join(projectDir, "config.json");
+		const explicitPath = join(dir.path, "explicit.json");
+		const first = browserFixture(dir.path, "first");
+		const second = browserFixture(dir.path, "second");
+		const third = browserFixture(dir.path, "third");
+		writeConfig(globalPath, { browser: { executablePath: first } });
+		writeConfig(projectPath, { browser: { executablePath: second } });
+		writeConfig(explicitPath, { browser: { executablePath: third } });
+		const clean = {
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: globalPath,
+			PI_AGENT_BROWSER_CONFIG: "",
+		};
+		const check = (env: NodeJS.ProcessEnv) => {
+			const lines: string[] = [];
+			const ok = checkBrowserBinary({
+				env,
+				cwd: dir.path,
+				platform: "linux",
+				log: (line) => lines.push(line),
+			});
+			return { ok, lines: lines.join("\n") };
+		};
 
-			const project = check(clean);
-			assert.equal(project.ok, true, project.lines);
-			assert.ok(project.lines.includes(`browser.executablePath set: ${second}`));
+		const project = check(clean);
+		assert.equal(project.ok, true, project.lines);
+		assert.ok(project.lines.includes(`browser.executablePath set: ${second}`));
 
-			const explicit = check({ ...clean, PI_AGENT_BROWSER_CONFIG: explicitPath });
-			assert.equal(explicit.ok, true, explicit.lines);
-			assert.ok(explicit.lines.includes(`browser.executablePath set: ${third}`));
+		const explicit = check({ ...clean, PI_AGENT_BROWSER_CONFIG: explicitPath });
+		assert.equal(explicit.ok, true, explicit.lines);
+		assert.ok(explicit.lines.includes(`browser.executablePath set: ${third}`));
 
-			const explicitGlobal = check({ ...clean, PI_AGENT_BROWSER_CONFIG: globalPath });
-			assert.equal(explicitGlobal.ok, true, explicitGlobal.lines);
-			assert.ok(explicitGlobal.lines.includes(`browser.executablePath set: ${first}`));
+		const explicitGlobal = check({ ...clean, PI_AGENT_BROWSER_CONFIG: globalPath });
+		assert.equal(explicitGlobal.ok, true, explicitGlobal.lines);
+		assert.ok(explicitGlobal.lines.includes(`browser.executablePath set: ${first}`));
 
-			writeConfig(projectPath, { browser: { executablePath: 42 } });
-			const nonString = check(clean);
-			assert.equal(nonString.ok, true, nonString.lines);
-			assert.ok(nonString.lines.includes(`browser.executablePath set: ${first}`));
+		writeConfig(projectPath, { browser: { executablePath: 42 } });
+		const nonString = check(clean);
+		assert.equal(nonString.ok, true, nonString.lines);
+		assert.ok(nonString.lines.includes(`browser.executablePath set: ${first}`));
 
-			writeConfig(projectPath, { browser: "ignored" });
-			const nonObject = check(clean);
-			assert.equal(nonObject.ok, true, nonObject.lines);
-			assert.ok(nonObject.lines.includes(`browser.executablePath set: ${first}`));
+		writeConfig(projectPath, { browser: "ignored" });
+		const nonObject = check(clean);
+		assert.equal(nonObject.ok, true, nonObject.lines);
+		assert.ok(nonObject.lines.includes(`browser.executablePath set: ${first}`));
 
-			for (const nonObjectJson of ["null", "[]", "42"]) {
-				writeFileSync(projectPath, nonObjectJson);
-				const invalidLayer = check(clean);
-				assert.equal(invalidLayer.ok, false, invalidLayer.lines);
-				assert.match(
-					invalidLayer.lines,
-					/Malformed config file .*config\.json \(project\): expected a JSON object/u,
-				);
-			}
-
-			writeFileSync(projectPath, "{");
-			const malformed = check(clean);
-			assert.equal(malformed.ok, false, malformed.lines);
+		for (const nonObjectJson of ["null", "[]", "42"]) {
+			writeFileSync(projectPath, nonObjectJson);
+			const invalidLayer = check(clean);
+			assert.equal(invalidLayer.ok, false, invalidLayer.lines);
 			assert.match(
-				malformed.lines,
-				/Malformed config file .*config\.json \(project\): invalid JSON/u,
+				invalidLayer.lines,
+				/Malformed config file .*config\.json \(project\): expected a JSON object/u,
 			);
+		}
 
-			writeFileSync(globalPath, "{");
-			writeConfig(projectPath, { browser: { executablePath: second } });
-			const deduped = check({ ...clean, PI_AGENT_BROWSER_CONFIG: globalPath });
-			assert.equal(deduped.ok, false, deduped.lines);
-			const malformedMatches = deduped.lines.match(/Malformed config file/gu) ?? [];
-			assert.equal(malformedMatches.length, 1, deduped.lines);
-		},
-	);
+		writeFileSync(projectPath, "{");
+		const malformed = check(clean);
+		assert.equal(malformed.ok, false, malformed.lines);
+		assert.match(
+			malformed.lines,
+			/Malformed config file .*config\.json \(project\): invalid JSON/u,
+		);
 
-	nodeIt(
-		"fails only for the effective browser executable and ignores a shadowed env override",
-		() => {
-			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-precedence-"));
-			const globalPath = join(dir.path, "global.json");
-			const valid = browserFixture(dir.path, "valid");
-			const missing = join(dir.path, "missing-browser");
-			writeConfig(globalPath, { browser: { executablePath: valid } });
-			const baseEnv = {
-				PATH: "",
-				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalPath,
-				PI_AGENT_BROWSER_CONFIG: "",
-			};
-			const check = (env: NodeJS.ProcessEnv) => {
-				const lines: string[] = [];
-				const ok = checkBrowserBinary({
-					env,
-					cwd: dir.path,
-					platform: "linux",
-					log: (line) => lines.push(line),
-				});
-				return { ok, lines: lines.join("\n") };
-			};
+		writeFileSync(globalPath, "{");
+		writeConfig(projectPath, { browser: { executablePath: second } });
+		const deduped = check({ ...clean, PI_AGENT_BROWSER_CONFIG: globalPath });
+		assert.equal(deduped.ok, false, deduped.lines);
+		const malformedMatches = deduped.lines.match(/Malformed config file/gu) ?? [];
+		assert.equal(malformedMatches.length, 1, deduped.lines);
+	});
 
-			const shadowed = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: missing });
-			assert.equal(shadowed.ok, true, shadowed.lines);
-			assert.ok(shadowed.lines.includes(`browser.executablePath set: ${valid}`));
+	await it("fails only for the effective browser executable and ignores a shadowed env override", () => {
+		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-precedence-"));
+		const globalPath = join(dir.path, "global.json");
+		const valid = browserFixture(dir.path, "valid");
+		const missing = join(dir.path, "missing-browser");
+		writeConfig(globalPath, { browser: { executablePath: valid } });
+		const baseEnv = {
+			PATH: "",
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: globalPath,
+			PI_AGENT_BROWSER_CONFIG: "",
+		};
+		const check = (env: NodeJS.ProcessEnv) => {
+			const lines: string[] = [];
+			const ok = checkBrowserBinary({
+				env,
+				cwd: dir.path,
+				platform: "linux",
+				log: (line) => lines.push(line),
+			});
+			return { ok, lines: lines.join("\n") };
+		};
 
-			writeConfig(globalPath, { browser: { executablePath: missing } });
-			const brokenConfig = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: valid });
-			assert.equal(brokenConfig.ok, false, brokenConfig.lines);
-			assert.match(brokenConfig.lines, /browser\.executablePath not found/u);
+		const shadowed = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: missing });
+		assert.equal(shadowed.ok, true, shadowed.lines);
+		assert.ok(shadowed.lines.includes(`browser.executablePath set: ${valid}`));
 
-			writeConfig(globalPath, {});
-			const brokenEnv = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: missing });
-			assert.equal(brokenEnv.ok, false, brokenEnv.lines);
-			assert.match(brokenEnv.lines, /AGENT_BROWSER_EXECUTABLE_PATH not found/u);
+		writeConfig(globalPath, { browser: { executablePath: missing } });
+		const brokenConfig = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: valid });
+		assert.equal(brokenConfig.ok, false, brokenConfig.lines);
+		assert.match(brokenConfig.lines, /browser\.executablePath not found/u);
 
-			const validEnv = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: valid });
-			assert.equal(validEnv.ok, true, validEnv.lines);
-			assert.ok(validEnv.lines.includes(`AGENT_BROWSER_EXECUTABLE_PATH set: ${valid}`));
-		},
-	);
+		writeConfig(globalPath, {});
+		const brokenEnv = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: missing });
+		assert.equal(brokenEnv.ok, false, brokenEnv.lines);
+		assert.match(brokenEnv.lines, /AGENT_BROWSER_EXECUTABLE_PATH not found/u);
 
-	nodeIt("uses Windows PE validation and lets config executablePath shadow env on win32", () => {
+		const validEnv = check({ ...baseEnv, AGENT_BROWSER_EXECUTABLE_PATH: valid });
+		assert.equal(validEnv.ok, true, validEnv.lines);
+		assert.ok(validEnv.lines.includes(`AGENT_BROWSER_EXECUTABLE_PATH set: ${valid}`));
+	});
+
+	await it("uses Windows PE validation and lets config executablePath shadow env on win32", () => {
 		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-win32-"));
 		const globalPath = join(dir.path, "global.json");
 		const executable = join(dir.path, "browser.exe");
@@ -235,7 +229,7 @@ nodeDescribe("doctor browser executable checks", () => {
 		);
 	});
 
-	nodeIt(
+	await it(
 		"rejects non-executable and Snap-wrapped browser executables on POSIX",
 		{
 			skip: process.platform === "win32",
@@ -286,8 +280,8 @@ nodeDescribe("doctor browser executable checks", () => {
 	);
 });
 
-nodeDescribe("doctor version probes", () => {
-	nodeIt(
+await describe("doctor version probes", async () => {
+	await it(
 		"distinguishes missing default binaries from explicit override and probe failures",
 		{
 			skip: process.platform === "win32",
@@ -422,77 +416,81 @@ nodeDescribe("doctor version probes", () => {
 		},
 	);
 
-	nodeIt("distinguishes Pi version probe failures", { skip: process.platform === "win32" }, () => {
-		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-pi-"));
-		const binDir = join(dir.path, "bin");
-		mkdirSync(binDir);
-		const check = () => {
-			const lines: string[] = [];
-			const ok = checkPi({
-				env: { PATH: binDir },
-				cwd: dir.path,
-				platform: "linux",
-				log: (line) => lines.push(line),
-			});
-			return { ok, lines: lines.join("\n") };
-		};
+	await it(
+		"distinguishes Pi version probe failures",
+		{ skip: process.platform === "win32" },
+		() => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-pi-"));
+			const binDir = join(dir.path, "bin");
+			mkdirSync(binDir);
+			const check = () => {
+				const lines: string[] = [];
+				const ok = checkPi({
+					env: { PATH: binDir },
+					cwd: dir.path,
+					platform: "linux",
+					log: (line) => lines.push(line),
+				});
+				return { ok, lines: lines.join("\n") };
+			};
 
-		const missing = check();
-		assert.equal(missing.ok, false, missing.lines);
-		assert.match(missing.lines, /Pi was not found on PATH/u);
+			const missing = check();
+			assert.equal(missing.ok, false, missing.lines);
+			assert.match(missing.lines, /Pi was not found on PATH/u);
 
-		const pi = join(binDir, "pi");
-		const writePi = (body: string) => {
-			writeFileSync(pi, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-			chmodSync(pi, 0o755);
-		};
-		writePi("echo 1.8.0");
-		const old = check();
-		assert.equal(old.ok, false, old.lines);
-		assert.match(old.lines, /Pi version 1\.8\.0 is below/u);
+			const pi = join(binDir, "pi");
+			const writePi = (body: string) => {
+				writeFileSync(pi, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+				chmodSync(pi, 0o755);
+			};
+			writePi("echo 1.8.0");
+			const old = check();
+			assert.equal(old.ok, false, old.lines);
+			assert.match(old.lines, /Pi version 1\.8\.0 is below/u);
 
-		writePi("echo not-a-version");
-		const unparsable = check();
-		assert.equal(unparsable.ok, false, unparsable.lines);
-		assert.match(unparsable.lines, /could not be parsed/u);
+			writePi("echo not-a-version");
+			const unparsable = check();
+			assert.equal(unparsable.ok, false, unparsable.lines);
+			assert.match(unparsable.lines, /could not be parsed/u);
 
-		writePi("printf '24.22.3 (Node)\\n1.8.0\\n'");
-		const mixedOld = check();
-		assert.equal(mixedOld.ok, false, mixedOld.lines);
-		assert.match(mixedOld.lines, /is below >= 1\.9\.0/u);
+			writePi("printf '24.22.3 (Node)\\n1.8.0\\n'");
+			const mixedOld = check();
+			assert.equal(mixedOld.ok, false, mixedOld.lines);
+			assert.match(mixedOld.lines, /is below >= 1\.9\.0/u);
 
-		writePi("printf '24.22.3\\n1.8.0\\n'");
-		const ambiguousPi = check();
-		assert.equal(ambiguousPi.ok, false, ambiguousPi.lines);
-		assert.match(ambiguousPi.lines, /could not be parsed/u);
+			writePi("printf '24.22.3\\n1.8.0\\n'");
+			const ambiguousPi = check();
+			assert.equal(ambiguousPi.ok, false, ambiguousPi.lines);
+			assert.match(ambiguousPi.lines, /could not be parsed/u);
 
-		writePi("printf 'pi 1.8.0\\npi 1.7.0\\n24.22.3\\n'");
-		const conflictingPi = check();
-		assert.equal(conflictingPi.ok, false, conflictingPi.lines);
-		assert.match(conflictingPi.lines, /could not be parsed/u);
+			writePi("printf 'pi 1.8.0\\npi 1.7.0\\n24.22.3\\n'");
+			const conflictingPi = check();
+			assert.equal(conflictingPi.ok, false, conflictingPi.lines);
+			assert.match(conflictingPi.lines, /could not be parsed/u);
 
-		writePi("echo 'pi 1.9.0.1'");
-		const piBadBoundary = check();
-		assert.equal(piBadBoundary.ok, false, piBadBoundary.lines);
-		assert.match(piBadBoundary.lines, /could not be parsed/u);
+			writePi("echo 'pi 1.9.0.1'");
+			const piBadBoundary = check();
+			assert.equal(piBadBoundary.ok, false, piBadBoundary.lines);
+			assert.match(piBadBoundary.lines, /could not be parsed/u);
 
-		writePi("echo 'boom detail' >&2\nexit 2");
-		const nonzero = check();
-		assert.equal(nonzero.ok, false, nonzero.lines);
-		assert.match(nonzero.lines, /exited with status 2: boom detail/u);
+			writePi("echo 'boom detail' >&2\nexit 2");
+			const nonzero = check();
+			assert.equal(nonzero.ok, false, nonzero.lines);
+			assert.match(nonzero.lines, /exited with status 2: boom detail/u);
 
-		writePi("exit 0");
-		const empty = check();
-		assert.equal(empty.ok, false, empty.lines);
-		assert.match(empty.lines, /returned no output/u);
+			writePi("exit 0");
+			const empty = check();
+			assert.equal(empty.ok, false, empty.lines);
+			assert.match(empty.lines, /returned no output/u);
 
-		writePi("echo 1.9.0");
-		const good = check();
-		assert.equal(good.ok, true, good.lines);
-		assert.match(good.lines, /satisfies the minimum runtime floor: 1\.9\.0/u);
-	});
+			writePi("echo 1.9.0");
+			const good = check();
+			assert.equal(good.ok, true, good.lines);
+			assert.match(good.lines, /satisfies the minimum runtime floor: 1\.9\.0/u);
+		},
+	);
 
-	nodeIt(
+	await it(
 		"keeps broken Windows Pi shim errors instead of reporting it missing and trims case-insensitive COMSPEC",
 		{ skip: process.platform === "win32" },
 		() => {
@@ -528,8 +526,8 @@ nodeDescribe("doctor version probes", () => {
 	);
 });
 
-nodeDescribe("doctor Node floor and CLI entry", () => {
-	nodeIt("enforces exact Node 24 and Node 26 semver boundaries", () => {
+await describe("doctor Node floor and CLI entry", async () => {
+	await it("enforces exact Node 24 and Node 26 semver boundaries", () => {
 		assert.equal(isSupportedNode("24.22.2"), false);
 		assert.equal(isSupportedNode("24.22.3"), true);
 		assert.equal(isSupportedNode("v24.99.0"), true);
@@ -543,7 +541,7 @@ nodeDescribe("doctor Node floor and CLI entry", () => {
 		assert.equal(isSupportedNode("not-a-version"), false);
 	});
 
-	nodeIt(
+	await it(
 		"handles --help/-h and returns exit code 0 or 1 from runDoctor",
 		{ skip: process.platform === "win32" },
 		() => {

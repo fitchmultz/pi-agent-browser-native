@@ -23,7 +23,7 @@ import {
 	resolve,
 	sep,
 } from "node:path";
-import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -207,41 +207,35 @@ async function createSearchSession(
 	};
 }
 
-nodeDescribe("web search in Pi sessions", () => {
-	nodeIt(
-		"rechecks changed global settings before binding without probing browser state on an unused shutdown",
-		async (t) => {
-			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-unused-"));
-			const global = join(dir.path, "global.json");
-			writeFileSync(global, JSON.stringify({ webSearch: { enabled: true } }));
-			let profileReads = 0;
-			const { session } = await createBrowserWorker(dir.path, "unused", {
-				PI_AGENT_BROWSER_GLOBAL_CONFIG: global,
-				EXA_API_KEY: "test",
-				get PI_AGENT_BROWSER_PROFILE_ROOT() {
-					profileReads++;
-					return dir.path;
-				},
-			});
-			t.after(() => session.dispose());
-			assert.ok(session.getToolDefinition(searchName));
-			writeFileSync(global, JSON.stringify({ webSearch: { enabled: false } }));
-			await session.bindExtensions({});
-			assert.ok(!session.getActiveToolNames().includes(searchName));
-			const before = profileReads;
-			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-			assert.equal(profileReads, before);
-		},
-	);
-	nodeIt(
-		"keeps explicitly selected global search available in an SDK without binding",
-		async (t) => {
-			const { checkSearch } = await createSearchSession(t, { EXA_API_KEY: "test" }, [searchName]);
-			await checkSearch(true);
-		},
-	);
+await describe("web search in Pi sessions", async () => {
+	await it("rechecks changed global settings before binding without probing browser state on an unused shutdown", async (t) => {
+		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-unused-"));
+		const global = join(dir.path, "global.json");
+		writeFileSync(global, JSON.stringify({ webSearch: { enabled: true } }));
+		let profileReads = 0;
+		const { session } = await createBrowserWorker(dir.path, "unused", {
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: global,
+			EXA_API_KEY: "test",
+			get PI_AGENT_BROWSER_PROFILE_ROOT() {
+				profileReads++;
+				return dir.path;
+			},
+		});
+		t.after(() => session.dispose());
+		assert.ok(session.getToolDefinition(searchName));
+		writeFileSync(global, JSON.stringify({ webSearch: { enabled: false } }));
+		await session.bindExtensions({});
+		assert.ok(!session.getActiveToolNames().includes(searchName));
+		const before = profileReads;
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		assert.equal(profileReads, before);
+	});
+	await it("keeps explicitly selected global search available in an SDK without binding", async (t) => {
+		const { checkSearch } = await createSearchSession(t, { EXA_API_KEY: "test" }, [searchName]);
+		await checkSearch(true);
+	});
 
-	nodeIt("preserves explicit search selection even with deferred exposure", async (t) => {
+	await it("preserves explicit search selection even with deferred exposure", async (t) => {
 		// The fork supports toolExposure settings. Official Pi keeps the default exposure.
 		const settings = {
 			defaultTools: ["agent_browser"],
@@ -257,7 +251,7 @@ nodeDescribe("web search in Pi sessions", () => {
 		await checkSearch(true);
 	});
 
-	nodeIt("keeps search off when resuming a transcript that removed it", async (t) => {
+	await it("keeps search off when resuming a transcript that removed it", async (t) => {
 		const search = await createSearchSession(t, { EXA_API_KEY: "test" });
 		await search.session.bindExtensions({});
 		await search.checkSearch(true);
@@ -267,7 +261,7 @@ nodeDescribe("web search in Pi sessions", () => {
 		await search.checkSearch(false);
 	});
 
-	nodeIt("withdraws global search in a trusted project and restores it when enabled", async (t) => {
+	await it("withdraws global search in a trusted project and restores it when enabled", async (t) => {
 		const { session, settingsManager, projectConfig, checkSearch } = await createSearchSession(t, {
 			EXA_API_KEY: "test",
 		});
@@ -293,7 +287,7 @@ nodeDescribe("web search in Pi sessions", () => {
 		await checkSearch(false);
 	});
 
-	nodeIt("respects explicit tool selection even when a project supplies a provider", async (t) => {
+	await it("respects explicit tool selection even when a project supplies a provider", async (t) => {
 		const { session, projectConfig, checkSearch } = await createSearchSession(t, {}, [
 			"agent_browser",
 		]);
@@ -303,7 +297,7 @@ nodeDescribe("web search in Pi sessions", () => {
 		await checkSearch(false);
 	});
 
-	nodeIt("starts without search and picks up a trusted project provider later", async (t) => {
+	await it("starts without search and picks up a trusted project provider later", async (t) => {
 		const { session, projectConfig, checkSearch } = await createSearchSession(t, {});
 		await session.bindExtensions({});
 		assert.equal(session.getToolDefinition(searchName), undefined);
@@ -314,155 +308,149 @@ nodeDescribe("web search in Pi sessions", () => {
 	});
 });
 
-nodeDescribe("agentBrowserExtension registration", () => {
-	nodeIt(
-		"registers agent_browser tool and /browser-auth command with a tiny prompt footprint",
-		() => {
-			const { pi, tools, commands, events } = createTestExtensionHarness();
+await describe("agentBrowserExtension registration", async () => {
+	await it("registers agent_browser tool and /browser-auth command with a tiny prompt footprint", () => {
+		const { pi, tools, commands, events } = createTestExtensionHarness();
 
-			agentBrowserExtension(pi, {
-				env: {
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
-				},
-			});
+		agentBrowserExtension(pi, {
+			env: {
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
+			},
+		});
 
-			assert.deepEqual(
-				tools.map((t) => t.name),
-				["agent_browser"],
+		assert.deepEqual(
+			tools.map((t) => t.name),
+			["agent_browser"],
+		);
+		assert.deepEqual(commands, ["browser-auth"]);
+		assert.ok(events.includes("session_shutdown"));
+
+		const browserTool = tools[0];
+		assert.ok(browserTool);
+		assert.equal(browserTool.hasOutputSchema, true);
+		assert.equal(browserTool.executionMode, "sequential");
+
+		// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
+		const fullHarness = createTestExtensionHarness();
+		agentBrowserExtension(fullHarness.pi, {
+			env: {
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
+				EXA_API_KEY: "test-exa-key",
+			},
+		});
+		assert.deepEqual(
+			fullHarness.tools.map((t) => t.name),
+			["agent_browser", "agent_browser_web_search"],
+		);
+		const combinedGuidanceBytes = fullHarness.tools.reduce(
+			(sum, tool) =>
+				sum +
+				Buffer.byteLength(tool.description, "utf8") +
+				Buffer.byteLength(tool.promptSnippet ?? "", "utf8") +
+				Buffer.byteLength((tool.promptGuidelines ?? []).join("\n"), "utf8"),
+			0,
+		);
+		assert.ok(
+			combinedGuidanceBytes <= 1_536,
+			`Combined prompt guidance exceeds 1.5 KiB (1,536 B): ${combinedGuidanceBytes} bytes`,
+		);
+	});
+
+	await it("enforces zero runtime dependencies, external agent-browser boundary, platform/engine floors, and Oxlint/TypeScript file coverage", () => {
+		const repoRoot = resolve(import.meta.dirname, "../..");
+		const rawManifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+		assert.ok(
+			typeof rawManifest === "object" && rawManifest !== null && !Array.isArray(rawManifest),
+		);
+		const manifest: Record<string, unknown> = { ...rawManifest };
+		for (const forbiddenField of [
+			"dependencies",
+			"optionalDependencies",
+			"bundleDependencies",
+			"bundledDependencies",
+		]) {
+			assert.equal(
+				forbiddenField in manifest,
+				false,
+				`package.json must not declare ${forbiddenField}`,
 			);
-			assert.deepEqual(commands, ["browser-auth"]);
-			assert.ok(events.includes("session_shutdown"));
+		}
+		assert.equal(manifest.os, undefined);
+		assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
+		assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
+		assert.match(TARGET_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
+		const devDeps =
+			typeof manifest.devDependencies === "object" && manifest.devDependencies !== null
+				? manifest.devDependencies
+				: {};
+		const peerDeps =
+			typeof manifest.peerDependencies === "object" && manifest.peerDependencies !== null
+				? manifest.peerDependencies
+				: {};
+		assert.equal("agent-browser" in devDeps, false, "Do not bundle agent-browser in devDeps");
+		assert.equal("agent-browser" in peerDeps, false, "Do not declare agent-browser in peerDeps");
+		const piDevVersion: unknown = Reflect.get(devDeps, "@earendil-works/pi-coding-agent");
+		assert.ok(typeof piDevVersion === "string");
+		assert.match(piDevVersion, /^\d+\.\d+\.\d+$/u);
+		assert.equal(Reflect.get(devDeps, "@earendil-works/pi-ai"), piDevVersion);
+		assert.equal(Reflect.get(devDeps, "@earendil-works/pi-tui"), piDevVersion);
 
-			const browserTool = tools[0];
-			assert.ok(browserTool);
-			assert.equal(browserTool.hasOutputSchema, true);
-			assert.equal(browserTool.executionMode, "sequential");
-
-			// Combined UTF-8 prompt footprint across all registered tools must stay <= 1.5 KiB (1,536 B).
-			const fullHarness = createTestExtensionHarness();
-			agentBrowserExtension(fullHarness.pi, {
-				env: {
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tmpdir(), "piab-missing-ext-test-config.json"),
-					EXA_API_KEY: "test-exa-key",
-				},
-			});
-			assert.deepEqual(
-				fullHarness.tools.map((t) => t.name),
-				["agent_browser", "agent_browser_web_search"],
-			);
-			const combinedGuidanceBytes = fullHarness.tools.reduce(
-				(sum, tool) =>
-					sum +
-					Buffer.byteLength(tool.description, "utf8") +
-					Buffer.byteLength(tool.promptSnippet ?? "", "utf8") +
-					Buffer.byteLength((tool.promptGuidelines ?? []).join("\n"), "utf8"),
-				0,
-			);
+		const cli = { cwd: repoRoot, encoding: "utf8" as const };
+		const isSourceFile = (path: string) => /\.[cm]?[jt]sx?$/u.test(path);
+		const tracked = execFileSync(
+			"git",
+			["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+			cli,
+		)
+			.split("\0")
+			.filter(
+				(path) =>
+					path !== "" &&
+					!path.startsWith("dist/") &&
+					existsSync(join(repoRoot, path)) &&
+					isSourceFile(path),
+			)
+			.toSorted();
+		assert.ok(tracked.length > 0);
+		for (const path of tracked.filter((file) => file.endsWith(".test.ts"))) {
 			assert.ok(
-				combinedGuidanceBytes <= 1_536,
-				`Combined prompt guidance exceeds 1.5 KiB (1,536 B): ${combinedGuidanceBytes} bytes`,
+				matchesGlob(path, "test/{unit,host,real}/*.test.ts"),
+				`No CI test lane for ${path}`,
 			);
-		},
-	);
+		}
 
-	nodeIt(
-		"enforces zero runtime dependencies, external agent-browser boundary, platform/engine floors, and Oxlint/TypeScript file coverage",
-		() => {
-			const repoRoot = resolve(import.meta.dirname, "../..");
-			const rawManifest: unknown = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
-			assert.ok(
-				typeof rawManifest === "object" && rawManifest !== null && !Array.isArray(rawManifest),
-			);
-			const manifest: Record<string, unknown> = { ...rawManifest };
-			for (const forbiddenField of [
-				"dependencies",
-				"optionalDependencies",
-				"bundleDependencies",
-				"bundledDependencies",
-			]) {
-				assert.equal(
-					forbiddenField in manifest,
-					false,
-					`package.json must not declare ${forbiddenField}`,
-				);
-			}
-			assert.equal(manifest.os, undefined);
-			assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
-			assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
-			assert.match(TARGET_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
-			const devDeps =
-				typeof manifest.devDependencies === "object" && manifest.devDependencies !== null
-					? manifest.devDependencies
-					: {};
-			const peerDeps =
-				typeof manifest.peerDependencies === "object" && manifest.peerDependencies !== null
-					? manifest.peerDependencies
-					: {};
-			assert.equal("agent-browser" in devDeps, false, "Do not bundle agent-browser in devDeps");
-			assert.equal("agent-browser" in peerDeps, false, "Do not declare agent-browser in peerDeps");
-			const piDevVersion: unknown = Reflect.get(devDeps, "@earendil-works/pi-coding-agent");
-			assert.ok(typeof piDevVersion === "string");
-			assert.match(piDevVersion, /^\d+\.\d+\.\d+$/u);
-			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-ai"), piDevVersion);
-			assert.equal(Reflect.get(devDeps, "@earendil-works/pi-tui"), piDevVersion);
+		const linted = execFileSync(
+			join(repoRoot, "node_modules/.bin/oxlint"),
+			["--debug=files", "."],
+			cli,
+		)
+			.trim()
+			.split(/\r?\n/u)
+			.map((path) => relative(repoRoot, resolve(repoRoot, path)))
+			.toSorted();
+		assert.deepEqual(linted, tracked);
 
-			const cli = { cwd: repoRoot, encoding: "utf8" as const };
-			const isSourceFile = (path: string) => /\.[cm]?[jt]sx?$/u.test(path);
-			const tracked = execFileSync(
-				"git",
-				["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-				cli,
+		const compiled = execFileSync(
+			join(repoRoot, "node_modules/.bin/tsc"),
+			["--listFilesOnly", "--noEmit"],
+			cli,
+		)
+			.trim()
+			.split(/\r?\n/u)
+			.map((path) => relative(repoRoot, resolve(repoRoot, path)))
+			.filter(
+				(path) =>
+					!isAbsolute(path) &&
+					!path.startsWith(`..${sep}`) &&
+					!path.startsWith(`node_modules${sep}`) &&
+					!path.startsWith(`dist${sep}`) &&
+					isSourceFile(path),
 			)
-				.split("\0")
-				.filter(
-					(path) =>
-						path !== "" &&
-						!path.startsWith("dist/") &&
-						existsSync(join(repoRoot, path)) &&
-						isSourceFile(path),
-				)
-				.toSorted();
-			assert.ok(tracked.length > 0);
-			for (const path of tracked.filter((file) => file.endsWith(".test.ts"))) {
-				assert.ok(
-					matchesGlob(path, "test/{unit,host,real}/*.test.ts"),
-					`No CI test lane for ${path}`,
-				);
-			}
+			.toSorted();
+		assert.deepEqual(compiled, tracked);
+	});
 
-			const linted = execFileSync(
-				join(repoRoot, "node_modules/.bin/oxlint"),
-				["--debug=files", "."],
-				cli,
-			)
-				.trim()
-				.split(/\r?\n/u)
-				.map((path) => relative(repoRoot, resolve(repoRoot, path)))
-				.toSorted();
-			assert.deepEqual(linted, tracked);
-
-			const compiled = execFileSync(
-				join(repoRoot, "node_modules/.bin/tsc"),
-				["--listFilesOnly", "--noEmit"],
-				cli,
-			)
-				.trim()
-				.split(/\r?\n/u)
-				.map((path) => relative(repoRoot, resolve(repoRoot, path)))
-				.filter(
-					(path) =>
-						!isAbsolute(path) &&
-						!path.startsWith(`..${sep}`) &&
-						!path.startsWith(`node_modules${sep}`) &&
-						!path.startsWith(`dist${sep}`) &&
-						isSourceFile(path),
-				)
-				.toSorted();
-			assert.deepEqual(compiled, tracked);
-		},
-	);
-
-	nodeIt("doctor checks Pi floor, agent-browser binary, and browser executable config", () => {
+	await it("doctor checks Pi floor, agent-browser binary, and browser executable config", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-doctor-unit-"));
 		try {
 			const prefix = join(dir, "installed");
@@ -581,7 +569,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		}
 	});
 
-	nodeIt(
+	await it(
 		"runs pi-agent-browser-doctor when invoked through a POSIX npm bin symlink",
 		{ skip: process.platform === "win32" },
 		() => {
@@ -603,7 +591,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 	);
 
 	for (const childUsesBrowser of [false, true]) {
-		nodeIt(
+		await it(
 			childUsesBrowser
 				? "does not adopt a reloaded direct parent's lease on a same-PID child's browser call"
 				: "keeps a reloaded direct parent's daemon when a same-PID child quits without using the browser",
@@ -659,7 +647,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		);
 	}
 
-	nodeIt(
+	await it(
 		"keeps a reloaded parent's claim when a same-PID direct child quits before the parent runs again",
 		{ skip: process.platform === "win32" },
 		async (t) => {
@@ -723,7 +711,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 	);
 
 	for (const sibling of [false, true]) {
-		nodeIt(
+		await it(
 			sibling
 				? "releases only the reloaded worker PID when another shared PID remains"
 				: "releases the original shared tab after reload and a direct-only replacement call",
@@ -796,7 +784,7 @@ nodeDescribe("agentBrowserExtension registration", () => {
 	}
 
 	for (const parentPid of [process.ppid, process.pid]) {
-		nodeIt(
+		await it(
 			`keeps a shared parent's tab, approval and daemon when a direct child quits in ${parentPid === process.pid ? "the same PID" : "a different PID"}`,
 			{ skip: process.platform === "win32" },
 			async (t) => {
@@ -879,16 +867,14 @@ nodeDescribe("agentBrowserExtension registration", () => {
 		);
 	}
 
-	nodeIt(
-		"forwards options.env into agent_browser tool and cleans fresh/bypass sessions on quit and reload",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
-			const logPath = join(dir, "calls.jsonl");
-			const fakeBin = join(dir, "custom-ab");
-			const fixture = createSharedFixtureTracker();
-			writeFileSync(
-				fakeBin,
-				`#!/usr/bin/env node
+	await it("forwards options.env into agent_browser tool and cleans fresh/bypass sessions on quit and reload", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-ext-env-"));
+		const logPath = join(dir, "calls.jsonl");
+		const fakeBin = join(dir, "custom-ab");
+		const fixture = createSharedFixtureTracker();
+		writeFileSync(
+			fakeBin,
+			`#!/usr/bin/env node
 const fs = require("node:fs");
 ${FAKE_DAEMON}
 const name=process.argv[process.argv.indexOf("--session")+1];
@@ -898,97 +884,96 @@ else fs.writeFileSync(pidFile,process.env.FAKE_DAEMON_PID);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), idleTimeoutMs: process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS ?? null }) + "\\n");
 console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, error: null }));
 `,
-			);
-			chmodSync(fakeBin, 0o755);
+		);
+		chmodSync(fakeBin, 0o755);
+		try {
+			const customEnv = createIsolatedTestEnv({
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				FAKE_DAEMON_PID: String(await fixture.spawnFakeDaemonProcess(fakeBin)),
+				PI_AGENT_BROWSER_BIN: fakeBin,
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
+			});
+			const loader = new DefaultResourceLoader({
+				cwd: dir,
+				agentDir: dir,
+				noExtensions: true,
+				extensionFactories: [
+					(pi) => {
+						agentBrowserExtension(pi, { env: customEnv });
+					},
+				],
+			});
+			await loader.reload();
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				resourceLoader: loader,
+				sessionManager: SessionManager.inMemory(dir),
+			});
 			try {
-				const customEnv = createIsolatedTestEnv({
-					AGENT_BROWSER_SOCKET_DIR: dir,
-					PI_AGENT_BROWSER_PROFILE_ROOT: dir,
-					FAKE_DAEMON_PID: String(await fixture.spawnFakeDaemonProcess(fakeBin)),
-					PI_AGENT_BROWSER_BIN: fakeBin,
-					PI_AGENT_BROWSER_MODE: "ephemeral",
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "no-cfg.json"),
+				const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
+				const registered = session.getAllTools().find((tool) => tool.name === "agent_browser");
+				assert.ok(registered?.outputSchema, "Pi should expose the browser output schema");
+				assert.ok(active !== undefined, "agent_browser tool should be registered");
+				const res = await active.execute("e1", { args: ["get", "title"], sessionMode: "fresh" });
+				assert.equal(getFirstText(res.content), "FromCustomEnv");
+				const bypassRes = await active.execute("e2", {
+					args: ["--ignore-https-errors", "get", "title"],
 				});
-				const loader = new DefaultResourceLoader({
-					cwd: dir,
-					agentDir: dir,
-					noExtensions: true,
-					extensionFactories: [
-						(pi) => {
-							agentBrowserExtension(pi, { env: customEnv });
-						},
-					],
+				assert.equal(getFirstText(bypassRes.content), "FromCustomEnv");
+				const explicitRes = await active.execute("e3", {
+					args: ["--session", "caller-owned", "get", "title"],
+					sessionMode: "fresh",
 				});
-				await loader.reload();
-				const { session } = await createAgentSession({
-					cwd: dir,
-					agentDir: dir,
-					resourceLoader: loader,
-					sessionManager: SessionManager.inMemory(dir),
-				});
-				try {
-					const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
-					const registered = session.getAllTools().find((tool) => tool.name === "agent_browser");
-					assert.ok(registered?.outputSchema, "Pi should expose the browser output schema");
-					assert.ok(active !== undefined, "agent_browser tool should be registered");
-					const res = await active.execute("e1", { args: ["get", "title"], sessionMode: "fresh" });
-					assert.equal(getFirstText(res.content), "FromCustomEnv");
-					const bypassRes = await active.execute("e2", {
-						args: ["--ignore-https-errors", "get", "title"],
-					});
-					assert.equal(getFirstText(bypassRes.content), "FromCustomEnv");
-					const explicitRes = await active.execute("e3", {
-						args: ["--session", "caller-owned", "get", "title"],
-						sessionMode: "fresh",
-					});
-					assert.equal(getFirstText(explicitRes.content), "FromCustomEnv");
-					await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+				assert.equal(getFirstText(explicitRes.content), "FromCustomEnv");
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
 
-					// A fresh bypass session opened after reload must also be closed on quit.
-					await active.execute("e4", {
-						args: ["--ignore-https-errors", "get", "title"],
-					});
-					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-				} finally {
-					await Promise.try(() => session.dispose());
-				}
-				const entries = readFileSync(logPath, "utf8")
-					.trim()
-					.split("\n")
-					.map((line) => parseJsonRecord(line));
-				assert.equal(entries.length, 7);
-				const [freshCall, bypassCall, explicitCall, close1, close2, reloadBypassCall, quitClose] =
-					entries;
-				assert.ok(
-					freshCall !== undefined &&
-						bypassCall !== undefined &&
-						explicitCall !== undefined &&
-						close1 !== undefined &&
-						close2 !== undefined &&
-						reloadBypassCall !== undefined &&
-						quitClose !== undefined,
-				);
-				assert.equal(bypassCall.idleTimeoutMs, "300000");
-				assert.equal(
-					JSON.stringify(bypassCall.argv).includes("--idle-timeout"),
-					false,
-					"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
-				);
-				assert.match(JSON.stringify(bypassCall.argv), /"pi-bypass-/u);
-				assert.match(JSON.stringify(explicitCall.argv), /"caller-owned"/u);
-				const reloadCloses = [JSON.stringify(close1.argv), JSON.stringify(close2.argv)];
-				assert.ok(reloadCloses.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
-				assert.ok(reloadCloses.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
-				assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
-				assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
+				// A fresh bypass session opened after reload must also be closed on quit.
+				await active.execute("e4", {
+					args: ["--ignore-https-errors", "get", "title"],
+				});
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 			} finally {
-				await fixture.cleanup();
-				rmSync(dir, { recursive: true, force: true });
+				await Promise.try(() => session.dispose());
 			}
-		},
-	);
+			const entries = readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => parseJsonRecord(line));
+			assert.equal(entries.length, 7);
+			const [freshCall, bypassCall, explicitCall, close1, close2, reloadBypassCall, quitClose] =
+				entries;
+			assert.ok(
+				freshCall !== undefined &&
+					bypassCall !== undefined &&
+					explicitCall !== undefined &&
+					close1 !== undefined &&
+					close2 !== undefined &&
+					reloadBypassCall !== undefined &&
+					quitClose !== undefined,
+			);
+			assert.equal(bypassCall.idleTimeoutMs, "300000");
+			assert.equal(
+				JSON.stringify(bypassCall.argv).includes("--idle-timeout"),
+				false,
+				"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
+			);
+			assert.match(JSON.stringify(bypassCall.argv), /"pi-bypass-/u);
+			assert.match(JSON.stringify(explicitCall.argv), /"caller-owned"/u);
+			const reloadCloses = [JSON.stringify(close1.argv), JSON.stringify(close2.argv)];
+			assert.ok(reloadCloses.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
+			assert.ok(reloadCloses.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
+			assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
+			assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
+		} finally {
+			await fixture.cleanup();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 
-	nodeIt(
+	await it(
 		"persists durable logical state to disk, preserves root attachment across handoff shutdown, and restores named shared profile on reopen",
 		{ skip: process.platform === "win32" },
 		async (t) => {
@@ -1119,7 +1104,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 		},
 	);
 
-	nodeIt("validates /browser-auth argument parsing including empty quoted URLs", async () => {
+	await it("validates /browser-auth argument parsing including empty quoted URLs", async () => {
 		let authHandler: unknown;
 		const { events } = createTestEventsPi();
 		agentBrowserExtension(
@@ -1179,7 +1164,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 		assert.match(help.message, /Usage: \/browser-auth/u);
 	});
 
-	nodeIt(
+	await it(
 		"falls back to a clear shutdown warning when shared session close fails with blank output",
 		{ skip: process.platform === "win32" },
 		async (t) => {

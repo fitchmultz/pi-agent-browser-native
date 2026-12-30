@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
-import { afterEach, describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { afterEach, describe, it, type TestContext } from "node:test";
 import { runCli } from "../../extensions/agent-browser/cli.js";
 import { parseArgv } from "../../src/portable/argv.js";
 import {
@@ -99,8 +99,8 @@ afterEach(() => {
 	}
 });
 
-nodeDescribe("config loading and precedence", () => {
-	nodeIt("defaults to shared browser mode and Exa deep web search", () => {
+await describe("config loading and precedence", async () => {
+	await it("defaults to shared browser mode and Exa deep web search", () => {
 		const dir = makeTempDir();
 		const cfg = loadConfig({
 			cwd: dir,
@@ -113,7 +113,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(cfg.webSearch.defaultSearchType, "deep");
 	});
 
-	nodeIt("stays backward-compatible with existing dotfiles config.json", () => {
+	await it("stays backward-compatible with existing dotfiles config.json", () => {
 		const dir = makeTempDir();
 		const globalCfg = join(dir, "config.json");
 		writeFileSync(
@@ -140,7 +140,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(cfg.webSearch.exaApiKey, "$EXA_API_KEY");
 	});
 
-	nodeIt("skips project-local config when untrusted and merges it when trusted", () => {
+	await it("skips project-local config when untrusted and merges it when trusted", () => {
 		const dir = makeTempDir();
 		const globalCfg = join(dir, "global.json");
 		const projectDir = join(dir, "repo");
@@ -172,7 +172,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(trusted.webSearch.defaultSearchType, "lite");
 	});
 
-	nodeIt("resolves literal, $ENV, !command, and fallback secrets", () => {
+	await it("resolves literal, $ENV, !command, and fallback secrets", () => {
 		assert.equal(resolveSecretValue("raw-key", "EXA_API_KEY", {}), "raw-key");
 		assert.equal(resolveSecretValue("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }), "from-env");
 		assert.equal(
@@ -208,7 +208,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.match(attempts, /^2\b/u);
 	});
 
-	nodeIt("rejects a pre-aborted cold command without spawning a child", async (t) => {
+	await it("rejects a pre-aborted cold command without spawning a child", async (t) => {
 		const children = recordChildProcesses(t);
 		const signal = AbortSignal.abort();
 		await assert.rejects(resolveSecretValueAsync("!printf ok", "KEY", {}, signal), {
@@ -217,21 +217,14 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(children.length, 0);
 	});
 
-	nodeIt(
-		"closes stdin on async !command lookups so stdin-probing helpers receive immediate EOF",
-		async () => {
-			const started = performance.now();
-			const value = await resolveSecretValueAsync(
-				"!read -r ignored || printf eof-secret",
-				"KEY",
-				{},
-			);
-			assert.equal(value, "eof-secret");
-			assert.ok(performance.now() - started < 2_000);
-		},
-	);
+	await it("closes stdin on async !command lookups so stdin-probing helpers receive immediate EOF", async () => {
+		const started = performance.now();
+		const value = await resolveSecretValueAsync("!read -r ignored || printf eof-secret", "KEY", {});
+		assert.equal(value, "eof-secret");
+		assert.ok(performance.now() - started < 2_000);
+	});
 
-	nodeIt("runs a cold command once for four callers sharing an environment", async () => {
+	await it("runs a cold command once for four callers sharing an environment", async () => {
 		const env = { LOG: join(makeTempDir(), "attempts") };
 		const resolve = () => resolveSecretValueAsync('!printf x >> "$LOG"; printf ok', "KEY", env);
 		assert.deepEqual(await Promise.all([resolve(), resolve(), resolve(), resolve()]), [
@@ -243,7 +236,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(readFileSync(env.LOG, "utf8"), "x");
 	});
 
-	nodeIt("isolates concurrent environments and retries empty command output", async () => {
+	await it("isolates concurrent environments and retries empty command output", async () => {
 		const empty = { RESULT: " " };
 		const command = '!printf %s "$RESULT"';
 		const results = await Promise.all([
@@ -255,7 +248,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(await resolveSecretValueAsync(command, "KEY", empty), "retry");
 	});
 
-	nodeIt("shares successful retries between async and synchronous resolvers", async () => {
+	await it("shares successful retries between async and synchronous resolvers", async () => {
 		const env = { RESULT: "" };
 		const command = '!test -n "$RESULT" && printf %s "$RESULT"';
 		assert.equal(await resolveSecretValueAsync(command, "KEY", env), undefined);
@@ -265,7 +258,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(resolveSecretValue(command, "KEY", env), "recovered");
 	});
 
-	nodeIt("keeps a shared command alive and caches its value when one waiter aborts", async () => {
+	await it("keeps a shared command alive and caches its value when one waiter aborts", async () => {
 		const env = { LOG: join(makeTempDir(), "attempts") };
 		const command = '!printf x >> "$LOG"; printf ok';
 		const controller = new AbortController();
@@ -278,7 +271,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(readFileSync(env.LOG, "utf8"), "x");
 	});
 
-	nodeIt("terminates the child on the last abort and permits an immediate retry", async (t) => {
+	await it("terminates the child on the last abort and permits an immediate retry", async (t) => {
 		const children = recordChildProcesses(t);
 		const env = { WAIT: "yes" };
 		const command = '!if [ "$WAIT" = yes ]; then exec sleep 5; else printf retry; fi';
@@ -303,7 +296,7 @@ nodeDescribe("config loading and precedence", () => {
 		assert.equal(await exited, "SIGTERM");
 	});
 
-	nodeIt("only injects a default profile when the policy is omitted or always", () => {
+	await it("only injects a default profile when the policy is omitted or always", () => {
 		const cfgPath = join(makeTempDir(), "config.json");
 		const env = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
 		for (const policy of ["explicit-only", "optin", null, "opt-in", "always", undefined]) {
@@ -338,121 +331,118 @@ nodeDescribe("config loading and precedence", () => {
 		}
 	});
 
-	nodeIt(
-		"rejects invalid config writes, lists CLI keys and their environment overrides, and detects Termux browsers",
-		async () => {
-			const dir = makeTempDir();
-			const cfgPath = join(dir, "config.json");
-			writeFileSync(
-				cfgPath,
-				JSON.stringify({
-					browser: {
-						mode: "profile",
-						defaultProfile: { name: "work", policy: "opt-in" },
-					},
-				}),
-			);
-			const configEnv = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
-			assert.throws(() => setConfigKey(cfgPath, "browser.mode", "bogus"), /Invalid browser\.mode/u);
-			assert.throws(
-				() => setConfigKey(cfgPath, "webSearch.preferredProvider", "google"),
-				/Invalid webSearch\.preferredProvider/u,
-			);
-			assert.throws(
-				() => setConfigKey(cfgPath, "webSearch.defaultSearchType", "turbo"),
-				/Invalid webSearch\.defaultSearchType/u,
-			);
-			assert.throws(
-				() => setConfigKey(cfgPath, "browser.mod", "shared"),
-				/Unknown config key "browser\.mod"/u,
-			);
-			assert.throws(
-				() => setConfigKey(cfgPath, "browser.mod", undefined),
-				/Unknown config key "browser\.mod"/u,
-			);
-			assert.throws(
-				() =>
-					setConfigKey(
-						cfgPath,
-						"browser.sharedProfileDir",
-						"/Users/alice/Library/Application Support/Google/Chrome",
-					),
-				/Refusing to open live system browser profile directory/u,
-			);
+	await it("rejects invalid config writes, lists CLI keys and their environment overrides, and detects Termux browsers", async () => {
+		const dir = makeTempDir();
+		const cfgPath = join(dir, "config.json");
+		writeFileSync(
+			cfgPath,
+			JSON.stringify({
+				browser: {
+					mode: "profile",
+					defaultProfile: { name: "work", policy: "opt-in" },
+				},
+			}),
+		);
+		const configEnv = createIsolatedTestEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath });
+		assert.throws(() => setConfigKey(cfgPath, "browser.mode", "bogus"), /Invalid browser\.mode/u);
+		assert.throws(
+			() => setConfigKey(cfgPath, "webSearch.preferredProvider", "google"),
+			/Invalid webSearch\.preferredProvider/u,
+		);
+		assert.throws(
+			() => setConfigKey(cfgPath, "webSearch.defaultSearchType", "turbo"),
+			/Invalid webSearch\.defaultSearchType/u,
+		);
+		assert.throws(
+			() => setConfigKey(cfgPath, "browser.mod", "shared"),
+			/Unknown config key "browser\.mod"/u,
+		);
+		assert.throws(
+			() => setConfigKey(cfgPath, "browser.mod", undefined),
+			/Unknown config key "browser\.mod"/u,
+		);
+		assert.throws(
+			() =>
+				setConfigKey(
+					cfgPath,
+					"browser.sharedProfileDir",
+					"/Users/alice/Library/Application Support/Google/Chrome",
+				),
+			/Refusing to open live system browser profile directory/u,
+		);
 
-			const runCapturedCli = async (argv: readonly string[]) => {
-				const out: string[] = [];
-				const err: string[] = [];
-				const status = await runCli(argv, {
-					env: configEnv,
-					cwd: dir,
-					log: (line) => out.push(line),
-					error: (line) => err.push(line),
-				});
-				return { status, stdout: out.join("\n"), stderr: err.join("\n") };
-			};
-
-			await assert.rejects(
-				runCapturedCli(["set", "browser.mode", "bogus"]),
-				/Invalid browser\.mode/u,
-			);
-			await assert.rejects(
-				runCapturedCli(["set", "browser.mod", "shared"]),
-				/Unknown config key "browser\.mod"/u,
-			);
-
-			const keysRes = await runCapturedCli(["keys"]);
-			assert.equal(keysRes.status, 0);
-			for (const spec of CONFIG_KEY_SPECS) {
-				assert.ok(
-					keysRes.stdout.includes(spec.key),
-					`pi-agent-browser keys output missing ${spec.key}`,
-				);
-			}
-			for (const requiredTerm of [
-				"PI_AGENT_BROWSER_GLOBAL_CONFIG",
-				"PI_AGENT_BROWSER_CONFIG",
-				"PI_AGENT_BROWSER_MODE",
-				"PI_AGENT_BROWSER_PROFILE_ROOT",
-				"AGENT_BROWSER_EXECUTABLE_PATH",
-				"when Pi trusts the project; standalone pi-agent-browser CLI loads cwd config directly",
-				"env override: PI_AGENT_BROWSER_MODE",
-				"env fallback when unset: AGENT_BROWSER_EXECUTABLE_PATH",
-				"env fallback when unset: EXA_API_KEY",
-				"!command",
-			]) {
-				assert.ok(
-					keysRes.stdout.includes(requiredTerm),
-					`pi-agent-browser keys output missing ${requiredTerm}`,
-				);
-			}
-
-			const keysJsonRes = await runCapturedCli(["keys", "--json"]);
-			assert.equal(keysJsonRes.status, 0);
-			const parsedKeys: unknown = JSON.parse(keysJsonRes.stdout);
-			assert.ok(
-				typeof parsedKeys === "object" &&
-					parsedKeys !== null &&
-					"keys" in parsedKeys &&
-					Array.isArray(parsedKeys.keys) &&
-					parsedKeys.keys.length === CONFIG_KEY_SPECS.length,
-			);
-
-			// Termux / Android browser detection under $PREFIX/bin.
-			const prefix = join(dir, "termux-prefix");
-			mkdirSync(join(prefix, "bin"), { recursive: true });
-			const termuxChromium = join(prefix, "bin", "chromium-browser");
-			writeFileSync(termuxChromium, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), {
-				mode: 0o755,
+		const runCapturedCli = async (argv: readonly string[]) => {
+			const out: string[] = [];
+			const err: string[] = [];
+			const status = await runCli(argv, {
+				env: configEnv,
+				cwd: dir,
+				log: (line) => out.push(line),
+				error: (line) => err.push(line),
 			});
-			assert.equal(
-				detectPreferredBrowserExecutable({ PREFIX: prefix, PATH: "" }, "android"),
-				termuxChromium,
-			);
-		},
-	);
+			return { status, stdout: out.join("\n"), stderr: err.join("\n") };
+		};
 
-	nodeIt("detects a Windows browser and skips unusable agent-browser PATH entries", () => {
+		await assert.rejects(
+			runCapturedCli(["set", "browser.mode", "bogus"]),
+			/Invalid browser\.mode/u,
+		);
+		await assert.rejects(
+			runCapturedCli(["set", "browser.mod", "shared"]),
+			/Unknown config key "browser\.mod"/u,
+		);
+
+		const keysRes = await runCapturedCli(["keys"]);
+		assert.equal(keysRes.status, 0);
+		for (const spec of CONFIG_KEY_SPECS) {
+			assert.ok(
+				keysRes.stdout.includes(spec.key),
+				`pi-agent-browser keys output missing ${spec.key}`,
+			);
+		}
+		for (const requiredTerm of [
+			"PI_AGENT_BROWSER_GLOBAL_CONFIG",
+			"PI_AGENT_BROWSER_CONFIG",
+			"PI_AGENT_BROWSER_MODE",
+			"PI_AGENT_BROWSER_PROFILE_ROOT",
+			"AGENT_BROWSER_EXECUTABLE_PATH",
+			"when Pi trusts the project; standalone pi-agent-browser CLI loads cwd config directly",
+			"env override: PI_AGENT_BROWSER_MODE",
+			"env fallback when unset: AGENT_BROWSER_EXECUTABLE_PATH",
+			"env fallback when unset: EXA_API_KEY",
+			"!command",
+		]) {
+			assert.ok(
+				keysRes.stdout.includes(requiredTerm),
+				`pi-agent-browser keys output missing ${requiredTerm}`,
+			);
+		}
+
+		const keysJsonRes = await runCapturedCli(["keys", "--json"]);
+		assert.equal(keysJsonRes.status, 0);
+		const parsedKeys: unknown = JSON.parse(keysJsonRes.stdout);
+		assert.ok(
+			typeof parsedKeys === "object" &&
+				parsedKeys !== null &&
+				"keys" in parsedKeys &&
+				Array.isArray(parsedKeys.keys) &&
+				parsedKeys.keys.length === CONFIG_KEY_SPECS.length,
+		);
+
+		// Termux / Android browser detection under $PREFIX/bin.
+		const prefix = join(dir, "termux-prefix");
+		mkdirSync(join(prefix, "bin"), { recursive: true });
+		const termuxChromium = join(prefix, "bin", "chromium-browser");
+		writeFileSync(termuxChromium, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), {
+			mode: 0o755,
+		});
+		assert.equal(
+			detectPreferredBrowserExecutable({ PREFIX: prefix, PATH: "" }, "android"),
+			termuxChromium,
+		);
+	});
+
+	await it("detects a Windows browser and skips unusable agent-browser PATH entries", () => {
 		const install = makeTempDir();
 		const browser = join(install, "Google", "Chrome", "Application", "chrome.exe");
 		mkdirSync(dirname(browser), { recursive: true });
@@ -492,7 +482,7 @@ nodeDescribe("config loading and precedence", () => {
 		);
 	});
 
-	nodeIt("reads known npm layouts without executing the installed package's resolver", () => {
+	await it("reads known npm layouts without executing the installed package's resolver", () => {
 		const root = realpathSync(makeTempDir());
 		const modules = join(root, "workspace", "node_modules");
 		const shimDir = join(modules, ".bin");
@@ -522,7 +512,7 @@ throw new Error("Should never load");
 		assert.equal(existsSync(sideEffect), false);
 	});
 
-	nodeIt("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
+	await it("blocks live desktop Brave/Chrome profile directories from in-place shared mode", () => {
 		assert.equal(
 			isLiveSystemBrowserDir("C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default"),
 			true,
@@ -550,7 +540,7 @@ throw new Error("Should never load");
 		);
 	});
 
-	nodeIt("rejects aliases and nonexistent children of live browser profiles", () => {
+	await it("rejects aliases and nonexistent children of live browser profiles", () => {
 		const dir = makeTempDir();
 		for (const root of [
 			"Google/Chrome/User Data",
@@ -574,7 +564,7 @@ throw new Error("Should never load");
 		}
 	});
 
-	nodeIt("resolves named shared profiles and round-trips setConfigKey", () => {
+	await it("resolves named shared profiles and round-trips setConfigKey", () => {
 		const dir = makeTempDir();
 		for (const canonical of ["work", "personal", "work-profile", "staging_01", "default"]) {
 			const resolved = resolveSharedProfileDir({ mode: "shared", idleTimeoutMs: 1000 }, canonical, {
@@ -729,7 +719,7 @@ throw new Error("Should never load");
 		}
 	});
 
-	nodeIt("resolves symlinks before parent segments without lexical cwd fallback", () => {
+	await it("resolves symlinks before parent segments without lexical cwd fallback", () => {
 		const dir = realpathSync(makeTempDir());
 		const real = join(dir, "real");
 		const sub = join(real, "sub");
@@ -751,42 +741,39 @@ throw new Error("Should never load");
 		}
 	});
 
-	nodeIt(
-		"rejects parent segments after missing or non-directory prefixes and keeps POSIX backslashes literal",
-		() => {
-			const dir = realpathSync(makeTempDir());
-			const file = join(dir, "package.json");
-			writeFileSync(file, "{}");
-			const missing = join(dir, "missing");
-			for (const invalidCwd of [`${missing}/..`, `${file}/..`]) {
-				assert.equal(isExistingDirectory(resolveSelectedWorkingDirectory(invalidCwd)), false);
-				assert.throws(
-					() => resolvePathWithinWorkingDirectory("out.txt", invalidCwd),
-					/Working directory does not exist/u,
-				);
-			}
-			for (const invalidTarget of ["missing/../out.txt", "package.json/../out.txt"]) {
-				assert.throws(
-					() => resolvePathWithinWorkingDirectory(invalidTarget, dir),
-					/Path does not exist/u,
-				);
-			}
-			if (process.platform !== "win32") {
-				const work = join(dir, "work");
-				mkdirSync(work);
-				assert.equal(
-					resolvePathWithinWorkingDirectory("../screens\\foo.png", work),
-					join(dir, "screens\\foo.png"),
-				);
-				assert.equal(
-					resolveSelectedWorkingDirectory(`${work}/../screens\\foo.png`),
-					join(dir, "screens\\foo.png"),
-				);
-			}
-		},
-	);
+	await it("rejects parent segments after missing or non-directory prefixes and keeps POSIX backslashes literal", () => {
+		const dir = realpathSync(makeTempDir());
+		const file = join(dir, "package.json");
+		writeFileSync(file, "{}");
+		const missing = join(dir, "missing");
+		for (const invalidCwd of [`${missing}/..`, `${file}/..`]) {
+			assert.equal(isExistingDirectory(resolveSelectedWorkingDirectory(invalidCwd)), false);
+			assert.throws(
+				() => resolvePathWithinWorkingDirectory("out.txt", invalidCwd),
+				/Working directory does not exist/u,
+			);
+		}
+		for (const invalidTarget of ["missing/../out.txt", "package.json/../out.txt"]) {
+			assert.throws(
+				() => resolvePathWithinWorkingDirectory(invalidTarget, dir),
+				/Path does not exist/u,
+			);
+		}
+		if (process.platform !== "win32") {
+			const work = join(dir, "work");
+			mkdirSync(work);
+			assert.equal(
+				resolvePathWithinWorkingDirectory("../screens\\foo.png", work),
+				join(dir, "screens\\foo.png"),
+			);
+			assert.equal(
+				resolveSelectedWorkingDirectory(`${work}/../screens\\foo.png`),
+				join(dir, "screens\\foo.png"),
+			);
+		}
+	});
 
-	nodeIt("identifies snap-wrapped Linux browser shims while allowing unconfined binaries", () => {
+	await it("identifies snap-wrapped Linux browser shims while allowing unconfined binaries", () => {
 		const dir = makeTempDir();
 		const snapRunShim = join(dir, "chromium-browser");
 		writeFileSync(snapRunShim, '#!/bin/sh\nexec snap run chromium "$@"\n');
@@ -814,71 +801,61 @@ throw new Error("Should never load");
 		assert.equal(isSnapWrappedExecutable(fakeElf), false);
 	});
 
-	nodeIt(
-		"trims profile path keys before live-profile validation and persists trimmed paths",
-		() => {
-			const dir = makeTempDir();
-			const cfgPath = join(dir, "config.json");
-			for (const key of ["browser.sharedProfileDir", "browser.defaultProfile.path"] as const) {
-				assert.throws(
-					() =>
-						setConfigKey(
-							cfgPath,
-							key,
-							"  /Users/alice/Library/Application Support/Google/Chrome  ",
-						),
-					/Refusing to open live system browser profile directory/u,
-				);
-				const isolated = join(dir, `isolated-${key.replaceAll(".", "-")}`);
-				setConfigKey(cfgPath, key, `  ${isolated}  `);
-				const parsed: unknown = JSON.parse(readFileSync(cfgPath, "utf8"));
-				assert.ok(typeof parsed === "object" && parsed !== null);
-				const cfg = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath } });
-				if (key === "browser.sharedProfileDir") {
-					assert.equal(cfg.browser.sharedProfileDir, isolated);
-				} else {
-					assert.equal(cfg.browser.defaultProfile?.path, isolated);
-				}
+	await it("trims profile path keys before live-profile validation and persists trimmed paths", () => {
+		const dir = makeTempDir();
+		const cfgPath = join(dir, "config.json");
+		for (const key of ["browser.sharedProfileDir", "browser.defaultProfile.path"] as const) {
+			assert.throws(
+				() =>
+					setConfigKey(cfgPath, key, "  /Users/alice/Library/Application Support/Google/Chrome  "),
+				/Refusing to open live system browser profile directory/u,
+			);
+			const isolated = join(dir, `isolated-${key.replaceAll(".", "-")}`);
+			setConfigKey(cfgPath, key, `  ${isolated}  `);
+			const parsed: unknown = JSON.parse(readFileSync(cfgPath, "utf8"));
+			assert.ok(typeof parsed === "object" && parsed !== null);
+			const cfg = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath } });
+			if (key === "browser.sharedProfileDir") {
+				assert.equal(cfg.browser.sharedProfileDir, isolated);
+			} else {
+				assert.equal(cfg.browser.defaultProfile?.path, isolated);
 			}
-		},
-	);
+		}
+	});
 
-	nodeIt(
-		"makes unsetConfigKey a no-op when absent, throws on malformed JSON, and prunes empty ancestors",
-		() => {
-			const dir = makeTempDir();
-			const missingDir = join(dir, "does-not-exist");
-			const missingFile = join(missingDir, "config.json");
+	await it("makes unsetConfigKey a no-op when absent, throws on malformed JSON, and prunes empty ancestors", () => {
+		const dir = makeTempDir();
+		const missingDir = join(dir, "does-not-exist");
+		const missingFile = join(missingDir, "config.json");
 
-			assert.throws(() => unsetConfigKey(missingFile, "browser.unknownKey"), /Unknown config key/u);
-			unsetConfigKey(missingFile, "browser.mode");
-			assert.equal(existsSync(missingDir), false);
-			assert.equal(existsSync(missingFile), false);
+		assert.throws(() => unsetConfigKey(missingFile, "browser.unknownKey"), /Unknown config key/u);
+		unsetConfigKey(missingFile, "browser.mode");
+		assert.equal(existsSync(missingDir), false);
+		assert.equal(existsSync(missingFile), false);
 
-			const malformedFile = join(dir, "malformed.json");
-			writeFileSync(malformedFile, "{not json");
-			assert.throws(() => unsetConfigKey(malformedFile, "browser.mode"), /Malformed config file/u);
+		const malformedFile = join(dir, "malformed.json");
+		writeFileSync(malformedFile, "{not json");
+		assert.throws(() => unsetConfigKey(malformedFile, "browser.mode"), /Malformed config file/u);
 
-			const nonRecordParent = join(dir, "non-record.json");
-			const original = '{"version":1,"browser":"corrupt"}\n';
-			writeFileSync(nonRecordParent, original);
-			unsetConfigKey(nonRecordParent, "browser.defaultProfile.name");
-			assert.equal(readFileSync(nonRecordParent, "utf8"), original);
+		const nonRecordParent = join(dir, "non-record.json");
+		const original = '{"version":1,"browser":"corrupt"}\n';
+		writeFileSync(nonRecordParent, original);
+		unsetConfigKey(nonRecordParent, "browser.defaultProfile.name");
+		assert.equal(readFileSync(nonRecordParent, "utf8"), original);
 
-			const cfgFile = join(dir, "prune.json");
-			setConfigKey(cfgFile, "browser.defaultProfile.name", "work");
-			setConfigKey(cfgFile, "browser.mode", "ephemeral");
-			unsetConfigKey(cfgFile, "browser.defaultProfile.name");
-			assert.deepEqual(JSON.parse(readFileSync(cfgFile, "utf8")), {
-				version: 1,
-				browser: { mode: "ephemeral" },
-			});
-			unsetConfigKey(cfgFile, "browser.mode");
-			assert.deepEqual(JSON.parse(readFileSync(cfgFile, "utf8")), { version: 1 });
-		},
-	);
+		const cfgFile = join(dir, "prune.json");
+		setConfigKey(cfgFile, "browser.defaultProfile.name", "work");
+		setConfigKey(cfgFile, "browser.mode", "ephemeral");
+		unsetConfigKey(cfgFile, "browser.defaultProfile.name");
+		assert.deepEqual(JSON.parse(readFileSync(cfgFile, "utf8")), {
+			version: 1,
+			browser: { mode: "ephemeral" },
+		});
+		unsetConfigKey(cfgFile, "browser.mode");
+		assert.deepEqual(JSON.parse(readFileSync(cfgFile, "utf8")), { version: 1 });
+	});
 
-	nodeIt(
+	await it(
 		"upgrades regular config files to 0o600 atomically and preserves dotfiles symlinks",
 		{ skip: process.platform === "win32" },
 		() => {
@@ -904,154 +881,139 @@ throw new Error("Should never load");
 		},
 	);
 
-	nodeIt(
-		"surfaces EISDIR and ELOOP config errors in loadConfig and createStartupConfigLoader",
-		() => {
-			const dir = makeTempDir();
-			const dirAsConfig = join(dir, "config-dir");
-			mkdirSync(dirAsConfig);
-			const loadedDir = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: dirAsConfig } });
-			assert.equal(loadedDir.errors.length, 1);
-			const [dirErr] = loadedDir.errors;
-			assert.ok(dirErr !== undefined);
-			assert.equal(dirErr.path, dirAsConfig);
-			assert.match(dirErr.message, /EISDIR|cannot read/u);
-			assert.throws(
-				() => setConfigKey(dirAsConfig, "browser.mode", "shared"),
-				/Cannot read config/u,
-			);
+	await it("surfaces EISDIR and ELOOP config errors in loadConfig and createStartupConfigLoader", () => {
+		const dir = makeTempDir();
+		const dirAsConfig = join(dir, "config-dir");
+		mkdirSync(dirAsConfig);
+		const loadedDir = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: dirAsConfig } });
+		assert.equal(loadedDir.errors.length, 1);
+		const [dirErr] = loadedDir.errors;
+		assert.ok(dirErr !== undefined);
+		assert.equal(dirErr.path, dirAsConfig);
+		assert.match(dirErr.message, /EISDIR|cannot read/u);
+		assert.throws(() => setConfigKey(dirAsConfig, "browser.mode", "shared"), /Cannot read config/u);
 
-			const startupDir = createStartupConfigLoader({ PI_AGENT_BROWSER_GLOBAL_CONFIG: dirAsConfig });
-			const firstStartup = startupDir();
-			assert.equal(firstStartup.errors.length, 1);
-			const [startupDirErr] = firstStartup.errors;
-			assert.ok(startupDirErr !== undefined);
-			assert.equal(startupDirErr.path, dirAsConfig);
+		const startupDir = createStartupConfigLoader({ PI_AGENT_BROWSER_GLOBAL_CONFIG: dirAsConfig });
+		const firstStartup = startupDir();
+		assert.equal(firstStartup.errors.length, 1);
+		const [startupDirErr] = firstStartup.errors;
+		assert.ok(startupDirErr !== undefined);
+		assert.equal(startupDirErr.path, dirAsConfig);
 
-			if (process.platform !== "win32") {
-				const loopLink = join(dir, "loop.json");
-				symlinkSync(loopLink, loopLink);
-				const loadedLoop = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: loopLink } });
-				assert.equal(loadedLoop.errors.length, 1);
-				const [loopErr] = loadedLoop.errors;
-				assert.ok(loopErr !== undefined);
-				assert.match(loopErr.message, /ELOOP|cannot read/u);
+		if (process.platform !== "win32") {
+			const loopLink = join(dir, "loop.json");
+			symlinkSync(loopLink, loopLink);
+			const loadedLoop = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: loopLink } });
+			assert.equal(loadedLoop.errors.length, 1);
+			const [loopErr] = loadedLoop.errors;
+			assert.ok(loopErr !== undefined);
+			assert.match(loopErr.message, /ELOOP|cannot read/u);
 
-				const startupLoop = createStartupConfigLoader({ PI_AGENT_BROWSER_GLOBAL_CONFIG: loopLink });
-				const loopResult = startupLoop();
-				assert.equal(loopResult.errors.length, 1);
-				const [startupLoopErr] = loopResult.errors;
-				assert.ok(startupLoopErr !== undefined);
-				assert.match(startupLoopErr.message, /ELOOP|cannot read/u);
-			}
-		},
-	);
+			const startupLoop = createStartupConfigLoader({ PI_AGENT_BROWSER_GLOBAL_CONFIG: loopLink });
+			const loopResult = startupLoop();
+			assert.equal(loopResult.errors.length, 1);
+			const [startupLoopErr] = loopResult.errors;
+			assert.ok(startupLoopErr !== undefined);
+			assert.match(startupLoopErr.message, /ELOOP|cannot read/u);
+		}
+	});
 
-	nodeIt(
-		"trims env path overrides, resolves env.HOME/USERPROFILE in expandHome, and deduplicates config sources",
-		() => {
-			const dir = makeTempDir();
-			const fakeHome = join(dir, "fake-home");
-			mkdirSync(fakeHome);
-			const winHome = join(dir, "win-home");
-			mkdirSync(winHome);
+	await it("trims env path overrides, resolves env.HOME/USERPROFILE in expandHome, and deduplicates config sources", () => {
+		const dir = makeTempDir();
+		const fakeHome = join(dir, "fake-home");
+		mkdirSync(fakeHome);
+		const winHome = join(dir, "win-home");
+		mkdirSync(winHome);
 
-			assert.equal(expandHome("~/sub/file", { HOME: fakeHome }), join(fakeHome, "sub/file"));
-			assert.equal(expandHome("~\\sub\\file", { HOME: fakeHome }), join(fakeHome, "sub\\file"));
-			assert.equal(
-				expandHome("~/from-profile", { HOME: "   ", USERPROFILE: winHome }),
-				join(winHome, "from-profile"),
-			);
-			assert.equal(
-				getGlobalConfigPath({ HOME: fakeHome }),
-				join(fakeHome, ".pi", "config", "pi-agent-browser-native", "config.json"),
-			);
-			assert.equal(
-				getSharedProfilesRoot({ HOME: fakeHome }),
-				join(fakeHome, ".pi", "agent-browser"),
-			);
+		assert.equal(expandHome("~/sub/file", { HOME: fakeHome }), join(fakeHome, "sub/file"));
+		assert.equal(expandHome("~\\sub\\file", { HOME: fakeHome }), join(fakeHome, "sub\\file"));
+		assert.equal(
+			expandHome("~/from-profile", { HOME: "   ", USERPROFILE: winHome }),
+			join(winHome, "from-profile"),
+		);
+		assert.equal(
+			getGlobalConfigPath({ HOME: fakeHome }),
+			join(fakeHome, ".pi", "config", "pi-agent-browser-native", "config.json"),
+		);
+		assert.equal(getSharedProfilesRoot({ HOME: fakeHome }), join(fakeHome, ".pi", "agent-browser"));
 
-			const cfgFile = join(fakeHome, "custom.json");
-			writeFileSync(cfgFile, JSON.stringify({ browser: { mode: "ephemeral" } }));
-			assert.equal(
-				getGlobalConfigPath({
-					HOME: fakeHome,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: "  ~/custom.json  ",
-				}),
-				cfgFile,
-			);
-			assert.equal(
-				getSharedProfilesRoot({
-					HOME: fakeHome,
-					PI_AGENT_BROWSER_PROFILE_ROOT: "  ~/profiles-root  ",
-				}),
-				join(fakeHome, "profiles-root"),
-			);
+		const cfgFile = join(fakeHome, "custom.json");
+		writeFileSync(cfgFile, JSON.stringify({ browser: { mode: "ephemeral" } }));
+		assert.equal(
+			getGlobalConfigPath({
+				HOME: fakeHome,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: "  ~/custom.json  ",
+			}),
+			cfgFile,
+		);
+		assert.equal(
+			getSharedProfilesRoot({
+				HOME: fakeHome,
+				PI_AGENT_BROWSER_PROFILE_ROOT: "  ~/profiles-root  ",
+			}),
+			join(fakeHome, "profiles-root"),
+		);
 
-			// Deduplicate PI_AGENT_BROWSER_CONFIG when it points to the same path as global config.
-			const dedupedGlobal = loadConfig({
-				env: {
-					HOME: fakeHome,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: `  ${cfgFile}  `,
-					PI_AGENT_BROWSER_CONFIG: "  ~/custom.json  ",
-				},
-			});
-			assert.deepEqual(dedupedGlobal.sources, [cfgFile]);
+		// Deduplicate PI_AGENT_BROWSER_CONFIG when it points to the same path as global config.
+		const dedupedGlobal = loadConfig({
+			env: {
+				HOME: fakeHome,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: `  ${cfgFile}  `,
+				PI_AGENT_BROWSER_CONFIG: "  ~/custom.json  ",
+			},
+		});
+		assert.deepEqual(dedupedGlobal.sources, [cfgFile]);
 
-			// Deduplicate PI_AGENT_BROWSER_CONFIG when it matches trusted project config.
-			const projectDir = join(dir, "proj");
-			const projectCfg = getProjectConfigPath(projectDir);
-			mkdirSync(dirname(projectCfg), { recursive: true });
-			writeFileSync(projectCfg, JSON.stringify({ browser: { mode: "auto-connect" } }));
-			const dedupedProject = loadConfig({
-				cwd: projectDir,
-				isProjectTrusted: true,
-				env: {
-					HOME: fakeHome,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing-global.json"),
-					PI_AGENT_BROWSER_CONFIG: `  ${projectCfg}  `,
-				},
-			});
-			assert.deepEqual(dedupedProject.sources, [projectCfg]);
-		},
-	);
+		// Deduplicate PI_AGENT_BROWSER_CONFIG when it matches trusted project config.
+		const projectDir = join(dir, "proj");
+		const projectCfg = getProjectConfigPath(projectDir);
+		mkdirSync(dirname(projectCfg), { recursive: true });
+		writeFileSync(projectCfg, JSON.stringify({ browser: { mode: "auto-connect" } }));
+		const dedupedProject = loadConfig({
+			cwd: projectDir,
+			isProjectTrusted: true,
+			env: {
+				HOME: fakeHome,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing-global.json"),
+				PI_AGENT_BROWSER_CONFIG: `  ${projectCfg}  `,
+			},
+		});
+		assert.deepEqual(dedupedProject.sources, [projectCfg]);
+	});
 
-	nodeIt(
-		"tolerates >1 MiB stderr, rejects >1 MiB stdout, and settles TERM-ignoring or background-pipe helpers at the command deadline",
-		async (t) => {
-			const noisyStderr = `!${JSON.stringify(process.execPath)} -e 'process.stderr.write("e".repeat(1_200_000)); process.stdout.write("noisy-secret")'`;
-			assert.equal(await resolveSecretValueAsync(noisyStderr, "EXA_API_KEY", {}), "noisy-secret");
+	await it("tolerates >1 MiB stderr, rejects >1 MiB stdout, and settles TERM-ignoring or background-pipe helpers at the command deadline", async (t) => {
+		const noisyStderr = `!${JSON.stringify(process.execPath)} -e 'process.stderr.write("e".repeat(1_200_000)); process.stdout.write("noisy-secret")'`;
+		assert.equal(await resolveSecretValueAsync(noisyStderr, "EXA_API_KEY", {}), "noisy-secret");
 
-			const started = performance.now();
-			const overflowStdout = `!${JSON.stringify(process.execPath)} -e 'const chunk = Buffer.alloc(65536, 97); for (let i = 0; i < 32; i++) process.stdout.write(chunk); setTimeout(() => {}, 5000);'`;
-			assert.equal(await resolveSecretValueAsync(overflowStdout, "EXA_API_KEY", {}), undefined);
+		const started = performance.now();
+		const overflowStdout = `!${JSON.stringify(process.execPath)} -e 'const chunk = Buffer.alloc(65536, 97); for (let i = 0; i < 32; i++) process.stdout.write(chunk); setTimeout(() => {}, 5000);'`;
+		assert.equal(await resolveSecretValueAsync(overflowStdout, "EXA_API_KEY", {}), undefined);
+		assert.ok(
+			performance.now() - started < 2_000,
+			"stdout maxBuffer overflow must terminate promptly without waiting for child exit",
+		);
+
+		if (process.platform !== "win32") {
+			t.mock.property(secretCommandTiming, "timeoutMs", 200);
+			const termStarted = performance.now();
+			const termIgnored = `!${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 1_500);'`;
+			assert.equal(await resolveSecretValueAsync(termIgnored, "EXA_API_KEY", {}), undefined);
 			assert.ok(
-				performance.now() - started < 2_000,
-				"stdout maxBuffer overflow must terminate promptly without waiting for child exit",
+				performance.now() - termStarted < 1_000,
+				"SIGTERM-ignoring secret helper must settle at the internal command deadline",
 			);
 
-			if (process.platform !== "win32") {
-				t.mock.property(secretCommandTiming, "timeoutMs", 200);
-				const termStarted = performance.now();
-				const termIgnored = `!${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 1_500);'`;
-				assert.equal(await resolveSecretValueAsync(termIgnored, "EXA_API_KEY", {}), undefined);
-				assert.ok(
-					performance.now() - termStarted < 1_000,
-					"SIGTERM-ignoring secret helper must settle at the internal command deadline",
-				);
+			const bgStarted = performance.now();
+			const bgHolder = `!sleep 1.5 & printf secret`;
+			assert.equal(await resolveSecretValueAsync(bgHolder, "EXA_API_KEY", {}), undefined);
+			assert.ok(
+				performance.now() - bgStarted < 1_000,
+				"exited shell with descendant holding stdout must settle at the internal command deadline",
+			);
+		}
+	});
 
-				const bgStarted = performance.now();
-				const bgHolder = `!sleep 1.5 & printf secret`;
-				assert.equal(await resolveSecretValueAsync(bgHolder, "EXA_API_KEY", {}), undefined);
-				assert.ok(
-					performance.now() - bgStarted < 1_000,
-					"exited shell with descendant holding stdout must settle at the internal command deadline",
-				);
-			}
-		},
-	);
-
-	nodeIt(
+	await it(
 		"skips non-executable files and directories earlier in PATH when detecting Unix browsers",
 		{ skip: process.platform === "win32" },
 		() => {
@@ -1078,7 +1040,7 @@ throw new Error("Should never load");
 		},
 	);
 
-	nodeIt("validates formatRedactedConfig, parseConfigCliValue, and getSecretSourceState", () => {
+	await it("validates formatRedactedConfig, parseConfigCliValue, and getSecretSourceState", () => {
 		const dir = makeTempDir();
 		const missing = join(dir, "missing.json");
 		const base = loadConfig({ env: { PI_AGENT_BROWSER_GLOBAL_CONFIG: missing } });
@@ -1123,73 +1085,67 @@ throw new Error("Should never load");
 		assert.equal(emptyState.problem, "environment variable EMPTY_SECRET is empty");
 	});
 
-	nodeIt(
-		"round-trips CLI set/unset --project, rejects missing cwd, trims status --profile, and resolves relative executablePath",
-		async () => {
-			const dir = makeTempDir();
-			const projectDir = join(dir, "project");
-			mkdirSync(projectDir);
-			const env = createIsolatedTestEnv({
-				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "global.json"),
-				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+	await it("round-trips CLI set/unset --project, rejects missing cwd, trims status --profile, and resolves relative executablePath", async () => {
+		const dir = makeTempDir();
+		const projectDir = join(dir, "project");
+		mkdirSync(projectDir);
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "global.json"),
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
+		});
+		const runCaptured = async (argv: readonly string[], cwd: string) => {
+			const out: string[] = [];
+			const err: string[] = [];
+			const status = await runCli(argv, {
+				env,
+				cwd,
+				log: (line) => out.push(line),
+				error: (line) => err.push(line),
 			});
-			const runCaptured = async (argv: readonly string[], cwd: string) => {
-				const out: string[] = [];
-				const err: string[] = [];
-				const status = await runCli(argv, {
-					env,
-					cwd,
-					log: (line) => out.push(line),
-					error: (line) => err.push(line),
-				});
-				return { status, stdout: out.join("\n"), stderr: err.join("\n") };
-			};
+			return { status, stdout: out.join("\n"), stderr: err.join("\n") };
+		};
 
-			const missingDir = join(dir, "nonexistent-project");
-			const missingRes = await runCaptured(
-				["set", "browser.mode", "ephemeral", "--project"],
-				missingDir,
-			);
-			assert.equal(missingRes.status, 1);
-			assert.match(missingRes.stderr, /Current working directory does not exist/u);
-			assert.equal(existsSync(missingDir), false);
+		const missingDir = join(dir, "nonexistent-project");
+		const missingRes = await runCaptured(
+			["set", "browser.mode", "ephemeral", "--project"],
+			missingDir,
+		);
+		assert.equal(missingRes.status, 1);
+		assert.match(missingRes.stderr, /Current working directory does not exist/u);
+		assert.equal(existsSync(missingDir), false);
 
-			const setRes = await runCaptured(
-				["set", "browser.mode", "ephemeral", "--project"],
+		const setRes = await runCaptured(["set", "browser.mode", "ephemeral", "--project"], projectDir);
+		assert.equal(setRes.status, 0);
+		const projectCfg = getProjectConfigPath(projectDir);
+		assert.deepEqual(JSON.parse(readFileSync(projectCfg, "utf8")), {
+			version: 1,
+			browser: { mode: "ephemeral" },
+		});
+
+		const unsetRes = await runCaptured(["unset", "browser.mode", "--project"], projectDir);
+		assert.equal(unsetRes.status, 0);
+		assert.deepEqual(JSON.parse(readFileSync(projectCfg, "utf8")), { version: 1 });
+
+		if (process.platform !== "win32") {
+			const relBin = join(projectDir, "bin", "fake-browser");
+			mkdirSync(dirname(relBin), { recursive: true });
+			writeFileSync(relBin, "#!/bin/sh\n", { mode: 0o755 });
+			chmodSync(relBin, 0o755);
+			await runCaptured(
+				["set", "browser.executablePath", "./bin/fake-browser", "--project"],
 				projectDir,
 			);
-			assert.equal(setRes.status, 0);
-			const projectCfg = getProjectConfigPath(projectDir);
-			assert.deepEqual(JSON.parse(readFileSync(projectCfg, "utf8")), {
-				version: 1,
-				browser: { mode: "ephemeral" },
-			});
-
-			const unsetRes = await runCaptured(["unset", "browser.mode", "--project"], projectDir);
-			assert.equal(unsetRes.status, 0);
-			assert.deepEqual(JSON.parse(readFileSync(projectCfg, "utf8")), { version: 1 });
-
-			if (process.platform !== "win32") {
-				const relBin = join(projectDir, "bin", "fake-browser");
-				mkdirSync(dirname(relBin), { recursive: true });
-				writeFileSync(relBin, "#!/bin/sh\n", { mode: 0o755 });
-				chmodSync(relBin, 0o755);
-				await runCaptured(
-					["set", "browser.executablePath", "./bin/fake-browser", "--project"],
-					projectDir,
-				);
-				const statusRes = await runCaptured(
-					["status", "--json", "--profile", "  work  "],
-					projectDir,
-				);
-				assert.equal(statusRes.status, 0);
-				const payload = parseJsonRecord(statusRes.stdout);
-				const browser = expectRecord(payload.browser, "status.browser");
-				const sharedBrowser = expectRecord(payload.sharedBrowser, "status.sharedBrowser");
-				assert.equal(browser.executablePath, "./bin/fake-browser");
-				assert.equal(sharedBrowser.executablePath, join(projectDir, "./bin/fake-browser"));
-				assert.equal(sharedBrowser.profileLabel, "work");
-			}
-		},
-	);
+			const statusRes = await runCaptured(
+				["status", "--json", "--profile", "  work  "],
+				projectDir,
+			);
+			assert.equal(statusRes.status, 0);
+			const payload = parseJsonRecord(statusRes.stdout);
+			const browser = expectRecord(payload.browser, "status.browser");
+			const sharedBrowser = expectRecord(payload.sharedBrowser, "status.sharedBrowser");
+			assert.equal(browser.executablePath, "./bin/fake-browser");
+			assert.equal(sharedBrowser.executablePath, join(projectDir, "./bin/fake-browser"));
+			assert.equal(sharedBrowser.profileLabel, "work");
+		}
+	});
 });
