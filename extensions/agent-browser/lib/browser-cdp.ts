@@ -1,6 +1,7 @@
 import { addAbortListener } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isRecord } from "../../../src/portable/schemas.js";
 import { browserTiming, CDP_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 
 export interface BrowserEndpoint {
@@ -32,11 +33,27 @@ export function readBrowserEndpointFile(profileDir: string): BrowserEndpoint | u
 }
 
 export function readBrowserEndpoint(profileDir: string): BrowserEndpoint | undefined {
+	const endpoint = readBrowserEndpointCandidate(profileDir);
+	return endpoint === "unreadable" ? undefined : endpoint;
+}
+
+export function readBrowserEndpointCandidate(
+	profileDir: string,
+): BrowserEndpoint | "unreadable" | undefined {
 	try {
 		return readBrowserEndpointFile(profileDir);
-	} catch {
-		return undefined;
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "ENOENT"
+			? undefined
+			: "unreadable";
 	}
+}
+
+export function sameBrowserEndpoint(
+	a: Partial<BrowserEndpoint> | undefined,
+	b: { readonly port: number; readonly browserId?: string },
+): boolean {
+	return a?.port === b.port && a.browserId === b.browserId;
 }
 
 export function browserWebSocketUrl(endpoint: BrowserEndpoint): string {
@@ -69,6 +86,74 @@ function readProbedBrowserId(info: unknown, port: number): string | undefined {
 export function cdpProbeSignal(signal?: AbortSignal): AbortSignal {
 	const timeout = AbortSignal.timeout(browserTiming.cdpProbeMs);
 	return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+}
+
+/** Close an orphaned page directly without starting a daemon or a new browser. */
+export async function closeTargetViaCdp(
+	port: number,
+	targetId: string,
+	signal?: AbortSignal,
+): Promise<"closed" | "not-found" | "host-down" | "failed"> {
+	signal?.throwIfAborted();
+	try {
+		const response = await fetch(
+			`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`,
+			{ method: "PUT", redirect: "error", signal: cdpProbeSignal(signal) },
+		);
+		await response.body?.cancel();
+		if (response.ok) {
+			return "closed";
+		}
+		return response.status === 404 || !(await hasTarget(port, targetId, signal))
+			? "not-found"
+			: "failed";
+	} catch (error) {
+		signal?.throwIfAborted();
+		return isCdpConnectionRefused(error) ? "host-down" : "failed";
+	}
+}
+
+export async function hasTarget(
+	port: number,
+	targetId: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const pages = await listPageTargets(port, signal);
+	return pages.some((target) => target.id === targetId);
+}
+
+export interface PageTargetInfo {
+	readonly id: string;
+	readonly url?: string;
+}
+
+export async function listPageTargets(
+	port: number,
+	signal?: AbortSignal,
+): Promise<PageTargetInfo[]> {
+	signal?.throwIfAborted();
+	const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+		redirect: "error",
+		signal: cdpProbeSignal(signal),
+	});
+	if (!res.ok) {
+		await res.body?.cancel();
+		throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);
+	}
+	const targets: unknown = await res.json();
+	if (!Array.isArray(targets)) {
+		throw new Error("Invalid shared browser target list.");
+	}
+	const pages: PageTargetInfo[] = [];
+	for (const target of targets) {
+		if (isRecord(target) && target.type === "page" && typeof target.id === "string") {
+			pages.push({
+				id: target.id,
+				...(typeof target.url === "string" ? { url: target.url } : {}),
+			});
+		}
+	}
+	return pages;
 }
 
 export async function verifyBrowserEndpoint(
@@ -128,9 +213,7 @@ export async function closeHostViaCdp(
 	using _abort = addAbortListener(closeSignal, () => ws.terminate());
 	try {
 		await promise;
-		if (closeSignal.aborted && closeSignal.reason !== timeout.reason) {
-			closeSignal.throwIfAborted();
-		}
+		signal?.throwIfAborted();
 		return sent;
 	} finally {
 		ws.off("open", sendClose);

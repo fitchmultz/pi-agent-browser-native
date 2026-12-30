@@ -7,17 +7,30 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
+	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
-import { closeHostViaCdp } from "../../extensions/agent-browser/lib/browser-cdp.js";
+import { authFollowUpCommand } from "../../extensions/agent-browser/lib/auth-messages.js";
+import {
+	closeHostViaCdp,
+	closeTargetViaCdp,
+	listPageTargets,
+} from "../../extensions/agent-browser/lib/browser-cdp.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import {
+	classifyDarwinAuthWindowOutput,
+	probeDarwinAuthWindowState,
+} from "../../extensions/agent-browser/lib/darwin-auth-window.js";
 import {
 	initRuntime,
 	runManaged,
@@ -32,8 +45,15 @@ import {
 	writeSessionMarker,
 } from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
+	countLiveOwnersReadOnlyAsync,
+	disconnectDaemon,
+	hasHeadedOrDebugHold,
 	hasLiveSessionOwner,
+	maybeStopUnusedSharedHost,
+	probeProfileEndpoint,
+	reapDeadSessionsForEnsure,
 	reapDeadTabMarkers,
+	reapWatchedHost,
 } from "../../extensions/agent-browser/lib/shared-reap.js";
 import {
 	claimSharedOwner,
@@ -46,16 +66,23 @@ import {
 	sessionPath,
 } from "../../extensions/agent-browser/lib/shared-session.js";
 import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-identity.js";
-import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
+import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
+import {
+	browserTiming,
+	CDP_CLOSE_TIMEOUT_MS,
+	DAEMON_CLOSE_TIMEOUT_MS,
+} from "../../extensions/agent-browser/lib/browser-timing.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
-	didUnexpectedlyLaunchLocalBrowser,
+	ensureSessionAttachedLocked,
 	ensureSharedHost,
+	inspectSharedHostStatus,
 	openSharedAuthWindow,
 	stopSharedHost,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { didUnexpectedlyLaunchLocalBrowser } from "../../src/portable/tab-sync.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
@@ -77,7 +104,12 @@ import {
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
 
-for (const outcome of ["peer close", "CDP timeout", "caller abort"] as const) {
+for (const outcome of [
+	"peer close",
+	"CDP timeout",
+	"caller abort",
+	"abort after timeout",
+] as const) {
 	nodeIt(
 		`cleans up the CDP socket and abort listener after ${outcome}`,
 		{ timeout: 8_000 },
@@ -101,6 +133,13 @@ for (const outcome of ["peer close", "CDP timeout", "caller abort"] as const) {
 			const peerClosed = Promise.withResolvers<number>();
 			const caller = new AbortController();
 			const reason = new Error("Caller cancelled CDP close");
+			const deadline = new AbortController();
+			if (outcome === "abort after timeout") {
+				const timeout = AbortSignal.timeout.bind(AbortSignal);
+				t.mock.method(AbortSignal, "timeout", (ms: number) =>
+					ms === CDP_CLOSE_TIMEOUT_MS ? deadline.signal : timeout(ms),
+				);
+			}
 			wsServer.once("connection", (peer) => {
 				peer.once("close", peerClosed.resolve);
 				peer.once("message", (message) => {
@@ -112,13 +151,16 @@ for (const outcome of ["peer close", "CDP timeout", "caller abort"] as const) {
 						peer.pause();
 						if (outcome === "caller abort") {
 							caller.abort(reason);
+						} else if (outcome === "abort after timeout") {
+							deadline.abort(new DOMException("CDP deadline", "TimeoutError"));
+							caller.abort(reason);
 						}
 					}
 				});
 			});
 
 			const closing = closeHostViaCdp({ port, browserId }, caller.signal);
-			if (outcome === "caller abort") {
+			if (outcome === "caller abort" || outcome === "abort after timeout") {
 				await assert.rejects(closing, (error) => error === reason);
 			} else {
 				assert.equal(await closing, true);
@@ -162,6 +204,783 @@ esac
 		{ mode: 0o755 },
 	);
 }
+
+const sharedConfig = { mode: "shared", idleTimeoutMs: 0 } as const;
+const fixtureBrowserId = "/devtools/browser/fixture";
+
+function newSharedProfile() {
+	const cwd = mkdtempSync(join(tmpdir(), "piab-shared-reap-"));
+	fixtures.tempDirs.push(cwd);
+	const profileDir = join(cwd, "profile");
+	const tabs = join(cwd, ".pi-tabs");
+	mkdirSync(profileDir);
+	mkdirSync(tabs);
+	const env = createIsolatedTestEnv({
+		HOME: cwd,
+		PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+		AGENT_BROWSER_SOCKET_DIR: cwd,
+	});
+	return { cwd, profileDir, tabs, env };
+}
+
+nodeDescribe("shared host recovery", () => {
+	nodeIt(
+		"keeps the tab reserved by a live daemon-only approval and ignores non-file tab markers",
+		async () => {
+			const { cwd, profileDir, tabs, env } = newSharedProfile();
+			const { port, closedTargets } = await fixtures.startMockCdpServer();
+			const endpoint = { port, browserId: fixtureBrowserId };
+			mkdirSync(join(tabs, "unrelated.json"));
+			symlinkSync(join(tabs, "missing"), join(tabs, "dangling.json"));
+			const sessionName = "owner";
+			mkdirSync(join(tabs, `${sessionName}.json`));
+			writeSessionMarker(sessionPath(sessionName, cwd, env), {
+				...endpoint,
+				owners: [process.pid],
+				profileDir,
+				ownedTargetIds: ["T3", "T4", "T_ORPHAN"],
+			});
+			for (const [name, existingTarget, owners, browserId] of [
+				["live", "T3", [process.pid], fixtureBrowserId],
+				["other-host", "T4", [process.pid], "/devtools/browser/other"],
+				["dead", "T_ORPHAN", [], fixtureBrowserId],
+			] as const) {
+				writeSessionMarker(sessionPath(name, cwd, env), {
+					daemonOnly: true,
+					owners: [...owners],
+					pendingApproval: {
+						id: name,
+						action: "tab_switch",
+						attachment: { port, browserId, profileDir, existingTarget },
+					},
+				});
+			}
+			assert.equal(await countLiveOwnersReadOnlyAsync(env, profileDir, endpoint), 2);
+			assert.equal((await closeSharedAttachedSession({ cwd, env, sessionName })).closed, true);
+			assert.deepEqual(closedTargets, ["T4", "T_ORPHAN"]);
+		},
+	);
+
+	nodeIt(
+		"keeps questionable generation and auth holds without reporting an invalid PID",
+		async () => {
+			const { profileDir, env } = newSharedProfile();
+			const { port } = await fixtures.startMockCdpServer();
+			const hold = join(profileDir, ".pi-headed-hold.json");
+			const host = join(profileDir, ".pi-host.json");
+			const auth = join(profileDir, ".pi-auth.json");
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${port}\n${fixtureBrowserId}\n`);
+			assert.equal(await hasHeadedOrDebugHold(profileDir, env), false);
+			mkdirSync(hold);
+			assert.equal(await hasHeadedOrDebugHold(profileDir, env), true);
+			rmSync(hold, { recursive: true });
+			writeFileSync(hold, "{");
+			assert.equal(await hasHeadedOrDebugHold(profileDir, env), true);
+			const generation = { port, browserId: fixtureBrowserId };
+			for (const pid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+				writeFileSync(hold, JSON.stringify({ ...generation, pid }));
+				assert.equal(await hasHeadedOrDebugHold(profileDir, env), true);
+				assert.equal(
+					(await inspectSharedHostStatus(sharedConfig, undefined, env)).headedHoldPid,
+					undefined,
+				);
+			}
+			writeFileSync(hold, JSON.stringify({ ...generation, pid: process.pid }));
+			writeFileSync(host, "{");
+			assert.equal(await hasHeadedOrDebugHold(profileDir, env), true);
+			assert.deepEqual(await probeProfileEndpoint(profileDir, { env }), {
+				kind: "inconclusive",
+				error: `Cannot verify shared browser process marker ${host}.`,
+			});
+			rmSync(hold);
+			writeFileSync(auth, "{");
+			assert.equal(await hasHeadedOrDebugHold(profileDir, env), true);
+			const status = await inspectSharedHostStatus(sharedConfig, undefined, env);
+			assert.equal(status.running, false);
+			assert.equal(status.authWindowPid, undefined);
+			assert.equal(status.hostPid, undefined);
+			assert.equal(readFileSync(auth, "utf8"), "{");
+			assert.equal(readFileSync(host, "utf8"), "{");
+		},
+	);
+
+	nodeIt(
+		"uses the caller environment for process probes and keeps unknown watcher generations",
+		{
+			skip: process.platform === "win32",
+		},
+		async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			t.mock.property(process, "platform", "darwin");
+			const marker = join(profileDir, ".pi-host.json");
+			const auth = join(profileDir, ".pi-auth.json");
+			const watch = { profileDir, hostSession: "pi-shared-browser" };
+			const watchEnv = {
+				...env,
+				PATH: cwd,
+				PI_AGENT_BROWSER_WATCH_HOST_PID: String(process.pid),
+				PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
+			};
+			const creationTime = "Tue Jan  1 01:02:03 2030";
+			const ps = (command: string) =>
+				writeFileSync(join(cwd, "ps"), `#!/bin/sh\nprintf '%s\\n' '${creationTime} ${command}'\n`, {
+					mode: 0o755,
+				});
+			writeFileSync(marker, JSON.stringify({ pid: process.pid, creationTime }));
+			writeFileSync(join(profileDir, ".pi-host-watch.pid"), String(process.pid));
+			assert.deepEqual(await probeProfileEndpoint(profileDir, { env: watchEnv }), {
+				kind: "inconclusive",
+			});
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			ps(`/opt/chromium/chromium --user-data-dir=${profileDir}`);
+			assert.equal(
+				(await inspectSharedHostStatus(sharedConfig, undefined, watchEnv)).hostPid,
+				process.pid,
+			);
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			ps("/opt/chromium/chromium --user-data-dir=/unrelated-profile");
+			writeFileSync(auth, readFileSync(marker));
+			assert.deepEqual(await probeProfileEndpoint(profileDir, { env: watchEnv }), {
+				kind: "absent",
+			});
+			assert.equal(await hasHeadedOrDebugHold(profileDir, watchEnv), false);
+			writeFileSync(marker, "{");
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			const reason = new Error("probe cancelled");
+			await assert.rejects(
+				probeProfileEndpoint(profileDir, { signal: AbortSignal.abort(reason) }),
+				(error) => error === reason,
+			);
+		},
+	);
+
+	nodeIt(
+		"preserves the unverified marker diagnosis when the browser endpoint responds inconclusively",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const cdp = await fixtures.startMockCdpServer();
+			cdp.versionStatus = 503;
+			const endpoint = { port: cdp.port, browserId: fixtureBrowserId };
+			const marker = join(profileDir, ".pi-host.json");
+			const body = JSON.stringify({ ...endpoint, pid: process.pid });
+			writeFileSync(marker, body);
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdp.port}\n${fixtureBrowserId}\n`);
+			t.mock.property(process, "platform", "darwin");
+			const options = { cwd, env: { ...env, PATH: cwd }, config: sharedConfig };
+			await assert.rejects(
+				ensureSharedHost(options),
+				new RegExp(
+					`points to PID ${process.pid}, but its process identity could not be verified`,
+					"u",
+				),
+			);
+			assert.equal(readFileSync(marker, "utf8"), body);
+			rmSync(marker);
+			await assert.rejects(ensureSharedHost(options), /CDP endpoint did not respond cleanly/u);
+		},
+	);
+
+	nodeIt(
+		"removes a retired watcher registration only if it still matches under the profile lock",
+		async () => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const file = join(profileDir, ".pi-host-watch.pid");
+			const watch = { profileDir, hostSession: "pi-shared-browser" };
+			const watchEnv = { ...env, PI_AGENT_BROWSER_WATCH_HOST_PID: String(process.pid) };
+			writeFileSync(file, String(process.pid));
+			assert.equal(
+				await reapWatchedHost(watch, cwd, {
+					...watchEnv,
+					PI_AGENT_BROWSER_WATCH_PID: String(process.pid + 1),
+				}),
+				true,
+			);
+			assert.equal(readFileSync(file, "utf8"), String(process.pid));
+			assert.equal(
+				await reapWatchedHost(watch, cwd, {
+					...watchEnv,
+					PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
+				}),
+				true,
+			);
+			assert.equal(existsSync(file), false);
+		},
+	);
+
+	nodeIt(
+		"retries a watched host if a root marker arrives after the reap snapshot",
+		{
+			skip: process.platform === "win32",
+		},
+		async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const { port } = await fixtures.startMockCdpServer();
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				stdio: "ignore",
+			});
+			t.after(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill("SIGTERM");
+				}
+			});
+			const pid = child.pid;
+			assert.ok(pid !== undefined);
+			t.mock.property(process, "platform", "darwin");
+			const creationTime = "Tue Jan  1 01:02:03 2030";
+			const hostSession = "pi-shared-browser";
+			const endpoint = { port, browserId: fixtureBrowserId };
+			const path = sessionPath("late", cwd, env);
+			const lateMarker = { ...endpoint, profileDir, hostSession, sessionName: "late", owners: [] };
+			const seen = join(cwd, "first-probe");
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${port}\n${fixtureBrowserId}\n`);
+			writeFileSync(
+				join(profileDir, ".pi-host.json"),
+				JSON.stringify({ ...endpoint, pid, creationTime }),
+			);
+			writeFileSync(join(profileDir, ".pi-host-watch.pid"), String(process.pid));
+			writeFileSync(
+				join(cwd, "ps"),
+				`#!/bin/sh
+if [ ! -f "${seen}" ]; then
+  printf '%s\\n' '${JSON.stringify(lateMarker)}' > "${path}"
+  printf done > "${seen}"
+fi
+printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profileDir}'
+`,
+				{ mode: 0o755 },
+			);
+			const watch = { profileDir, hostSession };
+			const watchEnv = {
+				...env,
+				PATH: cwd,
+				PI_AGENT_BROWSER_WATCH_HOST_PID: String(pid),
+				PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
+			};
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			assert.equal(existsSync(path), true);
+			assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), true);
+			assert.equal(existsSync(path), false);
+			assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
+		},
+	);
+
+	nodeIt(
+		"does not follow redirects from local CDP or leave HTTP error bodies unread",
+		async (t) => {
+			let redirected = 0;
+			const server = createServer((req, res) => {
+				if (req.url === "/redirected") {
+					redirected += 1;
+					res.end("[]");
+					return;
+				}
+				res.writeHead(307, { location: "/redirected" }).end();
+			});
+			t.after(() => closeServer(server));
+			const port = await listenOnLoopback(server);
+			await assert.rejects(listPageTargets(port));
+			assert.equal(await closeTargetViaCdp(port, "T3"), "failed");
+			assert.equal(redirected, 0);
+			const cancel = t.mock.fn();
+			t.mock.method(
+				globalThis,
+				"fetch",
+				async () => new Response(new ReadableStream({ cancel }), { status: 503 }),
+			);
+			await assert.rejects(listPageTargets(port), /HTTP 503/u);
+			assert.equal(cancel.mock.callCount(), 1);
+		},
+	);
+
+	nodeIt(
+		"reports silent daemon failures, timeouts, and cancellation",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const { cwd, env } = newSharedProfile();
+			const bin = join(cwd, "agent-browser-test");
+			const daemonEnv = { ...env, PI_AGENT_BROWSER_BIN: bin };
+			writeFileSync(bin, "#!/bin/sh\nexit 7\n", { mode: 0o755 });
+			assert.match((await disconnectDaemon("root", cwd, daemonEnv)).stderr, /root.*exit 7/u);
+			await assert.rejects(
+				ensureSessionAttachedLocked({
+					sessionName: "root",
+					cwd,
+					env: daemonEnv,
+					forceReattach: true,
+					host: {
+						port: 12345,
+						browserId: fixtureBrowserId,
+						profileDir: cwd,
+						hostSession: "host",
+						profileLabel: "host",
+					},
+				}),
+				/root.*exit 7/u,
+			);
+			writeFileSync(bin, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+			const deadline = new AbortController();
+			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+			t.mock.method(AbortSignal, "timeout", (ms: number) =>
+				ms === DAEMON_CLOSE_TIMEOUT_MS ? deadline.signal : realTimeout(ms),
+			);
+			const timed = disconnectDaemon("root", cwd, daemonEnv);
+			deadline.abort(new DOMException("Close deadline", "TimeoutError"));
+			assert.match((await timed).stderr, /Timed out.*root/u);
+			const caller = new AbortController();
+			const cancelled = disconnectDaemon("root", cwd, daemonEnv, {
+				signal: caller.signal,
+				shutdown: true,
+			});
+			caller.abort();
+			assert.match((await cancelled).stderr, /root.*aborted/u);
+		},
+	);
+
+	for (const stage of ["before daemon inspection", "before daemon disconnect"] as const) {
+		nodeIt(`stops reaping on cancellation ${stage}`, async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const path = sessionPath("expired", cwd, env);
+			const caller = new AbortController();
+			writeSessionMarker(path, {
+				port: 12345,
+				browserId: fixtureBrowserId,
+				profileDir,
+				owners: [],
+				targetId: "T3",
+			});
+			const inspect = t.mock.fn(async () => {
+				caller.abort();
+				return { status: "live" as const, pid: process.pid };
+			});
+			const disconnect = t.mock.fn(async () => ({ closed: true }));
+			const result = await reapDeadTabMarkers({
+				cwd,
+				env,
+				signal: caller.signal,
+				callbacks: {
+					closeRecordedTarget: async () => {
+						if (stage === "before daemon inspection") {
+							caller.abort();
+						}
+						return { closed: true };
+					},
+					inspectActiveDaemonPid: inspect,
+					disconnectDaemon: disconnect,
+				},
+			});
+			assert.equal(inspect.mock.callCount(), stage === "before daemon inspection" ? 0 : 1);
+			assert.equal(disconnect.mock.callCount(), 0);
+			assert.equal(result.hasUnknownUnreaped, true);
+			assert.equal(existsSync(path), true);
+		});
+	}
+
+	nodeIt(
+		"skips the profile lock on an inconclusive candidate and retries an unsuccessful ensure reap",
+		async () => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const cdp = await fixtures.startMockCdpServer();
+			cdp.versionStatus = 503;
+			writeFileSync(join(profileDir, "DevToolsActivePort"), `${cdp.port}\n${fixtureBrowserId}\n`);
+			const candidate = {
+				profileDir,
+				hostSession: "host",
+				port: cdp.port,
+				browserId: fixtureBrowserId,
+			};
+			const reap = { cwd, env, profileDir: join(cwd, "different-profile"), force: false };
+			const signal = AbortSignal.timeout(1_500);
+			await withProfileLock(`${profileDir}.lock`, async () => {
+				assert.equal(
+					await maybeStopUnusedSharedHost({ cwd, env, released: [candidate], signal }),
+					false,
+				);
+				signal.throwIfAborted();
+			});
+			const dead = sessionPath("expired", cwd, env);
+			writeSessionMarker(dead, { ...candidate, owners: [], ownedTargetIds: [] });
+			assert.equal(await reapDeadSessionsForEnsure(reap), true);
+			assert.equal(existsSync(dead), false, "tab cleanup succeeded, but the host probe did not");
+			const caller = new AbortController();
+			const reason = new Error("reap cancelled");
+			await assert.rejects(
+				reapDeadSessionsForEnsure({
+					...reap,
+					signal: caller.signal,
+					runReap: async () => caller.abort(reason),
+				}),
+				(error) => error === reason,
+			);
+			assert.equal(
+				await reapDeadSessionsForEnsure(reap),
+				true,
+				"cancelled and failed reaps must not set the TTL",
+			);
+			assert.equal(await reapDeadSessionsForEnsure(reap), false, "a clean reap sets the TTL");
+		},
+	);
+
+	nodeIt(
+		"persists recovered target IDs using one CDP page snapshot per attachment path",
+		{
+			skip: process.platform === "win32",
+		},
+		async () => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const cdp = await fixtures.startMockCdpServer();
+			let lists = 0;
+			cdp.server.on("request", (req) => {
+				if (req.url === "/json/list") {
+					lists += 1;
+				}
+			});
+			const sessionName = "recover";
+			const testEnv = {
+				...env,
+				...(await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port)),
+			};
+			const pid = Number(testEnv.FAKE_DAEMON_PID);
+			const path = sessionPath(sessionName, cwd, testEnv);
+			const host = {
+				profileDir,
+				hostSession: "host",
+				profileLabel: "profile",
+				port: cdp.port,
+				browserId: fixtureBrowserId,
+			};
+			const legacy = {
+				...host,
+				sessionName,
+				pid,
+				owners: [process.pid],
+				ownedTargetIds: ["missing-1", "missing-2", "T3"],
+			};
+			writeSessionMarker(path, legacy);
+			writeFileSync(join(cwd, `${sessionName}.pid`), String(pid));
+			const options = { cwd, env: testEnv, sessionName, host, precheckedDaemonPid: pid };
+			await ensureSessionAttachedToSharedHost(options);
+			assert.equal(parseJsonRecord(readFileSync(path, "utf8")).targetId, "T3");
+			assert.equal(lists, 1);
+			writeSessionMarker(path, legacy);
+			await ensureSessionAttachedToSharedHost({ ...options, forceReattach: true });
+			assert.equal(parseJsonRecord(readFileSync(path, "utf8")).targetId, "T3");
+			assert.equal(lists, 2);
+		},
+	);
+
+	nodeIt("does not cache an ensure reap that could not retire a dead marker", async (t) => {
+		const { cwd, profileDir, env } = newSharedProfile();
+		const marker = sessionPath("expired", cwd, env);
+		const server = createServer((req, res) => {
+			if (req.url === "/json/version") {
+				res.end(
+					JSON.stringify({
+						webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}${fixtureBrowserId}`,
+					}),
+				);
+				return;
+			}
+			assert.equal(req.url, "/json/close/T3");
+			rmSync(marker);
+			mkdirSync(marker);
+			res.end();
+		});
+		t.after(() => closeServer(server));
+		const port = await listenOnLoopback(server);
+		writeSessionMarker(marker, {
+			port,
+			browserId: fixtureBrowserId,
+			owners: [],
+			targetId: "T3",
+			ownedTargetIds: ["T3"],
+			profileDir,
+		});
+		const options = { cwd, env, profileDir, force: false };
+		assert.equal(await reapDeadSessionsForEnsure(options), true);
+		assert.equal(existsSync(marker), true);
+		const retry = t.mock.fn(async () => {});
+		assert.equal(await reapDeadSessionsForEnsure({ ...options, runReap: retry }), true);
+		assert.equal(retry.mock.callCount(), 1);
+	});
+
+	nodeIt("cancels ensure while queued on a profile lock", { timeout: 3_000 }, async () => {
+		const { cwd, profileDir, env } = newSharedProfile();
+		const caller = new AbortController();
+		const reason = new Error("queued ensure cancelled");
+		await withProfileLock(`${profileDir}.lock`, async () => {
+			const ready = ensureSharedHost({ cwd, env, config: sharedConfig, signal: caller.signal });
+			const rejected = assert.rejects(ready, (error) => error === reason);
+			try {
+				for (let i = 0; i < 100 && getEventListeners(caller.signal, "abort").length === 0; i++) {
+					await sleep(5);
+				}
+				assert.ok(
+					getEventListeners(caller.signal, "abort").length > 0,
+					"ensure must listen for cancellation while queued",
+				);
+			} finally {
+				caller.abort(reason);
+			}
+			await rejected;
+		});
+		assert.equal(existsSync(join(profileDir, "DevToolsActivePort")), false);
+	});
+
+	nodeIt(
+		"cancels pending CDP verification before attaching a root daemon",
+		{ timeout: 3_000 },
+		async (t) => {
+			const { cwd, profileDir, env } = newSharedProfile();
+			const request = Promise.withResolvers<undefined>();
+			const socketClosed = Promise.withResolvers<undefined>();
+			const server = createServer((_req, res) => {
+				res.once("close", () => socketClosed.resolve(undefined));
+				request.resolve(undefined);
+			});
+			t.after(() => closeServer(server));
+			const port = await listenOnLoopback(server);
+			const caller = new AbortController();
+			const reason = new Error("attachment cancelled");
+			const sessionName = "abort-attach";
+			const result = ensureSessionAttachedToSharedHost({
+				cwd,
+				env,
+				sessionName,
+				signal: caller.signal,
+				precheckedDaemonPid: null,
+				host: {
+					profileDir,
+					hostSession: "host",
+					profileLabel: "profile",
+					port,
+					browserId: fixtureBrowserId,
+				},
+			});
+			await request.promise;
+			caller.abort(reason);
+			await assert.rejects(result, (error) => error === reason);
+			await socketClosed.promise;
+			assert.equal(existsSync(sessionPath(sessionName, cwd, env)), false);
+		},
+	);
+
+	nodeIt("preserves profile provenance when replacement attachment fails", async () => {
+		const { cwd, profileDir, env } = newSharedProfile();
+		const { port } = await fixtures.startMockCdpServer();
+		const sessionName = "switch-failed";
+		const path = sessionPath(sessionName, cwd, env);
+		writeSessionMarker(path, {
+			port,
+			browserId: fixtureBrowserId,
+			sessionName,
+			owners: [process.pid],
+			profileDir: join(cwd, "old-profile"),
+			hostSession: "old",
+			sharedProfile: "work",
+		});
+		const host = {
+			profileDir,
+			hostSession: "new",
+			profileLabel: "work",
+			port,
+			browserId: "/devtools/browser/new",
+		};
+		await assert.rejects(
+			ensureSessionAttachedToSharedHost({ cwd, env, sessionName, host, precheckedDaemonPid: null }),
+			/endpoint changed/u,
+		);
+		assert.equal(readSessionMarker(path)?.sharedProfile, "work");
+		assert.equal(readSessionMarker(path)?.attachingProfileDir, undefined);
+	});
+
+	nodeIt(
+		"preserves successful command results and original errors when approval cleanup fails",
+		async () => {
+			const { cwd, env } = newSharedProfile();
+			const sessionName = "pending";
+			const path = sessionPath(sessionName, cwd, env);
+			for (const succeed of [true, false]) {
+				writeSessionMarker(path, {
+					daemonOnly: true,
+					owners: [process.pid],
+					pendingApproval: {
+						id: "pending",
+						action: "tab_switch",
+						attachment: { port: 12345, browserId: fixtureBrowserId },
+					},
+				});
+				const reason = new Error("primary command failure");
+				const result = withSharedSessionOwner(
+					{ cwd, env, sessionName, ownerPid: process.pid, config: sharedConfig },
+					async () => {
+						rmSync(path);
+						mkdirSync(path);
+						if (!succeed) {
+							throw reason;
+						}
+						return "finished";
+					},
+				);
+				if (succeed) {
+					assert.equal(await result, "finished");
+				} else {
+					await assert.rejects(result, (error) => error === reason);
+				}
+				rmSync(path, { recursive: true });
+			}
+		},
+	);
+
+	nodeIt("writes every retired handoff even when pruning a stale entry fails", async () => {
+		const { cwd, env, tabs } = newSharedProfile();
+		const sessionName = "handoff";
+		const legacy = join(tabs, `${sessionName}.json`);
+		const scoped = sessionPath(sessionName, cwd, env);
+		for (const path of [legacy, scoped]) {
+			writeSessionMarker(path, {
+				daemonOnly: true,
+				owners: [process.pid],
+				sessionName,
+				...daemonInventory(cwd, env),
+			});
+		}
+		const retired = join(cwd, ".pi-retired-handoffs");
+		mkdirSync(join(retired, "bad.json"), { recursive: true });
+		const reason = new Error("handoff cancelled");
+		await assert.rejects(
+			closeSharedAttachedSession({
+				cwd,
+				env,
+				sessionName,
+				handoff: true,
+				ownerPid: process.pid,
+				sessionId: "root",
+				instanceId: "old",
+				signal: AbortSignal.abort(reason),
+			}),
+			(error) => error === reason,
+		);
+		const records = readdirSync(retired)
+			.filter((file) => file !== "bad.json")
+			.map((file) => parseJsonRecord(readFileSync(join(retired, file), "utf8")).markerPath);
+		assert.deepEqual(new Set(records), new Set([legacy, scoped]));
+	});
+
+	nodeIt(
+		"preserves the original attachment error when a marker blocks cleanup",
+		{
+			skip: process.platform === "win32" || process.getuid?.() === 0,
+		},
+		async () => {
+			const { cwd, profileDir, env, tabs } = newSharedProfile();
+			const blocked = join(tabs, "blocked.json");
+			writeFileSync(blocked, "{}", { mode: 0o000 });
+			const reason = new Error("attachment aborted");
+			await assert.rejects(
+				ensureSessionAttachedLocked({
+					cwd,
+					env,
+					sessionName: "root",
+					signal: AbortSignal.abort(reason),
+					host: {
+						profileDir,
+						profileLabel: "profile",
+						hostSession: "host",
+						port: 12345,
+						browserId: fixtureBrowserId,
+					},
+				}),
+				(error) => error === reason,
+			);
+		},
+	);
+
+	for (const scopedExists of [true, false]) {
+		nodeIt(
+			`reaps an unscoped orphan after closing ${scopedExists ? "the scoped root" : "an absent scoped root"}`,
+			async () => {
+				const { cwd, env, tabs } = newSharedProfile();
+				const sessionName = "unscoped-root";
+				const legacy = join(tabs, `${sessionName}.json`);
+				writeSessionMarker(legacy, {
+					daemonOnly: true,
+					owners: [],
+					sessionName,
+					...daemonInventory(cwd, {
+						...env,
+						AGENT_BROWSER_SOCKET_DIR: join(cwd, "previous-inventory"),
+					}),
+				});
+				if (scopedExists) {
+					writeSessionMarker(sessionPath(sessionName, cwd, env), {
+						daemonOnly: true,
+						owners: [],
+						sessionName,
+					});
+				}
+				assert.equal((await closeSharedAttachedSession({ cwd, env, sessionName })).closed, true);
+				assert.equal(existsSync(legacy), false);
+			},
+		);
+	}
+
+	nodeIt("classifies macOS window output and rejects with the caller's abort reason", async () => {
+		assert.equal(classifyDarwinAuthWindowOutput(" open\n"), "open");
+		assert.equal(classifyDarwinAuthWindowOutput("none\n"), "none");
+		assert.equal(classifyDarwinAuthWindowOutput("open\nextra"), "unknown");
+		const caller = new AbortController();
+		const reason = new Error("window probe cancelled");
+		const env = { PATH: "/test" };
+		await assert.rejects(
+			probeDarwinAuthWindowState(123, env, caller.signal, async (pid, actualEnv, signal) => {
+				assert.equal(pid, 123);
+				assert.equal(env, actualEnv);
+				assert.equal(signal, caller.signal);
+				caller.abort(reason);
+				throw new Error("child was interrupted");
+			}),
+			(error) => error === reason,
+		);
+		assert.equal(
+			await probeDarwinAuthWindowState(0, env, undefined, async () => assert.fail("invalid pid")),
+			"unknown",
+		);
+		assert.equal(
+			await probeDarwinAuthWindowState(123, env, undefined, async () => {
+				throw new Error("probe unavailable");
+			}),
+			"unknown",
+		);
+	});
+
+	nodeIt("quotes Windows auth profiles as PowerShell literals", (t) => {
+		const win32 = t.mock.property(process, "platform", "win32");
+		assert.equal(
+			authFollowUpCommand("cli", "%USERNAME%"),
+			"pi-agent-browser.ps1 auth --profile '%USERNAME%' --headless",
+		);
+		assert.equal(
+			authFollowUpCommand("cli", "O'Brien $name"),
+			"pi-agent-browser.ps1 auth --profile 'O''Brien $name' --headless",
+		);
+		assert.equal(
+			authFollowUpCommand("cli", "-O’Brien"),
+			"pi-agent-browser.ps1 auth '--profile=-O’’Brien' --headless",
+		);
+		assert.equal(
+			authFollowUpCommand("slash", "O'Brien $name"),
+			`/browser-auth --profile "O'Brien $name" --headless`,
+		);
+		win32.mock.restore();
+		t.mock.property(process, "platform", "darwin");
+		assert.equal(
+			authFollowUpCommand("cli", "%PROFILE%"),
+			"pi-agent-browser auth --profile %PROFILE% --headless",
+		);
+	});
+});
 
 nodeDescribe("shared persistent browser lifecycle", () => {
 	nodeIt(
