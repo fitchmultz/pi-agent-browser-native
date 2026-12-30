@@ -11,7 +11,7 @@ export const CODING_AGENT_LOGIN_GUIDELINE =
 	"For login/MFA/SSO/passkeys/Turnstile, reuse a signed-in macOS tab (`macuse`, `allowFocus: false`) if suitable. `/browser-auth <url>` opens the shared profile.";
 
 export const BROWSER_PROMPT_GUIDELINES: readonly string[] = [
-	"Use `agent_browser` instead of shelling out; prefer `snapshot -i` for `@eN` refs, `batch --bail` (JSON argv array in `stdin`) for multi-step flows, and `eval --stdin` for JS.",
+	"Use `agent_browser` instead of shelling out; prefer `snapshot -i` for `@eN` refs, `batch --bail` (JSON array of argv arrays in `stdin`) for multi-step flows, and `eval --stdin` for JS.",
 	"Omit `--session` and `--profile` from `args` to keep shared logins (use the `profile` parameter for named shared profiles and `tab new` for extra tabs).",
 	HOST_NEUTRAL_LOGIN_GUIDELINE,
 ];

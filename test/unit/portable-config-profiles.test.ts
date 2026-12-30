@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import {
+	BROWSER_MODE_DESCRIPTIONS,
+	DEFAULT_BROWSER_MODE,
+	DEFAULT_IDLE_TIMEOUT_MS,
+	DEFAULT_PROFILE_PATH_DESCRIPTION,
+	DEFAULT_PROFILE_POLICY,
+	DEFAULT_SEARCH_PROVIDER,
+	DEFAULT_SEARCH_TYPE,
+	EXA_MAX_DOMAINS,
+	EXA_MAX_RESULTS,
+	VALID_BROWSER_MODES,
+	VALID_PROFILE_POLICIES,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
+} from "../../src/portable/config-keys.js";
+import {
 	DEFAULT_BROWSER_CONFIG,
 	DEFAULT_WEB_SEARCH_CONFIG,
 	assertIsolatedProfileDirPath,
@@ -9,14 +24,33 @@ import {
 	isValidProfileName,
 	mergeBrowserLayer,
 	mergeWebSearchLayer,
+	parseMode,
 	sanitizeProfileName,
 	validateProfileName,
 } from "../../src/portable/config-shared.js";
 import {
 	hasConfiguredSecretSource,
+	nonEmptyString,
+	parseCommand,
 	resolveSecretDescriptor,
 	validateSecretSourceSyntax,
 } from "../../src/portable/config-sources.js";
+import type {
+	DurableToolRegistration,
+	EnvError,
+	ExecOptions,
+	FileInfo,
+} from "../../src/portable/env-types.js";
+import {
+	BROWSER_PROMPT_GUIDELINES,
+	BROWSER_PROMPT_SNIPPET,
+	BROWSER_TOOL_DESCRIPTION,
+	CODING_AGENT_LOGIN_GUIDELINE,
+	HOST_NEUTRAL_LOGIN_GUIDELINE,
+	WEB_SEARCH_PROMPT_GUIDELINES,
+	WEB_SEARCH_PROMPT_SNIPPET,
+	WEB_SEARCH_TOOL_DESCRIPTION,
+} from "../../src/portable/guidance.js";
 
 nodeDescribe("portable config layers", () => {
 	nodeIt("merges browser layers field by field including partial defaultProfile updates", () => {
@@ -76,6 +110,102 @@ nodeDescribe("portable config layers", () => {
 		assert.deepEqual(unchanged, merged);
 	});
 
+	nodeIt("preserves small positive idleTimeoutMs and normalizes -0 to 0", () => {
+		for (const tiny of [0.5, 0.0001, Number.MIN_VALUE]) {
+			const res = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { idleTimeoutMs: tiny });
+			assert.equal(res.idleTimeoutMs, 1, String(tiny));
+		}
+		const negZero = mergeBrowserLayer(
+			{ ...DEFAULT_BROWSER_CONFIG, idleTimeoutMs: 5000 },
+			{ idleTimeoutMs: -0 },
+		);
+		assert.equal(Object.is(negZero.idleTimeoutMs, 0), true);
+		for (const invalid of [
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			-0.5,
+			"100",
+		]) {
+			const res = mergeBrowserLayer(
+				{ ...DEFAULT_BROWSER_CONFIG, idleTimeoutMs: 2500 },
+				{ idleTimeoutMs: invalid },
+			);
+			assert.equal(res.idleTimeoutMs, 2500, String(invalid));
+		}
+	});
+
+	nodeIt("rejects invalid defaultProfile names and avoids phantom defaultProfile objects", () => {
+		assert.equal(
+			mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: {} }).defaultProfile,
+			undefined,
+		);
+		assert.equal(
+			mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: { name: "   ", path: "" } })
+				.defaultProfile,
+			undefined,
+		);
+
+		const invalidNames: readonly (readonly [string, RegExp])[] = [
+			["../escape", /path separators/u],
+			["work/account", /path separators/u],
+			[".", /cannot be "\." or "\.\."/u],
+			["..", /cannot be "\." or "\.\."/u],
+			["a/b", /path separators/u],
+			["a\\b", /path separators/u],
+			["bad\0name", /control characters/u],
+			["work\n", /control characters/u],
+			["\twork", /control characters/u],
+			["work\r", /control characters/u],
+			["\n", /control characters/u],
+		];
+		for (const [invalidName, pattern] of invalidNames) {
+			assert.throws(
+				() => mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: { name: invalidName } }),
+				pattern,
+				JSON.stringify(invalidName),
+			);
+		}
+
+		// Lower layer sets opt-in personal profile; higher layer with an invalid name and always policy
+		// must fail instead of silently inheriting and activating the opt-in personal profile.
+		const lower = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, {
+			mode: "profile",
+			defaultProfile: { name: "personal", policy: "opt-in" },
+		});
+		assert.throws(
+			() =>
+				mergeBrowserLayer(lower, {
+					defaultProfile: { name: "work/account", policy: "always" },
+				}),
+			/path separators/u,
+		);
+		assert.throws(
+			() => mergeBrowserLayer(lower, { defaultProfile: { name: "work\n", policy: "always" } }),
+			/control characters/u,
+		);
+
+		// Blank or omitted names still inherit the lower layer's selector.
+		assert.deepEqual(
+			mergeBrowserLayer(lower, { defaultProfile: { name: "   ", policy: "always" } })
+				.defaultProfile,
+			{ name: "personal", policy: "always" },
+		);
+		assert.deepEqual(
+			mergeBrowserLayer(lower, { defaultProfile: { policy: "always" } }).defaultProfile,
+			{ name: "personal", policy: "always" },
+		);
+	});
+
+	nodeIt("parses valid browser modes strictly via parseMode", () => {
+		for (const mode of VALID_BROWSER_MODES) {
+			assert.equal(parseMode(mode), mode);
+		}
+		for (const invalid of ["SHARED", " shared ", "bogus", "", null, undefined, 42, {}]) {
+			assert.equal(parseMode(invalid), undefined, JSON.stringify(invalid));
+		}
+	});
+
 	nodeIt("merges web search layers without clearing lower values on invalid input", () => {
 		const merged = mergeWebSearchLayer(DEFAULT_WEB_SEARCH_CONFIG, {
 			enabled: false,
@@ -109,33 +239,77 @@ nodeDescribe("portable config layers", () => {
 });
 
 nodeDescribe("portable profile canonicalization and validation", () => {
-	nodeIt("matches legacy sanitizeProfileName slugs byte-for-byte", () => {
-		const cases: readonly (readonly [string, string])[] = [
-			["", "default"],
-			["   ", "default"],
-			["work", "work"],
-			["Work", "work-104ab921"],
-			["Work Account", "work-account-f9b8d8a5"],
-			["v1..2", "v1-2-17856157"],
-			["café", "caf-850f7dc4"],
-			["work-profile", "work-profile"],
-			["a".repeat(48), "a".repeat(48)],
-			["a".repeat(49), `${"a".repeat(39)}-8f9bec6a`],
-			["a".repeat(64), `${"a".repeat(39)}-ffe054fe`],
-			["!!!", "profile-e84c538e"],
-			["work/profile", "work-profile-f5950265"],
-			[" default ", "default"],
-			["Work Profile!", "work-profile-0d0b1989"],
-			["Work@Profile", "work-profile-e259d233"],
-			["ALREADY-canon_01", "already-canon_01-1a294b69"],
-		];
-		for (const [raw, expected] of cases) {
-			assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
-		}
-		for (const [raw, expected] of cases) {
-			if (isValidProfileName(raw)) {
+	nodeIt(
+		"matches legacy sanitizeProfileName slugs byte-for-byte for valid and invalid names",
+		() => {
+			const validCases: readonly (readonly [string, string])[] = [
+				["work", "work"],
+				["Work", "work-104ab921"],
+				["Work Account", "work-account-f9b8d8a5"],
+				["v1..2", "v1-2-17856157"],
+				["café", "caf-850f7dc4"],
+				["work-profile", "work-profile"],
+				["a".repeat(48), "a".repeat(48)],
+				["a".repeat(49), `${"a".repeat(39)}-8f9bec6a`],
+				["a".repeat(64), `${"a".repeat(39)}-ffe054fe`],
+				["!!!", "profile-e84c538e"],
+				[" default ", "default"],
+				["Work Profile!", "work-profile-0d0b1989"],
+				["Work@Profile", "work-profile-e259d233"],
+				["ALREADY-canon_01", "already-canon_01-1a294b69"],
+			];
+			const invalidCases: readonly (readonly [string, string])[] = [
+				["", "default"],
+				["   ", "default"],
+				["work/profile", "work-profile-f5950265"],
+			];
+			for (const [raw, expected] of validCases) {
+				assert.equal(isValidProfileName(raw), true, JSON.stringify(raw));
+				assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
 				assert.equal(canonicalProfileDirectoryName(raw), expected, JSON.stringify(raw));
 			}
+			for (const [raw, expected] of invalidCases) {
+				assert.equal(isValidProfileName(raw), false, JSON.stringify(raw));
+				assert.equal(sanitizeProfileName(raw), expected, JSON.stringify(raw));
+				assert.throws(() => canonicalProfileDirectoryName(raw), Error, JSON.stringify(raw));
+			}
+		},
+	);
+
+	nodeIt("preserves slug safety invariants across adversarial inputs", () => {
+		const adversarialInputs = [
+			"",
+			"   ",
+			".",
+			"..",
+			" . ",
+			" .. ",
+			"a",
+			"_",
+			"-",
+			"-".repeat(60),
+			"_".repeat(60),
+			`a${"-".repeat(50)}b`,
+			`${"a".repeat(38)}---b`,
+			`${"a".repeat(39)}b`,
+			"a".repeat(200),
+			"!!!@@@###",
+			"work/../../etc/passwd",
+			"bad\0\r\n\x7f\x9bname",
+			"🚀🔥✨",
+			"café-naïve",
+			"--leading-and-trailing--",
+			"Mixed_Case-123",
+		];
+		for (const input of adversarialInputs) {
+			const slug = sanitizeProfileName(input);
+			assert.ok(slug.length >= 1 && slug.length <= 48, `${JSON.stringify(input)} -> ${slug}`);
+			assert.match(slug, /^[a-z0-9_](?:[a-z0-9_-]{0,46}[a-z0-9_])?$/u, JSON.stringify(input));
+			assert.notEqual(slug, ".");
+			assert.notEqual(slug, "..");
+			assert.equal(slug.includes("/"), false);
+			assert.equal(slug.includes("\\"), false);
+			assert.equal(sanitizeProfileName(input), slug);
 		}
 	});
 
@@ -155,12 +329,17 @@ nodeDescribe("portable profile canonicalization and validation", () => {
 				["   ", /cannot be empty/u],
 				[".", /cannot be "\." or "\.\."/u],
 				["..", /cannot be "\." or "\.\."/u],
+				[" . ", /cannot be "\." or "\.\."/u],
+				[" .. ", /cannot be "\." or "\.\."/u],
 				["../escape", /path separators/u],
 				["work/account", /path separators/u],
 				["work\\account", /path separators/u],
 				["/absolute", /path separators/u],
 				["bad\0name", /control characters/u],
 				["line\nbreak", /control characters/u],
+				["carriage\rreturn", /control characters/u],
+				["del\x7fname", /control characters/u],
+				["csi\x9bname", /control characters/u],
 				["\twork", /control characters/u],
 				["work\n", /control characters/u],
 				["\n", /control characters/u],
@@ -210,9 +389,16 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 				"/home/alice/.config/microsoft-edge/Default",
 				"/home/alice/.config/microsoft-edge-beta/Default",
 				"/home/alice/.config/microsoft-edge-dev/Default",
+				"/home/alice/.config/microsoft-edge-canary/Default",
 				"/home/alice/.config/vivaldi/Default",
 				"/home/alice/.config/opera",
 				"/home/alice/snap/chromium/common/chromium",
+				"/home/alice/.var/app/com.google.Chrome/config/google-chrome/Default",
+				"/home/alice/.var/app/org.chromium.Chromium/config/chromium/Default",
+				"/home/alice/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default",
+				"/home/alice/.var/app/com.microsoft.Edge/config/microsoft-edge/Default",
+				"/home/alice/.var/app/com.opera.Opera/config/opera",
+				"/home/alice/.var/app/com.vivaldi.Vivaldi/config/vivaldi/Default",
 				"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/Default",
 				"C:/Users/Alice/AppData/Local/Google/Chrome Beta/User Data/Default",
 				"C:/Users/Alice/AppData/Local/Google/Chrome Dev/User Data/Default",
@@ -227,6 +413,8 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 				"C:/Users/Alice/AppData/Local/Microsoft/Edge Dev/User Data",
 				"C:/Users/Alice/AppData/Local/Microsoft/Edge SxS/User Data",
 				"C:/Users/Alice/AppData/Local/Arc/User Data/Default",
+				"C:/Users/Alice/AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/Default",
+				"C:\\Users\\Alice\\AppData\\Local\\Packages\\TheBrowserCompany.Arc_ttt1ap7aakyb4\\LocalCache\\Local\\Arc\\User Data",
 				"C:/Users/Alice/AppData/Local/Vivaldi/User Data/Default",
 				"C:/Users/Alice/AppData/Roaming/Opera Software/Opera Stable",
 				"C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default",
@@ -235,6 +423,18 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 				"/var/folders/test/Microsoft/Edge/User Data",
 				"/Users/alice/Library/Application Support/Google/Chrome/",
 				"~/Library/Application Support/Google/Chrome Beta/Default",
+				"/Users/alice/Library/Application Support/Google/./Chrome",
+				"/Users/alice/Library/Application Support/Google/foo/../Chrome",
+				"Library/Application Support/Google/Chrome",
+				"Library/Application Support/Google/./Chrome",
+				"./Library/Application Support/Google/Chrome",
+				"Google/Chrome/User Data",
+				"Google/foo/../Chrome/User Data",
+				".config/google-chrome/Default",
+				"C:/Users/Alice/AppData/Local/Google/foo/../Chrome/User Data",
+				"C:\\Users\\Alice\\AppData\\Local\\Google\\.\\Chrome\\User Data",
+				"/Users/alice/Library/Application Support/Google/Chrome/../../Safe",
+				"C:/Users/Alice/AppData/Local/Google/Chrome/User Data/../../Safe",
 			];
 			for (const path of livePaths) {
 				assert.equal(isLiveSystemBrowserDir(path), true, path);
@@ -271,6 +471,13 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 			"/home/alice/projects/browser-profile",
 			"/home/alice/.config/pi-agent-browser/profile",
 			"C:/Users/Alice/AppData/Local/pi-agent-browser/profile",
+			"/home/alice/.pi/agent-browser/profiles/com.google.chrome",
+			"/tmp/com.brave.browser",
+			"/",
+			"C:/",
+			"C:\\",
+			".",
+			"..",
 		];
 		for (const path of isolatedPaths) {
 			assert.equal(isLiveSystemBrowserDir(path), false, path);
@@ -285,7 +492,7 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 		);
 		assert.throws(
 			() => assertIsolatedProfileDirPath("/Users/alice/Library/Application Support/Google/Chrome"),
-			/Refusing to open live system browser profile directory/u,
+			/Refusing to open live system browser profile directory in-place \(\/Users\/alice\/Library\/Application Support\/Google\/Chrome\)\. Use an isolated profile directory/u,
 		);
 		assert.throws(
 			() =>
@@ -321,7 +528,22 @@ nodeDescribe("portable secret source syntax validation", () => {
 		}
 	});
 
-	nodeIt("rejects malformed $, ${...}, and empty ! commands with clear errors", () => {
+	nodeIt("handles nonEmptyString and parseCommand edge cases", () => {
+		assert.equal(nonEmptyString("  value  "), "value");
+		assert.equal(nonEmptyString("x"), "x");
+		for (const empty of ["", "   ", "\t\n", undefined, null, 0, false, {}]) {
+			assert.equal(nonEmptyString(empty), undefined, JSON.stringify(empty));
+		}
+
+		assert.equal(parseCommand("!echo hi"), "echo hi");
+		assert.equal(parseCommand("!   echo hi  "), "echo hi");
+		assert.equal(parseCommand("!"), "");
+		assert.equal(parseCommand("!  \t "), "");
+		assert.equal(parseCommand("echo hi"), undefined);
+		assert.equal(parseCommand(""), undefined);
+	});
+
+	nodeIt("rejects malformed $, ${...}, multi-brace, stray-brace, and empty ! commands", () => {
 		const invalidCases: readonly (readonly [string, RegExp])[] = [
 			["$", /\$/u],
 			["${", /closing/u],
@@ -338,10 +560,37 @@ nodeDescribe("portable secret source syntax validation", () => {
 			assert.match(error, pattern, JSON.stringify(value));
 			assert.doesNotMatch(error, /supersecret/u, JSON.stringify(value));
 		}
+
+		const braceMalformed = [
+			"${FOO}${BAR}",
+			"${A}}",
+			"${{A}}",
+			"$A}",
+			"$A{B",
+			"$}",
+			"${{}}",
+			"${secret1}${secret2}",
+		];
+		for (const value of braceMalformed) {
+			const error = validateSecretSourceSyntax(value);
+			assert.equal(
+				error,
+				"Malformed secret source: expected a single ${ENV_VAR} reference.",
+				JSON.stringify(value),
+			);
+			assert.doesNotMatch(error, /FOO|BAR|secret1|secret2/u, JSON.stringify(value));
+		}
 	});
 
 	nodeIt("preserves existing secret descriptor and configured-source behavior", () => {
-		const env = { EXA_API_KEY: "fallback", MY_KEY: "from-env", "bad-name": "weird" };
+		const env = {
+			EXA_API_KEY: "fallback",
+			MY_KEY: "from-env",
+			"bad-name": "weird",
+			"FOO}${BAR": "should-not-resolve",
+			"A}": "should-not-resolve",
+			"{A}": "should-not-resolve",
+		};
 
 		assert.deepEqual(resolveSecretDescriptor(undefined, "EXA_API_KEY", env), {
 			kind: "value",
@@ -371,7 +620,25 @@ nodeDescribe("portable secret source syntax validation", () => {
 			kind: "command",
 			command: "echo hi",
 		});
-		for (const malformed of ["$", "${", "${}", "!", "!   "]) {
+		for (const missing of ["$MISSING", "${MISSING}"]) {
+			assert.deepEqual(
+				resolveSecretDescriptor(missing, "EXA_API_KEY", env),
+				{ kind: "value", value: undefined },
+				missing,
+			);
+			assert.equal(hasConfiguredSecretSource(missing, "EXA_API_KEY", env), false, missing);
+		}
+		for (const malformed of [
+			"$",
+			"${",
+			"${}",
+			"${FOO}${BAR}",
+			"${A}}",
+			"${{A}}",
+			"$A}",
+			"!",
+			"!   ",
+		]) {
 			assert.deepEqual(
 				resolveSecretDescriptor(malformed, "EXA_API_KEY", env),
 				{ kind: "value", value: undefined },
@@ -381,5 +648,76 @@ nodeDescribe("portable secret source syntax validation", () => {
 		}
 		assert.equal(hasConfiguredSecretSource("!echo hi", "EXA_API_KEY", {}), true);
 		assert.equal(hasConfiguredSecretSource(undefined, "EXA_API_KEY", env), true);
+	});
+});
+
+nodeDescribe("portable config-keys, guidance, and env-types invariants", () => {
+	nodeIt("keeps config-keys value lists, defaults, and profile policy descriptions aligned", () => {
+		assert.equal(new Set(VALID_BROWSER_MODES).size, VALID_BROWSER_MODES.length);
+		assert.equal(new Set(VALID_PROFILE_POLICIES).size, VALID_PROFILE_POLICIES.length);
+		assert.equal(new Set(VALID_SEARCH_PROVIDERS).size, VALID_SEARCH_PROVIDERS.length);
+		assert.equal(new Set(VALID_SEARCH_TYPES).size, VALID_SEARCH_TYPES.length);
+
+		assert.equal(VALID_BROWSER_MODES.includes(DEFAULT_BROWSER_MODE), true);
+		assert.equal(VALID_PROFILE_POLICIES.includes(DEFAULT_PROFILE_POLICY), true);
+		assert.equal(VALID_SEARCH_PROVIDERS.includes(DEFAULT_SEARCH_PROVIDER), true);
+		assert.equal(VALID_SEARCH_TYPES.includes(DEFAULT_SEARCH_TYPE), true);
+		assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 0);
+		assert.equal(EXA_MAX_RESULTS, 100);
+		assert.equal(EXA_MAX_DOMAINS, 1_200);
+
+		for (const mode of VALID_BROWSER_MODES) {
+			assert.ok(BROWSER_MODE_DESCRIPTIONS[mode].trim().length > 0, mode);
+		}
+		assert.match(BROWSER_MODE_DESCRIPTIONS.profile, /browser\.defaultProfile\.policy.*"always"/u);
+		assert.match(DEFAULT_PROFILE_PATH_DESCRIPTION, /browser\.defaultProfile\.policy.*"always"/u);
+	});
+
+	nodeIt("keeps guidance text non-empty and clarifies batch stdin format", () => {
+		for (const text of [
+			BROWSER_TOOL_DESCRIPTION,
+			BROWSER_PROMPT_SNIPPET,
+			HOST_NEUTRAL_LOGIN_GUIDELINE,
+			CODING_AGENT_LOGIN_GUIDELINE,
+			WEB_SEARCH_TOOL_DESCRIPTION,
+			WEB_SEARCH_PROMPT_SNIPPET,
+			...BROWSER_PROMPT_GUIDELINES,
+			...WEB_SEARCH_PROMPT_GUIDELINES,
+		]) {
+			assert.ok(text.trim().length > 0);
+		}
+		assert.equal(BROWSER_PROMPT_GUIDELINES.includes(HOST_NEUTRAL_LOGIN_GUIDELINE), true);
+		assert.notEqual(CODING_AGENT_LOGIN_GUIDELINE, HOST_NEUTRAL_LOGIN_GUIDELINE);
+		assert.equal(
+			BROWSER_PROMPT_GUIDELINES.some((line) =>
+				line.includes("`batch --bail` (JSON array of argv arrays in `stdin`)"),
+			),
+			true,
+		);
+	});
+
+	nodeIt("exports public env-types supporting interfaces and widened replay type", () => {
+		const errSample: EnvError = { code: "not_found", message: "missing" };
+		const fileSample: FileInfo = {
+			name: "profile",
+			path: "/tmp/profile",
+			kind: "directory",
+			size: 0,
+			mtimeMs: 1,
+		};
+		const execSample: ExecOptions = {
+			cwd: "/tmp",
+			timeout: 1000,
+			onOutput: () => undefined,
+		};
+		const replayOptions: readonly DurableToolRegistration["replay"][] = [
+			"safe",
+			"unsafe",
+			undefined,
+		];
+		assert.equal(errSample.code, "not_found");
+		assert.equal(fileSample.kind, "directory");
+		assert.equal(execSample.timeout, 1000);
+		assert.deepEqual(replayOptions, ["safe", "unsafe", undefined]);
 	});
 });

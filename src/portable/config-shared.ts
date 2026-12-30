@@ -56,70 +56,78 @@ export const DEFAULT_WEB_SEARCH_CONFIG: WebSearchConfig = {
 	defaultSearchType: DEFAULT_SEARCH_TYPE,
 };
 
+function parseLiteral<T extends string>(candidates: readonly T[], value: unknown): T | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	for (const candidate of candidates) {
+		if (candidate === value) {
+			return candidate;
+		}
+	}
+	return undefined;
+}
+
 export function parseMode(value: unknown): BrowserMode | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	for (const candidate of VALID_BROWSER_MODES) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-function parseProvider(value: unknown): WebSearchProvider | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	for (const candidate of VALID_SEARCH_PROVIDERS) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-function parseSearchType(value: unknown): ExaSearchType | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	for (const candidate of VALID_SEARCH_TYPES) {
-		if (candidate === value) {
-			return candidate;
-		}
-	}
-	return undefined;
+	return parseLiteral(VALID_BROWSER_MODES, value);
 }
 
 function parseIdleTimeoutMs(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0
-		? Math.floor(value)
-		: fallback;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+		return fallback;
+	}
+	if (value === 0) {
+		return 0;
+	}
+	return Math.max(1, Math.floor(value));
+}
+
+function parseDefaultProfileName(value: unknown): string | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	if (!CONTROL_CHARACTER_PATTERN.test(value) && value.trim().length === 0) {
+		return undefined;
+	}
+	return validateProfileName(value);
+}
+
+function resolveProfilePolicy(
+	rawPolicy: unknown,
+	currentPolicy: ProfilePolicy | undefined,
+): ProfilePolicy {
+	if (rawPolicy === undefined) {
+		return currentPolicy ?? DEFAULT_PROFILE_POLICY;
+	}
+	return rawPolicy === "always" ? "always" : "opt-in";
 }
 
 /**
  * Merge one `browser.defaultProfile` layer onto a lower layer field by field.
- * Name and path fall back to the lower layer when omitted or blank; policy only
- * defaults to `"always"` when neither layer sets one. Legacy values (for example
- * `"explicit-only"`) stay `"opt-in"`.
+ * Omitted or blank names and paths inherit the lower layer; explicitly supplied
+ * nonblank invalid names throw via `validateProfileName` so a higher layer
+ * cannot silently promote a lower layer's profile under a new policy. Policy
+ * only defaults to `"always"` when neither layer sets one. Legacy values (for
+ * example `"explicit-only"`) stay `"opt-in"`.
  */
 function mergeDefaultProfile(
 	current: DefaultProfileConfig | undefined,
 	raw: Record<string, unknown>,
-): DefaultProfileConfig {
-	const name = nonEmptyString(raw.name) ?? current?.name;
+): DefaultProfileConfig | undefined {
+	const name = parseDefaultProfileName(raw.name) ?? current?.name;
 	const path = nonEmptyString(raw.path) ?? current?.path;
-	let policy: ProfilePolicy;
-	if (raw.policy === undefined) {
-		policy = current?.policy ?? DEFAULT_PROFILE_POLICY;
-	} else {
-		policy = raw.policy === "always" ? "always" : "opt-in";
+	if (
+		current === undefined &&
+		name === undefined &&
+		path === undefined &&
+		raw.policy === undefined
+	) {
+		return undefined;
 	}
 	return {
 		...(name !== undefined ? { name } : {}),
 		...(path !== undefined ? { path } : {}),
-		policy,
+		policy: resolveProfilePolicy(raw.policy, current?.policy),
 	};
 }
 
@@ -150,8 +158,10 @@ export function mergeWebSearchLayer(
 	raw: Record<string, unknown>,
 ): WebSearchConfig {
 	const enabled = typeof raw.enabled === "boolean" ? raw.enabled : current.enabled;
-	const preferredProvider = parseProvider(raw.preferredProvider) ?? current.preferredProvider;
-	const defaultSearchType = parseSearchType(raw.defaultSearchType) ?? current.defaultSearchType;
+	const preferredProvider =
+		parseLiteral(VALID_SEARCH_PROVIDERS, raw.preferredProvider) ?? current.preferredProvider;
+	const defaultSearchType =
+		parseLiteral(VALID_SEARCH_TYPES, raw.defaultSearchType) ?? current.defaultSearchType;
 	const exaApiKey = nonEmptyString(raw.exaApiKey) ?? current.exaApiKey;
 	const braveApiKey = nonEmptyString(raw.braveApiKey) ?? current.braveApiKey;
 	return {
@@ -183,8 +193,7 @@ export function sanitizeProfileName(raw: string): string {
 	if (cleaned === trimmed && cleaned.length > 0 && cleaned.length <= 48) {
 		return cleaned;
 	}
-	const base = (cleaned.length > 0 ? cleaned : "profile").slice(0, 39).replace(/-+$/gu, "");
-	const prefix = base.length > 0 ? base : "profile";
+	const prefix = (cleaned.length > 0 ? cleaned : "profile").slice(0, 39).replace(/-+$/gu, "");
 	const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
 	return `${prefix}-${suffix}`;
 }
@@ -234,9 +243,46 @@ export function canonicalProfileDirectoryName(raw: string): string {
 	return sanitizeProfileName(raw);
 }
 
+const WINDOWS_DRIVE_PREFIX = /^[a-z]:\//u;
+const WINDOWS_DRIVE_ROOT = /^[a-z]:\/$/u;
+
 function normalizeGuardPath(input: string): string {
-	const normalized = input.replace(/\\/gu, "/").replace(/\/+/gu, "/").toLowerCase();
-	return normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
+	let normalized = input.replace(/\\/gu, "/").replace(/\/+/gu, "/").toLowerCase();
+	if (normalized.length > 1 && normalized.endsWith("/") && !WINDOWS_DRIVE_ROOT.test(normalized)) {
+		normalized = normalized.slice(0, -1);
+	}
+	if (
+		normalized.length > 0 &&
+		!normalized.startsWith("/") &&
+		!WINDOWS_DRIVE_PREFIX.test(normalized)
+	) {
+		normalized = `/${normalized}`;
+	}
+	return normalized;
+}
+
+function collapseGuardPathSegments(normalized: string): string {
+	let prefix = "";
+	let rest = normalized;
+	if (WINDOWS_DRIVE_PREFIX.test(normalized)) {
+		prefix = normalized.slice(0, 3);
+		rest = normalized.slice(3);
+	} else if (normalized.startsWith("/")) {
+		prefix = "/";
+		rest = normalized.slice(1);
+	}
+	const segments: string[] = [];
+	for (const segment of rest.split("/")) {
+		if (segment === "" || segment === ".") {
+			continue;
+		}
+		if (segment === "..") {
+			segments.pop();
+		} else {
+			segments.push(segment);
+		}
+	}
+	return `${prefix}${segments.join("/")}`;
 }
 
 const LIVE_SYSTEM_BROWSER_FRAGMENTS: readonly string[] = [
@@ -257,7 +303,7 @@ const LIVE_SYSTEM_BROWSER_FRAGMENTS: readonly string[] = [
 	"/library/application support/arc",
 	"/library/application support/vivaldi",
 	"/library/application support/com.operasoftware.opera",
-	// Linux ~/.config and snap user data
+	// Linux ~/.config, snap, and Flatpak user data
 	"/.config/bravesoftware/brave-browser",
 	"/.config/bravesoftware/brave-browser-beta",
 	"/.config/bravesoftware/brave-browser-nightly",
@@ -276,6 +322,12 @@ const LIVE_SYSTEM_BROWSER_FRAGMENTS: readonly string[] = [
 	"/.config/vivaldi",
 	"/.config/opera",
 	"/snap/chromium/common/chromium",
+	"/.var/app/com.google.chrome",
+	"/.var/app/org.chromium.chromium",
+	"/.var/app/com.brave.browser",
+	"/.var/app/com.microsoft.edge",
+	"/.var/app/com.opera.opera",
+	"/.var/app/com.vivaldi.vivaldi",
 	// Windows AppData Local user data directories
 	"/bravesoftware/brave-browser/user data",
 	"/google/chrome/user data",
@@ -291,10 +343,17 @@ const LIVE_SYSTEM_BROWSER_FRAGMENTS: readonly string[] = [
 	"/appdata/local/microsoft/edge dev/user data",
 	"/appdata/local/microsoft/edge sxs/user data",
 	"/appdata/local/arc/user data",
+	"/appdata/local/packages/thebrowsercompany.arc_ttt1ap7aakyb4/localcache/local/arc/user data",
 	"/appdata/local/vivaldi/user data",
 	// Windows AppData Roaming browser data directories
 	"/appdata/roaming/opera software/opera stable",
 ];
+
+function matchesLiveSystemBrowserFragment(path: string): boolean {
+	return LIVE_SYSTEM_BROWSER_FRAGMENTS.some(
+		(fragment) => path.endsWith(fragment) || path.includes(`${fragment}/`),
+	);
+}
 
 /**
  * Return true when a path (or any directory beneath it) is a live desktop browser
@@ -306,9 +365,11 @@ export function isLiveSystemBrowserDir(normalizedPath: string): boolean {
 	if (path.length === 0) {
 		return false;
 	}
-	return LIVE_SYSTEM_BROWSER_FRAGMENTS.some(
-		(fragment) => path.endsWith(fragment) || path.includes(`${fragment}/`),
-	);
+	if (matchesLiveSystemBrowserFragment(path)) {
+		return true;
+	}
+	const collapsed = collapseGuardPathSegments(path);
+	return collapsed !== path && matchesLiveSystemBrowserFragment(collapsed);
 }
 
 /**
@@ -323,7 +384,7 @@ export function assertIsolatedProfileDirPath(resolvedPath: string, realPath?: st
 	) {
 		throw new Error(
 			`Refusing to open live system browser profile directory in-place (${resolvedPath}). ` +
-				"Use an isolated directory (default: ~/.pi/agent-browser/profile) so your desktop browser is never corrupted.",
+				"Use an isolated profile directory so your desktop browser is never corrupted.",
 		);
 	}
 }

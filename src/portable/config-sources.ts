@@ -8,27 +8,47 @@ type SecretDescriptor =
 	| { readonly kind: "value"; readonly value: string | undefined }
 	| { readonly kind: "command"; readonly command: string };
 
+function hasBrace(value: string): boolean {
+	return value.includes("{") || value.includes("}");
+}
+
 function parseEnvVarReference(configured: string): string | undefined {
 	if (!configured.startsWith("${")) {
-		return nonEmptyString(configured.slice(1));
+		const name = nonEmptyString(configured.slice(1));
+		return name !== undefined && !hasBrace(name) ? name : undefined;
 	}
-	return configured.endsWith("}") ? nonEmptyString(configured.slice(2, -1)) : undefined;
+	if (!configured.endsWith("}")) {
+		return undefined;
+	}
+	const name = nonEmptyString(configured.slice(2, -1));
+	return name !== undefined && !hasBrace(name) ? name : undefined;
 }
 
 export function parseCommand(trimmed: string): string | undefined {
 	return trimmed.startsWith("!") ? trimmed.slice(1).trim() : undefined;
 }
 
-/** Check the same source syntax as resolveSecretDescriptor without reading a secret. */
-export function validateSecretSourceSyntax(value: string): string | undefined {
-	const trimmed = value.trim();
-	if (trimmed.startsWith("$") && parseEnvVarReference(trimmed) === undefined) {
-		if (trimmed.startsWith("${") && !trimmed.endsWith("}")) {
+function describeMalformedEnvRef(trimmed: string): string {
+	if (trimmed.startsWith("${")) {
+		if (!trimmed.endsWith("}")) {
 			return trimmed.includes("}")
 				? "Malformed secret source: expected a single ${ENV_VAR} reference."
 				: 'Malformed secret source: missing closing "}" in ${ENV_VAR} reference.';
 		}
-		return "Malformed secret source: environment variable name cannot be empty in $ENV_VAR or ${ENV_VAR}.";
+		if (hasBrace(trimmed.slice(2, -1))) {
+			return "Malformed secret source: expected a single ${ENV_VAR} reference.";
+		}
+	} else if (hasBrace(trimmed.slice(1))) {
+		return "Malformed secret source: expected a single ${ENV_VAR} reference.";
+	}
+	return "Malformed secret source: environment variable name cannot be empty in $ENV_VAR or ${ENV_VAR}.";
+}
+
+/** Check the same source syntax as resolveSecretDescriptor without reading a secret. */
+export function validateSecretSourceSyntax(value: string): string | undefined {
+	const trimmed = value.trim();
+	if (trimmed.startsWith("$") && parseEnvVarReference(trimmed) === undefined) {
+		return describeMalformedEnvRef(trimmed);
 	}
 	return parseCommand(trimmed) === ""
 		? 'Malformed secret source: expected a non-empty command after "!".'
