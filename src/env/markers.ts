@@ -317,7 +317,14 @@ async function liveLeases(
 	}
 	return live;
 }
-class InvalidMarkerError extends Error {}
+class InvalidMarkerError extends Error {
+	readonly record: unknown;
+
+	constructor(message: string, record?: unknown, options?: ErrorOptions) {
+		super(message, options);
+		this.record = record;
+	}
+}
 
 async function readEntry(
 	address: MarkerAddress,
@@ -340,7 +347,9 @@ async function readEntry(
 	try {
 		raw = JSON.parse(content);
 	} catch (error) {
-		throw new InvalidMarkerError("Browser marker contains invalid JSON.", { cause: error });
+		throw new InvalidMarkerError("Browser marker contains invalid JSON.", undefined, {
+			cause: error,
+		});
 	}
 	if (entry.tombstone) {
 		if (
@@ -355,6 +364,7 @@ async function readEntry(
 	if (!validMarker(raw) || raw.machineId !== machineId || raw.sessionName !== entry.sessionName) {
 		throw new InvalidMarkerError(
 			"Browser marker has invalid ownership or belongs to a different machine.",
+			raw,
 		);
 	}
 	return { kind: "marker", marker: raw };
@@ -407,14 +417,14 @@ async function readPeer(
 	address: MarkerAddress,
 	sessionName: string,
 	entries: readonly MarkerEntry[],
-): Promise<Marker | undefined> {
+): Promise<Marker | InvalidMarkerError | undefined> {
 	try {
 		return await readLatestMarker(address, sessionName, entries);
 	} catch (error) {
 		address.machine.context.abortSignal?.throwIfAborted();
 		if (error instanceof InvalidMarkerError) {
 			// Never use an older version when the latest ownership record is invalid.
-			return undefined;
+			return error;
 		}
 		throw error;
 	}
@@ -435,7 +445,8 @@ export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[
 	for (const sessionName of sessions) {
 		const marker = await readPeer(address, sessionName, entries);
 		if (
-			marker &&
+			marker !== undefined &&
+			!(marker instanceof InvalidMarkerError) &&
 			marker.rootId === address.rootId &&
 			marker.sessionName === sessionName &&
 			marker.pendingCleanup === true
@@ -446,7 +457,14 @@ export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[
 	}
 	return found;
 }
-export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
+interface InvalidPeer {
+	readonly sessionName: string;
+	readonly path: string;
+	readonly record: unknown;
+}
+async function scanPeerMarkers(
+	address: MarkerAddress,
+): Promise<{ readonly peers: Peer[]; readonly invalid: InvalidPeer[] }> {
 	const {
 		machine: { env, context },
 		directory,
@@ -460,16 +478,25 @@ export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
 			sessions.add(entry.sessionName);
 		}
 	}
-	const found: Peer[] = [];
+	const peers: Peer[] = [];
+	const invalid: InvalidPeer[] = [];
 	const suffix = "." + hash(machineId) + ".json";
 	for (const peerSession of sessions) {
 		const peer = await readPeer(address, peerSession, entries);
-		if (peer && peer.sessionName === peerSession) {
-			const path = await join(env, context, directory, peerSession + suffix);
-			found.push({ path, marker: peer });
+		if (peer === undefined) {
+			continue;
+		}
+		const path = await join(env, context, directory, peerSession + suffix);
+		if (peer instanceof InvalidMarkerError) {
+			invalid.push({ sessionName: peerSession, path, record: peer.record });
+		} else {
+			peers.push({ path, marker: peer });
 		}
 	}
-	return found;
+	return { peers, invalid };
+}
+export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
+	return (await scanPeerMarkers(address)).peers;
 }
 function sessionLockName(machineId: string, session: string): string {
 	return session + "." + hash(machineId);
@@ -483,14 +510,60 @@ function sessionBusy(address: MarkerAddress, session: string): Promise<boolean> 
 		sessionLockName(address.machineId, session),
 	);
 }
+function mayShareProfile(
+	record: Record<string, unknown>,
+	profileKey: string | undefined,
+	endpoints: ReadonlySet<string | undefined>,
+): boolean {
+	const { endpoint, profileKey: key, hostSession } = record;
+	const peerKey = key ?? hostSession;
+	return (
+		!optionalString(key) ||
+		!optionalString(hostSession) ||
+		!optionalString(endpoint) ||
+		(peerKey === undefined && endpoint === undefined) ||
+		peerKey === profileKey ||
+		(profileKey !== undefined && hostSession === profileKey) ||
+		(typeof endpoint === "string" && endpoints.has(endpoint))
+	);
+}
+async function mayHaveLiveOwner(
+	address: MarkerAddress,
+	{ sessionName, path, record }: InvalidPeer,
+	profileKey: string | undefined,
+	endpoints: ReadonlySet<string | undefined>,
+): Promise<boolean> {
+	if (
+		!isRecord(record) ||
+		record.machineId !== address.machineId ||
+		record.sessionName !== sessionName
+	) {
+		return true;
+	}
+	if (!mayShareProfile(record, profileKey, endpoints)) {
+		return false;
+	}
+	if (!validLeases(record.leases)) {
+		return true;
+	}
+	try {
+		return (
+			(await liveLeases(address, path, record.leases)).length > 0 ||
+			(await sessionBusy(address, sessionName))
+		);
+	} catch {
+		address.machine.context.abortSignal?.throwIfAborted();
+		return true;
+	}
+}
 export async function profilePeers(
 	address: MarkerAddress,
 	profileKey: string | undefined,
 	endpoint?: string,
-): Promise<{ live: Peer[]; expired: Peer[] }> {
+): Promise<{ live: Peer[]; expired: Peer[]; ownershipUnknown: boolean }> {
 	const live: Peer[] = [];
 	const expired: Peer[] = [];
-	const candidates = await otherMarkers(address);
+	const { peers: candidates, invalid } = await scanPeerMarkers(address);
 	const matches = ({ marker }: Peer) => (marker.profileKey ?? marker.hostSession) === profileKey;
 	const endpoints = new Set(candidates.filter(matches).map(({ marker }) => marker.endpoint));
 	endpoints.add(endpoint);
@@ -509,7 +582,14 @@ export async function profilePeers(
 			expired.push(peer);
 		}
 	}
-	return { live, expired };
+	for (const peer of invalid) {
+		// Readable profile and lease fields can rule a peer out, but never make
+		// an invalid marker safe to modify or close.
+		if (await mayHaveLiveOwner(address, peer, profileKey, endpoints)) {
+			return { live, expired, ownershipUnknown: true };
+		}
+	}
+	return { live, expired, ownershipUnknown: false };
 }
 async function pruneObsoleteEntries(
 	address: MarkerAddress,

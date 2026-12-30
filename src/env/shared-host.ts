@@ -64,7 +64,7 @@ async function closeUnusedHost(
 		readonly profileDir?: string;
 		readonly configPath?: string;
 	} = {},
-): Promise<void> {
+): Promise<CloseStatus> {
 	const machine = cleanupMachine(address.machine, lockSignal);
 	const scoped = { ...address, machine };
 	const { profileDir, configPath } = launched;
@@ -83,17 +83,21 @@ async function closeUnusedHost(
 	if (checkSelf) {
 		const self = await current(scoped, { preserveOwner: false });
 		if (self && self.leases.length > 0 && ownsHost(self)) {
-			return;
+			return "closed";
 		}
 	}
-	const { live } = await profilePeers(scoped, session, launchedEndpoint);
+	const { live, ownershipUnknown } = await profilePeers(scoped, session, launchedEndpoint);
 	if (live.some(({ marker }) => ownsHost(marker))) {
-		return;
+		return "closed";
+	}
+	if (ownershipUnknown) {
+		return "inconclusive";
 	}
 	await closeDaemon(machine, session, undefined, configPath);
 	if (profileDir !== undefined && launchedEndpoint !== undefined) {
 		await removeActivePortIfMatching(machine, profileDir, launchedEndpoint);
 	}
+	return "closed";
 }
 export async function cleanupOrphanedHost(
 	address: MarkerAddress,
@@ -185,22 +189,19 @@ async function cleanupFailedLaunch(failed: FailedLaunch): Promise<void> {
 	if (lostLock()) {
 		return;
 	}
-	try {
-		await closeUnusedHost(address, session, signal, endpoint, false, {
-			profileDir,
-			...(configPath !== undefined ? { configPath } : {}),
-		});
-	} catch {
-		if (lostLock()) {
-			return;
-		}
+	const status = await closeUnusedHost(address, session, signal, endpoint, false, {
+		profileDir,
+		...(configPath !== undefined ? { configPath } : {}),
+	}).catch((): CloseStatus => "failed");
+	if (lostLock()) {
+		return;
+	}
+	if (status !== "closed") {
 		marker.hostSession = session;
 		marker.profileDir = profileDir;
 		marker.profileKey = session;
 	}
-	if (!lostLock()) {
-		tracker?.onCleaned();
-	}
+	tracker?.onCleaned();
 }
 async function launch(
 	address: MarkerAddress,
@@ -613,7 +614,7 @@ async function closeWithoutEndpoint(
 	const { machine, sessionName } = address;
 	await closeDaemon(machine, sessionName, marker.namespace ?? address.namespace, marker.configPath);
 	if (marker.hostSession !== undefined) {
-		await closeUnusedHost(
+		return closeUnusedHost(
 			address,
 			marker.hostSession,
 			combineSignals(sessionLock.signal, inventory.signal),
@@ -629,6 +630,12 @@ async function closeWithoutEndpoint(
 }
 function rootToClose(marker: Marker): string | undefined {
 	return marker.rootTargetClosed === true ? undefined : (marker.rootTargetId ?? marker.targetId);
+}
+function targetIdsToClose(marker: Marker, root: string | undefined, rootOnly: boolean): string[] {
+	if (rootOnly) {
+		return root === undefined ? [] : [root];
+	}
+	return [...new Set([...marker.ownedTargetIds, ...(root === undefined ? [] : [root])])];
 }
 async function closeLast(
 	address: MarkerAddress,
@@ -647,12 +654,17 @@ async function closeLast(
 	if (status === "inconclusive") {
 		return "inconclusive";
 	}
-	const { live: others } = await profilePeers(address, marker.profileKey ?? hostSession, endpoint);
+	const { live: others, ownershipUnknown } = await profilePeers(
+		address,
+		marker.profileKey ?? hostSession,
+		endpoint,
+	);
+	if (ownershipUnknown) {
+		return "inconclusive";
+	}
 	const root = rootToClose(marker);
 	const closeOnlyRoot = explicitClose && retainExplicit;
-	const ids = closeOnlyRoot
-		? [root].filter((id): id is string => id !== undefined)
-		: [...new Set([...marker.ownedTargetIds, ...(root !== undefined ? [root] : [])])];
+	const ids = targetIdsToClose(marker, root, closeOnlyRoot);
 	if (status === "match" && ids.length > 0) {
 		const sameEndpointPeers = others.filter(({ marker: peer }) => peer.endpoint === endpoint);
 		await closeTabs(address, endpoint, ids, sameEndpointPeers, inventory, sessionLock);
@@ -879,7 +891,10 @@ async function reapExpiredPeers(
 	if (key === undefined) {
 		return;
 	}
-	const { live, expired } = await profilePeers(address, key, marker.endpoint);
+	const { live, expired, ownershipUnknown } = await profilePeers(address, key, marker.endpoint);
+	if (ownershipUnknown) {
+		return;
+	}
 	for (const expiredPeer of expired) {
 		try {
 			await reapExpiredPeer(address, marker, expiredPeer, live, inventory, sessionLock);

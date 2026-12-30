@@ -22,10 +22,15 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import * as adapter from "../../src/durable/index.js";
 import { canReattach, reportsUnexpectedLaunch } from "../../src/portable/tab-sync.js";
 import { parseArgv } from "../../src/portable/argv.js";
-import { plan, runSession } from "../../src/env/browser-session.js";
+import { plan, routeApproval, runSession } from "../../src/env/browser-session.js";
 import { boundedDiagnostic, hostFor, verify } from "../../src/env/host-profile.js";
 import { withLock } from "../../src/env/locks.js";
-import { cleanupOrphanedHost, daemonIdentity, ensureHost } from "../../src/env/shared-host.js";
+import {
+	cleanupOrphanedHost,
+	daemonIdentity,
+	ensureHost,
+	release,
+} from "../../src/env/shared-host.js";
 import {
 	current,
 	DURABLE_TABS_DIR,
@@ -35,6 +40,7 @@ import {
 	otherMarkers,
 	pendingCleanupPeers,
 	withInventory,
+	withSessionLock,
 	type Marker,
 	type SessionLease,
 } from "../../src/env/markers.js";
@@ -1025,6 +1031,94 @@ async function markerFixture(env: Remote, sessionName: string, properties: Parti
 	return { address, marker };
 }
 
+await test("a valid local confirmation dispatches without reading an unrelated peer marker", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address, marker } = await markerFixture(env, "local");
+	const { address: peer } = await markerFixture(env, "unrelated");
+	const { machine, rootId } = address;
+	await writeFile(join(env.cwd, rootId + ".pid"), "1234");
+	const approval = { id: "local-id", action: "click", machineId: env.id };
+	const identity = await daemonIdentity(machine, marker);
+	assert.ok(identity);
+	await writeFile(
+		address.path,
+		JSON.stringify({ ...marker, pendingApproval: { ...approval, ...identity } }),
+	);
+	const read = env.readTextFile.bind(env);
+	let peerReads = 0;
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) => {
+		if (args[0] === peer.path) {
+			peerReads += 1;
+			return Promise.resolve({ ok: false, error: { code: "EACCES", message: "Peer unreadable" } });
+		}
+		return read(...args);
+	});
+	const params = { args: ["confirm", approval.id] };
+	const call = { machine, rootId, params, parsed: parseArgv(params.args) };
+	const config = { mode: "profile", idleTimeoutMs: 1000 } as const;
+	const routed = await routeApproval(call, plan(call, config), address);
+	assert.equal(routed.address, address);
+	env.response = () =>
+		ok({ action: "click", confirmed: true, result: { id: approval.id, success: true } });
+	const confirmed = await runSession({
+		...call,
+		address: routed.address,
+		plan: routed.route,
+		config,
+		profileRoot: env.profileRoot,
+		onLeaseAcquired() {},
+		logicalState: adapter.createInitialLogicalState({ sessionNamespace: "fixture", rootId }),
+	});
+	assert.equal(confirmed.proc.exitCode, 0);
+	assert.equal(confirmed.marker.pendingApproval, undefined);
+	assert.ok(env.calls.some(({ argv }) => argv.includes("confirm") && argv.includes(approval.id)));
+	assert.equal(peerReads, 0);
+});
+
+await test("an inconclusive local approval checks peer routes and retains its error when none can be verified", async (t) => {
+	const env = new Remote(await temp(t));
+	const { address, marker } = await markerFixture(env, "local", { endpoint: env.endpoint });
+	const { machine, rootId } = address;
+	const { address: peer, marker: alternative } = await markerFixture(env, "peer", { rootId });
+	const approval = { id: "potential", action: "click", machineId: env.id };
+	await writeFile(join(env.cwd, rootId + ".pid"), "1234");
+	const localIdentity = await daemonIdentity(machine, marker);
+	assert.ok(localIdentity);
+	await writeFile(
+		address.path,
+		JSON.stringify({
+			...marker,
+			pendingApproval: { ...approval, ...localIdentity },
+		}),
+	);
+	env.refuse = true;
+	const params = { args: ["deny", approval.id] };
+	const call = { machine, rootId, params, parsed: parseArgv(params.args) };
+	const route = plan(call, { mode: "profile", idleTimeoutMs: 1000 });
+	const resolve = () => routeApproval(call, route, address);
+	await assert.rejects(resolve(), /Browser confirmation check inconclusive/u);
+
+	await writeFile(join(env.cwd, peer.sessionName + ".pid"), "1234");
+	const peerIdentity = await daemonIdentity(machine, alternative);
+	assert.ok(peerIdentity);
+	await writeFile(
+		peer.path,
+		JSON.stringify({
+			...alternative,
+			pendingApproval: { ...approval, ...peerIdentity },
+		}),
+	);
+	assert.equal((await resolve()).address.sessionName, peer.sessionName);
+
+	const read = env.readTextFile.bind(env);
+	t.mock.method(env, "readTextFile", (...args: Parameters<typeof read>) =>
+		args[0] === peer.path
+			? Promise.resolve({ ok: false, error: { code: "EACCES", message: "Peer unreadable" } })
+			: read(...args),
+	);
+	await assert.rejects(resolve(), /Browser confirmation check inconclusive/u);
+});
+
 await test("confirmation refuses a colliding foreign slot and reports known expiry without a local slot", async (t) => {
 	const env = new Remote(await temp(t));
 	const { address, marker } = await markerFixture(env, "approval-root");
@@ -1151,6 +1245,53 @@ await test("a verified host ownership mismatch completes close without touching 
 	assert.equal(env.hostCloses, 0);
 	assert.deepEqual(await env.markerFiles(), []);
 	assert.equal(r.getLogicalState()?.pendingCleanup, undefined);
+});
+
+await test("a live locked peer with a malformed approval defers shared host and tab cleanup", async (t) => {
+	const env = new Remote(await temp(t));
+	const r = runtime(t);
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	const root = await r.resolveRootId(1);
+	const active = await liveMarker(env, root);
+	assert.ok(active?.hostSession !== undefined && active.endpoint !== undefined);
+	const { address: peer, marker } = await markerFixture(env, "malformed-peer", {
+		hostSession: active.hostSession,
+		endpoint: active.endpoint,
+		leases: [{ id: "live-peer", expiresAt: Date.now() + 60_000 }],
+		targetId: "T1",
+	});
+	await writeFile(peer.path, JSON.stringify({ ...marker, pendingApproval: { id: "invalid" } }));
+	await withSessionLock(peer, () => r.dispose());
+	assert.equal(env.hostCloses, 0);
+	assert.deepEqual(env.closed, []);
+	assert.equal((await liveMarker(env, root))?.pendingCleanup, true);
+
+	const address = await markerAddress(peer.machine, env.profileRoot, root, root, "retry");
+	await writeFile(
+		peer.path,
+		JSON.stringify({
+			...marker,
+			leases: [{ id: "live-peer", expiresAt: 1 }],
+			pendingApproval: { id: "invalid" },
+		}),
+	);
+	await withSessionLock(peer, async () => {
+		assert.equal((await release(address)).status, "inconclusive");
+	});
+	assert.equal(env.hostCloses, 0);
+	// A corrupt marker with readable ownership of a different host should not block retry.
+	await writeFile(
+		peer.path,
+		JSON.stringify({
+			...marker,
+			hostSession: "some-other-host",
+			endpoint: "ws://127.0.0.1:9889/devtools/browser/unrelated",
+			pendingApproval: { id: "invalid" },
+		}),
+	);
+	assert.equal((await release(address)).status, "closed");
+	assert.equal(env.hostCloses, 1);
+	assert.deepEqual(env.closed, ["T1"]);
 });
 
 await test("expired peer cleanup does not close an active daemon at a different endpoint", async (t) => {

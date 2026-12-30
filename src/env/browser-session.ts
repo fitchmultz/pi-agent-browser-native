@@ -397,35 +397,6 @@ function routedApproval(
 		address: { ...address, path, sessionName, ...(namespace !== undefined ? { namespace } : {}) },
 	};
 }
-async function findApprovalRoute(
-	call: BrowserCall,
-	id: string,
-	candidates: readonly Peer[],
-): Promise<Peer | undefined> {
-	let inconclusive: Error | undefined;
-	for (const peer of candidates) {
-		const { marker } = peer;
-		const pending = marker.pendingApproval;
-		if (marker.rootId !== call.rootId || pending?.id !== id) {
-			continue;
-		}
-		try {
-			if (await eligible(call, marker, pending)) {
-				return peer;
-			}
-		} catch (error) {
-			call.machine.context.abortSignal?.throwIfAborted();
-			inconclusive ??=
-				error instanceof Error
-					? error
-					: new Error("Browser confirmation check inconclusive.", { cause: error });
-		}
-	}
-	if (inconclusive) {
-		throw inconclusive;
-	}
-	return undefined;
-}
 export async function routeApproval(
 	call: BrowserCall,
 	route: Plan,
@@ -440,21 +411,55 @@ export async function routeApproval(
 	) {
 		return { route, address };
 	}
-	// Snapshot under inventory, then probe without it. Dispatch revalidates the selected slot.
-	const candidates = await withInventory(address, async (lease) => {
-		const scopedAddress = withLockAddress(address, lease.signal);
-		const self = await current(scopedAddress);
-		const peers = await otherMarkers(scopedAddress);
-		// A bare follow-up may target a bypass daemon, never the signed-in root in fresh mode.
-		const routes = route.fresh
-			? peers.filter(({ marker }) => marker.sessionName !== call.rootId)
-			: peers;
-		return self === undefined ? routes : [{ path: address.path, marker: self }, ...routes];
+	let inconclusive: Error | undefined;
+	const verified = async (marker: Marker | undefined): Promise<boolean> => {
+		const pending = marker?.pendingApproval;
+		if (marker?.rootId !== call.rootId || pending?.id !== id) {
+			return false;
+		}
+		try {
+			return await eligible(call, marker, pending);
+		} catch (error) {
+			call.machine.context.abortSignal?.throwIfAborted();
+			inconclusive ??=
+				error instanceof Error
+					? error
+					: new Error("Browser confirmation check inconclusive.", { cause: error });
+			return false;
+		}
+	};
+	// Probe outside inventory and only scan peers if the local slot cannot be used.
+	// Dispatch revalidates the selected slot.
+	const self = await withInventory(address, (lease) =>
+		current(withLockAddress(address, lease.signal)),
+	);
+	if (await verified(self)) {
+		return { route, address };
+	}
+	const peers = await withInventory(address, (lease) =>
+		otherMarkers(withLockAddress(address, lease.signal)),
+	).catch((error: unknown) => {
+		call.machine.context.abortSignal?.throwIfAborted();
+		throw (
+			inconclusive ??
+			(error instanceof Error
+				? error
+				: new Error("Browser confirmation check inconclusive.", { cause: error }))
+		);
 	});
-	const match = await findApprovalRoute(call, id, candidates);
-	return match === undefined || match.marker.sessionName === address.sessionName
-		? { route, address }
-		: routedApproval(call, route, address, match);
+	for (const peer of peers) {
+		// A bare follow-up may target a bypass daemon, never the signed-in root in fresh mode.
+		if (route.fresh && peer.marker.sessionName === call.rootId) {
+			continue;
+		}
+		if (await verified(peer.marker)) {
+			return routedApproval(call, route, address, peer);
+		}
+	}
+	if (inconclusive) {
+		throw inconclusive;
+	}
+	return { route, address };
 }
 function expiredApproval(
 	{ approval, expiredApprovalId, rootId }: AgentBrowserLogicalState,
