@@ -18,13 +18,16 @@ import {
 	runSharedAuthWindowLocked,
 } from "../../extensions/agent-browser/lib/direct-browser.js";
 import {
+	inspectDaemonProcess,
 	inspectProfileBrowserProcess,
+	isHostWatcher,
 	matchesProfileBrowserArgv,
 	matchesWindowsDaemonExecutable,
 	readProcessCreationTimeSync,
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
 } from "../../extensions/agent-browser/lib/process-identity.js";
+import { readPsCreationTimesAsync } from "../../extensions/agent-browser/lib/process-identity-ps.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	ensureSharedHost,
@@ -949,5 +952,210 @@ esac
 		);
 		assert.equal(existsSync(auth), false);
 		assert.equal(existsSync(host), true);
+	},
+);
+
+nodeIt(
+	"requires token boundaries in isHostWatcher raw cmdline and preserves unknown SingletonLock owner probes",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-watcher-lock-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const ps = join(dir, "ps");
+		const start = "Tue Jan  1 01:02:03 2030";
+		const writePs = (cmd: string) =>
+			writeFileSync(ps, `#!/bin/sh\nprintf '%s\\n' '${start} ${cmd}'\n`, { mode: 0o755 });
+		const env = createIsolatedTestEnv({ PATH: dir });
+		const pid = 987_111;
+		const otherPid = 987_112;
+		t.mock.property(process, "platform", "darwin");
+		t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+			assert.equal(signal, 0);
+			if (candidate === pid) {
+				return true;
+			}
+			if (candidate === otherPid) {
+				throw Object.assign(new Error("Unexpected probe error"), { code: "EINVAL" });
+			}
+			throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+		});
+
+		writePs("/bin/sh -c script pi-agent-browser-watch:42:/tmp/profile-2 42 /tmp/profile-2");
+		assert.equal(await isHostWatcher(pid, "pi-agent-browser-watch:42:/tmp/profile", env), false);
+		assert.equal(await isHostWatcher(pid, "pi-agent-browser-watch:42:/tmp/profile-2", env), true);
+		writePs("/bin/sh -c script pi-agent-browser-watch:42:/tmp/my profile");
+		assert.equal(await isHostWatcher(pid, "pi-agent-browser-watch:42:/tmp/my profile", env), true);
+		writePs("/bin/sh -c script xpi-agent-browser-watch:42:/tmp/profile");
+		assert.equal(await isHostWatcher(pid, "pi-agent-browser-watch:42:/tmp/profile", env), false);
+
+		// Unknown probe for another PID holding SingletonLock must yield "unknown" without pruning live markers.
+		const profile = join(dir, "profile");
+		mkdirSync(profile);
+		symlinkSync(`${hostname()}-${otherPid}`, join(profile, "SingletonLock"));
+		writePs(`/opt/chromium/chromium --user-data-dir=${profile}`);
+		const marker = join(profile, ".pi-host.json");
+		writeFileSync(marker, JSON.stringify({ pid, creationTime: start }));
+		assert.equal((await inspectProfileBrowserProcess({ pid }, profile, env)).kind, "unknown");
+		assert.equal((await readLiveProcessMarker(marker, { env }))?.identity, "unknown");
+		assert.equal(existsSync(marker), true);
+	},
+);
+
+nodeIt(
+	"re-probes daemon liveness after verification and matches stacked env/node interpreters without matching eval",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-daemon-verify-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const ps = join(dir, "ps");
+		const start = "Tue Jan  1 01:02:03 2030";
+		const writePs = (cmd: string) =>
+			writeFileSync(ps, `#!/bin/sh\nprintf '%s\\n' '${start} ${cmd}'\n`, { mode: 0o755 });
+		const pid = 987_222;
+		const spacedBin = join(dir, "bin with spaces", "my-ab");
+		const env = createIsolatedTestEnv({ PATH: dir, PI_AGENT_BROWSER_BIN: spacedBin });
+		let alive = true;
+		let exitAfterFirstProbe = false;
+		let probeCount = 0;
+		t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+			assert.equal(candidate, pid);
+			assert.equal(signal, 0);
+			probeCount += 1;
+			if (!alive || (exitAfterFirstProbe && probeCount > 1)) {
+				throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+			}
+			return true;
+		});
+
+		writePs(`/usr/bin/env FOO=1 NODE_ENV=test /usr/bin/node --no-warnings ${spacedBin} daemon`);
+		assert.equal(await inspectDaemonProcess(pid, env, "darwin"), "live");
+
+		writePs("/usr/bin/env FOO=bar node --import tsx /usr/local/bin/agent-browser daemon");
+		assert.equal(await inspectDaemonProcess(pid, env, "darwin"), "live");
+
+		writePs(`/usr/bin/node -e ${spacedBin}`);
+		assert.equal(await inspectDaemonProcess(pid, env, "darwin"), "dead");
+
+		writePs(`/usr/bin/node --eval=1 agent-browser`);
+		assert.equal(await inspectDaemonProcess(pid, env, "darwin"), "dead");
+
+		// Daemon exiting mid-lookup must not be reported "live".
+		writePs(`/usr/bin/env node ${spacedBin} daemon`);
+		probeCount = 0;
+		exitAfterFirstProbe = true;
+		assert.equal(await inspectDaemonProcess(pid, env, "darwin"), "dead");
+		assert.equal(probeCount, 2);
+		alive = false;
+	},
+);
+
+nodeIt(
+	"bounds Windows PowerShell prefetch concurrency and skips confirmed dead PIDs",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-win-prefetch-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const logFile = join(dir, "pwsh.log");
+		writeFileSync(logFile, "");
+		const pwsh = join(dir, "powershell.exe");
+		writeFileSync(
+			pwsh,
+			`#!/bin/sh
+printf 'start:%s\\n' "$*" >> ${JSON.stringify(logFile)}
+sleep 0.25
+printf 'end\\n' >> ${JSON.stringify(logFile)}
+printf '%s\\n' '{"ExecutablePath":"C:\\\\chrome.exe","CreationDate":"2030-01-01","CommandLine":"chrome.exe"}'
+`,
+			{ mode: 0o755 },
+		);
+		const livePids = Array.from({ length: 8 }, (_, index) => 910_001 + index);
+		const deadPid = 910_999;
+		const liveSet = new Set(livePids);
+		const realKill = process.kill.bind(process);
+		t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+			if (liveSet.has(candidate)) {
+				assert.equal(signal, 0);
+				return true;
+			}
+			if (candidate === deadPid) {
+				throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+			}
+			return realKill(candidate, signal);
+		});
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const values = await runWithProcessIdentityPassAsync(
+			[deadPid, ...livePids],
+			() => [
+				readProcessCreationTimeSync(deadPid, env, "win32"),
+				...livePids.map((pid) => readProcessCreationTimeSync(pid, env, "win32")),
+			],
+			env,
+			"win32",
+		);
+		assert.deepEqual(values, [undefined, ...livePids.map(() => "2030-01-01")]);
+		const events = readFileSync(logFile, "utf8")
+			.trim()
+			.split("\n")
+			.filter((line) => line.length > 0);
+		assert.equal(
+			events.some((line) => line.includes(String(deadPid))),
+			false,
+			"confirmed dead PID must not invoke powershell.exe",
+		);
+		let active = 0;
+		let maxActive = 0;
+		for (const event of events) {
+			active += event.startsWith("start:") ? 1 : -1;
+			maxActive = Math.max(maxActive, active);
+		}
+		assert.equal(events.filter((e) => e.startsWith("start:")).length, livePids.length);
+		assert.equal(active, 0);
+		assert.ok(maxActive <= 4, `expected <= 4 concurrent PowerShell lookups, saw ${maxActive}`);
+	},
+);
+
+nodeIt(
+	"short-circuits empty PID batches and salvages partial ps rows from non-zero batch exits",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-ps-salvage-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const logFile = join(dir, "ps.log");
+		const startOne = "Tue Jan  1 01:02:03 2030";
+		const startTwo = "Wed Jan  2 04:05:06 2031";
+		const startThree = "Thu Jan  3 07:08:09 2032";
+		const ps = join(dir, "ps");
+		writeFileSync(
+			ps,
+			`#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(logFile)}
+case "$*" in
+  *"-o pid=,lstart="*)
+    printf '101 %s\\n103 %s\\n' '${startOne}' '${startThree}'
+    exit 1
+    ;;
+  *"-p 102 "*)
+    printf '%s\\n' '${startTwo}'
+    exit 0
+    ;;
+esac
+exit 1
+`,
+			{ mode: 0o755 },
+		);
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+
+		const empty = await readPsCreationTimesAsync([], env);
+		assert.equal(empty.size, 0);
+		assert.equal(existsSync(logFile), false, "empty batch must not invoke ps");
+
+		const salvaged = await readPsCreationTimesAsync([101, 102, 103], env);
+		assert.equal(salvaged.get(101), startOne);
+		assert.equal(salvaged.get(102), startTwo);
+		assert.equal(salvaged.get(103), startThree);
+		const calls = readFileSync(logFile, "utf8").trim().split("\n");
+		assert.equal(calls.length, 2, "only missing PID 102 should fall back to per-PID ps");
+		assert.match(calls[0] ?? "", /-o pid=,lstart=/u);
+		assert.match(calls[1] ?? "", /-p 102 -o lstart=/u);
 	},
 );

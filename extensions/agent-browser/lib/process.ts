@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,6 +50,9 @@ class OutputCapture {
 	private fd: number | undefined;
 
 	append(chunk: Buffer): void {
+		if (chunk.length === 0) {
+			return;
+		}
 		this.bytes += chunk.length;
 		for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) {
 			this.newlines++;
@@ -142,6 +145,7 @@ export {
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
 const SIGTERM_GRACE_MS = 250;
+const MAX_ABORT_SIGNAL_TIMEOUT_MS = 4_294_967_295;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (process.platform === "win32") {
@@ -199,7 +203,10 @@ function buildFinalResult(
 	const err = stderr.result();
 	const hasSpawnError = flags.spawnError !== undefined && flags.spawnError.length > 0;
 	const spill =
-		!hasSpawnError && (typeof out !== "string" || typeof err !== "string")
+		!hasSpawnError &&
+		!flags.aborted &&
+		!flags.timedOut &&
+		(typeof out !== "string" || typeof err !== "string")
 			? options.renderOverflow?.(out, err, exitCode)
 			: undefined;
 	return {
@@ -211,6 +218,17 @@ function buildFinalResult(
 		...(typeof out !== "string" ? { stdoutSpilled: true } : {}),
 		...(spill !== undefined ? { spill } : {}),
 		...(flags.spawnError !== undefined ? { spawnError: flags.spawnError } : {}),
+	};
+}
+
+function spawnErrorResult(spawnError: string, exitCode = 1): RunProcessResult {
+	return {
+		stdout: "",
+		stderr: "",
+		exitCode,
+		timedOut: false,
+		aborted: false,
+		spawnError,
 	};
 }
 
@@ -231,29 +249,23 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 	}
 
+	if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_ABORT_SIGNAL_TIMEOUT_MS) {
+		return Promise.resolve(spawnErrorResult(`Invalid timeoutMs: ${String(timeoutMs)}`));
+	}
+
 	const spawnCwd = resolveSelectedWorkingDirectory(options.cwd);
 	if (!isExistingDirectory(spawnCwd)) {
-		return Promise.resolve({
-			stdout: "",
-			stderr: "",
-			exitCode: 1,
-			timedOut: false,
-			aborted: false,
-			spawnError: `Working directory does not exist: ${spawnCwd}`,
-		});
+		return Promise.resolve(spawnErrorResult(`Working directory does not exist: ${spawnCwd}`));
 	}
 	const env = options.env ?? process.env;
 	const binary = getAgentBrowserBinary(env);
 	if (binary === undefined) {
-		return Promise.resolve({
-			stdout: "",
-			stderr: "",
-			exitCode: 127,
-			timedOut: false,
-			aborted: false,
-			spawnError:
+		return Promise.resolve(
+			spawnErrorResult(
 				'Could not resolve "agent-browser.exe". Install it with npm install -g agent-browser or set PI_AGENT_BROWSER_BIN to its absolute path.',
-		});
+				127,
+			),
+		);
 	}
 
 	const captureFailure = new AbortController();
@@ -262,11 +274,12 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		signals.push(options.signal);
 	}
 	if (timeoutMs > 0) {
-		signals.push(AbortSignal.timeout(timeoutMs));
+		signals.push(AbortSignal.timeout(Math.ceil(timeoutMs)));
 	}
 
-	return new Promise<RunProcessResult>((resolvePromise) => {
-		const child = spawn(binary, [...options.args], {
+	let child: ChildProcess;
+	try {
+		child = spawn(binary, [...options.args], {
 			cwd: spawnCwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
@@ -274,13 +287,27 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			signal: AbortSignal.any(signals),
 			killSignal: "SIGTERM",
 		});
+	} catch (error) {
+		return Promise.resolve(
+			spawnErrorResult(error instanceof Error ? error.message : String(error)),
+		);
+	}
 
+	return new Promise<RunProcessResult>((resolvePromise) => {
 		const stdout = new OutputCapture();
 		const stderr = new OutputCapture();
 		let settled = false;
 		let terminationCode: 1 | 124 | 130 | undefined;
 		let captureError: string | undefined;
 		let exitTimer: NodeJS.Timeout | undefined;
+		let killTimer: NodeJS.Timeout | undefined;
+
+		const clearKillTimer = () => {
+			if (killTimer) {
+				clearTimeout(killTimer);
+				killTimer = undefined;
+			}
+		};
 
 		const finish = (exitCode: number, spawnError = captureError) => {
 			if (settled) {
@@ -290,6 +317,7 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			if (exitTimer) {
 				clearTimeout(exitTimer);
 			}
+			clearKillTimer();
 			const aborted = terminationCode === 130;
 			const timedOut = terminationCode === 124;
 			let result: RunProcessResult;
@@ -315,10 +343,14 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 			resolvePromise(result);
 		};
 
-		for (const [pipe, capture] of [
+		const pipes = [
 			[child.stdout, stdout],
 			[child.stderr, stderr],
-		] as const) {
+		] as const;
+		for (const [pipe, capture] of pipes) {
+			if (pipe === null) {
+				continue;
+			}
 			pipe.on("data", (chunk: Buffer) => {
 				if (settled || captureError !== undefined) {
 					return;
@@ -333,18 +365,28 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 				}
 			});
 		}
-		child.stdin.on("error", () => {
-			// Ignore EPIPE if child closes stdin early.
-		});
-		child.stdin.end(options.stdin ?? "");
+		if (child.stdin !== null) {
+			child.stdin.on("error", () => {
+				// Ignore EPIPE if child closes stdin early.
+			});
+			child.stdin.end(options.stdin ?? "");
+		}
 
-		child.once("error", (error: NodeJS.ErrnoException) => {
+		child.on("error", (error: NodeJS.ErrnoException) => {
+			if (settled) {
+				return;
+			}
 			if (error.name === "AbortError") {
 				// Node sent SIGTERM, but the CLI may still be running. Only signal this child.
 				terminationCode ??= options.signal?.aborted === true ? 130 : 124;
-				const killTimer = setTimeout(() => child.kill("SIGKILL"), SIGTERM_GRACE_MS);
-				killTimer.unref();
-				child.once("exit", () => clearTimeout(killTimer));
+				if (killTimer === undefined && child.exitCode === null && child.signalCode === null) {
+					killTimer = setTimeout(() => {
+						if (child.exitCode === null && child.signalCode === null) {
+							child.kill("SIGKILL");
+						}
+					}, SIGTERM_GRACE_MS);
+					killTimer.unref();
+				}
 				return;
 			}
 			if (error.code === "ENOENT") {
@@ -362,10 +404,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 
 		child.once("exit", (code, sig) => {
+			clearKillTimer();
 			const resolvedCode = code ?? (sig !== null ? 128 : 1);
 			exitTimer = setTimeout(() => {
-				child.stdout.destroy();
-				child.stderr.destroy();
+				child.stdout?.destroy();
+				child.stderr?.destroy();
 				finish(resolvedCode);
 			}, EXIT_STDIO_GRACE_MS);
 			exitTimer.unref();

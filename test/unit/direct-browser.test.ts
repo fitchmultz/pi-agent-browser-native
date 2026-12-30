@@ -7,6 +7,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -24,7 +25,10 @@ import { darwinAuthWindowProbe } from "../../extensions/agent-browser/lib/darwin
 import {
 	buildDirectBrowserFlags,
 	readLiveProcessMarker,
+	resolveDirectBrowserExecutable,
 	startDirectHeadlessHost,
+	stopSharedHostLocked,
+	tryReleaseWindowlessDarwinAuthBrowser,
 } from "../../extensions/agent-browser/lib/direct-browser.js";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import {
@@ -1103,6 +1107,460 @@ setInterval(() => {}, 60_000);
 					// Already exited.
 				}
 			}
+		},
+	);
+
+	nodeIt(
+		"spawns detached browsers in caller cwd, keeps AbortError unwrapped despite stderr, escalates SIGKILL, preserves errors over cleanup failures, and decodes truncated UTF-8 stderr safely",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-d10-launch-"));
+			tempDirs.push(dir);
+			const callerCwd = join(dir, "caller-cwd");
+			const profileDir = join(dir, "profile");
+			mkdirSync(callerCwd, { recursive: true });
+			mkdirSync(profileDir, { recursive: true });
+
+			// 1. Caller cwd is honored by spawnDetachedBrowser.
+			const cwdOut = join(dir, "spawn-cwd.txt");
+			const cdp = await startMockCdpServer();
+			const logPath = join(dir, "cwd-chrome.log");
+			const cwdBrowser = makeFakeBrowser(dir, logPath, cdp.port);
+			appendFileSync(cwdBrowser, `fs.writeFileSync(${JSON.stringify(cwdOut)}, process.cwd());\n`);
+			const env = makeIsolatedTestEnv(dir, { PI_AGENT_BROWSER_PROFILE_ROOT: dir });
+			try {
+				const endpoint = await startDirectHeadlessHost({
+					executablePath: cwdBrowser,
+					profileDir,
+					cwd: callerCwd,
+					env,
+				});
+				assert.equal(endpoint.port, cdp.port);
+				assert.equal(realpathSync(readFileSync(cwdOut, "utf8")), realpathSync(callerCwd));
+			} finally {
+				await stopSharedHostLocked({
+					profileDir,
+					hostSession: "cwd-test",
+					cwd: callerCwd,
+					env,
+				}).catch(() => undefined);
+				killLoggedPids(logPath);
+			}
+
+			// 2. AbortError remains unwrapped even when browser writes stderr warnings, and SIGTERM-ignoring child is SIGKILLed.
+			const abortProfile = join(dir, "abort-profile");
+			mkdirSync(abortProfile, { recursive: true });
+			writeFileSync(join(abortProfile, "SingletonLock"), "not a symlink");
+			const stubbornPidFile = join(dir, "stubborn.pid");
+			const stubbornBrowser = join(dir, "stubborn-chrome");
+			writeFileSync(
+				stubbornBrowser,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+process.on("SIGTERM", () => {});
+process.stderr.write("noisy chrome warning before abort\\n");
+const tmp = ${JSON.stringify(`${stubbornPidFile}.tmp`)};
+fs.writeFileSync(tmp, String(process.pid));
+fs.renameSync(tmp, ${JSON.stringify(stubbornPidFile)});
+setInterval(() => {}, 60_000);
+`,
+				{ mode: 0o755 },
+			);
+			t.mock.property(browserTiming, "sigtermGraceMs", 150);
+			const ac = new AbortController();
+			const started = startDirectHeadlessHost({
+				executablePath: stubbornBrowser,
+				profileDir: abortProfile,
+				cwd: callerCwd,
+				env,
+				signal: ac.signal,
+			});
+			const settled = Promise.allSettled([started]);
+			let stubbornPid = 0;
+			try {
+				for (let i = 0; i < 100 && !existsSync(stubbornPidFile); i++) {
+					await sleep(25);
+				}
+				stubbornPid = Number(readFileSync(stubbornPidFile, "utf8").trim());
+				assert.ok(stubbornPid > 0);
+				await sleep(150);
+				ac.abort();
+				await assert.rejects(started, (error: unknown) => {
+					assert.ok(error instanceof Error);
+					assert.equal(error.name, "AbortError");
+					assert.equal(error.message.includes("Stderr:"), false);
+					return true;
+				});
+				assert.equal(probeProcess(stubbornPid), "dead", "stubborn child must be SIGKILLed");
+			} finally {
+				ac.abort();
+				await settled;
+				if (stubbornPid > 0) {
+					try {
+						process.kill(stubbornPid, "SIGKILL");
+					} catch {
+						// Already exited.
+					}
+				}
+			}
+
+			// 3. Multi-byte UTF-8 stderr truncated at 4096 bytes never emits U+FFFD, and cleanup errors never mask original launch error.
+			const utf8Profile = join(dir, "utf8-profile");
+			mkdirSync(utf8Profile, { recursive: true });
+			const utf8Browser = join(dir, "utf8-chrome");
+			writeFileSync(
+				utf8Browser,
+				`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const chunk = Buffer.from("€".repeat(600), "utf8");
+process.stderr.write(chunk.subarray(0, 1));
+process.stderr.write(chunk.subarray(1));
+process.stderr.write(Buffer.from("€".repeat(1200), "utf8"));
+// Corrupt .pi-host.json so cleanupFailedLaunch's readProcessMarker throws while launch fails.
+fs.writeFileSync(path.join(${JSON.stringify(utf8Profile)}, ".pi-host.json"), "{corrupt");
+setTimeout(() => process.exit(2), 15);
+`,
+				{ mode: 0o755 },
+			);
+			await assert.rejects(
+				startDirectHeadlessHost({
+					executablePath: utf8Browser,
+					profileDir: utf8Profile,
+					cwd: callerCwd,
+					env,
+				}),
+				(error: unknown) => {
+					assert.ok(error instanceof Error);
+					assert.match(
+						error.message,
+						/(?:exited immediately \(code 2\)|did not leave a live, verified profile owner|exited before DevToolsActivePort).*Stderr:/u,
+					);
+					assert.equal(
+						error.message.includes("Cannot verify shared browser process marker"),
+						false,
+					);
+					assert.equal(error.message.includes("\uFFFD"), false);
+					const stderrPart = error.message.split("Stderr: ")[1] ?? "";
+					assert.ok(stderrPart.startsWith("€€€"));
+					assert.ok(Buffer.byteLength(stderrPart, "utf8") <= 4096);
+					return true;
+				},
+			);
+		},
+	);
+
+	nodeIt(
+		"threads options.env into process inspection, fails fast on ownership mismatch in endpoint wait, forwards signal to CDP verify and Darwin release, and wraps malformed .pi-delegated.json",
+		{ skip: process.platform === "win32" },
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-d10-env-signal-"));
+			tempDirs.push(dir);
+			const psLog = join(dir, "custom-ps.log");
+			const fakeBinDir = join(dir, "fake-bin");
+			mkdirSync(fakeBinDir, { recursive: true });
+			const start = "Tue Jan  1 01:02:03 2030";
+			const profileDir = join(dir, "profile");
+			mkdirSync(profileDir, { recursive: true });
+			const cdp = await startMockCdpServer();
+			const logPath = join(dir, "browser.log");
+			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
+			writeFileSync(
+				join(fakeBinDir, "ps"),
+				`#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(psLog)}
+printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(fakeBrowser)} ${JSON.stringify(profileDir)}
+`,
+				{ mode: 0o755 },
+			);
+			const customEnv = makeIsolatedTestEnv(dir, {
+				PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			t.mock.property(process, "platform", "darwin");
+			try {
+				const endpoint = await startDirectHeadlessHost({
+					executablePath: fakeBrowser,
+					profileDir,
+					cwd: dir,
+					env: customEnv,
+				});
+				assert.equal(endpoint.port, cdp.port);
+				assert.equal(existsSync(psLog), true, "caller env PATH must be threaded to ps inspection");
+			} finally {
+				await stopSharedHostLocked({
+					profileDir,
+					hostSession: "env-test",
+					cwd: dir,
+					env: customEnv,
+				}).catch(() => undefined);
+				killLoggedPids(logPath);
+			}
+
+			// waitForDirectHostEndpoint fails immediately when ownership becomes "mismatch" instead of waiting 30s.
+			const mismatchProfile = join(dir, "mismatch-profile");
+			mkdirSync(mismatchProfile, { recursive: true });
+			const mismatchLog = join(dir, "mismatch.log");
+			const mismatchBrowser = makeFakeBrowser(dir, mismatchLog, cdp.port, 250);
+			const mismatchPs = join(dir, "mismatch-bin");
+			mkdirSync(mismatchPs, { recursive: true });
+			const psCountFile = join(dir, "mismatch-ps.count");
+			writeFileSync(
+				join(mismatchPs, "ps"),
+				`#!/bin/sh
+printf x >> ${JSON.stringify(psCountFile)}
+count=$(wc -c < ${JSON.stringify(psCountFile)})
+if [ "$count" -le 1 ]; then
+  printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(mismatchBrowser)} ${JSON.stringify(mismatchProfile)}
+else
+  printf '%s /usr/bin/unrelated --other\\n' '${start}'
+fi
+`,
+				{ mode: 0o755 },
+			);
+			const mismatchEnv = makeIsolatedTestEnv(dir, {
+				PATH: `${mismatchPs}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			const mismatchStart = Date.now();
+			try {
+				await assert.rejects(
+					startDirectHeadlessHost({
+						executablePath: mismatchBrowser,
+						profileDir: mismatchProfile,
+						cwd: dir,
+						env: mismatchEnv,
+					}),
+					/lost profile ownership/u,
+				);
+				assert.ok(
+					Date.now() - mismatchStart < 5_000,
+					"mismatch must fail immediately, not timeout",
+				);
+			} finally {
+				killLoggedPids(mismatchLog);
+			}
+
+			// waitForDirectHostEndpoint forwards options.signal to verifyBrowserEndpoint while CDP hangs.
+			const hangingServer = createServer(() => {
+				// Intentionally hang /json/version until aborted.
+			});
+			servers.push(hangingServer);
+			const hangPort = await listenOnLoopback(hangingServer);
+			const hangProfile = join(dir, "hang-profile");
+			mkdirSync(hangProfile, { recursive: true });
+			const hangLog = join(dir, "hang.log");
+			const hangBrowser = makeFakeBrowser(dir, hangLog, hangPort);
+			const hangPs = join(dir, "hang-bin");
+			mkdirSync(hangPs, { recursive: true });
+			writeFileSync(
+				join(hangPs, "ps"),
+				`#!/bin/sh
+printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(hangBrowser)} ${JSON.stringify(hangProfile)}
+`,
+				{ mode: 0o755 },
+			);
+			const hangEnv = makeIsolatedTestEnv(dir, {
+				PATH: `${hangPs}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			t.mock.property(browserTiming, "cdpProbeMs", 10_000);
+			const hangAc = new AbortController();
+			const hangStart = Date.now();
+			const hangPromise = startDirectHeadlessHost({
+				executablePath: hangBrowser,
+				profileDir: hangProfile,
+				cwd: dir,
+				env: hangEnv,
+				signal: hangAc.signal,
+			});
+			setTimeout(() => hangAc.abort(), 350);
+			try {
+				await assert.rejects(hangPromise, { name: "AbortError" });
+				assert.ok(Date.now() - hangStart < 4_000, "abort must cancel hanging CDP probe promptly");
+			} finally {
+				killLoggedPids(hangLog);
+			}
+
+			// tryReleaseWindowlessDarwinAuthBrowser forwards options.signal to terminateMarkedBrowser.
+			const releaseProfile = join(dir, "release-profile");
+			mkdirSync(releaseProfile, { recursive: true });
+			const authChild = spawn(
+				process.execPath,
+				[
+					"-e",
+					"process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 60_000);",
+				],
+				{ stdio: ["ignore", "pipe", "ignore"] },
+			);
+			const authPid = authChild.pid;
+			assert.ok(authPid !== undefined);
+			t.after(() => {
+				try {
+					authChild.kill("SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			});
+			await new Promise<void>((resolveReady, rejectReady) => {
+				authChild.once("error", rejectReady);
+				authChild.once("exit", () => rejectReady(new Error("authChild exited early")));
+				authChild.stdout.once("data", () => {
+					authChild.stdout.destroy();
+					resolveReady();
+				});
+			});
+			const releasePs = join(dir, "release-bin");
+			mkdirSync(releasePs, { recursive: true });
+			writeFileSync(
+				join(releasePs, "ps"),
+				`#!/bin/sh
+printf '%s /opt/chromium/chromium --user-data-dir=%s\\n' '${start}' ${JSON.stringify(releaseProfile)}
+`,
+				{ mode: 0o755 },
+			);
+			const releaseEnv = makeIsolatedTestEnv(dir, {
+				PATH: `${releasePs}:${process.env.PATH ?? ""}`,
+			});
+			t.mock.method(darwinAuthWindowProbe, "platform", () => "darwin");
+			t.mock.method(darwinAuthWindowProbe, "probe", async () => "none" as const);
+			t.mock.property(browserTiming, "authWindowGraceMs", 0);
+			const releaseAc = new AbortController();
+			setTimeout(() => releaseAc.abort(), 150);
+			const releaseStart = Date.now();
+			await assert.rejects(
+				tryReleaseWindowlessDarwinAuthBrowser({
+					profileDir: releaseProfile,
+					liveAuth: {
+						identity: "match",
+						pid: authPid,
+						creationTime: start,
+						launchedAt: 1,
+					},
+					env: releaseEnv,
+					stillRunningMessage: "still running",
+					signal: releaseAc.signal,
+				}),
+				{ name: "AbortError" },
+			);
+			assert.ok(Date.now() - releaseStart < 2_000, "abort must interrupt terminateMarkedBrowser");
+
+			// Malformed .pi-delegated.json wraps error with the file path.
+			const badDelegatedProfile = join(dir, "bad-delegated");
+			mkdirSync(badDelegatedProfile, { recursive: true });
+			const delegatedFile = join(badDelegatedProfile, ".pi-delegated.json");
+			writeFileSync(delegatedFile, "{not-valid-json");
+			await assert.rejects(
+				stopSharedHostLocked({
+					profileDir: badDelegatedProfile,
+					hostSession: "bad-del",
+					cwd: dir,
+					env: customEnv,
+				}),
+				(error: unknown) => {
+					assert.ok(error instanceof Error);
+					assert.ok(error.message.includes(delegatedFile));
+					return true;
+				},
+			);
+		},
+	);
+
+	nodeIt(
+		"deduplicates Linux container flags, falls back on empty macOS HOME, and trims executable paths including win32 env override",
+		(t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-d10-flags-exe-"));
+			tempDirs.push(dir);
+
+			// Linux container flag deduplication against AGENT_BROWSER_ARGS.
+			const platformMock = t.mock.property(process, "platform", "linux");
+			const linuxFlags = buildDirectBrowserFlags(
+				makeIsolatedTestEnv(dir, {
+					CI: "1",
+					AGENT_BROWSER_ARGS: "--no-sandbox,--disable-dev-shm-usage,--lang=en-US",
+				}),
+				dir,
+			);
+			assert.equal(linuxFlags.filter((f) => f === "--no-sandbox").length, 1);
+			assert.equal(linuxFlags.filter((f) => f === "--disable-dev-shm-usage").length, 1);
+			assert.ok(linuxFlags.includes("--lang=en-US"));
+
+			// macOS HOME="" falls back to real home instead of checking relative ./Library/Keychains.
+			platformMock.mock.restore();
+			const darwinMock = t.mock.property(process, "platform", "darwin");
+			const savedCwd = process.cwd();
+			mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+			process.chdir(dir);
+			try {
+				const emptyHomeFlags = buildDirectBrowserFlags(makeIsolatedTestEnv(dir, { HOME: "" }), dir);
+				const realHasKeychains = existsSync(join(process.env.HOME ?? "", "Library", "Keychains"));
+				assert.equal(emptyHomeFlags.includes("--use-mock-keychain"), !realHasKeychains);
+			} finally {
+				process.chdir(savedCwd);
+				darwinMock.mock.restore();
+			}
+
+			// Trimming config.executablePath and env.AGENT_BROWSER_EXECUTABLE_PATH on Unix.
+			if (process.platform !== "win32") {
+				const fakeBin = join(dir, "trimmed-chrome");
+				writeFileSync(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+				assert.equal(
+					resolveDirectBrowserExecutable(
+						{ mode: "shared", idleTimeoutMs: 0, executablePath: `  ${fakeBin}  ` },
+						makeIsolatedTestEnv(dir, {}),
+						dir,
+					),
+					fakeBin,
+				);
+				assert.equal(
+					resolveDirectBrowserExecutable(
+						{ mode: "shared", idleTimeoutMs: 0 },
+						makeIsolatedTestEnv(dir, { AGENT_BROWSER_EXECUTABLE_PATH: `  ${fakeBin}  ` }),
+						dir,
+					),
+					fakeBin,
+				);
+			}
+
+			// On win32, trimmed AGENT_BROWSER_EXECUTABLE_PATH is checked before deferring to upstreamExecutablePath.
+			const missingUpstream = join(dir, "missing-upstream.json");
+			const winExe = join(dir, "chrome.exe");
+			const header = Buffer.alloc(512);
+			header.write("MZ");
+			header.writeUInt32LE(64, 60);
+			header.write("PE\0\0", 64);
+			header.writeUInt16LE(0x8664, 68);
+			header.writeUInt16LE(1, 70);
+			header.writeUInt16LE(240, 84);
+			header.writeUInt16LE(2, 86);
+			header.writeUInt16LE(0x20b, 88);
+			writeFileSync(winExe, header);
+			const isRealWin32 = process.platform === "win32";
+			t.mock.property(process, "platform", "win32");
+			assert.equal(
+				resolveDirectBrowserExecutable(
+					{ mode: "shared", idleTimeoutMs: 0 },
+					makeIsolatedTestEnv(dir, {
+						AGENT_BROWSER_EXECUTABLE_PATH: `  ${winExe}  `,
+						AGENT_BROWSER_CONFIG: missingUpstream,
+					}),
+					dir,
+				),
+				isRealWin32 ? winExe : undefined,
+			);
+			// Whitespace-only AGENT_BROWSER_EXECUTABLE_PATH must defer to upstream config (and trigger strict lookup).
+			assert.throws(
+				() =>
+					resolveDirectBrowserExecutable(
+						{ mode: "shared", idleTimeoutMs: 0 },
+						makeIsolatedTestEnv(dir, {
+							AGENT_BROWSER_EXECUTABLE_PATH: "   ",
+							AGENT_BROWSER_CONFIG: missingUpstream,
+						}),
+						dir,
+					),
+				/Agent-browser config not found/u,
+			);
 		},
 	);
 });
