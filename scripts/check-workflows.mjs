@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { forEachChild, parse as parseShell } from "unbash";
 import { isAlias, isMap, isNode, isPair, isScalar, isSeq, LineCounter, parseDocument } from "yaml";
+import { hasActiveWaiver, resolveRepoRoot, STANDARDS_RECORD_PATH } from "./check-waivers.mjs";
 
 const WORKFLOW_FILE_RE = /\.ya?ml$/u;
 const SHA_PINNED_USES_RE =
 	/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$/u;
 const DOCKER_DIGEST_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/u;
 const FIRST_PARTY_WORKFLOW_RE =
-	/^fitchmultz\/\.github\/\.github\/workflows\/[A-Za-z0-9._-]+\.yml@main$/u;
+	/^fitchmultz\/\.github\/\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml@main$/u;
+const RELEASE_WAIVER = {
+	id: "first-party-release-workflow-main-ref",
+	rule: "agent-baseline/8-sha-pin-release-callers",
+};
 const IMAGE_DIGEST_RE = /^[^\s@]+@sha256:[0-9a-f]{64}$/u;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 const OS_PATTERNS = /** @type {const} */ ([
@@ -17,13 +22,12 @@ const OS_PATTERNS = /** @type {const} */ ([
 	["macos", /(?:^|[-_])(?:macos|darwin)(?:$|[-_])|^macos-/u],
 	["windows", /(?:^|[-_])windows(?:$|[-_])|^windows-/u],
 ]);
-const DOUBLE_SHELL_OPS = new Set(["&&", "||", "|&"]);
-const SHELL_REDIRECT_RE = /^(?:<<<|<<-?|<>|<&|>>|>\||>&|[<>]|&>>?)/u;
 const AGENT_BROWSER_SPEC_RE = /^agent-browser@.+$/u;
 
 const wordSet = (/** @type {string} */ s) => new Set(s.split(" "));
-const SHELL_KEYWORDS = wordSet("if then else elif do while until ! { } time");
 const INLINE_SHELLS = wordSet("sh bash dash zsh ash ksh");
+const WORKFLOW_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/gu;
+const EXPRESSION_PLACEHOLDER = "__gha_expr__";
 const NPM_INSTALL_SUBCOMMANDS = wordSet(
 	"ci clean-install ic install-clean cit clean-install-test install-ci-test install i in ins inst insta instal isnt isnta isntal isntall add",
 );
@@ -37,14 +41,10 @@ const ALLOWLISTED_AGENT_BROWSER_FLAGS = wordSet(
 /**
  * @typedef {{ valueFlags: ReadonlySet<string>; takesPositional: boolean; splitString?: boolean; abortFlags?: ReadonlySet<string> }} WrapperSpec
  * @typedef {{ filePath: string; line: number; message: string }} WorkflowFinding
- * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[] }} CheckContext
+ * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[]; workflowPermissions: unknown; workflowShell: string | undefined; releaseWaiver: boolean }} CheckContext
  * @typedef {{ rawValue: unknown; lineNode: unknown }} MapEntry
  * @typedef {{ rootDir: string | undefined; targets: string[]; help: boolean }} CliOptions
- * @typedef {{ script: string }} ShellInput
- * @typedef {{ args: string[]; stdin: ShellInput | undefined }} ShellCommand
- * @typedef {{ commands: ShellCommand[]; nestedScripts: string[] }} ShellScan
- * @typedef {{ delimiter: string; quoted: boolean; stripTabs: boolean; stdin: ShellInput | undefined }} HereDoc
- * @typedef {{ kind: "word"; text: string; quoted: boolean; end: number } | { kind: "redirect"; operator: string; end: number } | { kind: "separator"; ch: string; end: number } | { kind: "ignored"; end: number }} ShellToken
+ * @import { Command, SyntaxNode, Word, WordPart } from "unbash"
  */
 
 /** @type {ReadonlyMap<string, WrapperSpec>} */
@@ -150,14 +150,10 @@ function collectMapEntries(doc, map, visited = new Set()) {
 	return result;
 }
 
-/** @param {CheckContext} ctx @param {number} line @param {string} rawValue */
-function validateUses(ctx, line, rawValue) {
+/** @param {CheckContext} ctx @param {number} line @param {string} rawValue @param {Map<string, MapEntry>} [jobFields] */
+function validateUses(ctx, line, rawValue, jobFields) {
 	const value = rawValue.trim();
-	if (
-		value.length === 0 ||
-		(value.startsWith("./") && value.length > 2) ||
-		FIRST_PARTY_WORKFLOW_RE.test(value)
-	) {
+	if (value.length === 0 || (value.startsWith("./") && value.length > 2)) {
 		return;
 	}
 	if (value.startsWith("docker://")) {
@@ -170,13 +166,20 @@ function validateUses(ctx, line, rawValue) {
 		}
 		return;
 	}
-	if (!SHA_PINNED_USES_RE.test(value)) {
-		ctx.findings.push({
-			filePath: ctx.filePath,
-			line,
-			message: `Unpinned "uses: ${value}"; pin third-party actions to a full 40-char lowercase hex commit SHA, use a local "./..." workflow, or use an approved first-party "fitchmultz/.github/.github/workflows/<name>.yml@main" caller.`,
-		});
+	const mainCaller = jobFields !== undefined && FIRST_PARTY_WORKFLOW_RE.test(value);
+	if (
+		SHA_PINNED_USES_RE.test(value) ||
+		(mainCaller && (ctx.releaseWaiver || isReadOnlyCaller(ctx, jobFields)))
+	) {
+		return;
 	}
+	ctx.findings.push({
+		filePath: ctx.filePath,
+		line,
+		message: mainCaller
+			? `Pin "uses: ${value}" to a commit SHA or restore active waiver ${RELEASE_WAIVER.id} in ${STANDARDS_RECORD_PATH}.`
+			: `Unpinned "uses: ${value}"; pin to a full 40-char lowercase hex commit SHA or use a local "./..." workflow.`,
+	});
 }
 
 /** @param {CheckContext} ctx @param {number} line @param {string} key @param {string} rawValue */
@@ -232,317 +235,55 @@ function validateRunsOnSeq(ctx, line, seq) {
 	}
 }
 
-/** @param {string} script @param {number} openIndex */
-function readBalancedParen(script, openIndex) {
-	let depth = 1;
-	let i = openIndex + 1;
-	while (i < script.length && depth > 0) {
-		const ch = script[i] ?? "";
-		if (ch === "\\" && i + 1 < script.length) {
-			i += 2;
-		} else if (ch === "'") {
-			const close = script.indexOf("'", i + 1);
-			i = close === -1 ? script.length : close + 1;
-		} else if (ch === '"') {
-			i += 1;
-			while (i < script.length && script[i] !== '"') {
-				i += script[i] === "\\" ? 2 : 1;
-			}
-			i += 1;
-		} else {
-			if (ch === "(") {
-				depth += 1;
-			} else if (ch === ")") {
-				depth -= 1;
-			}
-			i += 1;
-		}
+/** @param {WordPart} part @returns {string} */
+function staticShellPart(part) {
+	if ("value" in part) {
+		return part.value;
 	}
-	const end = depth === 0 ? i - 1 : script.length - 1;
-	return { inner: script.slice(openIndex + 1, end), end };
+	if (part.type === "DoubleQuoted" || part.type === "LocaleString") {
+		return part.parts.map(staticShellPart).join("");
+	}
+	// The walk checks substitutions where they run, before their values reach an inner shell.
+	return "x";
 }
 
-/** @param {string} script @param {number} start @param {boolean} inDoubleQuote */
-function readBacktick(script, start, inDoubleQuote) {
-	let inner = "";
-	for (let i = start + 1; i < script.length; i += 1) {
-		const ch = script[i] ?? "";
-		if (ch === "\\" && i + 1 < script.length) {
-			const next = script[i + 1] ?? "";
-			const unescape =
-				next === "\\" || next === "$" || next === "`" || (inDoubleQuote && next === '"');
-			inner += unescape ? next : `\\${next}`;
-			i += 1;
-		} else if (ch === "`") {
-			return { inner, end: i };
-		} else {
-			inner += ch;
-		}
-	}
-	return { inner, end: script.length - 1 };
+/** @param {Word} word */
+function staticShellWord(word) {
+	return word.parts?.map(staticShellPart).join("") ?? word.value;
 }
 
-/** @param {string} script @param {number} i */
-function readDoubleQuoteEscape(script, i) {
-	const next = script[i + 1] ?? "";
-	if (next === "\n" || (next === "\r" && script[i + 2] === "\n")) {
-		return { chunk: "", step: next === "\r" ? 3 : 2 };
-	}
-	return { chunk: '"\\$`'.includes(next) ? next : `\\${next}`, step: 2 };
+/** @param {Command} command */
+function shellArgv(command) {
+	return command.name === undefined
+		? []
+		: [
+				staticShellWord(command.name),
+				...command.args.map((arg) => (arg.type === "Word" ? staticShellWord(arg) : arg.text)),
+			];
 }
 
-/** @param {string} script @param {number} open @param {ShellScan | undefined} scan @param {HereDoc[]} [docs] @returns {number} */
-function readShellGroup(script, open, scan, docs) {
-	if (script[open + 1] === "(") {
-		// Arithmetic shifts are not redirections.
-		const group = readBalancedParen(script, open + 1);
-		if (script[group.end + 1] === ")") {
-			if (scan !== undefined) {
-				scanExpansions(group.inner, scan);
-			}
-			return group.end + 2;
-		}
+/** @param {Command} command */
+function shellStdin(command) {
+	const input = command.redirects.findLast(({ descriptor, operator }) =>
+		descriptor === undefined
+			? operator.startsWith("<")
+			: descriptor.type === "FileDescriptor" && descriptor.value === 0,
+	);
+	if (input?.type === "HereString") {
+		return input.target === undefined ? undefined : `${staticShellWord(input.target)}\n`;
 	}
-	const { end, docs: pendingDocs } = parseShellScript(script, open + 1, scan);
-	// A subshell can close on the same line as a heredoc whose body follows it.
-	docs?.push(...pendingDocs);
-	return Math.min(end + 1, script.length);
-}
-
-/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {boolean} [inDoubleQuote] */
-function readShellExpansion(script, i, scan, inDoubleQuote = false) {
-	if (script[i] === "$" && script[i + 1] === "(") {
-		return readShellGroup(script, i + 1, scan);
+	if (input?.type !== "HereDoc") {
+		return;
 	}
-	if (script[i] === "`") {
-		const bt = readBacktick(script, i, inDoubleQuote);
-		scan?.nestedScripts.push(bt.inner);
-		return bt.end + 1;
-	}
-	return;
-}
-
-/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {boolean} maskExpansions @param {boolean} [inDoubleQuote] */
-function readExpandedPiece(script, i, scan, maskExpansions, inDoubleQuote = false) {
-	const expansionEnd = readShellExpansion(script, i, scan, inDoubleQuote);
-	const end = expansionEnd ?? i + 1;
-	return { text: maskExpansions && expansionEnd !== undefined ? "x" : script.slice(i, end), end };
-}
-
-/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @param {boolean} maskExpansions */
-function readDoubleQuoted(script, start, scan, maskExpansions) {
-	let text = "";
-	let i = start + 1;
-	while (i < script.length) {
-		const ch = script[i] ?? "";
-		if (ch === '"') {
-			return { text, end: i + 1 };
-		}
-		if (ch === "\\" && i + 1 < script.length) {
-			const esc = readDoubleQuoteEscape(script, i);
-			text += esc.chunk;
-			i += esc.step;
-		} else {
-			const piece = readExpandedPiece(script, i, scan, maskExpansions, true);
-			text += piece.text;
-			i = piece.end;
-		}
-	}
-	return { text, end: script.length };
-}
-
-/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @param {boolean} maskExpansions */
-function readShellWord(script, start, scan, maskExpansions) {
-	let text = "";
-	let quoted = false;
-	let i = start;
-	while (i < script.length) {
-		const ch = script.charAt(i);
-		if (" \t\r\n;|&<>()".includes(ch) || (ch === "#" && text === "" && !quoted)) {
-			break;
-		}
-		if (ch === "\\" && i + 1 < script.length) {
-			const esc = readDoubleQuoteEscape(script, i);
-			if (esc.chunk !== "") {
-				quoted = true;
-				text += script.charAt(i + 1);
-			}
-			i += esc.step;
-		} else if (ch === "'") {
-			quoted = true;
-			const close = script.indexOf("'", i + 1);
-			const end = close === -1 ? script.length : close;
-			text += script.slice(i + 1, end);
-			i = end + 1;
-		} else if (ch === '"') {
-			quoted = true;
-			const dq = readDoubleQuoted(script, i, scan, maskExpansions);
-			text += dq.text;
-			i = dq.end;
-		} else {
-			const piece = readExpandedPiece(script, i, scan, maskExpansions);
-			text += piece.text;
-			i = piece.end;
-		}
-	}
-	return { text, quoted, end: i };
-}
-
-/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {HereDoc[]} docs @param {boolean} maskExpansions @returns {ShellToken} */
-function readShellToken(script, i, scan, docs, maskExpansions) {
-	const ch = script.charAt(i);
-	const operator = "<>&".includes(ch) ? SHELL_REDIRECT_RE.exec(script.slice(i))?.[0] : undefined;
-	if (operator !== undefined) {
-		return { kind: "redirect", operator, end: i + operator.length };
-	}
-	if (" \t\r".includes(ch)) {
-		return { kind: "ignored", end: i + 1 };
-	}
-	if (ch === "#") {
-		const nl = script.indexOf("\n", i);
-		return { kind: "ignored", end: nl === -1 ? script.length : nl };
-	}
-	if (ch === "(") {
-		return { kind: "separator", ch, end: readShellGroup(script, i, scan, docs) };
-	}
-	if ("\n;|&)".includes(ch)) {
-		const step = DOUBLE_SHELL_OPS.has(script.slice(i, i + 2)) ? 2 : 1;
-		return { kind: "separator", ch, end: i + step };
-	}
-	const word = readShellWord(script, i, scan, maskExpansions);
-	return word.text === "" && !word.quoted
-		? { kind: "ignored", end: word.end }
-		: { kind: "word", ...word };
-}
-
-/** @param {string} script @param {ShellScan} scan */
-function scanExpansions(script, scan) {
-	let text = "";
-	for (let i = 0; i < script.length;) {
-		const next = script[i + 1];
-		if (script[i] === "\\" && next !== undefined && "\\$`".includes(next)) {
-			text += next;
-			i += 2;
-		} else {
-			const piece = readExpandedPiece(script, i, scan, true);
-			text += piece.text;
-			i = piece.end;
-		}
-	}
-	return text;
-}
-
-/** @param {string} script @param {number} start @param {HereDoc[]} docs @param {ShellScan | undefined} scan */
-function skipHereDocs(script, start, docs, scan) {
-	let i = start;
-	for (const { delimiter, quoted, stripTabs, stdin } of docs) {
-		const expandable = quoted ? undefined : scan;
-		let body = "";
-		let line = "";
-		while (i < script.length) {
-			const nl = script.indexOf("\n", i);
-			const end = nl === -1 ? script.length : nl;
-			line += script.slice(i, end);
-			i = end + 1;
-			// In an expanding body, an unescaped backslash joins physical lines before matching the delimiter.
-			if (!quoted && nl !== -1 && /(?:^|[^\\])(?:\\\\)*\\$/u.test(line)) {
-				line = line.slice(0, -1);
-				continue;
-			}
-			if (stripTabs) {
-				line = line.replace(/^\t+/u, "");
-			}
-			if (line === delimiter) {
-				break;
-			}
-			if (stdin !== undefined || expandable !== undefined) {
-				body += `${line}\n`;
-			}
-			line = "";
-		}
-		// The inner shell sees expansion results, not the outer substitution syntax.
-		const expanded = expandable === undefined ? body : scanExpansions(body, expandable);
-		if (stdin !== undefined) {
-			stdin.script = expanded;
-		}
-	}
-	return Math.min(i, script.length);
-}
-
-/** @param {string} text @param {boolean} quoted @param {string} next */
-function isRedirectFd(text, quoted, next) {
-	return !quoted && (next === "<" || next === ">") && /^[0-9]+$/u.test(text);
-}
-
-/** @param {ShellCommand} command @param {string} operator @param {number | undefined} fd @param {{ text: string; quoted: boolean }} word @param {HereDoc[]} docs */
-function attachRedirection(command, operator, fd, word, docs) {
-	const isStdin = fd === undefined ? operator.startsWith("<") : fd === 0;
-	if (operator === "<<" || operator === "<<-") {
-		const stdin = isStdin ? { script: "" } : undefined;
-		docs.push({ delimiter: word.text, quoted: word.quoted, stripTabs: operator === "<<-", stdin });
-		if (isStdin) {
-			command.stdin = stdin;
-		}
-	} else if (isStdin) {
-		command.stdin = operator === "<<<" ? { script: `${word.text}\n` } : undefined;
-	}
-}
-
-/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @returns {{ docs: HereDoc[]; end: number }} */
-function parseShellScript(script, start, scan) {
-	/** @type {HereDoc[]} */
-	const docs = [];
-	/** @type {ShellCommand} */
-	let command = { args: [], stdin: undefined };
-	/** @type {string | undefined} */
-	let redirect;
-	/** @type {number | undefined} */
-	let fd;
-	const flushCmd = () => {
-		if (command.args.length > 0) {
-			scan?.commands.push(command);
-		}
-		command = { args: [], stdin: undefined };
-		redirect = undefined;
-		fd = undefined;
-	};
-
-	let i = start;
-	while (i < script.length) {
-		const isHereDoc = redirect === "<<" || redirect === "<<-";
-		const token = readShellToken(script, i, isHereDoc ? undefined : scan, docs, redirect === "<<<");
-		i = token.end;
-		switch (token.kind) {
-			case "redirect":
-				redirect = token.operator;
-				break;
-			case "separator":
-				flushCmd();
-				if (token.ch === ")" && start > 0) {
-					return { docs, end: i - 1 };
-				}
-				if (token.ch === "\n") {
-					i = skipHereDocs(script, i, docs, scan);
-					docs.length = 0;
-				}
-				break;
-			case "word":
-				if (redirect !== undefined) {
-					attachRedirection(command, redirect, fd, token, docs);
-					redirect = undefined;
-					fd = undefined;
-				} else if (isRedirectFd(token.text, token.quoted, script.charAt(i))) {
-					fd = Number(token.text);
-				} else {
-					command.args.push(token.text);
-				}
-				break;
-			case "ignored":
-				break;
-		}
-	}
-	flushCmd();
-	return { docs, end: i };
+	const { body, delimiter, operator } = input;
+	const source =
+		delimiter?.quoted === true
+			? body.text
+			: (body.parts?.map(staticShellPart).join("") ??
+				body.text.replaceAll(/\\[\\$`\n]/gu, (escape) =>
+					escape === "\\\n" ? "" : escape.slice(1),
+				));
+	return operator === "<<-" ? source.replaceAll(/^\t+/gmu, "") : source;
 }
 
 /** @param {string} flag @param {string | undefined} nextArg */
@@ -582,7 +323,7 @@ function skipShellPrefixes(args, nested) {
 	let idx = 0;
 	while (idx < args.length) {
 		const word = args[idx] ?? "";
-		if (SHELL_KEYWORDS.has(word) || ENV_ASSIGNMENT_RE.test(word)) {
+		if (ENV_ASSIGNMENT_RE.test(word)) {
 			idx += 1;
 			continue;
 		}
@@ -596,6 +337,25 @@ function skipShellPrefixes(args, nested) {
 		}
 	}
 	return idx;
+}
+
+/** @param {string | undefined} shell */
+function isBashRun(shell) {
+	if (shell === undefined) {
+		return true; // Unspecified shells use Bash or sh on the supported CI hosts.
+	}
+	const templates = [shell.replaceAll(WORKFLOW_EXPRESSION_RE, EXPRESSION_PLACEHOLDER)];
+	for (const template of templates) {
+		const command = parseShell(template).commands[0]?.command;
+		if (command?.type === "Command") {
+			const args = shellArgv(command);
+			const interpreter = path.posix.basename(args[skipShellPrefixes(args, templates)] ?? "");
+			if (INLINE_SHELLS.has(interpreter) || interpreter.includes(EXPRESSION_PLACEHOLDER)) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /** @param {readonly string[]} args @param {number} start @param {string | undefined} stdin */
@@ -715,33 +475,30 @@ function checkNpmCommand(ctx, line, args, start) {
 	});
 }
 
-/** @param {CheckContext} ctx @param {number} line @param {string} script @param {number} [depth] */
-function scanShellScript(ctx, line, script, depth = 0) {
-	if (depth > 16) {
-		return;
-	}
-	/** @type {ShellScan} */
-	const scan = { commands: [], nestedScripts: [] };
-	parseShellScript(script, 0, scan);
-	const { commands, nestedScripts } = scan;
-	for (const { args, stdin } of commands) {
-		const start = skipShellPrefixes(args, nestedScripts);
-		if (start >= args.length) {
-			continue;
-		}
-		const cmd = args[start] ?? "";
-		const base = cmd.slice(cmd.lastIndexOf("/") + 1);
-		if (INLINE_SHELLS.has(base)) {
-			const inlineScript = extractInlineShellScript(args, start, stdin?.script);
-			if (inlineScript !== undefined) {
-				nestedScripts.push(inlineScript);
+/** @param {CheckContext} ctx @param {number} line @param {string} script */
+function scanShellScript(ctx, line, script) {
+	const scripts = [script];
+	/** @param {SyntaxNode} node */
+	function visit(node) {
+		if (node.type === "Command") {
+			const args = shellArgv(node);
+			const start = skipShellPrefixes(args, scripts);
+			const cmd = args[start] ?? "";
+			const base = cmd.slice(cmd.lastIndexOf("/") + 1);
+			if (INLINE_SHELLS.has(base)) {
+				const inline = extractInlineShellScript(args, start, shellStdin(node));
+				if (inline !== undefined) {
+					scripts.push(inline);
+				}
+			} else if (base === "npm") {
+				checkNpmCommand(ctx, line, args, start);
 			}
-		} else if (base === "npm") {
-			checkNpmCommand(ctx, line, args, start);
 		}
+		forEachChild(node, visit);
 	}
-	for (const nested of nestedScripts) {
-		scanShellScript(ctx, line, nested, depth + 1);
+	for (const source of scripts) {
+		// GitHub substitutes expressions before the shell parses the script.
+		visit(parseShell(source.replaceAll(WORKFLOW_EXPRESSION_RE, EXPRESSION_PLACEHOLDER)));
 	}
 }
 
@@ -778,8 +535,19 @@ function checkRunsOn(ctx, runsOnEntry, fallbackLine) {
 	}
 }
 
-/** @param {CheckContext} ctx @param {unknown} stepItem @param {number} fallbackLine */
-function checkStep(ctx, stepItem, fallbackLine) {
+/** @param {import("yaml").Document} doc @param {Map<string, MapEntry> | undefined} fields */
+function defaultRunShell(doc, fields) {
+	const defaults = resolveNode(doc, fields?.get("defaults")?.rawValue);
+	const run = isMap(defaults)
+		? resolveNode(doc, collectMapEntries(doc, defaults).get("run")?.rawValue)
+		: undefined;
+	return isMap(run)
+		? readScalarString(doc, collectMapEntries(doc, run).get("shell")?.rawValue)
+		: undefined;
+}
+
+/** @param {CheckContext} ctx @param {unknown} stepItem @param {number} fallbackLine @param {string | undefined} defaultShell */
+function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	const stepLine = nodeLine(stepItem, ctx.lineCounter, fallbackLine);
 	const stepMap = resolveNode(ctx.doc, stepItem);
 	if (!isMap(stepMap)) {
@@ -793,9 +561,33 @@ function checkStep(ctx, stepItem, fallbackLine) {
 	}
 	const run = fields.get("run");
 	const runVal = run === undefined ? undefined : readScalarString(ctx.doc, run.rawValue);
-	if (run !== undefined && runVal !== undefined) {
+	const shell = readScalarString(ctx.doc, fields.get("shell")?.rawValue) ?? defaultShell;
+	if (run !== undefined && runVal !== undefined && isBashRun(shell)) {
 		scanShellScript(ctx, nodeLine(run.lineNode, ctx.lineCounter, stepLine), runVal);
 	}
+}
+
+/** @param {CheckContext} ctx @param {Map<string, MapEntry>} fields */
+function isReadOnlyCaller(ctx, fields) {
+	const secrets = resolveNode(ctx.doc, fields.get("secrets")?.rawValue);
+	if (secrets !== undefined && (!isMap(secrets) || collectMapEntries(ctx.doc, secrets).size > 0)) {
+		return false;
+	}
+	const permissions = resolveNode(
+		ctx.doc,
+		fields.get("permissions")?.rawValue ?? ctx.workflowPermissions,
+	);
+	// An unspecified token can inherit write permissions from the repository.
+	return (
+		readScalarString(ctx.doc, permissions) === "read-all" ||
+		(isMap(permissions) &&
+			collectMapEntries(ctx.doc, permissions)
+				.values()
+				.every(({ rawValue }) => {
+					const value = readScalarString(ctx.doc, rawValue);
+					return value === "read" || value === "none";
+				}))
+	);
 }
 
 /** @param {CheckContext} ctx @param {MapEntry} jobEntry */
@@ -807,9 +599,9 @@ function checkJob(ctx, jobEntry) {
 	}
 	const fields = collectMapEntries(ctx.doc, jobMap);
 	const uses = fields.get("uses");
-	const usesVal = uses === undefined ? undefined : readScalarString(ctx.doc, uses.rawValue);
+	const usesVal = readScalarString(ctx.doc, uses?.rawValue);
 	if (uses !== undefined && usesVal !== undefined) {
-		validateUses(ctx, nodeLine(uses.lineNode, ctx.lineCounter, jobLine), usesVal);
+		validateUses(ctx, nodeLine(uses.lineNode, ctx.lineCounter, jobLine), usesVal, fields);
 	}
 	const container = fields.get("container");
 	if (container !== undefined) {
@@ -829,14 +621,15 @@ function checkJob(ctx, jobEntry) {
 	const steps = fields.get("steps");
 	const stepsSeq = steps === undefined ? undefined : resolveNode(ctx.doc, steps.rawValue);
 	if (isSeq(stepsSeq)) {
+		const defaultShell = defaultRunShell(ctx.doc, fields) ?? ctx.workflowShell;
 		for (const stepItem of stepsSeq.items) {
-			checkStep(ctx, stepItem, jobLine);
+			checkStep(ctx, stepItem, jobLine, defaultShell);
 		}
 	}
 }
 
-/** @param {string} filePath @param {string} source @returns {WorkflowFinding[]} */
-export function checkWorkflowSource(filePath, source) {
+/** @param {string} filePath @param {string} source @param {unknown} [record] @returns {WorkflowFinding[]} */
+export function checkWorkflowSource(filePath, source, record) {
 	const normalizedPath = filePath.replaceAll("\\", "/");
 	const lineCounter = new LineCounter();
 	const doc = parseDocument(source, { lineCounter, merge: true });
@@ -854,13 +647,21 @@ export function checkWorkflowSource(filePath, source) {
 		return findings;
 	}
 	const root = resolveNode(doc, doc.contents);
-	const jobsEntry = isMap(root) ? collectMapEntries(doc, root).get("jobs") : undefined;
-	const jobsNode = jobsEntry === undefined ? undefined : resolveNode(doc, jobsEntry.rawValue);
+	const fields = isMap(root) ? collectMapEntries(doc, root) : undefined;
+	const jobsNode = resolveNode(doc, fields?.get("jobs")?.rawValue);
 	if (!isMap(jobsNode)) {
 		return findings;
 	}
 	/** @type {CheckContext} */
-	const ctx = { filePath: normalizedPath, doc, lineCounter, findings };
+	const ctx = {
+		filePath: normalizedPath,
+		doc,
+		lineCounter,
+		findings,
+		workflowPermissions: fields?.get("permissions")?.rawValue,
+		workflowShell: defaultRunShell(doc, fields),
+		releaseWaiver: hasActiveWaiver(record, RELEASE_WAIVER, normalizedPath),
+	};
 	for (const jobEntry of collectMapEntries(doc, jobsNode).values()) {
 		checkJob(ctx, jobEntry);
 	}
@@ -924,17 +725,6 @@ function resolveWorkflowTargets(repoRoot, targets) {
 	return files;
 }
 
-/** @param {string | undefined} rootOverride */
-function resolveRepoRoot(rootOverride) {
-	if (rootOverride !== undefined) {
-		return path.resolve(rootOverride);
-	}
-	const gitRoot = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
-	return gitRoot.status === 0 && gitRoot.stdout.trim().length > 0
-		? path.resolve(gitRoot.stdout.trim())
-		: process.cwd();
-}
-
 /** @param {readonly string[]} argv */
 function main(argv) {
 	const { options, errors } = parseCliArgs(argv);
@@ -947,9 +737,13 @@ function main(argv) {
 		return 1;
 	}
 	const repoRoot = resolveRepoRoot(options.rootDir);
+	const recordPath = path.join(repoRoot, STANDARDS_RECORD_PATH);
+	/** @type {unknown} */
+	let record;
 	let files;
 	try {
 		files = resolveWorkflowTargets(repoRoot, options.targets);
+		record = existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, "utf8")) : undefined;
 	} catch (error) {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
 		return 1;
@@ -957,8 +751,8 @@ function main(argv) {
 	/** @type {WorkflowFinding[]} */
 	const findings = [];
 	for (const file of files) {
-		const rel = path.relative(repoRoot, file);
-		findings.push(...checkWorkflowSource(rel.length > 0 ? rel : file, readFileSync(file, "utf8")));
+		const source = readFileSync(file, "utf8");
+		findings.push(...checkWorkflowSource(path.relative(repoRoot, file), source, record));
 	}
 	for (const f of findings) {
 		process.stderr.write(`${f.filePath}:${String(f.line)}: ${f.message}\n`);

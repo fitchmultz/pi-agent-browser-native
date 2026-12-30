@@ -63,7 +63,7 @@ if (hostFlavor === "fork") {
 		"official host provenance differs from candidate preparation",
 	);
 }
-const selected = hosts.selectDevelopmentHost(source, host, env);
+const selected = await hosts.selectDevelopmentHost(source, host, env);
 const executablePath = process.env["AGENT_BROWSER_EXECUTABLE_PATH"];
 const runtime = {
 	...env,

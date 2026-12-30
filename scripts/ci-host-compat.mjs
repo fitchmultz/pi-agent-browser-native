@@ -58,7 +58,7 @@ try {
 		flavor === "fork" ? resolve(hostTarget) : hostTarget,
 		env,
 	);
-	const selected = hosts.selectDevelopmentHost(source, host, env);
+	const selected = await hosts.selectDevelopmentHost(source, host, env);
 	const receipt = { flavor, provenance: host.provenance, ...selected };
 	console.log(JSON.stringify(receipt));
 	const envEvidence = process.env["PI_COMPAT_EVIDENCE_DIR"];

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+export const STANDARDS_RECORD_PATH = ".fitchhub/standards-record.json";
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const VERSION_RE = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u;
 const WAIVER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
@@ -191,7 +192,7 @@ function parseArgs(argv) {
  * @param {string | undefined} rootDir
  * @returns {string}
  */
-function resolveRepoRoot(rootDir) {
+export function resolveRepoRoot(rootDir) {
 	if (rootDir !== undefined) {
 		return path.resolve(rootDir);
 	}
@@ -370,6 +371,31 @@ function validateWaiverFields(entry, label, seenIds, errors) {
 	return { id, scope, ...lifecycle };
 }
 
+/** @param {unknown} record @param {{ id: string; rule: string }} target @param {string} filePath */
+export function hasActiveWaiver(record, target, filePath) {
+	if (!isRecord(record) || !isUnknownArray(record["waivers"])) {
+		return false;
+	}
+	const today = new Date().toISOString().slice(0, 10);
+	return record["waivers"].some((entry) => {
+		if (!isRecord(entry) || entry["id"] !== target.id || entry["rule"] !== target.rule) {
+			return false;
+		}
+		/** @type {string[]} */
+		const errors = [];
+		const { scope, expiresOn } = validateWaiverFields(entry, target.id, new Set(), errors);
+		const approvedAt = entry["approvedAt"];
+		return (
+			errors.length === 0 &&
+			scope !== undefined &&
+			scopeMatchesTracked(scope, [filePath]) &&
+			typeof approvedAt === "string" &&
+			approvedAt <= today &&
+			(expiresOn === undefined || expiresOn >= today)
+		);
+	});
+}
+
 /**
  * @param {unknown} rawWaivers
  * @param {string} repoRoot
@@ -518,7 +544,7 @@ function main() {
 	const recordPath =
 		options.filePath !== undefined
 			? path.resolve(options.filePath)
-			: path.join(repoRoot, ".fitchhub", "standards-record.json");
+			: path.join(repoRoot, STANDARDS_RECORD_PATH);
 
 	/** @type {unknown} */
 	let parsed;
@@ -560,4 +586,6 @@ function main() {
 	return 0;
 }
 
-process.exitCode = main();
+if (import.meta.main) {
+	process.exitCode = main();
+}

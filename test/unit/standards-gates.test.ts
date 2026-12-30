@@ -283,6 +283,7 @@ await describe("standards gate scripts", async () => {
 			const validWorkflow = [
 				"name: CI",
 				"on: push",
+				"permissions: { contents: read }",
 				"jobs:",
 				"  local-call:",
 				"    uses: ./local.yml",
@@ -306,6 +307,51 @@ await describe("standards gate scripts", async () => {
 			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
 			assert.equal(result.status, 0, result.stderr);
 			assert.equal(result.stderr, "");
+		});
+
+		await it("requires an active waiver for privileged and secret-bearing first-party workflow callers", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-waiver-"));
+			const workflowPath = ".github/workflows/release.yml";
+			const recordPath = ".fitchhub/standards-record.json";
+			const workflow = [
+				"permissions: { contents: read }",
+				"jobs:",
+				"  publish:",
+				"    permissions: { contents: write }",
+				"    uses: fitchmultz/.github/.github/workflows/publish.yml@main",
+				"  attest:",
+				"    secrets: inherit",
+				"    uses: fitchmultz/.github/.github/workflows/attest.yml@main",
+				"",
+			].join("\n");
+			writeRepoFile(dir.path, workflowPath, workflow);
+			const waiver = createWaiver({
+				id: "first-party-release-workflow-main-ref",
+				rule: "agent-baseline/8-sha-pin-release-callers",
+				scope: ".github/workflows",
+				expiresOn: undefined,
+			});
+
+			for (const waivers of [
+				undefined,
+				[],
+				[{ ...waiver, scope: ".github/workflows/other.yml" }],
+				[{ ...waiver, expiresOn: "2026-01-01" }],
+				[{ ...waiver, approvedAt: "2999-01-01" }],
+				[waiver],
+			]) {
+				if (waivers !== undefined) {
+					writeRepoFile(dir.path, recordPath, buildStandardsRecord(waivers));
+				}
+				const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+				if (waivers?.[0] === waiver) {
+					assert.equal(result.status, 0, result.stderr);
+				} else {
+					assert.equal(result.status, 1, result.stderr);
+					assert.match(result.stderr, /release\.yml:5: .*first-party-release-workflow-main-ref/u);
+					assert.match(result.stderr, /release\.yml:8: .*first-party-release-workflow-main-ref/u);
+				}
+			}
 		});
 
 		await it("rejects unpinned actions, unpinned containers, conflicting cross-OS runs-on, unsafe npm installs, and YAML/shell obfuscations", () => {
@@ -405,6 +451,9 @@ await describe("standards gate scripts", async () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-redirections-"));
 			const relPath = ".github/workflows/ci.yml";
 			const safe = [
+				"case mode in mode) env MODE=test timeout 10 command npm ci --ignore-scripts ;; esac",
+				"printf '%s' <(npm ci --ignore-scripts)",
+				"bash -c \"printf '%s' '\\$(npm ci)'\"",
 				"cat <<'EOF'\nnpm ci\n$(npm ci)\nEOF",
 				"cat <<EOF\nnpm ci\nEOF",
 				"cat <<- 'EOF'\n\tnpm ci\n\tEOF",
@@ -425,9 +474,14 @@ await describe("standards gate scripts", async () => {
 				"bash <<'EOF' </dev/null\nnpm ci\nEOF",
 				"bash <<'EOF' <<< 'printf data'\nnpm ci\nEOF",
 				"cat <<'DATA'; bash <<'SCRIPT'\nnpm ci\nDATA\nnpm ci --ignore-scripts\nSCRIPT",
+				"bash <<'IGNORED' <<'SCRIPT'\nnpm ci\nIGNORED\nnpm ci --ignore-scripts\nSCRIPT",
 				'bash <<EOF\necho "\\\\\\$(npm ci)"\nEOF',
 			];
 			const unsafe = [
+				"case mode in mode) env MODE=test timeout 10 command npm ci ;; esac",
+				"printf '%s' <(npm ci)",
+				"$'n\\x70m' ci",
+				'bash -c "echo $(npm ci)"',
 				"bash -s <<'EOF'\nnpm ci\nEOF",
 				"sh <<'EOF'\nnpm ci\nEOF",
 				"sh -eu <<'EOF'\nnpm ci\nEOF",
@@ -482,6 +536,47 @@ await describe("standards gate scripts", async () => {
 					}
 				}
 			}
+		});
+
+		await it("uses step and job shell overrides before workflow defaults and resolves wrapped interpreters", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-shell-"));
+			const workflowPath = ".github/workflows/ci.yml";
+			const workflow = [
+				"defaults: { run: { shell: python } }",
+				"jobs:",
+				"  python:",
+				"    runs-on: ubuntu-latest",
+				"    steps:",
+				'      - run: print("$(npm ci)")',
+				"      - shell: bash",
+				"        run: npm ci",
+				"  bash:",
+				"    runs-on: ubuntu-latest",
+				"    defaults: { run: { shell: bash } }",
+				"    steps:",
+				"      - run: npm ci",
+				"      - shell: python",
+				'        run: print("$(npm ci)")',
+				"      - shell: /usr/bin/env bash {0}",
+				"        run: npm ci",
+				"      - shell: /usr/bin/env node {0}",
+				"        run: |",
+				"          /*",
+				"          npm ci",
+				"          */",
+				"",
+			].join("\n");
+			writeRepoFile(dir.path, workflowPath, workflow);
+
+			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1);
+			assert.deepEqual(
+				result.stderr
+					.trim()
+					.split("\n")
+					.map((finding) => finding.split(": ", 1)[0]),
+				[`${workflowPath}:8`, `${workflowPath}:13`, `${workflowPath}:17`],
+			);
 		});
 	});
 
