@@ -49,6 +49,7 @@ const REQUIRED_PACKED_FILES = [
 	"scripts/agent-browser-target.mjs",
 	"scripts/windows-paths.mjs",
 	"README.md",
+	"CHANGELOG.md",
 	"LICENSE",
 ];
 
@@ -109,6 +110,74 @@ function listTarballEntries(tarball) {
 		.filter((line) => line.length > 0);
 }
 
+/** @param {readonly (string | undefined)[]} entries */
+function joinPathEntries(entries) {
+	return entries
+		.flatMap((entry) => (entry ?? "").split(delimiter))
+		.filter((entry) => entry.length > 0)
+		.join(delimiter);
+}
+
+/** @param {string} consumerDir */
+function verifyPackedDurableDeclarations(consumerDir) {
+	const tsManifest = findPackageJSON("typescript", import.meta.url);
+	assert.ok(tsManifest !== undefined, "Test host must have typescript installed");
+	const nodeTypesManifest = findPackageJSON("@types/node", import.meta.url);
+	assert.ok(nodeTypesManifest !== undefined, "Test host must have @types/node installed");
+	const tscBin = join(dirname(tsManifest), "bin", "tsc");
+	const typeRoots = [dirname(dirname(nodeTypesManifest))];
+	const entryPath = join(consumerDir, "durable-types-check.mts");
+	const tsconfigPath = join(consumerDir, "tsconfig.durable-check.json");
+	writeFileSync(
+		entryPath,
+		`import {
+	createAgentBrowserDurableExtension,
+	type AgentBrowserDurableExtension,
+	type AgentBrowserDurableOptions,
+} from "pi-agent-browser-native/durable";
+
+const options: AgentBrowserDurableOptions = {
+	sessionId: "pkg-durable-types",
+};
+const extension: AgentBrowserDurableExtension = createAgentBrowserDurableExtension(options);
+void extension;
+`,
+	);
+	writeFileSync(
+		tsconfigPath,
+		JSON.stringify(
+			{
+				compilerOptions: {
+					target: "ES2024",
+					lib: ["ES2024", "ES2025.Promise", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+					module: "NodeNext",
+					moduleResolution: "NodeNext",
+					strict: true,
+					exactOptionalPropertyTypes: true,
+					noUncheckedIndexedAccess: true,
+					noUncheckedSideEffectImports: true,
+					skipLibCheck: false,
+					noEmit: true,
+					typeRoots,
+					types: ["node"],
+				},
+				files: ["durable-types-check.mts"],
+			},
+			null,
+			2,
+		),
+	);
+	try {
+		execFileSync(process.execPath, [tscBin, "-p", tsconfigPath, "--noEmit"], {
+			cwd: consumerDir,
+			encoding: "utf8",
+		});
+	} finally {
+		rmSync(entryPath, { force: true });
+		rmSync(tsconfigPath, { force: true });
+	}
+}
+
 /** @param {string} consumerDir
  * @param {string} tarball
  * @param {{ readonly omitPeers?: boolean }} [options]
@@ -130,7 +199,18 @@ function installConsumer(consumerDir, tarball, options = {}) {
 		"--ignore-scripts",
 		"--no-audit",
 		"--no-fund",
+		"--cache",
+		join(consumerDir, ".npm-cache"),
 	]);
+
+	const topLevelModules = readdirSync(join(consumerDir, "node_modules")).filter(
+		(entry) => !entry.startsWith("."),
+	);
+	assert.equal(
+		topLevelModules.join(","),
+		"pi-agent-browser-native",
+		`Expected isolated node_modules to contain only pi-agent-browser-native, got: ${topLevelModules.join(", ")}`,
+	);
 
 	const installedPkgDir = join(consumerDir, "node_modules", "pi-agent-browser-native");
 	/** @type {unknown} */
@@ -141,6 +221,11 @@ function installConsumer(consumerDir, tarball, options = {}) {
 	);
 
 	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
+	const readme = readFileSync(join(installedPkgDir, "README.md"), "utf8");
+	assert.ok(
+		readme.includes("## Install and start"),
+		'Packed README.md must retain the "## Install and start" heading',
+	);
 	return installedPkgDir;
 }
 
@@ -152,6 +237,7 @@ function runPackagedDurableSmoke(workDir, tarball) {
 	// Install with normal npm peer semantics (no --omit=peer / --legacy-peer-deps) to prove
 	// optional peerDependencies are never pulled in automatically.
 	const installedPkgDir = installConsumer(consumerDir, tarball, { omitPeers: false });
+	verifyPackedDurableDeclarations(consumerDir);
 	const fromDurable = createRequire(join(installedPkgDir, "dist/durable/index.js"));
 	for (const peer of [
 		"typebox",
@@ -200,7 +286,7 @@ try {
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
 			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
 		},
 	});
@@ -295,7 +381,7 @@ console.log("✓ Packaged Roam contract loaded and server, worker, and web facet
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
 			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
 		},
 	});
@@ -353,7 +439,7 @@ function runPackagedPiSmoke(workDir, tarball) {
 					TMPDIR: home,
 					TEMP: home,
 					TMP: home,
-					PATH: [fakeBinDir, dirname(process.execPath), process.env.PATH].join(delimiter),
+					PATH: joinPathEntries([fakeBinDir, dirname(process.execPath), process.env.PATH]),
 					PI_OFFLINE: "1",
 					EXA_API_KEY: "packaged-smoke",
 					// Windows does not run shebangs. Use Node for the --version round trip.
@@ -382,6 +468,7 @@ async function smokeConsumer() {
 		additionalExtensionPaths: [installedPkgDir],
 	});
 	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir,
@@ -395,6 +482,7 @@ async function smokeConsumer() {
 		const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
 		assert.ok(active, "Packaged agent_browser tool was not active");
 		const result = await active.execute("pkg-smoke-1", { args: ["--version"] });
+		assert.notEqual(result.isError, true, JSON.stringify(result));
 		const text = result.content
 			.filter((b) => b.type === "text")
 			.map((b) => b.text)
@@ -412,6 +500,7 @@ async function smokeConsumer() {
 		);
 		try {
 			const found = await search.execute("pkg-smoke-2", { query: "smoke", searchType: "auto" });
+			assert.notEqual(found.isError, true, JSON.stringify(found));
 			assert.equal(request.mock.callCount(), 1);
 			assert.partialDeepStrictEqual(found.structuredContent, {
 				ok: true,
@@ -430,6 +519,16 @@ async function smokeConsumer() {
 		assert.ok(
 			cliHelp.includes("pi-agent-browser (config & shared-auth CLI)"),
 			`Expected config-cli --help output, got: ${cliHelp}`,
+		);
+
+		const doctorHelp = execFileSync(
+			process.execPath,
+			[join(installedPkgDir, "scripts", "doctor.mjs"), "--help"],
+			{ cwd, encoding: "utf8" },
+		);
+		assert.ok(
+			doctorHelp.includes("pi-agent-browser-doctor"),
+			`Expected doctor --help output, got: ${doctorHelp}`,
 		);
 	} finally {
 		await Promise.try(() => session.dispose());

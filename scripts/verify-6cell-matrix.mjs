@@ -18,7 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -63,16 +63,29 @@ function manifest(path) {
 /** @param {string} directory @param {string[]} args */
 function npm(directory, args) {
 	const cli = process.env.npm_execpath;
+	const hasCli = cli !== undefined && cli.length > 0;
 	const env = Object.fromEntries(
 		Object.entries(process.env).filter(
 			([key]) => !/^npm_config_(?:omit|legacy_peer_deps)$/iu.test(key),
 		),
 	);
-	execFileSync(
-		cli === undefined ? "npm" : process.execPath,
-		cli === undefined ? args : [cli, ...args],
-		{ cwd: directory, env },
-	);
+	try {
+		execFileSync(hasCli ? process.execPath : "npm", hasCli ? [cli, ...args] : args, {
+			cwd: directory,
+			env,
+			encoding: "utf8",
+		});
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			"stderr" in error &&
+			typeof error.stderr === "string" &&
+			error.stderr.trim().length > 0
+		) {
+			throw new Error(`${error.message}\n${error.stderr.trim()}`, { cause: error });
+		}
+		throw error;
+	}
 }
 
 /** @param {string} directory */
@@ -135,13 +148,23 @@ function candidates(fitch) {
 		return [root];
 	}
 	const releases = join(homedir(), ".local/share/pi-fork/releases");
-	const builds = existsSync(releases)
-		? readdirSync(releases).map((dir) => join(releases, dir))
-		: [];
-	return [
-		resolve(root, "..", "pi-fork"),
-		...builds.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs),
-	];
+	/** @type {{ path: string; mtimeMs: number }[]} */
+	const builds = [];
+	if (existsSync(releases)) {
+		for (const entry of readdirSync(releases)) {
+			const path = join(releases, entry);
+			try {
+				const stats = statSync(path);
+				if (stats.isDirectory()) {
+					builds.push({ path, mtimeMs: stats.mtimeMs });
+				}
+			} catch {
+				// Ignore dangling symlinks or entries removed during scan.
+			}
+		}
+	}
+	builds.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	return [resolve(root, "..", "pi-fork"), ...builds.map((entry) => entry.path)];
 }
 
 /** @param {string} dir @param {string} runtime */
@@ -170,6 +193,56 @@ function layouts(dir, runtime) {
 	];
 }
 
+/**
+ * @typedef {{
+ *   path: string;
+ *   agent: string;
+ *   peers: Record<string, string>;
+ *   unpacked: boolean;
+ * }} HostLayout
+ */
+
+/** @param {HostLayout} layout
+ * @param {{
+ *   name: string;
+ *   entry: string;
+ *   fitch: boolean;
+ *   expectedVersion: string | undefined;
+ *   repository: RegExp;
+ *   mismatches: string[];
+ * }} criteria
+ */
+function matchHostLayout(layout, criteria) {
+	const { path, unpacked, peers } = layout;
+	if ((criteria.fitch && unpacked) || !existsSync(join(path, criteria.entry))) {
+		return;
+	}
+	const { name: actual, version, repository: url } = manifest(path);
+	if (
+		actual !== `${scope}/${criteria.name}` ||
+		(criteria.expectedVersion !== undefined && version !== criteria.expectedVersion)
+	) {
+		criteria.mismatches.push(`${path}: found ${String(actual)}@${version}`);
+		return;
+	}
+	const agent = join(layout.agent, "dist/core/agent-session.js");
+	if (
+		!criteria.repository.test(url) ||
+		(existsSync(agent) &&
+			readFileSync(agent, "utf8").includes("restoredFromWorkingSession") !== criteria.fitch)
+	) {
+		criteria.mismatches.push(`${path}: wrong Pi family (repository: ${url})`);
+		return;
+	}
+	return {
+		peers,
+		name: criteria.name,
+		unpacked,
+		hostPath: realpathSync(path),
+		hostVersion: version,
+	};
+}
+
 /** @param {string} runtime @param {boolean} fitch */
 function locate(runtime, fitch) {
 	/** @type {unknown} */
@@ -181,32 +254,27 @@ function locate(runtime, fitch) {
 	assert.ok(typeof official === "string");
 	const name = `pi-${runtime}`;
 	const entry = runtime === "roam" ? "dist/pi-roam.js" : "dist/index.js";
+	const officialOverride = !fitch && (process.env.PI_MATRIX_OFFICIAL_DIR?.length ?? 0) > 0;
 	const paths = candidates(fitch);
 	const repository = fitch
 		? /github\.com[/:]fitchmultz\/pi(?:\.git)?\/?$/u
 		: /github\.com[/:]earendil-works\/pi(?:\.git)?\/?$/u;
+	/** @type {string[]} */
 	const mismatches = [];
+	const criteria = {
+		name,
+		entry,
+		fitch,
+		expectedVersion: fitch || officialOverride ? undefined : official,
+		repository,
+		mismatches,
+	};
 	for (const dir of paths) {
 		for (const layout of layouts(dir, runtime)) {
-			const { path, unpacked, peers } = layout;
-			if ((fitch && unpacked) || !existsSync(join(path, entry))) {
-				continue;
+			const matched = matchHostLayout(layout, criteria);
+			if (matched !== undefined) {
+				return matched;
 			}
-			const { name: actual, version, repository: url } = manifest(path);
-			if (actual !== `${scope}/${name}` || (!fitch && version !== official)) {
-				mismatches.push(`${path}: found ${String(actual)}@${version}`);
-				continue;
-			}
-			const agent = join(layout.agent, "dist/core/agent-session.js");
-			if (
-				!repository.test(url) ||
-				(existsSync(agent) &&
-					readFileSync(agent, "utf8").includes("restoredFromWorkingSession") !== fitch)
-			) {
-				mismatches.push(`${path}: wrong Pi family (repository: ${url})`);
-				continue;
-			}
-			return { peers, name, unpacked, hostPath: realpathSync(path), hostVersion: version };
 		}
 	}
 	throw new Error(
@@ -214,14 +282,23 @@ function locate(runtime, fitch) {
 	);
 }
 
+/** @param {string} a @param {string} b */
+function compareCodeUnits(a, b) {
+	if (a < b) {
+		return -1;
+	}
+	return a > b ? 1 : 0;
+}
+
 /** Hash the compiled host, not just its usually identical index re-exports. @param {string} host */
 function hostDigest(host) {
 	const dist = join(host, "dist");
 	const hash = createHash("sha256");
-	const files = readdirSync(dist, { recursive: true, encoding: "utf8" }).filter((file) =>
-		file.endsWith(".js"),
-	);
-	for (const file of files.sort((a, b) => (a < b ? -1 : 1))) {
+	const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
+		.map((entry) => relative(dist, join(entry.parentPath, entry.name)).replaceAll("\\", "/"))
+		.sort(compareCodeUnits);
+	for (const file of files) {
 		hash
 			.update(file)
 			.update("\0")
@@ -270,7 +347,10 @@ function launch(directory, cell, host) {
 			TMPDIR: home,
 			TMP: home,
 			TEMP: home,
-			PATH: [home, dirname(process.execPath), process.env.PATH].join(delimiter),
+			PATH: [home, dirname(process.execPath), process.env.PATH]
+				.flatMap((entry) => (entry ?? "").split(delimiter))
+				.filter((entry) => entry.length > 0)
+				.join(delimiter),
 			PI_CODING_AGENT_DIR: join(home, "agent"),
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(home, "absent.json"),
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(home, "profiles"),
@@ -305,6 +385,7 @@ function matrix() {
 	const hostSha256s = {};
 	const tempRoot = process.env.PI_MATRIX_TEMP_DIR;
 	const scratch = tempRoot !== undefined && tempRoot.length > 0 ? tempRoot : tmpdir();
+	mkdirSync(scratch, { recursive: true });
 	const directory = realpathSync(mkdtempSync(join(scratch, "piab-matrix-")));
 	try {
 		const tarball = install(directory);
@@ -790,6 +871,32 @@ async function checkWeb(src, dir) {
 	assert.deepEqual(page.errors, []);
 }
 
+/** @param {string} version
+ * @param {number} minMajor
+ * @param {number} minMinor
+ * @param {number} minPatch
+ */
+function isNodeAtLeast(version, minMajor, minMinor, minPatch) {
+	const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/u.exec(version.trim());
+	if (match === null) {
+		return false;
+	}
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const patch = Number(match[3]);
+	const prerelease = match[4];
+	if (major !== minMajor) {
+		return major > minMajor;
+	}
+	if (minor !== minMinor) {
+		return minor > minMinor;
+	}
+	if (patch !== minPatch) {
+		return patch > minPatch;
+	}
+	return prerelease === undefined;
+}
+
 /** @param {boolean} _fitch @param {string} host */
 async function checkRoam(_fitch, host) {
 	// Bound the CLI first so the worker reaps it before its own 90-second deadline.
@@ -797,7 +904,7 @@ async function checkRoam(_fitch, host) {
 	let findings = null;
 	/** @type {string | null} */
 	let pluginCheckSkipped = null;
-	if (process.versions.node.localeCompare("26.15.1", "en", { numeric: true }) >= 0) {
+	if (isNodeAtLeast(process.versions.node, 26, 15, 1)) {
 		const report = execFileSync(
 			process.execPath,
 			[join(host, "dist/pi-roam.js"), "plugin", "check", installed, "--json"],
@@ -831,6 +938,7 @@ async function checkRoam(_fitch, host) {
 	await checkWeb(join(host, "dist/src"), plugin.dir);
 	const checkSearch = fixtures();
 	const server = await testServer({ plugins: [installed, TEST_MODEL_PROVIDER] }, context);
+	let outcome;
 	try {
 		const kind = ids.kind("fitchmultz.agent-browser.browser");
 		assert.ok((await server.host.registry(ThingKinds, context)).value.has(kind));
@@ -871,7 +979,7 @@ async function checkRoam(_fitch, host) {
 			assert.match(found.text, /Matrix result/u);
 			assert.equal(calls("title").length, 1);
 			checkSearch();
-			return {
+			outcome = {
 				kind,
 				tools: [browser, search],
 				facets: Object.keys(plugin.facets),
@@ -880,12 +988,13 @@ async function checkRoam(_fitch, host) {
 			};
 		} finally {
 			await worker.close(context);
-			assert.deepEqual(worker.errors, []);
 		}
+		assert.deepEqual(worker.errors, []);
 	} finally {
 		await server.close(context);
-		assert.deepEqual(server.errors, []);
 	}
+	assert.deepEqual(server.errors, []);
+	return outcome;
 }
 
 if (process.argv[2] === "--worker") {

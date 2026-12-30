@@ -7,7 +7,7 @@ import {
 	realpathSync,
 	statSync,
 } from "node:fs";
-import { basename, delimiter, dirname, extname, isAbsolute, join, parse } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, join, win32 } from "node:path";
 
 /** @param {string} path */
 function isFile(path) {
@@ -77,17 +77,58 @@ function hasExecutableCoffHeader(header, remainingBytes) {
 	);
 }
 
-/** @param {string} path */
-function isFullyQualifiedPath(path) {
-	return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
+/** @param {NodeJS.ProcessEnv} env
+ * @param {string} name
+ * @returns {string | undefined}
+ */
+export function getWindowsEnvValue(env, name) {
+	const target = name.toUpperCase();
+	for (const [key, value] of Object.entries(env)) {
+		if (key.toUpperCase() === target && value !== undefined) {
+			return value;
+		}
+	}
+	return;
 }
 
-/** @param {NodeJS.ProcessEnv} env */
-export function* absolutePathDirectories(env) {
-	const path = Object.entries(env).find(([name]) => name.toUpperCase() === "PATH")?.[1];
-	for (const entry of path?.split(delimiter) ?? []) {
+/** @param {string | undefined} raw
+ * @returns {string | undefined}
+ */
+export function normalizeWindowsPathOverride(raw) {
+	const trimmed = raw?.trim();
+	if (trimmed === undefined || trimmed.length === 0) {
+		return;
+	}
+	if (
+		trimmed.length >= 2 &&
+		((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+			(trimmed.startsWith("'") && trimmed.endsWith("'")))
+	) {
+		const unquoted = trimmed.slice(1, -1).trim();
+		return unquoted.length > 0 ? unquoted : undefined;
+	}
+	return trimmed;
+}
+
+/** @param {string} path
+ * @param {NodeJS.Platform} [platform]
+ */
+function isFullyQualifiedPath(path, platform = process.platform) {
+	if (platform === "win32") {
+		return win32.isAbsolute(path) && win32.parse(path).root.length > 1;
+	}
+	return isAbsolute(path);
+}
+
+/** @param {NodeJS.ProcessEnv} env
+ * @param {NodeJS.Platform} [platform]
+ */
+export function* absolutePathDirectories(env, platform = process.platform) {
+	const path = getWindowsEnvValue(env, "PATH");
+	const sep = platform === "win32" ? ";" : delimiter;
+	for (const entry of path?.split(sep) ?? []) {
 		const dir = entry.replace(/^"|"$/gu, "");
-		if (isFullyQualifiedPath(dir)) {
+		if (isFullyQualifiedPath(dir, platform)) {
 			yield dir;
 		}
 	}
@@ -171,19 +212,15 @@ function resolveNpmNativeExecutable(shimDir, arch) {
 	}
 	const modules =
 		basename(shimDir).toLowerCase() === ".bin" ? dirname(shimDir) : join(shimDir, "node_modules");
-	for (const packageRoot of [
-		existingRealPath(join(modules, "agent-browser")),
-		pnpmShimPackageRoot(shimDir),
-	]) {
-		if (packageRoot === undefined) {
-			continue;
-		}
-		const executable = nativeExecutableInPackageRoot(packageRoot, arch);
+	const siblingRoot = existingRealPath(join(modules, "agent-browser"));
+	if (siblingRoot !== undefined) {
+		const executable = nativeExecutableInPackageRoot(siblingRoot, arch);
 		if (executable !== undefined) {
 			return executable;
 		}
 	}
-	return;
+	const pnpmRoot = pnpmShimPackageRoot(shimDir);
+	return pnpmRoot === undefined ? undefined : nativeExecutableInPackageRoot(pnpmRoot, arch);
 }
 
 /** @param {string} packageRoot */
@@ -216,7 +253,7 @@ function resolveHoistedNativeExecutable(packageRoot) {
  * @param {NodeJS.Architecture} [arch]
  */
 export function resolveWindowsAgentBrowser(env, arch = process.arch) {
-	const override = env.PI_AGENT_BROWSER_BIN?.trim();
+	const override = normalizeWindowsPathOverride(env.PI_AGENT_BROWSER_BIN);
 	if (override !== undefined && isWindowsExecutable(override)) {
 		return override;
 	}
@@ -235,11 +272,15 @@ export function resolveWindowsAgentBrowser(env, arch = process.arch) {
 
 /** @param {NodeJS.ProcessEnv} env */
 export function detectWindowsBrowser(env) {
-	const override = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	const override = normalizeWindowsPathOverride(env.AGENT_BROWSER_EXECUTABLE_PATH);
 	if (override !== undefined && isWindowsExecutable(override)) {
 		return override;
 	}
-	const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA];
+	const roots = [
+		getWindowsEnvValue(env, "ProgramFiles"),
+		getWindowsEnvValue(env, "ProgramFiles(x86)"),
+		getWindowsEnvValue(env, "LOCALAPPDATA"),
+	];
 	for (const executable of [
 		["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
 		["Google", "Chrome", "Application", "chrome.exe"],

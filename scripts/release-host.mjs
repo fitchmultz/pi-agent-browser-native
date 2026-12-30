@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { loadHostAutomation } from "./automation-hosts.mjs";
 import { inspectCandidate, options, requireOption, source } from "./release-artifact.mjs";
 
@@ -32,6 +32,13 @@ const host = await hosts.prepareHost(
 	hostFlavor === "official" ? requireOption(values, "official-version") : resolve(forkArtifact),
 	env,
 );
+/** @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 const expected = candidate.hosts[hostFlavor];
 for (const key of /** @type {const} */ ([
 	"version",
@@ -45,6 +52,17 @@ for (const key of /** @type {const} */ ([
 		`${hostFlavor} host ${key} differs from candidate preparation`,
 	);
 }
+if (hostFlavor === "fork") {
+	assert.ok(
+		isRecord(host.provenance) && host.provenance.ref === requireOption(values, "fork-ref"),
+		"fork host provenance ref differs from expected fork-ref",
+	);
+} else {
+	assert.ok(
+		isDeepStrictEqual(host.provenance, expected.provenance),
+		"official host provenance differs from candidate preparation",
+	);
+}
 const selected = hosts.selectDevelopmentHost(source, host, env);
 const executablePath = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
 const runtime = {
@@ -52,6 +70,7 @@ const runtime = {
 	PI_COMPAT_HOST: hostFlavor,
 	PI_COMPAT_EXPECTED_VERSION: host.version,
 	PI_COMPAT_EXPECTED_PACKAGE_DIR: selected.packageDir,
+	PI_PACKAGE_DIR: selected.packageDir,
 	PI_HOST_INDEX: selected.index,
 	PI_HOST_CLI: selected.cli,
 	PI_AGENT_BROWSER_RELEASE_TARBALL: tarball,

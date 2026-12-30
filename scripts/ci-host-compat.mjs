@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadCommonAutomation } from "./automation-common.mjs";
 import { loadHostAutomation } from "./automation-hosts.mjs";
@@ -25,16 +26,16 @@ const hostTarget = target !== undefined && target.length > 0 ? target : "latest"
 const source = process.cwd();
 const automation = resolve(automationPath);
 const common = await loadCommonAutomation(automation);
-const rootParent = mode === "install" ? resolve(source, "..", ".artifacts") : "/tmp";
+const rootParent = mode === "install" ? resolve(source, "..", ".artifacts") : tmpdir();
 mkdirSync(rootParent, { recursive: true });
 const root = mkdtempSync(join(rootParent, "pc-"));
-const env = common.isolatedEnvironment(root);
 let retainInstalledHost = false;
 
 /** @param {string} command
  * @param {readonly string[]} args
+ * @param {NodeJS.ProcessEnv} env
  */
-function execute(command, args) {
+function execute(command, args, env) {
 	console.log(`$ ${command} ${args.join(" ")}`);
 	const result = spawnSync(command, args, { cwd: source, env, stdio: "inherit" });
 	if (result.error) {
@@ -48,7 +49,8 @@ function execute(command, args) {
 }
 
 try {
-	execute("npm", ["ci", "--ignore-scripts"]);
+	const env = common.isolatedEnvironment(root);
+	execute("npm", ["ci", "--ignore-scripts"], env);
 	const hosts = await loadHostAutomation(automation);
 	const host = await hosts.prepareHost(
 		join(root, "host"),
@@ -75,12 +77,12 @@ try {
 		PI_HOST_CLI: selected.cli,
 	});
 	if (mode === "full") {
-		execute("npm", ["run", "check:compat"]);
+		execute("npm", ["run", "check:compat"], env);
 	} else if (mode === "runtime") {
-		execute("npm", ["run", "check:runtime"]);
+		execute("npm", ["run", "check:runtime"], env);
 	} else if (mode === "smoke") {
-		execute("npm", ["run", "build"]);
-		execute("npm", ["run", "verify:package"]);
+		execute("npm", ["run", "build"], env);
+		execute("npm", ["run", "verify:package"], env);
 	} else {
 		retainInstalledHost = true;
 	}
