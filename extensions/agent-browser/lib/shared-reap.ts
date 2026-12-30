@@ -9,7 +9,7 @@ import {
 	verifyBrowserEndpoint,
 	isCdpConnectionRefused,
 } from "./browser-cdp.js";
-import { DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
+import { DAEMON_CLOSE_TIMEOUT_MS, type DaemonCloseTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot } from "./config.js";
 import {
 	authMarkerPath,
@@ -146,13 +146,13 @@ export async function disconnectDaemon(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-	signal?: AbortSignal,
+	{ signal, shutdown }: DaemonCloseTiming = {},
 ): Promise<CloseResult> {
 	const result = await runAgentBrowser({
 		args: ["--session", sessionName, "--json", "close"],
 		cwd,
 		env,
-		timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
+		timeoutMs: shutdown === true ? 0 : DAEMON_CLOSE_TIMEOUT_MS,
 		...(signal !== undefined ? { signal } : {}),
 	});
 	return {
@@ -491,7 +491,7 @@ export interface ReapCallbacks {
 		sessionName: string,
 		cwd: string,
 		env: NodeJS.ProcessEnv,
-		signal?: AbortSignal,
+		timing?: DaemonCloseTiming,
 	) => Promise<{ readonly closed: boolean }>;
 }
 
@@ -531,18 +531,17 @@ export function removeClosedSession(path: string, record: SharedSessionRecord | 
 	rmSync(path, { force: true });
 }
 
-interface DeadMarkerOptions {
+type DeadMarkerOptions = DaemonCloseTiming & {
 	readonly filePath: string;
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
-	readonly signal?: AbortSignal;
-}
+};
 
 async function closeDeadOwnerSession(
 	current: SharedSessionRecord,
-	{ filePath, sessionName, cwd, env, callbacks, signal }: DeadMarkerOptions,
+	{ filePath, sessionName, cwd, env, callbacks, ...timing }: DeadMarkerOptions,
 ): Promise<boolean> {
 	// Legacy pending markers no longer own the name. Retire only the Pi marker.
 	if (current.fresh === "pendingCleanup") {
@@ -550,8 +549,15 @@ async function closeDeadOwnerSession(
 	}
 	if (
 		current.port !== undefined &&
-		!(await closeUnsharedTargets(current, filePath, env, callbacks.closeRecordedTarget, signal))
-			.closed
+		!(
+			await closeUnsharedTargets(
+				current,
+				filePath,
+				env,
+				callbacks.closeRecordedTarget,
+				timing.signal,
+			)
+		).closed
 	) {
 		return false;
 	}
@@ -561,7 +567,7 @@ async function closeDeadOwnerSession(
 	return (
 		daemon.status === "dead" ||
 		(daemon.status === "live" &&
-			(await callbacks.disconnectDaemon(name, cwd, daemonEnv, signal)).closed)
+			(await callbacks.disconnectDaemon(name, cwd, daemonEnv, timing)).closed)
 	);
 }
 
@@ -620,36 +626,34 @@ export interface ReapSummary {
 	readonly hasUnknownUnreaped: boolean;
 }
 
-async function processDeadMarker(options: {
-	readonly filePath: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly callbacks: ReapCallbacks;
-	readonly signal?: AbortSignal;
-}): Promise<DeadMarkerOutcome> {
+async function processDeadMarker(
+	options: DaemonCloseTiming & {
+		readonly filePath: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+		readonly callbacks: ReapCallbacks;
+	},
+): Promise<DeadMarkerOutcome> {
 	const sessionName = basename(options.filePath, ".json");
 	try {
 		return await reapSingleDeadMarker({
-			filePath: options.filePath,
+			...options,
 			sessionName,
-			cwd: options.cwd,
-			env: options.env,
-			callbacks: options.callbacks,
-			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 	} catch {
 		return { status: "kept" };
 	}
 }
 
-export async function reapDeadTabMarkers(options: {
-	readonly lockedPath?: string;
-	readonly profileDir?: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly callbacks: ReapCallbacks;
-	readonly signal?: AbortSignal;
-}): Promise<ReapSummary> {
+export async function reapDeadTabMarkers(
+	options: DaemonCloseTiming & {
+		readonly lockedPath?: string;
+		readonly profileDir?: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+		readonly callbacks: ReapCallbacks;
+	},
+): Promise<ReapSummary> {
 	if (options.signal?.aborted === true) {
 		return { reapedRecords: [], unreapedRecords: [], hasUnknownUnreaped: true };
 	}
@@ -848,13 +852,15 @@ export async function hasHeadedOrDebugHold(
 	}
 }
 
-async function stopUnusedHostLocked(options: {
-	readonly candidate: StopHostCandidate;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<boolean> {
-	const { candidate, cwd, env, signal } = options;
+async function stopUnusedHostLocked(
+	options: DaemonCloseTiming & {
+		readonly candidate: StopHostCandidate;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+	},
+): Promise<boolean> {
+	const { candidate, cwd, env, ...timing } = options;
+	const { signal } = timing;
 	signal?.throwIfAborted();
 	const { profileDir, hostSession, expectedEndpoints } = candidate;
 	if (await hasHeadedOrDebugHold(profileDir, env)) {
@@ -879,19 +885,21 @@ async function stopUnusedHostLocked(options: {
 		hostSession,
 		cwd,
 		env,
-		...(signal !== undefined ? { signal } : {}),
+		...timing,
 	});
 	return true;
 }
 
-async function tryStopCandidateHost(options: {
-	readonly candidate: StopHostCandidate;
-	readonly reap: ReapSummary;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<boolean> {
-	const { candidate, reap, cwd, env, signal } = options;
+async function tryStopCandidateHost(
+	options: DaemonCloseTiming & {
+		readonly candidate: StopHostCandidate;
+		readonly reap: ReapSummary;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+	},
+): Promise<boolean> {
+	const { candidate, reap, cwd, env, ...timing } = options;
+	const { signal } = timing;
 	if (signal?.aborted === true) {
 		return false;
 	}
@@ -913,7 +921,7 @@ async function tryStopCandidateHost(options: {
 					candidate,
 					cwd,
 					env,
-					...(signal !== undefined ? { signal } : {}),
+					...timing,
 				}),
 			signal,
 		);
@@ -956,23 +964,24 @@ export async function reapWatchedHost(
 	});
 }
 
-export async function maybeStopUnusedSharedHost(options: {
-	readonly released?: readonly HostReference[];
-	readonly excludeProfileDir?: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly lockedPath?: string;
-	readonly signal?: AbortSignal;
-}): Promise<boolean> {
-	const { excludeProfileDir, cwd, env, signal } = options;
+export async function maybeStopUnusedSharedHost(
+	options: DaemonCloseTiming & {
+		readonly released?: readonly HostReference[];
+		readonly excludeProfileDir?: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+		readonly lockedPath?: string;
+	},
+): Promise<boolean> {
+	const { excludeProfileDir, released, lockedPath, cwd, env, ...timing } = options;
 	const reap = await reapDeadTabMarkers({
 		cwd,
 		env,
 		callbacks: REAP_CALLBACKS,
-		...(options.lockedPath !== undefined ? { lockedPath: options.lockedPath } : {}),
-		...(signal !== undefined ? { signal } : {}),
+		...(lockedPath !== undefined ? { lockedPath } : {}),
+		...timing,
 	});
-	const releasedRecords = [...(options.released ?? []), ...reap.reapedRecords];
+	const releasedRecords = [...(released ?? []), ...reap.reapedRecords];
 	const candidates = collectStopHostCandidates(releasedRecords).filter(
 		(candidate) => candidate.profileDir !== excludeProfileDir,
 	);
@@ -984,7 +993,7 @@ export async function maybeStopUnusedSharedHost(options: {
 				reap,
 				cwd,
 				env,
-				...(signal !== undefined ? { signal } : {}),
+				...timing,
 			})
 		) {
 			stoppedAny = true;

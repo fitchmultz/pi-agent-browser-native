@@ -6,6 +6,7 @@ import {
 	parseBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
+import type { DaemonCloseTiming } from "./browser-timing.js";
 import { type BrowserConfig, getSharedProfilesRoot, resolveSharedProfileDir } from "./config.js";
 import {
 	authMarkerPath,
@@ -256,12 +257,12 @@ async function stopReleasedHosts(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	lockedPath?: string,
-	signal?: AbortSignal,
+	timing?: DaemonCloseTiming,
 ): Promise<boolean> {
 	return maybeStopUnusedSharedHost({
 		released,
 		...(lockedPath !== undefined ? { lockedPath } : {}),
-		...(signal !== undefined ? { signal } : {}),
+		...timing,
 		cwd,
 		env,
 	});
@@ -690,12 +691,13 @@ async function closeSessionRecordLocked(options: {
 	readonly ownerPid: number | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly signal: AbortSignal | undefined;
+	readonly timing: DaemonCloseTiming;
 }): Promise<{
 	readonly result: CloseResult;
 	readonly releasedRecord?: SharedSessionRecord;
 }> {
-	const { location, sessionName, ownerPid, cwd, env, signal } = options;
+	const { location, sessionName, ownerPid, cwd, env, timing } = options;
+	const { signal } = timing;
 	const record = readClosingRecord(location, sessionName, cwd, env);
 	if (record === undefined) {
 		return { result: CLOSED };
@@ -738,7 +740,7 @@ async function closeSessionRecordLocked(options: {
 		};
 	}
 	const daemon =
-		status.status === "live" ? await disconnectDaemon(sessionName, cwd, daemonEnv, signal) : CLOSED;
+		status.status === "live" ? await disconnectDaemon(sessionName, cwd, daemonEnv, timing) : CLOSED;
 	if (daemon.closed) {
 		rmSync(location, { force: true });
 	}
@@ -757,13 +759,13 @@ async function releaseSessionPath(options: {
 	readonly ownerPid: number | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
-	readonly signal: AbortSignal | undefined;
+	readonly timing: DaemonCloseTiming;
 }): Promise<CloseResult> {
-	const { path, cwd, env, signal } = options;
+	const { path, cwd, env, timing } = options;
 	const { result, releasedRecord } = await withSessionLock(
 		`${path}.lock`,
 		() => closeSessionRecordLocked({ ...options, location: path }),
-		signal,
+		timing.signal,
 	);
 	if (!result.closed || releasedRecord === undefined) {
 		return result;
@@ -773,25 +775,35 @@ async function releaseSessionPath(options: {
 		cwd,
 		env,
 		markerPath(getSharedProfilesRoot(env), options.sessionName),
-		signal,
+		timing,
 	);
 	return hostStopped ? { ...result, hostStopped: true } : result;
 }
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
-export async function closeSharedAttachedSession(options: {
-	readonly instanceId?: string;
-	readonly handoff?: boolean;
-	readonly sessionId?: string;
-	readonly sessionName: string;
-	readonly ownerPid?: number;
-	readonly cwd: string;
-	readonly env?: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-	readonly markerFiles?: readonly string[];
-}): Promise<CloseResult> {
-	const env = options.env ?? process.env;
-	const { sessionName, cwd, ownerPid } = options;
+export async function closeSharedAttachedSession(
+	options: DaemonCloseTiming & {
+		readonly instanceId?: string;
+		readonly handoff?: boolean;
+		readonly sessionId?: string;
+		readonly sessionName: string;
+		readonly ownerPid?: number;
+		readonly cwd: string;
+		readonly env?: NodeJS.ProcessEnv;
+		readonly markerFiles?: readonly string[];
+	},
+): Promise<CloseResult> {
+	const {
+		sessionName,
+		cwd,
+		ownerPid,
+		sessionId,
+		instanceId,
+		handoff,
+		env = process.env,
+		markerFiles,
+		...timing
+	} = options;
 	const path = sessionPath(sessionName, cwd, env);
 	const targets = await resolveReleaseTargets({
 		cwd,
@@ -799,8 +811,8 @@ export async function closeSharedAttachedSession(options: {
 		sessionName,
 		ownerPid,
 		env,
-		sessionId: options.sessionId,
-		...(options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {}),
+		sessionId,
+		...(markerFiles !== undefined ? { markerFiles } : {}),
 	});
 	if (targets.size === 0 && ownerPid === undefined) {
 		await stopReleasedHosts(
@@ -808,7 +820,7 @@ export async function closeSharedAttachedSession(options: {
 			cwd,
 			env,
 			markerPath(getSharedProfilesRoot(env), sessionName),
-			options.signal,
+			timing,
 		);
 	}
 	let result = CLOSED;
@@ -818,26 +830,22 @@ export async function closeSharedAttachedSession(options: {
 		try {
 			closed = await releaseSessionPath({
 				path: location,
-				sessionId: options.sessionId,
-				instanceId: options.instanceId,
-				handoff: options.handoff === true,
+				sessionId,
+				instanceId,
+				handoff: handoff === true,
 				cwd,
 				env,
 				ownerPid,
 				sessionName: targetSessionName,
-				signal: options.signal,
+				timing,
 			});
 		} catch (error) {
-			if (
-				options.handoff === true &&
-				options.instanceId !== undefined &&
-				options.sessionId !== undefined
-			) {
+			if (handoff === true && instanceId !== undefined && sessionId !== undefined) {
 				for (const [remainingLocation] of targetEntries.slice(index)) {
 					recordRetiredHandoff({
-						instanceId: options.instanceId,
+						instanceId,
 						markerPath: remainingLocation,
-						sessionId: options.sessionId,
+						sessionId,
 						ownerPid: ownerPid ?? process.pid,
 						env,
 					});
