@@ -108,7 +108,9 @@ export {
 	type WebSearchProvider,
 };
 
-const SECRET_COMMAND_TIMEOUT_MS = 10_000;
+export const secretCommandTiming = {
+	timeoutMs: 10_000,
+};
 const SECRET_COMMAND_MAX_STDOUT_BYTES = 1024 * 1024;
 
 function runShellSecretCommand(
@@ -116,47 +118,37 @@ function runShellSecretCommand(
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 ): Promise<string> {
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(secretCommandTiming.timeoutMs)]);
 	return new Promise<string>((resolvePromise, rejectPromise) => {
 		const child = spawn(command, {
 			shell: true,
 			cwd: resolveWorkingDirectory(),
 			env,
-			signal,
 			stdio: ["ignore", "pipe", "ignore"],
 			windowsHide: true,
 		});
 		const chunks: Buffer[] = [];
 		let totalBytes = 0;
 		let settled = false;
-		const cleanup = (terminate: boolean): void => {
-			clearTimeout(timer);
-			abortListener[Symbol.dispose]();
-			child.stdout.off("data", onData);
-			child.off("close", onClose);
-			if (terminate) {
-				child.stdout.destroy();
-				if (child.exitCode === null && child.signalCode === null) {
-					child.kill();
-				}
-			}
-		};
 		const finish = (error: Error | undefined, stdout?: string): void => {
 			if (settled) {
 				return;
 			}
 			settled = true;
 			chunks.length = 0;
-			cleanup(error !== undefined);
+			abortListener[Symbol.dispose]();
+			child.stdout.off("data", onData);
 			if (error !== undefined) {
+				child.stdout.destroy();
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill();
+				}
 				rejectPromise(error);
 				return;
 			}
 			resolvePromise(stdout ?? "");
 		};
 		const onData = (chunk: Buffer): void => {
-			if (settled) {
-				return;
-			}
 			totalBytes += chunk.length;
 			if (totalBytes > SECRET_COMMAND_MAX_STDOUT_BYTES) {
 				finish(
@@ -171,27 +163,21 @@ function runShellSecretCommand(
 		const onError = (error: Error): void => {
 			finish(new Error(error.message, { cause: error }));
 		};
-		const onClose = (code: number | null, exitSignal: NodeJS.Signals | null): void => {
+		const abortListener = addAbortListener(combined, () => {
+			finish(new Error("Secret command aborted.", { cause: combined.reason }));
+		});
+		child.stdout.on("data", onData);
+		child.stdout.on("error", onError);
+		child.on("error", onError);
+		child.on("close", (code, exitSignal) => {
 			if (code === 0 && exitSignal === null) {
-				const output = Buffer.concat(chunks, totalBytes).toString("utf8");
-				finish(undefined, output);
+				finish(undefined, Buffer.concat(chunks, totalBytes).toString("utf8"));
 				return;
 			}
 			const reason =
 				exitSignal !== null ? `signal ${exitSignal}` : `exit code ${String(code ?? "unknown")}`;
 			finish(new Error(`Secret command failed (${reason}).`));
-		};
-		const abortListener = addAbortListener(signal, () => {
-			finish(new Error("Secret command aborted.", { cause: signal.reason }));
 		});
-		const timer = setTimeout(() => {
-			finish(new Error(`Secret command timed out after ${SECRET_COMMAND_TIMEOUT_MS}ms.`));
-		}, SECRET_COMMAND_TIMEOUT_MS);
-		timer.unref();
-		child.stdout.on("error", onError);
-		child.stdout.on("data", onData);
-		child.on("error", onError);
-		child.on("close", onClose);
 	});
 }
 

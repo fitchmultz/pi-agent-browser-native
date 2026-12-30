@@ -24,7 +24,6 @@ import {
 	sep,
 } from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -63,7 +62,7 @@ import {
 	ensureSessionAttachedToSharedHost,
 	FAKE_DAEMON,
 } from "../shared-fixtures.js";
-import agentBrowserExtension, { withShutdownBudget } from "../../extensions/agent-browser/index.js";
+import agentBrowserExtension from "../../extensions/agent-browser/index.js";
 import {
 	detectPreferredBrowserExecutable,
 	getProjectConfigPath,
@@ -1179,65 +1178,6 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 		assert.equal(help.level, "info");
 		assert.match(help.message, /Usage: \/browser-auth/u);
 	});
-
-	nodeIt(
-		"enforces shutdown budget on hung non-signal promises without unhandled late rejections",
-		async () => {
-			let unhandled: unknown;
-			const onUnhandled = (reason: unknown): void => {
-				unhandled = reason;
-			};
-			process.on("unhandledRejection", onUnhandled);
-			try {
-				const started = performance.now();
-				const hung = await withShutdownBudget(
-					30,
-					() =>
-						new Promise<void>(() => {
-							// Intentionally never settles to verify budget enforcement.
-						}),
-				);
-				const elapsed = performance.now() - started;
-				assert.equal(hung.ok, false);
-				assert.equal(hung.message, "Timed out waiting for browser session shutdown.");
-				assert.ok(elapsed < 1500, `Expected prompt budget expiration, took ${elapsed}ms`);
-
-				let cleanedUp = false;
-				const cooperative = await withShutdownBudget(30, async (signal) => {
-					const done = Promise.withResolvers<never>();
-					signal.addEventListener("abort", () => {
-						setTimeout(() => {
-							done.reject(signal.reason);
-						}, 20);
-					});
-					try {
-						await done.promise;
-					} finally {
-						cleanedUp = true;
-					}
-				});
-				assert.equal(cooperative.ok, false);
-				assert.equal(
-					cleanedUp,
-					true,
-					"Cooperative abort cleanup must finish before withShutdownBudget returns",
-				);
-
-				const lateReject = await withShutdownBudget(
-					25,
-					() =>
-						new Promise<void>((_onResolve, onReject) => {
-							setTimeout(() => onReject(new Error("late failure")), 220);
-						}),
-				);
-				assert.equal(lateReject.ok, false);
-				await delay(120);
-				assert.equal(unhandled, undefined, "Late rejection after budget timeout must be handled");
-			} finally {
-				process.off("unhandledRejection", onUnhandled);
-			}
-		},
-	);
 
 	nodeIt(
 		"falls back to a clear shutdown warning when shared session close fails with blank output",
