@@ -1,4 +1,4 @@
-import { exec, execSync } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	accessSync,
@@ -115,28 +115,63 @@ function runShellSecretCommand(
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 ): Promise<string> {
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(SECRET_COMMAND_TIMEOUT_MS)]);
 	return new Promise<string>((resolvePromise, rejectPromise) => {
-		const child = exec(
-			command,
-			{
-				cwd: resolveWorkingDirectory(),
-				encoding: "utf8",
-				timeout: SECRET_COMMAND_TIMEOUT_MS,
-				maxBuffer: SECRET_COMMAND_MAX_STDOUT_BYTES,
-				env,
-				signal,
-				windowsHide: true,
-			},
-			(error, stdout) => {
-				if (error !== null) {
-					rejectPromise(new Error(error.message, { cause: error }));
-					return;
+		const child = spawn(command, {
+			shell: true,
+			cwd: resolveWorkingDirectory(),
+			env,
+			signal: combined,
+			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
+		});
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		let settled = false;
+		const finish = (error: Error | undefined, stdout?: string): void => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			chunks.length = 0;
+			child.stdout.off("data", onData);
+			if (error !== undefined) {
+				child.stdout.destroy();
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill();
 				}
-				resolvePromise(stdout);
-			},
-		);
-		// Match synchronous stdio:"ignore" so helpers probing stdin receive immediate EOF instead of hanging.
-		child.stdin?.end();
+				rejectPromise(error);
+				return;
+			}
+			resolvePromise(stdout ?? "");
+		};
+		const onData = (chunk: Buffer): void => {
+			totalBytes += chunk.length;
+			if (totalBytes > SECRET_COMMAND_MAX_STDOUT_BYTES) {
+				finish(
+					new Error(
+						`Secret command stdout exceeded maxBuffer (${SECRET_COMMAND_MAX_STDOUT_BYTES} bytes).`,
+					),
+				);
+				return;
+			}
+			chunks.push(chunk);
+		};
+		const onError = (error: Error): void => {
+			finish(new Error(error.message, { cause: error }));
+		};
+		child.stdout.on("data", onData);
+		child.stdout.on("error", onError);
+		child.on("error", onError);
+		child.on("close", (code, exitSignal) => {
+			if (code === 0 && exitSignal === null) {
+				finish(undefined, Buffer.concat(chunks, totalBytes).toString("utf8"));
+				return;
+			}
+			const reason =
+				exitSignal !== null ? `signal ${exitSignal}` : `exit code ${String(code ?? "unknown")}`;
+			finish(new Error(`Secret command failed (${reason}).`));
+		});
 	});
 }
 
