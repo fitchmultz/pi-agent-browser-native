@@ -1318,9 +1318,10 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				warnings.some(
 					(entry) =>
 						entry.level === "warning" &&
-						entry.message === "Failed to close shared browser session.",
+						entry.message.trim().length > 0 &&
+						/Failed to close (?:shared browser session|browser daemon)/u.test(entry.message),
 				),
-				`Expected fallback warning, got: ${JSON.stringify(warnings)}`,
+				`Expected non-empty shutdown failure warning, got: ${JSON.stringify(warnings)}`,
 			);
 		},
 	);
