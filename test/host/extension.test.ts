@@ -1202,15 +1202,36 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				assert.equal(hung.message, "Timed out waiting for browser session shutdown.");
 				assert.ok(elapsed < 500, `Expected prompt budget expiration, took ${elapsed}ms`);
 
+				let cleanedUp = false;
+				const cooperative = await withShutdownBudget(30, async (signal) => {
+					const done = Promise.withResolvers<never>();
+					signal.addEventListener("abort", () => {
+						setTimeout(() => {
+							done.reject(signal.reason);
+						}, 20);
+					});
+					try {
+						await done.promise;
+					} finally {
+						cleanedUp = true;
+					}
+				});
+				assert.equal(cooperative.ok, false);
+				assert.equal(
+					cleanedUp,
+					true,
+					"Cooperative abort cleanup must finish before withShutdownBudget returns",
+				);
+
 				const lateReject = await withShutdownBudget(
 					25,
 					() =>
 						new Promise<void>((_onResolve, onReject) => {
-							setTimeout(() => onReject(new Error("late failure")), 60);
+							setTimeout(() => onReject(new Error("late failure")), 220);
 						}),
 				);
 				assert.equal(lateReject.ok, false);
-				await delay(100);
+				await delay(120);
 				assert.equal(unhandled, undefined, "Late rejection after budget timeout must be handled");
 			} finally {
 				process.off("unhandledRejection", onUnhandled);

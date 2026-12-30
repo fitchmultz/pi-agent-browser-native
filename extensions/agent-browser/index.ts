@@ -288,6 +288,8 @@ function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
+const SHUTDOWN_CLEANUP_GRACE_MS = 600;
+
 export async function withShutdownBudget<T>(
 	budgetMs: number,
 	run: (signal: AbortSignal) => Promise<T>,
@@ -295,14 +297,25 @@ export async function withShutdownBudget<T>(
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
 	const signal = AbortSignal.timeout(budgetMs);
-	const aborted = Promise.withResolvers<never>();
+	const hardCutoff = Promise.withResolvers<never>();
+	let graceTimer: NodeJS.Timeout | undefined;
+	let settled = false;
+	const graceMs = Math.min(SHUTDOWN_CLEANUP_GRACE_MS, Math.max(budgetMs * 5, 25));
 	const listener = addAbortListener(signal, () => {
-		aborted.reject(signal.reason);
+		if (settled) {
+			return;
+		}
+		// Give cooperative operations (e.g. SIGTERM + profile lock release) a bounded grace window
+		// before cutting off a truly hung promise that ignores `signal`.
+		graceTimer = setTimeout(() => {
+			hardCutoff.reject(signal.reason);
+		}, graceMs);
+		graceTimer.unref();
 	});
 	try {
 		return {
 			ok: true,
-			value: await Promise.race([Promise.try(() => run(signal)), aborted.promise]),
+			value: await Promise.race([Promise.try(() => run(signal)), hardCutoff.promise]),
 		};
 	} catch (error) {
 		if (!signal.aborted) {
@@ -310,7 +323,11 @@ export async function withShutdownBudget<T>(
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
 	} finally {
+		settled = true;
 		listener[Symbol.dispose]();
+		if (graceTimer !== undefined) {
+			clearTimeout(graceTimer);
+		}
 	}
 }
 
