@@ -49,35 +49,45 @@ function run(argv) {
 }
 `;
 
+type DarwinAuthWindowRunner = (
+	pid: number,
+	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
+) => Promise<{ readonly stdout: string }>;
+
+const runDarwinAuthWindowProbe: DarwinAuthWindowRunner = async (pid, env, signal) =>
+	execFileAsync(
+		OSASCRIPT_BIN,
+		["-l", "JavaScript", "-e", DARWIN_WINDOW_PROBE_SCRIPT, String(pid)],
+		{
+			encoding: "utf8",
+			env,
+			timeout: PROBE_TIMEOUT_MS,
+			...(signal !== undefined ? { signal } : {}),
+		},
+	);
+
+export function classifyDarwinAuthWindowOutput(stdout: string): AuthWindowState {
+	const state = stdout.trim();
+	return state === "open" || state === "none" ? state : "unknown";
+}
+
 export async function probeDarwinAuthWindowState(
 	pid: number,
 	env: NodeJS.ProcessEnv = process.env,
 	signal?: AbortSignal,
+	run: DarwinAuthWindowRunner = runDarwinAuthWindowProbe,
 ): Promise<AuthWindowState> {
+	signal?.throwIfAborted();
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return "unknown";
 	}
-	signal?.throwIfAborted();
 	try {
-		const { stdout } = await execFileAsync(
-			OSASCRIPT_BIN,
-			["-l", "JavaScript", "-e", DARWIN_WINDOW_PROBE_SCRIPT, String(pid)],
-			{
-				encoding: "utf8",
-				env,
-				timeout: PROBE_TIMEOUT_MS,
-				...(signal !== undefined ? { signal } : {}),
-			},
-		);
-		const trimmed = stdout.trim();
-		if (trimmed === "open" || trimmed === "none") {
-			return trimmed;
-		}
-		return "unknown";
-	} catch (error) {
-		if (signal?.aborted === true) {
-			throw error;
-		}
+		const { stdout } = await run(pid, env, signal);
+		signal?.throwIfAborted();
+		return classifyDarwinAuthWindowOutput(stdout);
+	} catch {
+		signal?.throwIfAborted();
 		return "unknown";
 	}
 }

@@ -6,11 +6,12 @@ export type AuthSurface = "cli" | "slash";
 const SAFE_SHELL_ARG = /^[A-Za-z0-9_@%+=:,./-]+$/u;
 
 function quoteCliProfile(value: string): string {
-	if (SAFE_SHELL_ARG.test(value)) {
+	const windows = process.platform === "win32";
+	if (SAFE_SHELL_ARG.test(value) && !(windows && value.includes("%"))) {
 		return value;
 	}
-	if (process.platform === "win32") {
-		return `"${value.replaceAll('"', '\\"')}"`;
+	if (windows) {
+		return `"${value.replace(/(\\*)"/gu, '$1$1\\"').replace(/\\+$/u, "$&$&")}"`;
 	}
 	return `'${value.replace(/'/gu, "'\\''")}'`;
 }
