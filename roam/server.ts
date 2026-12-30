@@ -123,10 +123,9 @@ function sameInput(from: BrowserInput, to: BrowserInput): boolean {
 
 export default defineFacet((host) => {
 	host.serve(AgentBrowserStore, (_params, self) => {
-		// oxlint-disable-next-line typescript/no-unnecessary-condition -- @earendil-works/pi-roam 1.12.0 testing/things-host.ts omits store on ServerRuntime.
-		const recorded = self
-			.registry(ServerRuntime)
-			.value.store?.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`);
+		// @earendil-works/pi-roam 1.12.0 testing/things-host.js omits store on ServerRuntime at runtime.
+		const runtime: { readonly store?: ServerRuntime["store"] } = self.registry(ServerRuntime).value;
+		const recorded = runtime.store?.table(`${AgentBrowserStore.name}:${RowsV1Wide.name}`);
 		const Rows =
 			recorded?.version === 1 && recorded.fingerprint === RowsV1Wide.fingerprint
 				? RowsWide

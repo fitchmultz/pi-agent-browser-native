@@ -37,8 +37,8 @@ export async function targetHome(
 	context.abortSignal?.throwIfAborted();
 	const explicit =
 		nonEmptyString(homeDir) ??
-		nonEmptyString(envVars?.HOME) ??
-		nonEmptyString(envVars?.USERPROFILE);
+		nonEmptyString(envVars?.["HOME"]) ??
+		nonEmptyString(envVars?.["USERPROFILE"]);
 	if (explicit !== undefined) {
 		return explicit;
 	}
@@ -79,7 +79,7 @@ export async function resolveMachinePath(
 export async function accountId(machine: Machine): Promise<string | undefined> {
 	const { context, envVars = {} } = machine;
 	context.abortSignal?.throwIfAborted();
-	const uid = nonEmptyString(envVars.UID);
+	const uid = nonEmptyString(envVars["UID"]);
 	if (uid !== undefined && /^\d+$/u.test(uid)) {
 		return uid;
 	}
@@ -148,7 +148,7 @@ export async function promotePrivateDir(
 	if (!env.createTempDir) {
 		throw new Error("Supply homeDir or profileRoot on this machine.");
 	}
-	const runtime = nonEmptyString(envVars.XDG_RUNTIME_DIR);
+	const runtime = nonEmptyString(envVars["XDG_RUNTIME_DIR"]);
 	// ExecutionEnv.createDir has no mode argument. Promote a private mkdtemp directory instead.
 	const stage = unwrap(await env.createTempDir("piab-", context));
 	const cleanup = cleanupMachine(machine).context;
@@ -157,9 +157,9 @@ export async function promotePrivateDir(
 		context.abortSignal?.throwIfAborted();
 		const base =
 			runtime ??
-			nonEmptyString(envVars.TMPDIR) ??
-			nonEmptyString(envVars.TEMP) ??
-			nonEmptyString(envVars.TMP) ??
+			nonEmptyString(envVars["TMPDIR"]) ??
+			nonEmptyString(envVars["TEMP"]) ??
+			nonEmptyString(envVars["TMP"]) ??
 			(await join(env, context, stage, ".."));
 		const root = await join(env, context, base, name);
 		const promoted = await env.renameFile(stage, root, context);

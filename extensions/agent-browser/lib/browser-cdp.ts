@@ -146,10 +146,10 @@ export async function listPageTargets(
 	}
 	const pages: PageTargetInfo[] = [];
 	for (const target of targets) {
-		if (isRecord(target) && target.type === "page" && typeof target.id === "string") {
+		if (isRecord(target) && target["type"] === "page" && typeof target["id"] === "string") {
 			pages.push({
-				id: target.id,
-				...(typeof target.url === "string" ? { url: target.url } : {}),
+				id: target["id"],
+				...(typeof target["url"] === "string" ? { url: target["url"] } : {}),
 			});
 		}
 	}

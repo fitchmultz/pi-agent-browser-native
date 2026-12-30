@@ -22,7 +22,7 @@ function isCallable(value) {
 function isProcessEnv(value) {
 	return (
 		isRecord(value) &&
-		typeof value.PATH === "string" &&
+		typeof value["PATH"] === "string" &&
 		Object.values(value).every((entry) => entry === undefined || typeof entry === "string")
 	);
 }

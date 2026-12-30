@@ -236,9 +236,12 @@ export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS
 			env[key] = value;
 		}
 	}
-	const bin = env.PI_AGENT_BROWSER_BIN;
-	if (env.PI_AGENT_BROWSER_PROFILE_ROOT === undefined && bin?.startsWith(tmpdir() + sep) === true) {
-		env.PI_AGENT_BROWSER_PROFILE_ROOT = join(dirname(bin), "test-profiles");
+	const bin = env["PI_AGENT_BROWSER_BIN"];
+	if (
+		env["PI_AGENT_BROWSER_PROFILE_ROOT"] === undefined &&
+		bin?.startsWith(tmpdir() + sep) === true
+	) {
+		env["PI_AGENT_BROWSER_PROFILE_ROOT"] = join(dirname(bin), "test-profiles");
 	}
 	return env;
 }

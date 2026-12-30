@@ -389,7 +389,7 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 function getErrorCode(error: unknown): string | undefined {
-	return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+	return isRecord(error) && typeof error["code"] === "string" ? error["code"] : undefined;
 }
 
 function isValidPort(value: unknown): value is number {
@@ -415,13 +415,13 @@ function parseApprovalAttachment(raw: unknown): ApprovalAttachment | undefined {
 	if (!isRecord(raw)) {
 		return undefined;
 	}
-	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
+	const endpoint = parseBrowserEndpoint(raw["port"], raw["browserId"]);
 	if (endpoint === undefined) {
 		return undefined;
 	}
-	const existingTarget = nonEmptyString(raw.existingTarget);
-	const profileDir = nonEmptyString(raw.profileDir);
-	const hostSession = nonEmptyString(raw.hostSession);
+	const existingTarget = nonEmptyString(raw["existingTarget"]);
+	const profileDir = nonEmptyString(raw["profileDir"]);
+	const hostSession = nonEmptyString(raw["hostSession"]);
 	return {
 		...endpoint,
 		...(existingTarget !== undefined ? { existingTarget } : {}),
@@ -434,19 +434,21 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 	if (!isRecord(raw)) {
 		return undefined;
 	}
-	const id = nonEmptyString(raw.id);
-	const action = nonEmptyString(raw.action);
-	const attachment = parseApprovalAttachment(raw.attachment);
-	const daemonCreationTime = nonEmptyString(raw.daemonCreationTime);
-	const commandSummary = nonEmptyString(raw.commandSummary);
+	const id = nonEmptyString(raw["id"]);
+	const action = nonEmptyString(raw["action"]);
+	const attachment = parseApprovalAttachment(raw["attachment"]);
+	const daemonCreationTime = nonEmptyString(raw["daemonCreationTime"]);
+	const commandSummary = nonEmptyString(raw["commandSummary"]);
 	return id !== undefined && action !== undefined
 		? {
 				id,
 				action,
-				...(raw.tabAction === "new" || raw.tabAction === "switch" || raw.tabAction === "close"
-					? { tabAction: raw.tabAction }
+				...(raw["tabAction"] === "new" ||
+				raw["tabAction"] === "switch" ||
+				raw["tabAction"] === "close"
+					? { tabAction: raw["tabAction"] }
 					: {}),
-				...(isValidPid(raw.daemonPid) ? { daemonPid: raw.daemonPid } : {}),
+				...(isValidPid(raw["daemonPid"]) ? { daemonPid: raw["daemonPid"] } : {}),
 				...(daemonCreationTime !== undefined ? { daemonCreationTime } : {}),
 				...(commandSummary !== undefined ? { commandSummary } : {}),
 				...(attachment !== undefined ? { attachment } : {}),
@@ -457,35 +459,35 @@ function parsePendingApproval(raw: unknown): PendingApproval | undefined {
 function parseManagedLease(value: unknown): ManagedLease | undefined {
 	if (
 		!isRecord(value) ||
-		!isValidPid(value.pid) ||
-		typeof value.id !== "string" ||
-		typeof value.sessionId !== "string" ||
-		!(value.handoff === undefined || typeof value.handoff === "boolean")
+		!isValidPid(value["pid"]) ||
+		typeof value["id"] !== "string" ||
+		typeof value["sessionId"] !== "string" ||
+		!(value["handoff"] === undefined || typeof value["handoff"] === "boolean")
 	) {
 		return undefined;
 	}
-	const creationTime = nonEmptyString(value.creationTime);
+	const creationTime = nonEmptyString(value["creationTime"]);
 	return {
-		pid: value.pid,
-		...(typeof value.machineId === "string" ? { machineId: value.machineId } : {}),
-		id: value.id,
-		sessionId: value.sessionId,
-		...(value.handoff !== undefined ? { handoff: value.handoff } : {}),
+		pid: value["pid"],
+		...(typeof value["machineId"] === "string" ? { machineId: value["machineId"] } : {}),
+		id: value["id"],
+		sessionId: value["sessionId"],
+		...(value["handoff"] !== undefined ? { handoff: value["handoff"] } : {}),
 		...(creationTime !== undefined ? { creationTime } : {}),
 	};
 }
 
 function parseSharedClaim(value: unknown): SharedClaim | undefined {
-	if (!isRecord(value) || !isValidPid(value.pid) || typeof value.sessionId !== "string") {
+	if (!isRecord(value) || !isValidPid(value["pid"]) || typeof value["sessionId"] !== "string") {
 		return undefined;
 	}
-	const creationTime = nonEmptyString(value.creationTime);
+	const creationTime = nonEmptyString(value["creationTime"]);
 	return {
-		pid: value.pid,
-		...(typeof value.machineId === "string" ? { machineId: value.machineId } : {}),
-		sessionId: value.sessionId,
-		...(typeof value.instanceId === "string" ? { instanceId: value.instanceId } : {}),
-		...(typeof value.handoff === "boolean" ? { handoff: value.handoff } : {}),
+		pid: value["pid"],
+		...(typeof value["machineId"] === "string" ? { machineId: value["machineId"] } : {}),
+		sessionId: value["sessionId"],
+		...(typeof value["instanceId"] === "string" ? { instanceId: value["instanceId"] } : {}),
+		...(typeof value["handoff"] === "boolean" ? { handoff: value["handoff"] } : {}),
 		...(creationTime !== undefined ? { creationTime } : {}),
 	};
 }
@@ -505,45 +507,45 @@ function parseOwnerCreationTimes(value: unknown): Readonly<Record<string, string
 }
 
 function parseOwnership(record: Record<string, unknown>): SessionOwners {
-	const leases = Array.isArray(record.leases)
-		? record.leases.flatMap((lease) => {
+	const leases = Array.isArray(record["leases"])
+		? record["leases"].flatMap((lease) => {
 				const parsed = parseManagedLease(lease);
 				return parsed !== undefined ? [parsed] : [];
 			})
 		: undefined;
-	const sharedClaims = Array.isArray(record.sharedClaims)
-		? record.sharedClaims.flatMap((claim) => {
+	const sharedClaims = Array.isArray(record["sharedClaims"])
+		? record["sharedClaims"].flatMap((claim) => {
 				const parsed = parseSharedClaim(claim);
 				return parsed !== undefined ? [parsed] : [];
 			})
 		: undefined;
-	const ownerCreationTimes = parseOwnerCreationTimes(record.ownerCreationTimes);
+	const ownerCreationTimes = parseOwnerCreationTimes(record["ownerCreationTimes"]);
 	return {
-		owners: parseNumberArray(record.owners),
-		...(record.fresh === "active" || record.fresh === "pendingCleanup"
-			? { fresh: record.fresh }
+		owners: parseNumberArray(record["owners"]),
+		...(record["fresh"] === "active" || record["fresh"] === "pendingCleanup"
+			? { fresh: record["fresh"] }
 			: {}),
-		...(typeof record.managedRoot === "string" ? { managedRoot: record.managedRoot } : {}),
+		...(typeof record["managedRoot"] === "string" ? { managedRoot: record["managedRoot"] } : {}),
 		...(leases !== undefined ? { leases } : {}),
 		...(sharedClaims !== undefined ? { sharedClaims } : {}),
 		...(ownerCreationTimes !== undefined ? { ownerCreationTimes } : {}),
-		...(Array.isArray(record.sharedOwners)
-			? { sharedOwners: parseNumberArray(record.sharedOwners) }
+		...(Array.isArray(record["sharedOwners"])
+			? { sharedOwners: parseNumberArray(record["sharedOwners"]) }
 			: {}),
 	};
 }
 
 function parseSessionOwners(record: Record<string, unknown>): SessionOwners {
-	const attachingProfileDir = nonEmptyString(record.attachingProfileDir);
-	const sharedProfile = nonEmptyString(record.sharedProfile);
-	const pendingApproval = parsePendingApproval(record.pendingApproval);
+	const attachingProfileDir = nonEmptyString(record["attachingProfileDir"]);
+	const sharedProfile = nonEmptyString(record["sharedProfile"]);
+	const pendingApproval = parsePendingApproval(record["pendingApproval"]);
 	return {
 		...parseOwnership(record),
-		...(typeof record.machineId === "string" ? { machineId: record.machineId } : {}),
-		...(typeof record.sessionName === "string" ? { sessionName: record.sessionName } : {}),
-		...(typeof record.socketDir === "string" ? { socketDir: record.socketDir } : {}),
-		...(typeof record.namespace === "string" ? { namespace: record.namespace } : {}),
-		...(isValidPid(record.pid) ? { pid: record.pid } : {}),
+		...(typeof record["machineId"] === "string" ? { machineId: record["machineId"] } : {}),
+		...(typeof record["sessionName"] === "string" ? { sessionName: record["sessionName"] } : {}),
+		...(typeof record["socketDir"] === "string" ? { socketDir: record["socketDir"] } : {}),
+		...(typeof record["namespace"] === "string" ? { namespace: record["namespace"] } : {}),
+		...(isValidPid(record["pid"]) ? { pid: record["pid"] } : {}),
 		...(attachingProfileDir !== undefined ? { attachingProfileDir } : {}),
 		...(sharedProfile !== undefined ? { sharedProfile } : {}),
 		...(pendingApproval !== undefined ? { pendingApproval } : {}),
@@ -555,22 +557,22 @@ function parseSessionRecord(record: unknown): SharedSessionRecord | undefined {
 		return undefined;
 	}
 	const owners = parseSessionOwners(record);
-	if (record.daemonOnly === true && record.port === undefined) {
+	if (record["daemonOnly"] === true && record["port"] === undefined) {
 		return { daemonOnly: true, ...owners };
 	}
-	if (!isValidPort(record.port)) {
+	if (!isValidPort(record["port"])) {
 		return undefined;
 	}
-	const profileDir = nonEmptyString(record.profileDir);
-	const hostSession = nonEmptyString(record.hostSession);
-	const ownedTargetIds = parseStringArray(record.ownedTargetIds);
+	const profileDir = nonEmptyString(record["profileDir"]);
+	const hostSession = nonEmptyString(record["hostSession"]);
+	const ownedTargetIds = parseStringArray(record["ownedTargetIds"]);
 	return {
-		port: record.port,
-		...(typeof record.browserId === "string" ? { browserId: record.browserId } : {}),
+		port: record["port"],
+		...(typeof record["browserId"] === "string" ? { browserId: record["browserId"] } : {}),
 		...(profileDir !== undefined ? { profileDir } : {}),
 		...(hostSession !== undefined ? { hostSession } : {}),
 		...owners,
-		...(typeof record.targetId === "string" ? { targetId: record.targetId } : {}),
+		...(typeof record["targetId"] === "string" ? { targetId: record["targetId"] } : {}),
 		...(ownedTargetIds !== undefined ? { ownedTargetIds } : {}),
 	};
 }

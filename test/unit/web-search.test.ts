@@ -51,14 +51,14 @@ await describe("Exa payload & URL deduplication", async () => {
 			safesearch: "moderate",
 		});
 
-		assert.equal(payload.type, "deep");
-		assert.deepEqual(payload.outputSchema, { type: "text" });
-		assert.deepEqual(payload.additionalQueries, ["node 24 type stripping flags"]);
-		assert.deepEqual(payload.includeDomains, ["nodejs.org"]);
-		assert.equal(payload.userLocation, "US");
-		assert.equal(payload.moderation, true);
-		assert.equal(typeof payload.startPublishedDate, "string");
-		assert.deepEqual(payload.contents, {
+		assert.equal(payload["type"], "deep");
+		assert.deepEqual(payload["outputSchema"], { type: "text" });
+		assert.deepEqual(payload["additionalQueries"], ["node 24 type stripping flags"]);
+		assert.deepEqual(payload["includeDomains"], ["nodejs.org"]);
+		assert.equal(payload["userLocation"], "US");
+		assert.equal(payload["moderation"], true);
+		assert.equal(typeof payload["startPublishedDate"], "string");
+		assert.deepEqual(payload["contents"], {
 			highlights: {
 				maxCharacters: 2000,
 				query: "focus on CLI flags and limitations",
@@ -73,7 +73,7 @@ await describe("Exa payload & URL deduplication", async () => {
 			searchType: "auto",
 			count: 3,
 		});
-		assert.equal(autoPayload.outputSchema, undefined);
+		assert.equal(autoPayload["outputSchema"], undefined);
 
 		const noSynthDeep = buildExaPayload({
 			apiKey: "k",
@@ -82,7 +82,7 @@ await describe("Exa payload & URL deduplication", async () => {
 			count: 3,
 			synthesize: false,
 		});
-		assert.equal(noSynthDeep.outputSchema, undefined);
+		assert.equal(noSynthDeep["outputSchema"], undefined);
 	});
 
 	await it("deduplicates URLs with normalized host, trailing slash, hash, and utm params", () => {
@@ -114,7 +114,7 @@ await describe("Exa payload & URL deduplication", async () => {
 			"WebSearchParamsSchema must use compact string enum instead of verbose anyOf literal unions",
 		);
 		const parsedSchema = parseJsonRecord(serialized);
-		const props = expectRecord(parsedSchema.properties, "schema.properties");
+		const props = expectRecord(parsedSchema["properties"], "schema.properties");
 		assert.deepEqual(
 			Object.keys(props).toSorted((a, b) => a.localeCompare(b)),
 			[
@@ -134,12 +134,12 @@ await describe("Exa payload & URL deduplication", async () => {
 				"synthesize",
 			],
 		);
-		const searchTypeProp = expectRecord(props.searchType, "properties.searchType");
-		assert.deepEqual(searchTypeProp.enum, ["deep", "deep-lite", "auto", "lite"]);
-		const providerProp = expectRecord(props.provider, "properties.provider");
-		assert.deepEqual(providerProp.enum, ["auto", "exa", "brave"]);
+		const searchTypeProp = expectRecord(props["searchType"], "properties.searchType");
+		assert.deepEqual(searchTypeProp["enum"], ["deep", "deep-lite", "auto", "lite"]);
+		const providerProp = expectRecord(props["provider"], "properties.provider");
+		assert.deepEqual(providerProp["enum"], ["auto", "exa", "brave"]);
 		assert.match(
-			String(searchTypeProp.description),
+			String(searchTypeProp["description"]),
 			/configured defaultSearchType, else deep.*cited synthesis/u,
 		);
 
@@ -336,7 +336,7 @@ await describe("agent_browser_web_search tool", async () => {
 				].join("\n"),
 			);
 			assert.deepEqual(
-				expectRecord(response.structuredContent).results,
+				expectRecord(response.structuredContent)["results"],
 				results.map((item) => ({
 					title: item.title ?? item.url,
 					url: item.url,
@@ -435,7 +435,7 @@ await describe("agent_browser_web_search tool", async () => {
 				),
 			);
 			assert.ok(text.includes("1. Exa Deep Guide\n   URL: https://exa.ai/docs/deep/"));
-			assert.deepEqual(expectRecord(r1.structuredContent).grounding, [
+			assert.deepEqual(expectRecord(r1.structuredContent)["grounding"], [
 				{ title: "Extra", url: "https://example.com/extra" },
 				{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/" },
 				{ title: "Exa Deep Guide", url: "https://exa.ai/docs/deep/#section" },
@@ -445,7 +445,7 @@ await describe("agent_browser_web_search tool", async () => {
 			assert.equal(r1.details.resultCount, 1);
 			assert.equal(r1.details.costUsd, 0.012);
 
-			const types = seenBodies.map((b) => String(b.type)).toSorted((a, b) => a.localeCompare(b));
+			const types = seenBodies.map((b) => String(b["type"])).toSorted((a, b) => a.localeCompare(b));
 			assert.deepEqual(types, ["deep", "lite"]);
 			assert.equal(r2.details.searchType, "lite");
 		} finally {
@@ -532,11 +532,11 @@ await describe("agent_browser_web_search tool", async () => {
 				"Brave HTML entities must decode cleanly while preserving UTF-8 punctuation",
 			);
 			const structured = expectRecord(res.structuredContent, "structuredContent");
-			assert.ok(Array.isArray(structured.results));
-			const firstResult = expectRecord(structured.results[0], "first result");
-			assert.equal(firstResult.title, "Brave & Result");
+			assert.ok(Array.isArray(structured["results"]));
+			const firstResult = expectRecord(structured["results"][0], "first result");
+			assert.equal(firstResult["title"], "Brave & Result");
 			assert.equal(
-				firstResult.snippet,
+				firstResult["snippet"],
 				'Brave\'s independent search & index — UTF-8.\nFast "API" fallback.',
 			);
 		} finally {
@@ -886,7 +886,7 @@ await describe("agent_browser_web_search tool", async () => {
 				assert.match(structText, /Full search output saved to:/);
 				assert.equal(structText.split('"'.repeat(950)).length - 1, 45);
 				const sc = expectRecord(structOnlySpill.structuredContent, "structuredContent");
-				assert.equal(sc.outputPath, structSpillPath);
+				assert.equal(sc["outputPath"], structSpillPath);
 			} finally {
 				if (structSpillPath !== undefined) {
 					rmSync(structSpillPath, { force: true });
@@ -1051,20 +1051,20 @@ await describe("agent_browser_web_search tool", async () => {
 			);
 			const sc = expectRecord(res.structuredContent, "structuredContent");
 			assert.equal(
-				typeof sc.synthesis,
+				typeof sc["synthesis"],
 				"string",
 				"synthesis must be proportionally truncated, not wiped to undefined",
 			);
 			assert.ok(
-				typeof sc.synthesis === "string" && sc.synthesis.length > 25_000,
-				`Expected substantial retained synthesis (>25k chars), got ${typeof sc.synthesis === "string" ? sc.synthesis.length : 0}`,
+				typeof sc["synthesis"] === "string" && sc["synthesis"].length > 25_000,
+				`Expected substantial retained synthesis (>25k chars), got ${typeof sc["synthesis"] === "string" ? sc["synthesis"].length : 0}`,
 			);
 			spillPath = res.details.outputPath;
 			assert.ok(
 				typeof spillPath === "string" && existsSync(spillPath),
 				"Full search output must spill to outputPath when quote-heavy synthesis is truncated",
 			);
-			assert.equal(sc.outputPath, spillPath);
+			assert.equal(sc["outputPath"], spillPath);
 			const fullSaved = readFileSync(spillPath, "utf8");
 			assert.ok(fullSaved.includes('- Result "One": https://example.com/a'));
 			assert.ok(fullSaved.includes('1. Result "One"'));

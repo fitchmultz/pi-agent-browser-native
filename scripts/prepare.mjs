@@ -52,7 +52,7 @@ function packageManagerKind(execPath) {
 			return "npm";
 		}
 	}
-	const userAgent = process.env.npm_config_user_agent ?? "";
+	const userAgent = process.env["npm_config_user_agent"] ?? "";
 	if (userAgent.startsWith("pnpm/")) {
 		return "pnpm";
 	}
@@ -86,7 +86,7 @@ function windowsComSpec() {
 
 /** @param {string} cwd */
 function runPackageManager(cwd) {
-	const manager = process.env.npm_execpath?.trim();
+	const manager = process.env["npm_execpath"]?.trim();
 	const kind = packageManagerKind(manager);
 	const args = installArgs(kind);
 	if (manager !== undefined && manager.length > 0) {

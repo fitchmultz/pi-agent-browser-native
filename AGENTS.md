@@ -11,22 +11,22 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is 
 Coding-agent extension (`extensions/agent-browser/`):
 
 - `index.ts` registers `agent_browser`, conditional `agent_browser_web_search`, `/browser-auth`, logical-state ledger hooks (`session_start`, `session_tree`, `working_session_save`), and shutdown/handoff handling. `src/portable/guidance.ts` supplies model instructions. `cli.ts` implements the configuration and sign-in CLI; `lib/config-layers.ts` reads settings and `src/portable/config-sources.ts` detects configured providers without running commands.
-- `lib/browser-tool.ts` registers the tool. `lib/browser-execute.ts` routes calls using `src/portable/argv.ts`, `lib/session.ts`, `lib/fresh-session.ts`, and `lib/browser-state.ts`. `lib/direct-browser.ts` and `lib/shared-session.ts` consume `lib/upstream-launch-flags.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `src/portable/redact.ts`, `lib/json-document.ts`, and `lib/spill.ts` for result handling.
-- Profile lifetime: `lib/shared-browser.ts` coordinates sign-in and persistent hosts; `lib/direct-browser.ts` launches local browsers and `lib/browser-cdp.ts` checks endpoints. The profile on disk outlives the browser process.
-- Tab & durable lease lifetime: `lib/session.ts:resolveRootSessionId` groups subagents with their root. `lib/shared-session.ts` and `lib/managed-sessions.ts` manage attachment, leases, handoffs, and approvals. `lib/logical-ledger.ts` and `lib/machine-id.ts` bridge portable logical state with local machine identity. `src/portable/tab-sync.ts` interprets tab changes and replay safety. `lib/tab-sync.ts` persists tab markers; `lib/profile-lock.ts`, `lib/process-identity.ts`, and `lib/shared-reap.ts` coordinate ownership and cleanup.
+- `lib/browser-tool.ts` registers the tool. `lib/browser-execute.ts` routes calls using `lib/browser-call.ts`, `src/portable/argv.ts`, `lib/session.ts`, `lib/fresh-session.ts`, and `lib/browser-state.ts`. `lib/direct-browser.ts` and `lib/shared-session.ts` consume `lib/upstream-launch-flags.ts`. Follow `lib/process.ts` for CLI execution and `lib/browser-output.ts`, `src/portable/redact.ts`, `lib/json-document.ts`, and `lib/spill.ts` for result handling.
+- Profile lifetime: `lib/shared-browser.ts`, `lib/shared-profile-host.ts`, and `lib/shared-host-probe.ts` coordinate sign-in, persistent hosts, and endpoint probes; `lib/direct-browser.ts` launches local browsers, `lib/browser-cdp.ts` checks endpoints, and `lib/browser-profile-markers.ts` manages process markers. The profile on disk outlives the browser process.
+- Tab & durable lease lifetime: `lib/session.ts:resolveRootSessionId` groups subagents with their root. `lib/shared-session.ts`, `lib/managed-sessions.ts`, and `lib/shared-ownership.ts` manage attachment, leases, handoffs, and approvals. `lib/logical-ledger.ts` and `lib/machine-id.ts` bridge portable logical state with local machine identity. `src/portable/tab-sync.ts` interprets tab changes and replay safety. `lib/tab-sync.ts` persists tab markers; `lib/profile-lock.ts`, `lib/process-identity.ts`, `lib/process-observation.ts`, and `lib/shared-reap.ts` coordinate ownership and cleanup.
 - `lib/web-search-tool.ts` registers the tool. `lib/web-search-execute.ts` selects a provider and validates its parameters before calling `src/portable/exa.ts` or `src/portable/brave.ts`. `src/portable/web-search-format.ts` renders results; `lib/web-search-format.ts` saves overflow to disk.
 
 Shared portable core, Durable adapter, and Roam plugin:
 
 - `src/portable/`: host-agnostic, zero-I/O modules shared across coding-agent, Durable, and Roam (`argv.ts`, `argv-tables.ts`, `logical-state.ts`, `approval.ts`, `schemas.ts`, `guidance.ts`, `browser-output.ts`, `redact.ts`, `tab-sync.ts`, `config-keys.ts`, `config-shared.ts`, `config-sources.ts`, `exa.ts`, `brave.ts`, `search-common.ts`, `web-search-format.ts`, `text.ts`, `env-types.ts`).
-- `src/env/`: `DurableExecutionEnv`-backed browser and web-search runtime (`browser-engine.ts`, `browser-process.ts`, `browser-result.ts`, `browser-session.ts`, `shared-host.ts`, `host-profile.ts`, `markers.ts`, `locks.ts`, `config-loader.ts`, `search-engine.ts`, `files.ts`).
+- `src/env/`: `DurableExecutionEnv`-backed browser and web-search runtime (`browser-engine.ts`, `browser-daemon.ts`, `browser-process.ts`, `browser-result.ts`, `browser-session.ts`, `durable-root-state.ts`, `shared-host.ts`, `host-profile.ts`, `markers.ts`, `locks.ts`, `config-loader.ts`, `search-engine.ts`, `files.ts`).
 - `src/durable/`: peer-free Pi Durable entry (`index.ts`), bundled to `dist/durable/index.js` with emitted declarations under `dist/types/` + `dist/durable/index.d.ts` (`exports["./durable"]`).
 - `roam/`: Pi Roam plugin `fitchmultz.agent-browser` (`plugin.json`, `package.json`, `plugin.ts`, `contract.ts`, `messages.ts`, `server.ts`, `worker.ts`, `machine.ts`, `settings.tsx`, `web.tsx`, `tool-cards.tsx`, `tool-cards.module.css`).
 
 ## Documentation map
 
 - Human: [README](README.md), [browser and search reference](docs/reference.md).
-- Agent (contributor/explorer): [quality record](docs/code-quality.md).
+- Agent (contributor/explorer): [quality record](.fitchhub/standards-record.json).
 - Agent (runtime): [tool guidance](src/portable/guidance.ts). No separate skill or prompt package.
 
 ## Invariants and gotchas
@@ -42,5 +42,5 @@ Shared portable core, Durable adapter, and Roam plugin:
 - Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md).
 - Follow the [Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Run `npm run build` after a script-free install or CLI signature change: it generates the declaration consumed by `scripts/config-cli.mjs`.
 - Fast: `npm run format:check`, `npm run lint:agent`, `npm test`.
-- Required: `npm run verify` and `npm run check:compat` (includes packaged Pi smoke test). CI splits this into `check:static`, `check:runtime` on both hosts, macOS package smoke and `test:real` on Linux.
+- Required: `npm run verify` and `npm run check:compat` (includes packaged Pi smoke test). Both `verify` and `check:static` run `check:size`, `check:waivers`, and `check:workflows` (directive policy is enforced inside `npm run lint`); CI splits full verification into `check:static`, `check:runtime` on both hosts, macOS package smoke, and `test:real` on Linux.
 - Put `*.test.ts` files directly in `test/unit/` for host-independent tests, `test/host/` for each Pi host, or `test/real/` for `npm run test:real` with the installed CLI and browser.

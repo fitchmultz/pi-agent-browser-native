@@ -138,12 +138,15 @@ function ownerExpiry(content: string): number | undefined {
 		const owner: unknown = JSON.parse(content);
 		if (
 			isRecord(owner) &&
-			typeof owner.expiresAt === "number" &&
-			Number.isFinite(owner.expiresAt)
+			typeof owner["expiresAt"] === "number" &&
+			Number.isFinite(owner["expiresAt"])
 		) {
-			return owner.expiresAt;
+			return owner["expiresAt"];
 		}
-	} catch {
+	} catch (error: unknown) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
 		// Invalid JSON uses the same grace period as an invalid owner record.
 	}
 	return undefined;

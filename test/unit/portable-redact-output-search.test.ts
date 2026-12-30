@@ -55,9 +55,9 @@ await describe("portable browser output", async () => {
 			error: null,
 		});
 		const singleRendered = renderBrowser(proc(single), parseArgv(["eval", "x"]));
-		const singleData = expectRecord(singleRendered.structured.data);
-		assert.deepEqual(singleData.result, { lifecycle: "app-value" });
-		assert.equal(singleData.lifecycle, undefined);
+		const singleData = expectRecord(singleRendered.structured["data"]);
+		assert.deepEqual(singleData["result"], { lifecycle: "app-value" });
+		assert.equal(singleData["lifecycle"], undefined);
 
 		const batchStdout = JSON.stringify({
 			success: true,
@@ -85,16 +85,16 @@ await describe("portable browser output", async () => {
 			stripLifecycle: true,
 		});
 		const payload = parseJsonRecord(batchRendered.full);
-		const batchData = expectRecord(payload.data);
-		assert.equal(batchData.lifecycle, undefined);
-		const results = batchData.results;
+		const batchData = expectRecord(payload["data"]);
+		assert.equal(batchData["lifecycle"], undefined);
+		const results = batchData["results"];
 		assert.ok(Array.isArray(results));
-		const step0Result = expectRecord(expectRecord(results[0]).result);
-		assert.equal(step0Result.lifecycle, undefined);
-		assert.equal(step0Result.url, "https://example.com");
-		const step1Result = expectRecord(expectRecord(results[1]).result);
-		assert.equal(step1Result.lifecycle, undefined);
-		assert.deepEqual(step1Result.result, { lifecycle: "app-value" });
+		const step0Result = expectRecord(expectRecord(results[0])["result"]);
+		assert.equal(step0Result["lifecycle"], undefined);
+		assert.equal(step0Result["url"], "https://example.com");
+		const step1Result = expectRecord(expectRecord(results[1])["result"]);
+		assert.equal(step1Result["lifecycle"], undefined);
+		assert.deepEqual(step1Result["result"], { lifecycle: "app-value" });
 	});
 
 	await it("preserves raw non-envelope JSON output", () => {
@@ -102,13 +102,13 @@ await describe("portable browser output", async () => {
 		const titleText = '{"title":"Only Title"}';
 		const title = renderBrowser(proc(titleText), parsed);
 		assert.equal(title.full, titleText);
-		assert.equal(title.structured.text, titleText);
+		assert.equal(title.structured["text"], titleText);
 		assert.equal(Object.hasOwn(title.structured, "data"), false);
 
 		const largeId = '{"id":12345678901234567890}';
 		const idRendered = renderBrowser(proc(largeId), parsed);
 		assert.equal(idRendered.full, largeId);
-		assert.equal(idRendered.structured.text, largeId);
+		assert.equal(idRendered.structured["text"], largeId);
 	});
 
 	await it("matches JSON.stringify semantics in stringify iterative RangeError fallback", () => {
@@ -172,7 +172,7 @@ await describe("portable browser output", async () => {
 
 		const objA: Record<string, unknown> = {};
 		const objB: Record<string, unknown> = { a: objA };
-		objA.b = objB;
+		objA["b"] = objB;
 		assert.equal(isJson(objA), false);
 
 		let dag: unknown = { leaf: 1 };
@@ -252,7 +252,7 @@ await describe("portable browser output", async () => {
 		);
 		const parsedWrapped = parseJsonRecord(wrappedRendered.full);
 		assert.equal(Object.hasOwn(parsedWrapped, "lifecycle"), false);
-		assert.equal(Object.hasOwn(expectRecord(parsedWrapped.data), "lifecycle"), false);
+		assert.equal(Object.hasOwn(expectRecord(parsedWrapped["data"]), "lifecycle"), false);
 	});
 
 	await it("guards batch snapshot --json=true and skips re-stringifying unchanged batches", () => {
@@ -371,12 +371,12 @@ await describe("portable redaction hardening", async () => {
 				publicField: "visible",
 			}),
 		);
-		assert.equal(safeObj.auth_token, "[REDACTED]");
+		assert.equal(safeObj["auth_token"], "[REDACTED]");
 		assert.equal(safeObj["auth-token"], "[REDACTED]");
-		assert.equal(safeObj.session_token, "[REDACTED]");
-		assert.equal(safeObj.secret_key, "[REDACTED]");
+		assert.equal(safeObj["session_token"], "[REDACTED]");
+		assert.equal(safeObj["secret_key"], "[REDACTED]");
 		assert.equal(safeObj["x-subscription-token"], "[REDACTED]");
-		assert.equal(safeObj.publicField, "visible");
+		assert.equal(safeObj["publicField"], "visible");
 	});
 
 	await it("uses explicit command/positional-slot state in ArgvRedactor", () => {
@@ -633,7 +633,7 @@ await describe("portable web search core", async () => {
 		);
 		assert.equal(built.truncated, true);
 		const structured = expectRecord(built.structured);
-		const synthesis = structured.synthesis;
+		const synthesis = structured["synthesis"];
 		assert.ok(typeof synthesis === "string");
 		assert.ok(synthesis.length > 40_000);
 		assert.ok(Buffer.byteLength(JSON.stringify(built.structured), "utf8") <= DEFAULT_MAX_BYTES);
@@ -643,7 +643,7 @@ await describe("portable web search core", async () => {
 			{ provider: "exa", searchType: "deep", synthesis: shortFirstLine, results: [] },
 			undefined,
 		);
-		const multiSynthesis = expectRecord(multiBuilt.structured).synthesis;
+		const multiSynthesis = expectRecord(multiBuilt.structured)["synthesis"];
 		assert.ok(typeof multiSynthesis === "string");
 		assert.ok(multiSynthesis.startsWith("Short heading\n"));
 		assert.ok(multiSynthesis.length > 40_000);
@@ -845,7 +845,7 @@ await describe("portable web search core", async () => {
 			searchType: "auto",
 			count: Number.NaN,
 		});
-		assert.equal(nanPayload.numResults, 1);
+		assert.equal(nanPayload["numResults"], 1);
 	});
 
 	await it("validates provider-specific options before and after automatic selection", () => {
@@ -926,8 +926,8 @@ await describe("portable web search core", async () => {
 		assert.equal(exaCalls.length, 1);
 		const [body] = exaCalls;
 		assert.ok(body);
-		assert.equal(body.type, "deep");
-		assert.deepEqual(body.includeDomains, ["example.com"]);
+		assert.equal(body["type"], "deep");
+		assert.deepEqual(body["includeDomains"], ["example.com"]);
 
 		resetBraveRateLimiter();
 		const braveCalls: string[] = [];

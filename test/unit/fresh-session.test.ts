@@ -13,11 +13,11 @@ import {
 import { LogicalLedger } from "../../extensions/agent-browser/lib/logical-ledger.js";
 import { getLocalMachineId } from "../../extensions/agent-browser/lib/machine-id.js";
 import type { BrowserToolRuntime } from "../../extensions/agent-browser/lib/managed-sessions.js";
-import { buildFreshSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
-	scopedMarkerPath,
+	buildFreshSessionName,
 	type DaemonInventory,
-} from "../../extensions/agent-browser/lib/shared-session.js";
+} from "../../extensions/agent-browser/lib/session.js";
+import { scopedMarkerPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import { writeSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
 import { createIsolatedTestEnv } from "../helpers.js";
 
@@ -61,7 +61,7 @@ exit 1
 		});
 
 		const env = createIsolatedTestEnv({
-			PATH: `${dir}:${process.env.PATH ?? ""}`,
+			PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 			AGENT_BROWSER_SOCKET_DIR: socketDir,
 		});
 		const inventory: DaemonInventory = { socketDir, namespace: "" };

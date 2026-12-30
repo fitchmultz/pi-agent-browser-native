@@ -170,8 +170,8 @@ export function hostWatchShell(
 		return "/bin/sh";
 	}
 	const candidates = ["/system/bin/sh", "/bin/sh"];
-	if (env.PREFIX !== undefined && env.PREFIX.length > 0) {
-		candidates.unshift(join(env.PREFIX, "bin", "sh"));
+	if (env["PREFIX"] !== undefined && env["PREFIX"].length > 0) {
+		candidates.unshift(join(env["PREFIX"], "bin", "sh"));
 	}
 	return candidates.find(isExecutable) ?? "sh";
 }
@@ -212,7 +212,7 @@ export function startHostWatch(
 	if (
 		!["darwin", "linux", "android"].includes(process.platform) ||
 		!enabled ||
-		env.PI_AGENT_BROWSER_KEEP_HOST === "1"
+		env["PI_AGENT_BROWSER_KEEP_HOST"] === "1"
 	) {
 		return;
 	}
@@ -279,7 +279,7 @@ export async function stopHostWatch(profileDir: string, hostPid: number): Promis
 	const pid = watcherPid(profileDir);
 	// When the watcher's own CLI is stopping the host, let it finish and return normally.
 	const childOfWatcher =
-		pid === process.ppid && process.env.PI_AGENT_BROWSER_WATCH_PID === String(pid);
+		pid === process.ppid && process.env["PI_AGENT_BROWSER_WATCH_PID"] === String(pid);
 	if (
 		pid !== undefined &&
 		!childOfWatcher &&

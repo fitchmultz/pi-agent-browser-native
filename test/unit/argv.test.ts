@@ -1074,10 +1074,12 @@ await describe("redaction", async () => {
 			}),
 			"redacted value",
 		);
-		assert.equal(data.title, "Dashboard");
-		assert.equal(data.session, "pi-root-abc");
-		assert.equal(data.password, "[REDACTED]");
-		assert.deepEqual(data.cookies, [{ name: "sid", value: "[REDACTED]", domain: "example.com" }]);
+		assert.equal(data["title"], "Dashboard");
+		assert.equal(data["session"], "pi-root-abc");
+		assert.equal(data["password"], "[REDACTED]");
+		assert.deepEqual(data["cookies"], [
+			{ name: "sid", value: "[REDACTED]", domain: "example.com" },
+		]);
 
 		const argv = redactArgv(["cookies", "set", "sid", "super-secret", "--password", "pw123"]);
 		assert.deepEqual(argv, ["cookies", "set", "sid", "[REDACTED]", "--password", "[REDACTED]"]);
@@ -1098,7 +1100,7 @@ await describe("redaction", async () => {
 			}),
 			"redacted cookies container",
 		);
-		assert.deepEqual(redacted.cookies, [
+		assert.deepEqual(redacted["cookies"], [
 			{
 				name: "session_id",
 				value: "[REDACTED]",

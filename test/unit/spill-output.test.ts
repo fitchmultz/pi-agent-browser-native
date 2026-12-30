@@ -344,7 +344,7 @@ await describe("spill JSON windows and envelope metadata", async () => {
 			withDocument(JSON.stringify({ command }), (doc) => {
 				const root = doc.span(0);
 				const expected = redactArgv(command);
-				assert.deepEqual(parseJsonRecord([...doc.json(root)].join("")).command, expected);
+				assert.deepEqual(parseJsonRecord([...doc.json(root)].join(""))["command"], expected);
 				const summary = readRedactedCommandSummary(doc, doc.field(root, "command"), 40);
 				assert.equal(summary, expected.join(" "));
 				assert.doesNotMatch(summary, /nested hidden token/u);
@@ -366,7 +366,7 @@ await describe("spill JSON windows and envelope metadata", async () => {
 				false,
 			);
 			assert.equal(summary, "batch [REDACTED] get title");
-			assert.deepEqual(saved.command, ["batch", "[REDACTED]", "get title"]);
+			assert.deepEqual(saved["command"], ["batch", "[REDACTED]", "get title"]);
 		});
 	});
 
@@ -527,7 +527,7 @@ await describe("spill JSON windows and envelope metadata", async () => {
 		});
 		assert.equal(parked, true);
 		const saved = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(expectRecord(saved.pendingApproval, "pendingApproval").id, "c-stderr");
+		assert.equal(expectRecord(saved["pendingApproval"], "pendingApproval")["id"], "c-stderr");
 	});
 });
 
@@ -667,9 +667,9 @@ console.log(JSON.stringify({
 		assert.match(okText, /Output truncated: showing 1 of 1 lines \(50\.0KB of 270\.0KB\)/u);
 		assert.ok(Buffer.byteLength(okText, "utf8") < 60_000);
 		const okStructured = expectRecord(ok.structuredContent, "ok.structuredContent");
-		assert.equal(okStructured.outputPath, undefined);
-		assert.equal(okStructured.data, undefined);
-		assert.equal(okStructured.text, undefined);
+		assert.equal(okStructured["outputPath"], undefined);
+		assert.equal(okStructured["data"], undefined);
+		assert.equal(okStructured["text"], undefined);
 		assert.equal(existsSync(join(workDir, "blocked", "out.json")), false);
 
 		const failed = await tool.execute(

@@ -1,46 +1,33 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	type BrowserEndpoint,
 	closeTargetViaCdp,
 	parseBrowserEndpoint,
-	readBrowserEndpoint,
-	readBrowserEndpointCandidate,
 	sameBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
 import { DAEMON_CLOSE_TIMEOUT_MS, type DaemonCloseTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot } from "./config.js";
-import {
-	authMarkerPath,
-	hostMarkerPath,
-	headedHoldMarkerPath,
-	readLiveProcessMarker,
-	readProcessMarker,
-	readRecordedHostEndpoint,
-	stopSharedHostLocked,
-} from "./direct-browser.js";
+import { hostMarkerPath, readLiveProcessMarker } from "./browser-profile-markers.js";
+import { stopSharedHostLocked } from "./direct-browser.js";
 import { stopHostWatch, watcherPid } from "./host-watch.js";
 import { runAgentBrowser } from "./process.js";
 import {
 	closeSucceeded,
-	collectSharedRecordPids,
 	inspectActiveDaemonPid,
-	inventoryDirectory,
-	inventoryEnv,
-	isLiveOwnerPid,
-	isSharedHandoff,
 	matchesLegacyInventory,
 } from "./shared-session.js";
+import { collectSharedRecordPids, isLiveOwnerPid } from "./shared-ownership.js";
+import { inventoryDirectory, inventoryEnv } from "./session.js";
+import { isSharedHandoff } from "./retired-handoffs.js";
 import { matchesRootSessionName } from "./session-identity.js";
+import { isLocalMachine } from "./machine-id.js";
 import {
-	isLocalMachine,
-	probeProcess,
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
-} from "./process-identity.js";
+} from "./process-observation.js";
 import { withProfileLock, withSessionLock, withTabProfileLock } from "./profile-lock.js";
-import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText } from "../../../src/portable/text.js";
 import {
 	type ApprovalAttachment,
@@ -51,54 +38,11 @@ import {
 	readSessionMarker,
 	type SharedSessionRecord,
 } from "./tab-sync.js";
-import { parseJsonSafe } from "../../../src/portable/tab-sync.js";
-
-export { hasTarget, listPageTargets, type PageTargetInfo } from "./browser-cdp.js";
-
-type ProfileProbe =
-	| { readonly kind: "match"; readonly endpoint: BrowserEndpoint }
-	| { readonly kind: "absent" | "mismatch" }
-	| { readonly kind: "inconclusive"; readonly error?: string };
-
-export async function probeProfileEndpoint(
-	profileDir: string,
-	options: { readonly signal?: AbortSignal; readonly env?: NodeJS.ProcessEnv } = {},
-): Promise<ProfileProbe> {
-	options.signal?.throwIfAborted();
-	const endpoint = readBrowserEndpointCandidate(profileDir);
-	if (endpoint === "unreadable") {
-		return { kind: "inconclusive" };
-	}
-	try {
-		if (endpoint === undefined) {
-			const host = await readUnprunedProcessMarker(hostMarkerPath(profileDir), options.env);
-			options.signal?.throwIfAborted();
-			return { kind: host === undefined ? "absent" : "inconclusive" };
-		}
-		const recorded = readRecordedHostEndpoint(profileDir);
-		if (recorded === null || (recorded !== undefined && !sameBrowserEndpoint(recorded, endpoint))) {
-			return { kind: "mismatch" };
-		}
-	} catch (error) {
-		options.signal?.throwIfAborted();
-		return { kind: "inconclusive", error: error instanceof Error ? error.message : String(error) };
-	}
-	const kind = await verifyBrowserEndpoint(endpoint, options.signal);
-	options.signal?.throwIfAborted();
-	return kind === "match" ? { kind, endpoint } : { kind };
-}
-
-export async function verifiedProfileEndpoint(
-	profileDir: string,
-	signal?: AbortSignal,
-	env?: NodeJS.ProcessEnv,
-): Promise<BrowserEndpoint | undefined> {
-	const result = await probeProfileEndpoint(profileDir, {
-		...(signal !== undefined ? { signal } : {}),
-		...(env !== undefined ? { env } : {}),
-	});
-	return result.kind === "match" ? result.endpoint : undefined;
-}
+import {
+	hasHeadedOrDebugHold,
+	matchesExpectedHost,
+	probeProfileEndpoint,
+} from "./shared-host-probe.js";
 
 export type CloseResult = {
 	readonly closed: boolean;
@@ -737,95 +681,6 @@ export function hasUnreapedHostOwner(
 	);
 }
 
-/** Verify the profile's live or recorded host endpoint actually matches a released tab's host. */
-export function matchesExpectedHost(
-	profileDir: string,
-	liveEndpoint: BrowserEndpoint | undefined,
-	expectedEndpoints: readonly BrowserEndpoint[],
-): boolean {
-	if (liveEndpoint !== undefined) {
-		return expectedEndpoints.some((expected) => sameBrowserEndpoint(expected, liveEndpoint));
-	}
-	const recorded = readRecordedHostEndpoint(profileDir);
-	if (recorded === null) {
-		return false;
-	}
-	const endpoint = recorded ?? readBrowserEndpoint(profileDir);
-	return (
-		endpoint !== undefined &&
-		expectedEndpoints.some((expected) => sameBrowserEndpoint(expected, endpoint))
-	);
-}
-
-function matchesHeldPid(profileDir: string, pid: number): boolean {
-	const direct = readProcessMarker(hostMarkerPath(profileDir));
-	return (direct === undefined || direct.pid === pid) && probeProcess(pid) !== "dead";
-}
-
-/** A null hold means its generation could not be verified, so reaping must leave it alone. */
-export function readGenerationHold(
-	profileDir: string,
-	readEndpoint: () => BrowserEndpoint | undefined,
-): { readonly markerPath: string; readonly pid?: number } | null | undefined {
-	const path = headedHoldMarkerPath(profileDir);
-	try {
-		const raw = readFileSync(path, "utf8").trim();
-		if (raw.length === 0) {
-			return { markerPath: path };
-		}
-		const data = parseJsonSafe(raw);
-		if (!isRecord(data)) {
-			return null;
-		}
-		const endpoint = parseBrowserEndpoint(data.port, data.browserId);
-		const { pid } = data;
-		if (
-			endpoint === undefined ||
-			(pid !== undefined && (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0))
-		) {
-			return null;
-		}
-		if (typeof pid === "number" && !matchesHeldPid(profileDir, pid)) {
-			return undefined;
-		}
-		const current = readEndpoint();
-		return current !== undefined && sameBrowserEndpoint(endpoint, current)
-			? { markerPath: path, ...(typeof pid === "number" ? { pid } : {}) }
-			: undefined;
-	} catch (error) {
-		return isMissingFile(error) ? undefined : null;
-	}
-}
-
-function isMissingFile(error: unknown): boolean {
-	return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-function hasGenerationHold(profileDir: string): boolean {
-	return readGenerationHold(profileDir, () => readBrowserEndpoint(profileDir)) !== undefined;
-}
-
-const readUnprunedProcessMarker = (path: string, env: NodeJS.ProcessEnv = process.env) =>
-	readLiveProcessMarker(path, { pruneStale: false, env });
-
-export async function hasHeadedOrDebugHold(
-	profileDir: string,
-	env: NodeJS.ProcessEnv,
-	readLiveAuth: (
-		path: string,
-		env: NodeJS.ProcessEnv,
-	) => Promise<unknown> = readUnprunedProcessMarker,
-): Promise<boolean> {
-	if (env.PI_AGENT_BROWSER_KEEP_HOST === "1" || hasGenerationHold(profileDir)) {
-		return true;
-	}
-	try {
-		return (await readLiveAuth(authMarkerPath(profileDir), env)) !== undefined;
-	} catch (error) {
-		return !isMissingFile(error);
-	}
-}
-
 async function stopUnusedHostLocked(
 	options: DaemonCloseTiming & {
 		readonly candidate: StopHostCandidate;
@@ -943,13 +798,16 @@ export async function reapWatchedHost(
 	return withProfileLock(
 		`${profileDir}.lock`,
 		async () => {
-			if (watcherPid(profileDir) !== Number(env.PI_AGENT_BROWSER_WATCH_PID)) {
+			if (watcherPid(profileDir) !== Number(env["PI_AGENT_BROWSER_WATCH_PID"])) {
 				return true;
 			}
-			const hostPid = Number(env.PI_AGENT_BROWSER_WATCH_HOST_PID);
+			const hostPid = Number(env["PI_AGENT_BROWSER_WATCH_HOST_PID"]);
 			let marker: Awaited<ReturnType<typeof readLiveProcessMarker>>;
 			try {
-				marker = await readUnprunedProcessMarker(hostMarkerPath(profileDir), env);
+				marker = await readLiveProcessMarker(hostMarkerPath(profileDir), {
+					pruneStale: false,
+					env,
+				});
 			} catch {
 				return false;
 			}

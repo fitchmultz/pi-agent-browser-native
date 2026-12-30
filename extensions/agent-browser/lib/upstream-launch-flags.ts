@@ -84,7 +84,7 @@ function hasContainerEnvironment(
 		hasContainerMarker ??
 		(existsSync("/.dockerenv") ||
 			existsSync("/run/.containerenv") ||
-			hasText(env.KUBERNETES_SERVICE_HOST));
+			hasText(env["KUBERNETES_SERVICE_HOST"]));
 	return hasMarker || hasCgroup;
 }
 
@@ -119,7 +119,7 @@ function shouldDisableLinuxSandbox(
 	return (
 		platform === "android" ||
 		resolveLinuxEuid(probe.euid) === 0 ||
-		hasText(env.CI) ||
+		hasText(env["CI"]) ||
 		hasContainerEnvironment(env, probe.hasContainerMarker, probe.proc1Cgroup)
 	);
 }
@@ -204,7 +204,7 @@ function readTrimmedStringField(record: Record<string, unknown>, key: string): s
 }
 
 function readTrustedConfigFields(parsed: Record<string, unknown>): UpstreamLaunchConfig {
-	const parsedArgs = parseJsonArgsField(parsed.args);
+	const parsedArgs = parseJsonArgsField(parsed["args"]);
 	const proxy = readTrimmedStringField(parsed, "proxy");
 	const proxyBypass = readTrimmedStringField(parsed, "proxyBypass");
 	const executablePath = readTrimmedStringField(parsed, "executablePath");
@@ -213,14 +213,14 @@ function readTrustedConfigFields(parsed: Record<string, unknown>): UpstreamLaunc
 		...(parsedArgs !== undefined ? { args: parsedArgs } : {}),
 		...(proxy !== undefined ? { proxy } : {}),
 		...(proxyBypass !== undefined ? { proxyBypass } : {}),
-		...(typeof parsed.ignoreHttpsErrors === "boolean"
-			? { ignoreHttpsErrors: parsed.ignoreHttpsErrors }
+		...(typeof parsed["ignoreHttpsErrors"] === "boolean"
+			? { ignoreHttpsErrors: parsed["ignoreHttpsErrors"] }
 			: {}),
 	};
 }
 
 function upstreamHome(env: NodeJS.ProcessEnv): string {
-	return firstNonEmpty(env.HOME, env.USERPROFILE) ?? homedir();
+	return firstNonEmpty(env["HOME"], env["USERPROFILE"]) ?? homedir();
 }
 
 function configHasDirectUnsupportedOptions(parsed: Record<string, unknown>): boolean {
@@ -297,7 +297,7 @@ function readAgentBrowserJsonConfig(
 				? {}
 				: {
 						...readTrustedConfigFields(parsed),
-						...(typeof parsed.namespace === "string" ? { namespace: parsed.namespace } : {}),
+						...(typeof parsed["namespace"] === "string" ? { namespace: parsed["namespace"] } : {}),
 					}),
 		},
 		requiresAgentBrowser: !projectAllowlistOnly && configHasDirectUnsupportedOptions(parsed),
@@ -308,7 +308,7 @@ function mergeUpstreamConfigLayers(
 	env: NodeJS.ProcessEnv,
 	cwd: string | undefined,
 ): LoadedUpstreamConfig {
-	const explicitConfig = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
+	const explicitConfig = firstNonEmpty(env["AGENT_BROWSER_CONFIG"]);
 	if (explicitConfig !== undefined) {
 		const path = resolveNativePath(expandHome(explicitConfig), cwd ?? resolveWorkingDirectory());
 		return readAgentBrowserJsonConfig(path, false, true);
@@ -335,10 +335,10 @@ export function resolveUpstreamNamespace(
 	cwd: string,
 	home: string,
 ): string {
-	if (env.AGENT_BROWSER_NAMESPACE !== undefined) {
-		return env.AGENT_BROWSER_NAMESPACE;
+	if (env["AGENT_BROWSER_NAMESPACE"] !== undefined) {
+		return env["AGENT_BROWSER_NAMESPACE"];
 	}
-	const explicit = firstNonEmpty(env.AGENT_BROWSER_CONFIG);
+	const explicit = firstNonEmpty(env["AGENT_BROWSER_CONFIG"]);
 	if (explicit !== undefined) {
 		const path = resolveNativePath(expandHome(explicit), cwd);
 		return readAgentBrowserJsonConfig(path, false, true).config.namespace ?? "";
@@ -395,14 +395,14 @@ function resolveProxyLaunchFlags(
 	merged: UpstreamLaunchConfig,
 ): UpstreamLaunchFlagsResult {
 	const rawProxy = firstNonEmpty(
-		env.AGENT_BROWSER_PROXY,
+		env["AGENT_BROWSER_PROXY"],
 		merged.proxy,
-		env.HTTP_PROXY,
-		env.http_proxy,
-		env.HTTPS_PROXY,
-		env.https_proxy,
-		env.ALL_PROXY,
-		env.all_proxy,
+		env["HTTP_PROXY"],
+		env["http_proxy"],
+		env["HTTPS_PROXY"],
+		env["https_proxy"],
+		env["ALL_PROXY"],
+		env["all_proxy"],
 	);
 	if (rawProxy === undefined) {
 		return { flags: [], hasProxyAuth: false };
@@ -410,13 +410,14 @@ function resolveProxyLaunchFlags(
 	const sanitized = sanitizeProxyServer(rawProxy);
 	const hasProxyAuth =
 		sanitized.hasCredentials ||
-		firstNonEmpty(env.AGENT_BROWSER_PROXY_USERNAME, env.AGENT_BROWSER_PROXY_PASSWORD) !== undefined;
+		firstNonEmpty(env["AGENT_BROWSER_PROXY_USERNAME"], env["AGENT_BROWSER_PROXY_PASSWORD"]) !==
+			undefined;
 	const flags = [`--proxy-server=${sanitized.server}`];
 	const proxyBypass = firstNonEmpty(
-		env.AGENT_BROWSER_PROXY_BYPASS,
+		env["AGENT_BROWSER_PROXY_BYPASS"],
 		merged.proxyBypass,
-		env.NO_PROXY,
-		env.no_proxy,
+		env["NO_PROXY"],
+		env["no_proxy"],
 	);
 	if (proxyBypass !== undefined) {
 		flags.push(`--proxy-bypass-list=${proxyBypass}`);
@@ -426,13 +427,13 @@ function resolveProxyLaunchFlags(
 
 function envRequiresAgentBrowser(env: NodeJS.ProcessEnv): boolean {
 	return (
-		isTruthyEnvFlag(env.AGENT_BROWSER_WEBGPU) ||
-		isTruthyEnvFlag(env.AGENT_BROWSER_ALLOW_FILE_ACCESS) ||
+		isTruthyEnvFlag(env["AGENT_BROWSER_WEBGPU"]) ||
+		isTruthyEnvFlag(env["AGENT_BROWSER_ALLOW_FILE_ACCESS"]) ||
 		firstNonEmpty(
-			env.AGENT_BROWSER_CA_CERT,
-			env.AGENT_BROWSER_EXTENSIONS,
-			env.AGENT_BROWSER_INIT_SCRIPTS,
-			env.AGENT_BROWSER_ENABLE,
+			env["AGENT_BROWSER_CA_CERT"],
+			env["AGENT_BROWSER_EXTENSIONS"],
+			env["AGENT_BROWSER_INIT_SCRIPTS"],
+			env["AGENT_BROWSER_ENABLE"],
 		) !== undefined
 	);
 }
@@ -443,18 +444,18 @@ function computeUpstreamLaunchFlags(
 ): UpstreamLaunchFlagsResult {
 	const proxyResult = resolveProxyLaunchFlags(env, merged);
 	const flags = [...proxyResult.flags];
-	const userAgent = firstNonEmpty(env.AGENT_BROWSER_USER_AGENT, merged.userAgent);
+	const userAgent = firstNonEmpty(env["AGENT_BROWSER_USER_AGENT"], merged.userAgent);
 	if (userAgent !== undefined) {
 		flags.push(`--user-agent=${userAgent}`);
 	}
 	const ignoreHttpsErrors =
-		env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS !== undefined
-			? isTruthyEnvFlag(env.AGENT_BROWSER_IGNORE_HTTPS_ERRORS)
+		env["AGENT_BROWSER_IGNORE_HTTPS_ERRORS"] !== undefined
+			? isTruthyEnvFlag(env["AGENT_BROWSER_IGNORE_HTTPS_ERRORS"])
 			: (merged.ignoreHttpsErrors ?? false);
 	if (ignoreHttpsErrors) {
 		flags.push("--ignore-certificate-errors");
 	}
-	const envArgs = firstNonEmpty(env.AGENT_BROWSER_ARGS);
+	const envArgs = firstNonEmpty(env["AGENT_BROWSER_ARGS"]);
 	flags.push(...(envArgs !== undefined ? splitAgentBrowserArgs(envArgs) : (merged.args ?? [])));
 	return { flags, hasProxyAuth: proxyResult.hasProxyAuth };
 }

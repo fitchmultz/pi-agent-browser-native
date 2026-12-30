@@ -253,7 +253,7 @@ function resolveHoistedNativeExecutable(packageRoot) {
  * @param {NodeJS.Architecture} [arch]
  */
 export function resolveWindowsAgentBrowser(env, arch = process.arch) {
-	const override = normalizeWindowsPathOverride(env.PI_AGENT_BROWSER_BIN);
+	const override = normalizeWindowsPathOverride(env["PI_AGENT_BROWSER_BIN"]);
 	if (override !== undefined && isWindowsExecutable(override)) {
 		return override;
 	}
@@ -272,7 +272,7 @@ export function resolveWindowsAgentBrowser(env, arch = process.arch) {
 
 /** @param {NodeJS.ProcessEnv} env */
 export function detectWindowsBrowser(env) {
-	const override = normalizeWindowsPathOverride(env.AGENT_BROWSER_EXECUTABLE_PATH);
+	const override = normalizeWindowsPathOverride(env["AGENT_BROWSER_EXECUTABLE_PATH"]);
 	if (override !== undefined && isWindowsExecutable(override)) {
 		return override;
 	}

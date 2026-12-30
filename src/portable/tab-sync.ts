@@ -27,17 +27,17 @@ function readApprovalField(value: unknown): string | undefined {
 }
 
 export function readResponseData(response: unknown): Record<string, unknown> | undefined {
-	return isRecord(response) && response.success === true && isRecord(response.data)
-		? response.data
+	return isRecord(response) && response["success"] === true && isRecord(response["data"])
+		? response["data"]
 		: undefined;
 }
 
 export function readApproval(data: unknown): Approval | undefined {
-	if (!isRecord(data) || data.confirmation_required !== true) {
+	if (!isRecord(data) || data["confirmation_required"] !== true) {
 		return undefined;
 	}
-	const id = readApprovalField(data.confirmation_id);
-	const action = readApprovalField(data.action);
+	const id = readApprovalField(data["confirmation_id"]);
+	const action = readApprovalField(data["action"]);
 	if (id === undefined || action === undefined) {
 		throw new Error("Browser returned a confirmation without an ID or action.");
 	}
@@ -111,11 +111,11 @@ export function resolveBatchCommand(
 	step: Record<string, unknown>,
 	batchCommands?: readonly ParsedArgv[],
 ): ParsedArgv | undefined {
-	if (Array.isArray(step.command)) {
-		const tokens = step.command.filter((item): item is string => typeof item === "string");
+	if (Array.isArray(step["command"])) {
+		const tokens = step["command"].filter((item): item is string => typeof item === "string");
 		return parseArgv(tokens, { batchItem: true });
 	}
-	return typeof step.index === "number" ? batchCommands?.[step.index] : undefined;
+	return typeof step["index"] === "number" ? batchCommands?.[step["index"]] : undefined;
 }
 
 export function batchTabAction(
@@ -131,13 +131,13 @@ function isStepList(value: unknown): value is readonly unknown[] {
 }
 
 export function batchResults(data: unknown): readonly unknown[] | undefined {
-	const steps = isRecord(data) ? data.results : data;
+	const steps = isRecord(data) ? data["results"] : data;
 	return isStepList(steps) ? steps : undefined;
 }
 
 /** Only batch calls can unwrap results. An eval may legitimately return this shape. */
 export function batchSteps(value: unknown): readonly unknown[] | undefined {
-	return batchResults(isRecord(value) ? value.data : value);
+	return batchResults(isRecord(value) ? value["data"] : value);
 }
 
 function extractBatchStepTabUpdate(
@@ -147,14 +147,14 @@ function extractBatchStepTabUpdate(
 	if (tabGoneFailure(step)) {
 		return { action: "gone" };
 	}
-	if (!isRecord(step) || step.success !== true || nonEmptyString(step.error) !== undefined) {
+	if (!isRecord(step) || step["success"] !== true || nonEmptyString(step["error"]) !== undefined) {
 		return undefined;
 	}
-	const result = isRecord(step.result) ? step.result : step.data;
+	const result = isRecord(step["result"]) ? step["result"] : step["data"];
 	if (!isRecord(result)) {
 		return undefined;
 	}
-	const targetId = nonEmptyString(result.targetId);
+	const targetId = nonEmptyString(result["targetId"]);
 	if (targetId === undefined) {
 		return undefined;
 	}
@@ -164,10 +164,12 @@ function extractBatchStepTabUpdate(
 
 function extractSingleTabUpdate(parsed: ParsedArgv, envelope: unknown): TabSyncUpdate[] {
 	const action = classifyTabAction(parsed.command, parsed.subcommand);
-	if (action === undefined || !isRecord(envelope) || envelope.success !== true) {
+	if (action === undefined || !isRecord(envelope) || envelope["success"] !== true) {
 		return [];
 	}
-	const targetId = isRecord(envelope.data) ? nonEmptyString(envelope.data.targetId) : undefined;
+	const targetId = isRecord(envelope["data"])
+		? nonEmptyString(envelope["data"]["targetId"])
+		: undefined;
 	return targetId !== undefined ? [{ action, targetId }] : [];
 }
 
@@ -204,14 +206,14 @@ export function extractParsedTabSyncUpdates(parsed: ParsedArgv, json: unknown): 
 }
 
 function isUnexpectedLocalBrowserData(data: unknown): boolean {
-	if (!isRecord(data) || !isRecord(data.lifecycle)) {
+	if (!isRecord(data) || !isRecord(data["lifecycle"])) {
 		return false;
 	}
-	const lifecycle = data.lifecycle;
-	if (lifecycle.relaunchedBrowser === true) {
+	const lifecycle = data["lifecycle"];
+	if (lifecycle["relaunchedBrowser"] === true) {
 		return false;
 	}
-	return lifecycle.launched === true || lifecycle.reused === false;
+	return lifecycle["launched"] === true || lifecycle["reused"] === false;
 }
 
 /** Detect stale CDP disconnection errors after a shared browser host restarts. */
@@ -225,10 +227,10 @@ export function reportsUnexpectedLaunch(parsed: unknown, command?: string): bool
 	const steps = command === undefined || command === "batch" ? batchSteps(parsed) : undefined;
 	if (steps !== undefined) {
 		return steps.some(
-			(step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result ?? step.data),
+			(step) => isRecord(step) && isUnexpectedLocalBrowserData(step["result"] ?? step["data"]),
 		);
 	}
-	return isRecord(parsed) && isUnexpectedLocalBrowserData(parsed.data);
+	return isRecord(parsed) && isUnexpectedLocalBrowserData(parsed["data"]);
 }
 
 /** Apply ordered tab updates to the active `targetId` and session-owned `ownedTargetIds`. */
@@ -276,9 +278,9 @@ export function hasTabGoneText(text: string): boolean {
 function tabGoneFailure(result: unknown): boolean {
 	return (
 		isRecord(result) &&
-		result.success !== true &&
-		(result.code === "tab_gone" ||
-			(typeof result.error === "string" && hasTabGoneText(result.error)))
+		result["success"] !== true &&
+		(result["code"] === "tab_gone" ||
+			(typeof result["error"] === "string" && hasTabGoneText(result["error"])))
 	);
 }
 
@@ -327,8 +329,8 @@ function matchesPreDispatchError(text: string): boolean {
 function hasOutcomeUnknownRecord(value: unknown): boolean {
 	return (
 		isRecord(value) &&
-		(value.code === "outcome_unknown" ||
-			(typeof value.error === "string" && /\boutcome_unknown\b/u.test(value.error)))
+		(value["code"] === "outcome_unknown" ||
+			(typeof value["error"] === "string" && /\boutcome_unknown\b/u.test(value["error"])))
 	);
 }
 
@@ -354,9 +356,9 @@ function hasOutcomeUnknown(proc: ReplayResult, command?: string): boolean {
 function matchesPreDispatchRecord(record: unknown): boolean {
 	return (
 		isRecord(record) &&
-		record.success !== true &&
-		typeof record.error === "string" &&
-		matchesPreDispatchError(record.error)
+		record["success"] !== true &&
+		typeof record["error"] === "string" &&
+		matchesPreDispatchError(record["error"])
 	);
 }
 
@@ -383,8 +385,8 @@ function isPreDispatchFailure(proc: ReplayResult, command?: string): boolean {
 
 function failedEnvelope(envelope: unknown, raw: unknown): boolean {
 	return (
-		(isRecord(envelope) && envelope.success === false) ||
-		(Array.isArray(raw) && raw.some((step: unknown) => isRecord(step) && step.success === false))
+		(isRecord(envelope) && envelope["success"] === false) ||
+		(Array.isArray(raw) && raw.some((step: unknown) => isRecord(step) && step["success"] === false))
 	);
 }
 
@@ -393,7 +395,7 @@ function unsafeBatchReplay(raw: unknown, envelope: unknown): boolean {
 		Array.isArray(raw) &&
 		(raw.length > 1 ||
 			(raw.length === 0 && raw === envelope) ||
-			raw.some((step: unknown) => isRecord(step) && step.success === true))
+			raw.some((step: unknown) => isRecord(step) && step["success"] === true))
 	);
 }
 
@@ -486,14 +488,14 @@ const TAB_GONE =
 function stale(raw: unknown, stderr: string): boolean {
 	const failed: unknown = Array.isArray(raw) ? raw[0] : raw;
 	const diagnostic = isRecord(failed)
-		? (nonEmptyString(failed.error) ?? nonEmptyString(failed.message))
+		? (nonEmptyString(failed["error"]) ?? nonEmptyString(failed["message"]))
 		: undefined;
 	const message = [diagnostic, stderr].join("\n").trim();
-	const coded = isRecord(failed) && typeof failed.code === "string";
+	const coded = isRecord(failed) && typeof failed["code"] === "string";
 	return (
 		isStaleCdpError(message) ||
 		/^(?:Error:\s*)?CDP connection failed:/iu.test(message) ||
-		(coded ? failed.code === "tab_gone" : TAB_GONE.test(message))
+		(coded ? failed["code"] === "tab_gone" : TAB_GONE.test(message))
 	);
 }
 export const DEFAULT_TIMEOUT_MS = 60_000;

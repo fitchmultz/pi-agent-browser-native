@@ -59,17 +59,19 @@ export function resolveRootSessionId(
 	env: NodeJS.ProcessEnv = process.env,
 	ownerPid = process.pid,
 ): string {
-	const intercomRoot = nonEmptyTrimmed(env.PI_INTERCOM_ROOT_SESSION_ID);
-	const intercomParent = nonEmptyTrimmed(env.PI_INTERCOM_PARENT_SESSION_ID);
+	const intercomRoot = nonEmptyTrimmed(env["PI_INTERCOM_ROOT_SESSION_ID"]);
+	const intercomParent = nonEmptyTrimmed(env["PI_INTERCOM_PARENT_SESSION_ID"]);
 	if (intercomRoot !== undefined && intercomRoot === intercomParent) {
 		return intercomRoot;
 	}
 	const subagentRoot =
-		env.PI_SUBAGENT_CHILD === "1" ? nonEmptyTrimmed(env.PI_SUBAGENT_ROOT_SESSION_ID) : undefined;
+		env["PI_SUBAGENT_CHILD"] === "1"
+			? nonEmptyTrimmed(env["PI_SUBAGENT_ROOT_SESSION_ID"])
+			: undefined;
 	if (subagentRoot !== undefined) {
 		return subagentRoot;
 	}
-	return nonEmptyTrimmed(sessionId) ?? nonEmptyTrimmed(env.PI_SESSION_ID) ?? `pid-${ownerPid}`;
+	return nonEmptyTrimmed(sessionId) ?? nonEmptyTrimmed(env["PI_SESSION_ID"]) ?? `pid-${ownerPid}`;
 }
 
 export function buildRootSessionName(rootId: string, profile?: string): string {

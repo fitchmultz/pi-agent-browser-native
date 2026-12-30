@@ -181,21 +181,23 @@ export function forTranscript(result: DurableToolResult): DurableToolResult {
 		return result;
 	}
 	const details = isRecord(result.details) ? result.details : {};
-	if (Array.isArray(output.results)) {
+	const results = output["results"];
+	if (Array.isArray(results)) {
 		// Durable already bounded the synthesis and results together to its structured payload budget.
-		const notices = Array.isArray(output.notices)
-			? output.notices.filter((notice): notice is string => typeof notice === "string")
+		const rawNotices = output["notices"];
+		const notices = Array.isArray(rawNotices)
+			? rawNotices.filter((notice): notice is string => typeof notice === "string")
 			: [];
+		const synthesis = output["synthesis"];
+		const outputPath = output["outputPath"];
 		return {
 			...result,
 			details: {
 				...details,
-				...(typeof output.synthesis === "string" ? { synthesis: output.synthesis } : {}),
+				...(typeof synthesis === "string" ? { synthesis } : {}),
 				...(notices.length > 0 ? { notices } : {}),
-				...(typeof output.outputPath === "string" && output.outputPath.length > 0
-					? { outputPath: output.outputPath }
-					: {}),
-				results: output.results,
+				...(typeof outputPath === "string" && outputPath.length > 0 ? { outputPath } : {}),
+				results,
 			},
 		};
 	}

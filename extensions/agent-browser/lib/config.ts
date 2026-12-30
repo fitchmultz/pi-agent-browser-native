@@ -357,11 +357,11 @@ export const KNOWN_BROWSER_EXECUTABLE_BASENAMES: ReadonlySet<string> = new Set([
 
 function collectUnixBrowserSearchDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
 	const dirs = new Set<string>();
-	if (hasText(env.PREFIX)) {
-		dirs.add(join(env.PREFIX, "bin"));
+	if (hasText(env["PREFIX"])) {
+		dirs.add(join(env["PREFIX"], "bin"));
 	}
-	if (hasText(env.PATH)) {
-		for (const entry of env.PATH.split(delimiter)) {
+	if (hasText(env["PATH"])) {
+		for (const entry of env["PATH"].split(delimiter)) {
 			if (entry.length > 0) {
 				dirs.add(entry);
 			}
@@ -397,7 +397,7 @@ export function detectPreferredBrowserExecutable(
 	if (platform === "win32") {
 		return detectWindowsBrowser(env);
 	}
-	if (hasText(env.AGENT_BROWSER_EXECUTABLE_PATH)) {
+	if (hasText(env["AGENT_BROWSER_EXECUTABLE_PATH"])) {
 		return undefined; // Let agent-browser honor the explicit environment variable natively.
 	}
 	if (platform === "darwin") {
@@ -493,8 +493,8 @@ function readOrInitConfigRoot(filePath: string): ConfigRootReadResult {
 		};
 	}
 	const root = { ...parsed };
-	if (root.version === undefined) {
-		root.version = 1;
+	if (root["version"] === undefined) {
+		root["version"] = 1;
 	}
 	return { ok: true, exists: true, root };
 }

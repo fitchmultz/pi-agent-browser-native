@@ -1,15 +1,19 @@
 import type { SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { browserTiming, describeShutdownFailure } from "./browser-timing.js";
-import { buildRootSessionName } from "./session.js";
+import {
+	buildRootSessionName,
+	type DaemonInventory,
+	inventoryDirectory,
+	inventoryEnv,
+} from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
 import type { LogicalLedger } from "./logical-ledger.js";
+import { getLocalMachineId, isLocalMachine } from "./machine-id.js";
 import {
-	getLocalMachineId,
-	isLocalMachine,
 	readProcessCreationTimeSync,
 	runWithProcessIdentityPassAsync,
-} from "./process-identity.js";
+} from "./process-observation.js";
 import { withSessionLock } from "./profile-lock.js";
 import {
 	clearRetiredHandoffsForIds,
@@ -17,18 +21,13 @@ import {
 	recordRetiredHandoff,
 } from "./retired-handoffs.js";
 import { listTabMarkerFiles, removeClosedSession } from "./shared-reap.js";
+import { closeSucceeded, scopedMarkerPath, inspectActiveDaemonPid } from "./shared-session.js";
 import {
-	closeSucceeded,
 	collectSharedRecordPids,
-	scopedMarkerPath,
 	liveLeases,
 	liveSharedOwners,
 	ownership,
-	type DaemonInventory,
-	inventoryDirectory,
-	inventoryEnv,
-	inspectActiveDaemonPid,
-} from "./shared-session.js";
+} from "./shared-ownership.js";
 import {
 	readLocalSessionMarker as readSessionMarker,
 	writeSessionMarker,

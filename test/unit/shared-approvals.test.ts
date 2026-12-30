@@ -17,10 +17,8 @@ import { afterEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
-import {
-	ensureSharedHost,
-	closeSharedAttachedSession,
-} from "../../extensions/agent-browser/lib/shared-browser.js";
+import { ensureSharedHost } from "../../extensions/agent-browser/lib/shared-profile-host.js";
+import { closeSharedAttachedSession } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	readActiveDaemonPid,
 	sessionPath,
@@ -163,10 +161,13 @@ await describe("shared session approvals & native inventory", async () => {
 		const record = () => parseJsonRecord(readFileSync(marker, "utf8"));
 		const park = async () => {
 			const parked = await run(["--json", "get", "title"]);
-			const data = expectRecord(expectRecord(parked.structuredContent, "parked").data, "approval");
-			assert.equal(data.confirmation_required, true);
-			assert.equal(typeof data.confirmation_id, "string");
-			return String(data.confirmation_id);
+			const data = expectRecord(
+				expectRecord(parked.structuredContent, "parked")["data"],
+				"approval",
+			);
+			assert.equal(data["confirmation_required"], true);
+			assert.equal(typeof data["confirmation_id"], "string");
+			return String(data["confirmation_id"]);
 		};
 		const initial = await run([
 			"--json",
@@ -176,10 +177,10 @@ await describe("shared session approvals & native inventory", async () => {
 			`http://127.0.0.1:${cdp.port}/initial`,
 		]);
 		assert.equal(initial.isError, false);
-		const initialData = expectRecord(parseJsonRecord(getFirstText(initial.content)).data);
-		if (initialData.confirmation_required === true) {
-			assert.equal(initialData.action, "read");
-			assert.equal((await run(["deny", String(initialData.confirmation_id)])).isError, false);
+		const initialData = expectRecord(parseJsonRecord(getFirstText(initial.content))["data"]);
+		if (initialData["confirmation_required"] === true) {
+			assert.equal(initialData["action"], "read");
+			assert.equal((await run(["deny", String(initialData["confirmation_id"])])).isError, false);
 		}
 		return { cwd, cdp, log, env, sessionName, ctx, tool, run, record, park };
 	}
@@ -195,7 +196,7 @@ await describe("shared session approvals & native inventory", async () => {
 			["--config", cfgPath, "--session", "cfgdemo"],
 		]) {
 			const parked = await run([...flags, "--confirm-actions", "click", "click", "@e1"]);
-			const data = expectRecord(expectRecord(parked.structuredContent).data);
+			const data = expectRecord(expectRecord(parked.structuredContent)["data"]);
 			const name = parked.details.session;
 			assert.ok(name !== undefined);
 			if (flags.includes("--headed")) {
@@ -204,19 +205,19 @@ await describe("shared session approvals & native inventory", async () => {
 				const sessionIdx = flags.indexOf("--session");
 				assert.equal(name, flags[sessionIdx + 1]);
 			}
-			const id = data.confirmation_id;
+			const id = data["confirmation_id"];
 			assert.ok(typeof id === "string");
 			const expectedPrefix = flags.includes("--headed") ? `--session ${name}` : flags.join(" ");
-			assert.equal(data.confirm, `${expectedPrefix} confirm ${id}`);
-			assert.equal(data.deny, `${expectedPrefix} deny ${id}`);
-			const resolveWith = flags.includes("--namespace") ? data.confirm : data.deny;
+			assert.equal(data["confirm"], `${expectedPrefix} confirm ${id}`);
+			assert.equal(data["deny"], `${expectedPrefix} deny ${id}`);
+			const resolveWith = flags.includes("--namespace") ? data["confirm"] : data["deny"];
 			const resolved = await run(splitBatchCommand(resolveWith));
 			assert.equal(resolved.isError, false);
-			const resolvedData = expectRecord(expectRecord(resolved.structuredContent).data);
+			const resolvedData = expectRecord(expectRecord(resolved.structuredContent)["data"]);
 			if (flags.includes("--namespace")) {
-				assert.equal(resolvedData.confirmed, true);
+				assert.equal(resolvedData["confirmed"], true);
 			} else {
-				assert.equal(resolvedData.denied, true);
+				assert.equal(resolvedData["denied"], true);
 			}
 		}
 	});
@@ -225,24 +226,24 @@ await describe("shared session approvals & native inventory", async () => {
 		const { cdp, log, run } = await setupTabApproval("read,session_info");
 		const url = `http://127.0.0.1:${cdp.port}/original-read`;
 		const read = await run(["read", url]);
-		const data = expectRecord(expectRecord(read.structuredContent).data);
-		assert.equal(data.action, "read");
-		const approval = String(data.confirmation_id);
+		const data = expectRecord(expectRecord(read.structuredContent)["data"]);
+		assert.equal(data["action"], "read");
+		const approval = String(data["confirmation_id"]);
 		const replacement = expectRecord(
-			expectRecord((await run(["read", `${url}/replacement`])).structuredContent).data,
+			expectRecord((await run(["read", `${url}/replacement`])).structuredContent)["data"],
 		);
-		assert.equal(replacement.action, "read");
-		assert.equal(replacement.confirmation_id, approval);
+		assert.equal(replacement["action"], "read");
+		assert.equal(replacement["confirmation_id"], approval);
 		assert.equal(
-			replacement.message,
+			replacement["message"],
 			`Previous command pending (read ${url}); this command did not run. Run "confirm ${approval}" to execute it or "deny ${approval}" to cancel.`,
 		);
-		assert.equal(replacement.confirm, `confirm ${approval}`);
-		assert.equal(replacement.deny, `deny ${approval}`);
+		assert.equal(replacement["confirm"], `confirm ${approval}`);
+		assert.equal(replacement["deny"], `deny ${approval}`);
 		const confirmed = await run(["confirm", approval]);
 		assert.equal(confirmed.isError, false);
-		const result = expectRecord(expectRecord(confirmed.structuredContent).data);
-		assert.deepEqual(result.result, { id: approval, success: true, data: { url } });
+		const result = expectRecord(expectRecord(confirmed.structuredContent)["data"]);
+		assert.deepEqual(result["result"], { id: approval, success: true, data: { url } });
 		assert.doesNotMatch(readFileSync(log, "utf8"), /"session","info"/u);
 	});
 
@@ -270,12 +271,12 @@ await describe("shared session approvals & native inventory", async () => {
 		const secondUrl = `http://127.0.0.1:${cdp.port}/second`;
 		const read = async (url: string) =>
 			expectRecord(
-				parseJsonRecord(getFirstText((await run(["--json", "read", url])).content)).data,
+				parseJsonRecord(getFirstText((await run(["--json", "read", url])).content))["data"],
 			);
 		const first = await read(firstUrl);
-		assert.equal(first.action, "read");
-		assert.equal(first.confirmation_required, true);
-		const firstId = String(first.confirmation_id);
+		assert.equal(first["action"], "read");
+		assert.equal(first["confirmation_required"], true);
+		const firstId = String(first["confirmation_id"]);
 		const expectedReplay = {
 			confirmation_required: true,
 			confirmation_id: firstId,
@@ -296,31 +297,31 @@ await describe("shared session approvals & native inventory", async () => {
 		assert.doesNotMatch(readFileSync(log, "utf8"), /"wrong-read-id"/u);
 		const resolution = await run(["--json", "confirm", firstId]);
 		assert.equal(resolution.isError, false);
-		const confirmed = expectRecord(parseJsonRecord(getFirstText(resolution.content)).data);
-		assert.deepEqual(confirmed.result, { id: firstId, success: true, data: { url: firstUrl } });
+		const confirmed = expectRecord(parseJsonRecord(getFirstText(resolution.content))["data"]);
+		assert.deepEqual(confirmed["result"], { id: firstId, success: true, data: { url: firstUrl } });
 
 		const second = await read(secondUrl);
-		assert.notEqual(second.confirmation_id, firstId);
+		assert.notEqual(second["confirmation_id"], firstId);
 		assert.equal((await run(["deny", firstId])).isError, true);
 		const statePath = join(cwd, `${sessionName}.fixture.json`);
 		writeFileSync(statePath, JSON.stringify({ active: true, confirm: "read" }));
 		writeFileSync(join(cwd, `${sessionName}.pid`), String(process.pid));
-		const expired = await run(["deny", String(second.confirmation_id)]);
+		const expired = await run(["deny", String(second["confirmation_id"])]);
 		assert.equal(expired.isError, true);
 		assert.match(getFirstText(expired.content), /expired/u);
 		assert.doesNotMatch(
 			readFileSync(log, "utf8"),
-			new RegExp(`"deny","${String(second.confirmation_id)}"`, "u"),
+			new RegExp(`"deny","${String(second["confirmation_id"])}"`, "u"),
 		);
-		assert.equal(record().targetId, undefined);
-		assert.notEqual((await read(secondUrl)).confirmation_id, second.confirmation_id);
+		assert.equal(record()["targetId"], undefined);
+		assert.notEqual((await read(secondUrl))["confirmation_id"], second["confirmation_id"]);
 	});
 
 	await it("cancels a queued URL read while the root lock is still held", async () => {
 		const { cwd, cdp, env, log, run } = await setupTabApproval();
 		const holdUrl = `http://127.0.0.1:${cdp.port}/hold`;
 		const queuedUrl = `http://127.0.0.1:${cdp.port}/queued`;
-		env.FAKE_HOLD_READ = holdUrl;
+		env["FAKE_HOLD_READ"] = holdUrl;
 		const held = run(["read", holdUrl]);
 		const controller = new AbortController();
 		let queued: ReturnType<typeof run> | undefined;
@@ -356,10 +357,10 @@ await describe("shared session approvals & native inventory", async () => {
 		const url = `http://127.0.0.1:${cdp.port}/next`;
 		const parked = await run(["click", "--", "#control"]);
 		const approval = parseJsonRecord(getFirstText(parked.content));
-		assert.equal(approval.action, "click");
-		assert.equal(approval.confirmation_required, true);
-		assert.equal(record().targetId, "T2");
-		const approvalId = String(approval.confirmation_id);
+		assert.equal(approval["action"], "click");
+		assert.equal(approval["confirmation_required"], true);
+		assert.equal(record()["targetId"], "T2");
+		const approvalId = String(approval["confirmation_id"]);
 		assert.deepEqual(parseJsonRecord(getFirstText((await run(["read", url])).content)), {
 			confirmation_required: true,
 			confirmation_id: approvalId,
@@ -368,9 +369,9 @@ await describe("shared session approvals & native inventory", async () => {
 			confirm: `confirm ${approvalId}`,
 			deny: `deny ${approvalId}`,
 		});
-		assert.equal((await run(["confirm", String(approval.confirmation_id)])).isError, false);
+		assert.equal((await run(["confirm", String(approval["confirmation_id"])])).isError, false);
 		assert.equal((await run(["get", "title"])).isError, false);
-		assert.equal(record().targetId, "T2");
+		assert.equal(record()["targetId"], "T2");
 		const calls = readFileSync(log, "utf8");
 		assert.equal(calls.match(/"--cdp"/gu)?.length, 1);
 		assert.match(calls, /"click","--","#control"/u);
@@ -413,15 +414,15 @@ await describe("shared session approvals & native inventory", async () => {
 		const firstCalls = readFileSync(log, "utf8");
 		assert.equal(firstCalls.match(/"tab","new","about:blank"/gu)?.length, 1);
 		assert.doesNotMatch(firstCalls, /"get","title"|"wrong-id"/u);
-		assert.equal(record().port, undefined);
+		assert.equal(record()["port"], undefined);
 
 		const activePort = join(cwd, "profile", "DevToolsActivePort");
 		assert.ok(existsSync(activePort));
 		const denied = await run(["deny", firstId]);
 		assert.equal(denied.isError, false);
 		assert.equal(existsSync(activePort), false);
-		assert.equal(record().pendingApproval, undefined);
-		assert.equal(record().port, undefined);
+		assert.equal(record()["pendingApproval"], undefined);
+		assert.equal(record()["port"], undefined);
 
 		const staleId = await park();
 		const statePath = join(cwd, `${sessionName}.fixture.json`);
@@ -458,10 +459,10 @@ await describe("shared session approvals & native inventory", async () => {
 			action: "tab_new",
 			denied: true,
 		});
-		assert.equal(record().pendingApproval, undefined);
+		assert.equal(record()["pendingApproval"], undefined);
 
 		const currentId = await park();
-		env.FAKE_APPROVAL_OVERFLOW = "1";
+		env["FAKE_APPROVAL_OVERFLOW"] = "1";
 		const outputPath = join(cwd, "approved.txt");
 		const approved = await tool.execute(
 			"approval",
@@ -476,9 +477,9 @@ await describe("shared session approvals & native inventory", async () => {
 			action: "tab_new",
 			result: { id: currentId, success: true, data: { targetId: "T2" } },
 		});
-		assert.equal(record().port, cdp.port);
-		assert.equal(record().targetId, "T2");
-		assert.deepEqual(record().ownedTargetIds, ["T2"]);
+		assert.equal(record()["port"], cdp.port);
+		assert.equal(record()["targetId"], "T2");
+		assert.deepEqual(record()["ownedTargetIds"], ["T2"]);
 		const beforeRetry = readFileSync(log, "utf8").length;
 		assert.equal((await run(["get", "title"])).isError, false);
 		assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeRetry), /"--cdp"/u);
@@ -495,7 +496,7 @@ await describe("shared session approvals & native inventory", async () => {
 			const result = await run([...format, "read", url]);
 			assert.equal(result.isError, false);
 			const output = parseJsonRecord(getFirstText(result.content));
-			const data = format.length === 1 ? output.data : output;
+			const data = format.length === 1 ? output["data"] : output;
 			assert.deepEqual(data, {
 				confirmation_required: true,
 				confirmation_id: id,
@@ -509,17 +510,17 @@ await describe("shared session approvals & native inventory", async () => {
 		assert.equal(await park(), id);
 		const approved = await run(["--json", "confirm", id]);
 		assert.equal(approved.isError, false);
-		assert.equal(record().targetId, "T2");
-		assert.equal(record().pendingApproval, undefined);
+		assert.equal(record()["targetId"], "T2");
+		assert.equal(record()["pendingApproval"], undefined);
 
 		const read = await run(["--json", "read", url]);
 		assert.equal(read.isError, false);
-		const data = expectRecord(parseJsonRecord(getFirstText(read.content)).data);
-		assert.equal(data.action, "read");
-		assert.equal(data.confirmation_required, true);
+		const data = expectRecord(parseJsonRecord(getFirstText(read.content))["data"]);
+		assert.equal(data["action"], "read");
+		assert.equal(data["confirmation_required"], true);
 		const state = parseJsonRecord(readFileSync(join(cwd, `${sessionName}.fixture.json`), "utf8"));
-		assert.equal(state.readLocked, true);
-		assert.equal((await run(["deny", String(data.confirmation_id)])).isError, false);
+		assert.equal(state["readLocked"], true);
+		assert.equal((await run(["deny", String(data["confirmation_id"])])).isError, false);
 	});
 
 	await it("enforces the root's action policy on a later URL read without reattaching", async () => {
@@ -553,7 +554,7 @@ await describe("shared session approvals & native inventory", async () => {
 		assert.equal(read.isError, true);
 		assert.match(getFirstText(read.content), /denied by policy/u);
 		const readCall = readFileSync(log, "utf8").slice(beforeRead).trim();
-		assert.deepEqual(parseJsonRecord(readCall).args, [
+		assert.deepEqual(parseJsonRecord(readCall)["args"], [
 			"--session",
 			buildRootSessionName(rootId),
 			"--json",
@@ -581,10 +582,10 @@ await describe("shared session approvals & native inventory", async () => {
 		for (const resolution of ["confirm", "deny"]) {
 			const request = await run(["--confirm-actions", "read", "read", url]);
 			const output = expectRecord(request.structuredContent, "read");
-			const data = expectRecord(output.data, "read approval");
-			assert.equal(data.confirmation_required, true);
-			assert.match(String(data.confirmation_id), /^fixture-read-/u);
-			const response = await run([resolution, String(data.confirmation_id)]);
+			const data = expectRecord(output["data"], "read approval");
+			assert.equal(data["confirmation_required"], true);
+			assert.match(String(data["confirmation_id"]), /^fixture-read-/u);
+			const response = await run([resolution, String(data["confirmation_id"])]);
 			assert.equal(response.isError, false);
 			assert.match(JSON.stringify(response.structuredContent), /"action":"read"/u);
 		}
@@ -1006,12 +1007,12 @@ await describe("portable logical-state, approval, and tab-sync invariants (D2)",
 			parseArgv(["batch", "click #a", "fill #b val"]),
 		);
 		assert.equal(presented?.id, "second-id");
-		assert.equal(firstSlot.superseded, true);
+		assert.equal(firstSlot["superseded"], true);
 		assert.equal("previousCommandSummary" in firstSlot, false);
 		assert.equal("confirm" in firstSlot, false);
 		assert.equal("deny" in firstSlot, false);
 		assert.equal("previousCommandSummary" in secondSlot, false);
-		assert.match(String(secondSlot.message), /Previous command pending \(fill #input\)/u);
+		assert.match(String(secondSlot["message"]), /Previous command pending \(fill #input\)/u);
 
 		// replayApproval preserves summary differences and falls back cleanly.
 		const replayed = replayApproval({ id: "r1", action: "click" }, undefined, "get title");

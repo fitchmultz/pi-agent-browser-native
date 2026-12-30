@@ -248,7 +248,7 @@ export function resolveNativePath(targetPath: string, cwd: string): string {
 }
 
 function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-	return nonEmptyString(env.HOME) ?? nonEmptyString(env.USERPROFILE) ?? homedir();
+	return nonEmptyString(env["HOME"]) ?? nonEmptyString(env["USERPROFILE"]) ?? homedir();
 }
 
 function isMissingFileError(error: unknown): boolean {
@@ -259,7 +259,7 @@ function isMissingFileError(error: unknown): boolean {
 }
 
 export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-	const override = nonEmptyString(env.PI_AGENT_BROWSER_GLOBAL_CONFIG);
+	const override = nonEmptyString(env["PI_AGENT_BROWSER_GLOBAL_CONFIG"]);
 	if (override !== undefined) {
 		return resolvePathSafe(expandHome(override, env));
 	}
@@ -281,7 +281,7 @@ export function expandHome(input: string, env: NodeJS.ProcessEnv = process.env):
 }
 
 export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
-	const override = nonEmptyString(env.PI_AGENT_BROWSER_PROFILE_ROOT);
+	const override = nonEmptyString(env["PI_AGENT_BROWSER_PROFILE_ROOT"]);
 	if (override !== undefined) {
 		return resolvePathSafe(expandHome(override, env));
 	}
@@ -325,7 +325,7 @@ function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv):
 			candidatePaths.push(projectPath);
 		}
 	}
-	const explicitOverride = nonEmptyString(env.PI_AGENT_BROWSER_CONFIG);
+	const explicitOverride = nonEmptyString(env["PI_AGENT_BROWSER_CONFIG"]);
 	if (explicitOverride !== undefined) {
 		const explicitPath = resolvePathSafe(expandHome(explicitOverride, env));
 		if (explicitPath !== candidatePaths.at(-1)) {
@@ -413,7 +413,11 @@ export function createStartupConfigLoader(env: NodeJS.ProcessEnv) {
 		if (!initial && layers.size === 0) {
 			return loadConfig({ ...options, env });
 		}
-		const config = resolveConfig(collectConfigPaths(options, env), env.PI_AGENT_BROWSER_MODE, read);
+		const config = resolveConfig(
+			collectConfigPaths(options, env),
+			env["PI_AGENT_BROWSER_MODE"],
+			read,
+		);
 		if (!initial) {
 			layers.clear();
 		}
@@ -426,5 +430,5 @@ export function createStartupConfigLoader(env: NodeJS.ProcessEnv) {
 export function loadConfig(options: LoadConfigOptions = {}): ResolvedConfig {
 	const env = options.env ?? process.env;
 	const candidatePaths = collectConfigPaths(options, env);
-	return resolveConfig(candidatePaths, env.PI_AGENT_BROWSER_MODE);
+	return resolveConfig(candidatePaths, env["PI_AGENT_BROWSER_MODE"]);
 }

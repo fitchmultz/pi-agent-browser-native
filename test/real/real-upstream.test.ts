@@ -8,7 +8,7 @@ import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-to
 import { initRuntime } from "../../extensions/agent-browser/lib/managed-sessions.js";
 import { loadConfig } from "../../extensions/agent-browser/lib/config.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
-import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import {
 	closeServer,
 	createIsolatedTestEnv,
@@ -20,7 +20,7 @@ import {
 	listenOnLoopback,
 } from "../helpers.js";
 
-const ENABLED = process.env.PI_AGENT_BROWSER_REAL_UPSTREAM === "1";
+const ENABLED = process.env["PI_AGENT_BROWSER_REAL_UPSTREAM"] === "1";
 
 async function listLiveHostPages(
 	tempDir: string,
@@ -44,11 +44,11 @@ async function listLiveHostPages(
 	for (const entry of rawTargets) {
 		if (
 			isRecord(entry) &&
-			entry.type === "page" &&
-			typeof entry.id === "string" &&
-			typeof entry.url === "string"
+			entry["type"] === "page" &&
+			typeof entry["id"] === "string" &&
+			typeof entry["url"] === "string"
 		) {
-			pages.push({ id: entry.id, url: entry.url });
+			pages.push({ id: entry["id"], url: entry["url"] });
 		}
 	}
 	return pages;
@@ -189,10 +189,10 @@ await describe("real agent-browser upstream integration (opt-in)", { skip: !ENAB
 		);
 		assert.equal(writeAuth.isError, false);
 		const writeData = expectRecord(
-			expectRecord(writeAuth.structuredContent, "structuredContent").data,
+			expectRecord(writeAuth.structuredContent, "structuredContent")["data"],
 			"writeAuth data",
 		);
-		assert.equal(writeData.result, "|");
+		assert.equal(writeData["result"], "|");
 
 		// Agent B opens /beta in ITS OWN tab — Agent A must STILL be on /alpha!
 		const openB = await tool.execute(
@@ -341,15 +341,15 @@ await describe("real agent-browser upstream integration (opt-in)", { skip: !ENAB
 		const cText = getFirstText(readC.content);
 		const outer = expectRecord(JSON.parse(cText), "readC response");
 		const inner = expectRecord(
-			JSON.parse(typeof outer.result === "string" ? outer.result : "{}"),
+			JSON.parse(typeof outer["result"] === "string" ? outer["result"] : "{}"),
 			"readC inner payload",
 		);
 		assert.ok(
-			typeof inner.cookie === "string" &&
-				inner.cookie.includes("pi_auth=alive") &&
-				inner.ls === "ls_ok" &&
-				inner.idb === "idb_ok" &&
-				inner.webdriver === false,
+			typeof inner["cookie"] === "string" &&
+				inner["cookie"].includes("pi_auth=alive") &&
+				inner["ls"] === "ls_ok" &&
+				inner["idb"] === "idb_ok" &&
+				inner["webdriver"] === false,
 			`Expected persisted auth + webdriver=false, got: ${cText}`,
 		);
 

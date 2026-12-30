@@ -20,12 +20,8 @@ import {
 	unsetConfigKey,
 } from "./lib/config.js";
 import { reapWatchedHost } from "./lib/shared-reap.js";
-import {
-	authFollowUpCommand,
-	inspectSharedHostStatus,
-	openSharedAuthWindow,
-	quitBrowserHint,
-} from "./lib/shared-browser.js";
+import { authFollowUpCommand, quitBrowserHint } from "./lib/auth-messages.js";
+import { inspectSharedHostStatus, openSharedAuthWindow } from "./lib/shared-profile-host.js";
 
 export interface RunCliOptions {
 	readonly env?: NodeJS.ProcessEnv;

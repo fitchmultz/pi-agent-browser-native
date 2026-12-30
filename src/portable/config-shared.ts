@@ -114,20 +114,20 @@ function mergeDefaultProfile(
 	current: DefaultProfileConfig | undefined,
 	raw: Record<string, unknown>,
 ): DefaultProfileConfig | undefined {
-	const name = parseDefaultProfileName(raw.name) ?? current?.name;
-	const path = nonEmptyString(raw.path) ?? current?.path;
+	const name = parseDefaultProfileName(raw["name"]) ?? current?.name;
+	const path = nonEmptyString(raw["path"]) ?? current?.path;
 	if (
 		current === undefined &&
 		name === undefined &&
 		path === undefined &&
-		raw.policy === undefined
+		raw["policy"] === undefined
 	) {
 		return undefined;
 	}
 	return {
 		...(name !== undefined ? { name } : {}),
 		...(path !== undefined ? { path } : {}),
-		policy: resolveProfilePolicy(raw.policy, current?.policy),
+		policy: resolveProfilePolicy(raw["policy"], current?.policy),
 	};
 }
 
@@ -135,13 +135,13 @@ export function mergeBrowserLayer(
 	current: BrowserConfig,
 	raw: Record<string, unknown>,
 ): BrowserConfig {
-	const mode = parseMode(raw.mode) ?? current.mode;
-	const sharedProfile = nonEmptyString(raw.sharedProfile) ?? current.sharedProfile;
-	const sharedProfileDir = nonEmptyString(raw.sharedProfileDir) ?? current.sharedProfileDir;
-	const executablePath = nonEmptyString(raw.executablePath) ?? current.executablePath;
-	const idleTimeoutMs = parseIdleTimeoutMs(raw.idleTimeoutMs, current.idleTimeoutMs);
-	const defaultProfile = isRecord(raw.defaultProfile)
-		? mergeDefaultProfile(current.defaultProfile, raw.defaultProfile)
+	const mode = parseMode(raw["mode"]) ?? current.mode;
+	const sharedProfile = nonEmptyString(raw["sharedProfile"]) ?? current.sharedProfile;
+	const sharedProfileDir = nonEmptyString(raw["sharedProfileDir"]) ?? current.sharedProfileDir;
+	const executablePath = nonEmptyString(raw["executablePath"]) ?? current.executablePath;
+	const idleTimeoutMs = parseIdleTimeoutMs(raw["idleTimeoutMs"], current.idleTimeoutMs);
+	const defaultProfile = isRecord(raw["defaultProfile"])
+		? mergeDefaultProfile(current.defaultProfile, raw["defaultProfile"])
 		: current.defaultProfile;
 	return {
 		mode,
@@ -157,13 +157,13 @@ export function mergeWebSearchLayer(
 	current: WebSearchConfig,
 	raw: Record<string, unknown>,
 ): WebSearchConfig {
-	const enabled = typeof raw.enabled === "boolean" ? raw.enabled : current.enabled;
+	const enabled = typeof raw["enabled"] === "boolean" ? raw["enabled"] : current.enabled;
 	const preferredProvider =
-		parseLiteral(VALID_SEARCH_PROVIDERS, raw.preferredProvider) ?? current.preferredProvider;
+		parseLiteral(VALID_SEARCH_PROVIDERS, raw["preferredProvider"]) ?? current.preferredProvider;
 	const defaultSearchType =
-		parseLiteral(VALID_SEARCH_TYPES, raw.defaultSearchType) ?? current.defaultSearchType;
-	const exaApiKey = nonEmptyString(raw.exaApiKey) ?? current.exaApiKey;
-	const braveApiKey = nonEmptyString(raw.braveApiKey) ?? current.braveApiKey;
+		parseLiteral(VALID_SEARCH_TYPES, raw["defaultSearchType"]) ?? current.defaultSearchType;
+	const exaApiKey = nonEmptyString(raw["exaApiKey"]) ?? current.exaApiKey;
+	const braveApiKey = nonEmptyString(raw["braveApiKey"]) ?? current.braveApiKey;
 	return {
 		enabled,
 		preferredProvider,

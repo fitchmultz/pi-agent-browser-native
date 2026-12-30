@@ -39,11 +39,13 @@ import {
 	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 } from "../../extensions/agent-browser/lib/process.js";
-import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import {
+	buildRootSessionName,
+	daemonInventory,
+} from "../../extensions/agent-browser/lib/session.js";
 import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
 import { writeRootProfileSelection } from "../../extensions/agent-browser/lib/root-profile.js";
 import {
-	daemonInventory,
 	recordCommandApproval,
 	scopedMarkerPath,
 } from "../../extensions/agent-browser/lib/shared-session.js";
@@ -178,7 +180,7 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		await it(`clears retired fresh files but preserves the spawn lock on ${operation} in the original namespace`, async (t) => {
 			const { worker, env, dir } = await managedFixture();
 			const { run, quit, runtime } = worker();
-			env.AGENT_BROWSER_NAMESPACE = "isolated";
+			env["AGENT_BROWSER_NAMESPACE"] = "isolated";
 			await run(["get", "title"], true);
 			const [name] = runtime.activeFreshSessions.values();
 			const [marker] = runtime.managed.keys();
@@ -192,7 +194,7 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 			if (operation === "close") {
 				await run(["close"], true);
 			} else if (operation === "shutdown") {
-				env.AGENT_BROWSER_NAMESPACE = "other";
+				env["AGENT_BROWSER_NAMESPACE"] = "other";
 				assert.deepEqual(await quit(), []);
 			} else {
 				const record = parseJsonRecord(readFileSync(marker, "utf8"));
@@ -261,14 +263,14 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 				});
 			}
 
-			env.FAKE_DAEMON_PID = String(await fixtures.spawnFakeDaemonProcess(bin));
+			env["FAKE_DAEMON_PID"] = String(await fixtures.spawnFakeDaemonProcess(bin));
 			assert.equal((await run(["--session", name, "get", "title"])).isError, false);
 			if (!live) {
 				assert.equal((await run(["--session", name, "close"])).isError, false);
 			}
 			await reap();
 			const binding = parseJsonRecord(readFileSync(base + ".target", "utf8"));
-			assert.equal(binding.targetId, env.FAKE_DAEMON_PID);
+			assert.equal(binding["targetId"], env["FAKE_DAEMON_PID"]);
 			assert.equal(existsSync(marker), false);
 			assert.equal(retained, false);
 			assert.equal(calls().length, live ? 2 : 3);
@@ -303,7 +305,7 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 	] as const) {
 		await it(`retains the ${mode} root across a child exit and ${reason}, then closes on replacement quit`, async () => {
 			const { worker, env, calls } = await managedFixture();
-			env.PI_AGENT_BROWSER_MODE = mode;
+			env["PI_AGENT_BROWSER_MODE"] = mode;
 			const parent = worker(),
 				child = worker();
 			await parent.run(["get", "title"]);
@@ -318,8 +320,8 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 			assert.equal(calls().length, 2);
 			await worker().quit();
 			assert.equal(calls().length, 3);
-			assert.equal(calls()[2]?.close, true);
-			assert.equal(calls()[2]?.name, calls()[0]?.name);
+			assert.equal(calls()[2]?.["close"], true);
+			assert.equal(calls()[2]?.["name"], calls()[0]?.["name"]);
 		});
 	}
 
@@ -332,15 +334,15 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		const paths = [...runtime.managed.keys()];
 		assert.equal(paths.length, 3);
 		if (process.platform === "darwin") {
-			const previous = env.PATH;
-			env.PATH = dir;
+			const previous = env["PATH"];
+			env["PATH"] = dir;
 			assert.equal((await quit()).length, 3);
 			assert.equal(runtime.managed.size, 3);
 			assert.ok(paths.every((path) => existsSync(path)));
-			env.PATH = previous;
+			env["PATH"] = previous;
 		}
 		rmSync(join(dir, "run"), { recursive: true });
-		env.AGENT_BROWSER_CONFIRM_ACTIONS = "close";
+		env["AGENT_BROWSER_CONFIRM_ACTIONS"] = "close";
 		assert.deepEqual(await quit(), []);
 		assert.equal(calls().length, 3);
 		assert.equal(runtime.managed.size, 0);
@@ -352,7 +354,7 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		const { run, quit, runtime } = worker();
 		await run(["get", "title"], true);
 		const start = join(dir, "close-start");
-		env.DELAY_CLOSE = start;
+		env["DELAY_CLOSE"] = start;
 		const closing = run(["close"], true, undefined, 6000);
 		let reopening: ReturnType<typeof run> | undefined;
 		try {
@@ -380,13 +382,13 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		assert.equal(runtime.managed.size, 1);
 		assert.equal(runtime.activeFreshSessions.size, 1);
 		assert.ok([...runtime.managed.keys()].every((path) => existsSync(path)));
-		delete env.DELAY_CLOSE;
+		delete env["DELAY_CLOSE"];
 		await quit();
 		assert.deepEqual(
-			calls().map((call) => call.close),
+			calls().map((call) => call["close"]),
 			[false, true, false, true],
 		);
-		assert.equal(new Set(calls().map((call) => call.name)).size, 1);
+		assert.equal(new Set(calls().map((call) => call["name"])).size, 1);
 	});
 
 	await it("adopts failed reload cleanup for both bypass and fresh sessions in the replacement instance", async () => {
@@ -395,12 +397,12 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		await old.run(["--headed", "get", "title"]);
 		await old.run(["get", "title"], true);
 		const paths = [...old.runtime.managed.keys()];
-		env.FAIL = "exit";
+		env["FAIL"] = "exit";
 		assert.equal((await old.quit("reload")).length, 2);
 		assert.ok(paths.every((path) => existsSync(path)));
-		delete env.FAIL;
+		delete env["FAIL"];
 		assert.deepEqual(await worker().quit(), []);
-		assert.equal(calls().filter((call) => call.close === true).length, 4);
+		assert.equal(calls().filter((call) => call["close"] === true).length, 4);
 		assert.ok(paths.every((path) => !existsSync(path)));
 	});
 
@@ -408,11 +410,11 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		const { worker, env, calls } = await managedFixture();
 		const { run, runtime, quit } = worker();
 		await run(["get", "title"], true);
-		env.FAIL = "plain";
+		env["FAIL"] = "plain";
 		const parked = await run(["--json", "false", "close"], true);
 		assert.match(getFirstText(parked.content), /Confirmation required:/u);
 		assert.equal(runtime.activeFreshSessions.size, 1);
-		delete env.FAIL;
+		delete env["FAIL"];
 		await quit();
 		assert.equal(calls().length, 3);
 	});
@@ -426,15 +428,15 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		assert.match(getFirstText(missing.content), /config not found: .*missing\.json/u);
 		const command = ["--config", "other.json", "get", "title"];
 		await run(command, true);
-		env.AGENT_BROWSER_NAMESPACE = "environment";
+		env["AGENT_BROWSER_NAMESPACE"] = "environment";
 		await run(command, true);
 		await run(["--namespace", "argument", ...command], true);
-		env.AGENT_BROWSER_NAMESPACE = "replacement";
+		env["AGENT_BROWSER_NAMESPACE"] = "replacement";
 		await quit();
 		assert.deepEqual(
 			calls()
-				.filter((call) => call.close === true)
-				.map((call) => String(call.namespace))
+				.filter((call) => call["close"] === true)
+				.map((call) => String(call["namespace"]))
 				.sort((a, b) => a.localeCompare(b)),
 			["argument", "configured", "environment"],
 		);
@@ -447,23 +449,25 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		}
 		const [a, b, c] = calls();
 		assert.ok(a && b && c);
-		assert.notEqual(a.name, b.name);
-		assert.equal(a.name, c.name);
+		assert.notEqual(a["name"], b["name"]);
+		assert.equal(a["name"], c["name"]);
 		for (const mode of ["ephemeral", "profile", "auto-connect"]) {
-			env.PI_AGENT_BROWSER_MODE = mode;
-			env.AGENT_BROWSER_NAMESPACE = mode;
+			env["PI_AGENT_BROWSER_MODE"] = mode;
+			env["AGENT_BROWSER_NAMESPACE"] = mode;
 			assert.equal((await run(["get", "title"])).isError, false);
 		}
 		await run(["--session", "user", "get", "title"]);
-		env.AGENT_BROWSER_NAMESPACE = "other";
-		env.AGENT_BROWSER_SOCKET_DIR = "elsewhere";
+		env["AGENT_BROWSER_NAMESPACE"] = "other";
+		env["AGENT_BROWSER_SOCKET_DIR"] = "elsewhere";
 		assert.deepEqual(await quit(), []);
-		const closes = calls().filter((call) => call.close === true);
+		const closes = calls().filter((call) => call["close"] === true);
 		assert.deepEqual(
-			closes.map((call) => String(call.namespace)).sort((left, right) => left.localeCompare(right)),
+			closes
+				.map((call) => String(call["namespace"]))
+				.sort((left, right) => left.localeCompare(right)),
 			["auto-connect", "ephemeral", "first", "profile", "second"],
 		);
-		assert.ok(closes.every((call) => call.dir === join(dir, "run") && call.name !== "user"));
+		assert.ok(closes.every((call) => call["dir"] === join(dir, "run") && call["name"] !== "user"));
 		assert.equal(runtime.managed.size, 0);
 	});
 
@@ -473,8 +477,8 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		await run(["open", "about:blank"], true);
 		const [name] = runtime.activeFreshSessions.values();
 		for (const fail of ["exit", "abort", "missing", "hang", "confirm"]) {
-			env.FAIL = fail;
-			env.PI_AGENT_BROWSER_BIN = fail === "missing" ? bin + "-missing" : bin;
+			env["FAIL"] = fail;
+			env["PI_AGENT_BROWSER_BIN"] = fail === "missing" ? bin + "-missing" : bin;
 			const result = await run(["close"], true, fail === "abort" ? AbortSignal.abort() : undefined);
 			if (fail === "hang") {
 				assert.equal(result.details.timedOut, true);
@@ -489,7 +493,7 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		assert.equal(runtime.managed.size, 3);
 		assert.equal((await quit()).length, 3);
 		assert.equal(runtime.managed.size, 3);
-		delete env.FAIL;
+		delete env["FAIL"];
 		assert.deepEqual(await quit(), []);
 		assert.equal(runtime.managed.size, 0);
 	});
@@ -499,16 +503,16 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 		const first = worker(),
 			second = worker();
 		const args = ["--namespace", "browser", "get", "title"];
-		env.OVERLAP = "1";
+		env["OVERLAP"] = "1";
 		const results = await Promise.all([first.run(args), second.run(args)]);
 		assert.ok(results.every((result) => result.isError === false));
-		delete env.OVERLAP;
+		delete env["OVERLAP"];
 		await first.quit();
 		assert.equal(calls().length, 2);
 		await second.quit();
 		assert.equal(calls().length, 3);
-		assert.equal(calls()[2]?.close, true);
-		assert.equal(calls()[2]?.namespace, "browser");
+		assert.equal(calls()[2]?.["close"], true);
+		assert.equal(calls()[2]?.["namespace"], "browser");
 	});
 
 	for (const disposition of ["handoff", "provisional"] as const) {
@@ -527,8 +531,8 @@ await describe("managed daemon ownership", { skip: process.platform === "win32" 
 				await createTestExtensionContext(dir, root),
 			);
 			assert.equal(calls().length, 2);
-			assert.equal(calls()[1]?.close, true);
-			assert.equal(calls()[1]?.name, calls()[0]?.name);
+			assert.equal(calls()[1]?.["close"], true);
+			assert.equal(calls()[1]?.["name"], calls()[0]?.["name"]);
 		});
 	}
 });
@@ -868,9 +872,9 @@ if (args.includes("retry-fixture") && !fs.existsSync("retry.dispatched")) {
 		assert.ok(path !== undefined);
 		t.after(() => rmSync(path, { force: true }));
 		const structured = expectRecord(result.structuredContent);
-		assert.equal(structured.outputPath, path);
-		assert.equal(structured.data, undefined);
-		assert.equal(expectRecord(structured.approval).confirm, "confirm pending");
+		assert.equal(structured["outputPath"], path);
+		assert.equal(structured["data"], undefined);
+		assert.equal(expectRecord(structured["approval"])["confirm"], "confirm pending");
 		assert.equal(readFileSync(path, "utf8"), "Confirmation pending");
 	});
 
@@ -977,7 +981,7 @@ if (args.includes("retry-fixture") && !fs.existsSync("retry.dispatched")) {
 		const text = getFirstText(res.content);
 		assert.equal(text, "Example Domain");
 		assert.ok(!text.includes("lifecycle"));
-		assert.equal(expectRecord(res.structuredContent, "structuredContent").ok, true);
+		assert.equal(expectRecord(res.structuredContent, "structuredContent")["ok"], true);
 	});
 
 	await it("fails explicitly when a selected working directory vanishes instead of using the launch cwd", async () => {
@@ -1028,7 +1032,7 @@ if (args.includes("retry-fixture") && !fs.existsSync("retry.dispatched")) {
 		});
 		const pi = createTestEventsPi();
 		pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
-			expectRecord(request, "working-dir request").result = { cwd: vanishedDir };
+			expectRecord(request, "working-dir request")["result"] = { cwd: vanishedDir };
 		});
 		const tool = createBrowserTool(pi, {}, { env });
 		const ctx = await createTestToolContext(launchDir);
@@ -1109,7 +1113,7 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 			assert.match(resultText, /Working directory does not exist/u);
 			assert.ok(resultText.includes(outputDir));
 			assert.ok(resultText.includes("clicked"));
-			assert.equal(expectRecord(result.structuredContent).outputPath, undefined);
+			assert.equal(expectRecord(result.structuredContent)["outputPath"], undefined);
 			assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
 
 			const relativeCtx = await createTestToolContext(launchDir);
@@ -1220,9 +1224,9 @@ console.log(JSON.stringify({
 		assert.match(hugeText, /Output truncated/u);
 		assert.ok(Buffer.byteLength(hugeText, "utf8") < 60_000);
 		const hugeStructured = expectRecord(huge.structuredContent, "huge.structuredContent");
-		assert.equal(hugeStructured.outputPath, undefined);
-		assert.equal(hugeStructured.data, undefined);
-		assert.equal(hugeStructured.text, undefined);
+		assert.equal(hugeStructured["outputPath"], undefined);
+		assert.equal(hugeStructured["data"], undefined);
+		assert.equal(hugeStructured["text"], undefined);
 	});
 
 	await it("reuses a fresh browser session until it is closed", async () => {
@@ -1248,12 +1252,12 @@ console.log(JSON.stringify({
 			assert.equal(result.isError, false);
 			const line = readFileSync(logPath, "utf8").trim().split("\n").at(-1) ?? "";
 			const logged = parseJsonRecord(line);
-			assert.ok(Array.isArray(logged.args));
-			const index = logged.args.indexOf("--session");
+			assert.ok(Array.isArray(logged["args"]));
+			const index = logged["args"].indexOf("--session");
 			if (index === -1) {
 				return null;
 			}
-			const name: unknown = logged.args[index + 1];
+			const name: unknown = logged["args"][index + 1];
 			assert.ok(typeof name === "string");
 			assert.match(name, /^pi-fresh-[0-9a-f]{8}-[0-9a-f]{8}$/u);
 			return name;
@@ -1310,16 +1314,16 @@ console.log(JSON.stringify({
 			data,
 			error: null,
 		});
-		assert.deepEqual(expectRecord(saved.structuredContent, "saved read").data, data);
+		assert.deepEqual(expectRecord(saved.structuredContent, "saved read")["data"], data);
 
 		const inline = await tool.execute("read", { args: ["read", url] }, undefined, undefined, ctx);
-		assert.deepEqual(expectRecord(inline.structuredContent, "inline read").data, data);
+		assert.deepEqual(expectRecord(inline.structuredContent, "inline read")["data"], data);
 		const session = buildRootSessionName(ctx.sessionManager.getSessionId());
 		assert.deepEqual(
 			readFileSync(logPath, "utf8")
 				.trim()
 				.split("\n")
-				.map((line) => parseJsonRecord(line).args),
+				.map((line) => parseJsonRecord(line)["args"]),
 			[
 				["--session", session, "read", url, "--json"],
 				["--session", session, "--json", "read", url],
@@ -1350,8 +1354,8 @@ console.log(JSON.stringify({
 		assert.equal(res.isError, false);
 		assert.equal(existsSync(sentinel), false, "spawn must never invoke a shell on args");
 		const logged = parseJsonRecord(readFileSync(logPath, "utf8").trim());
-		assert.ok(Array.isArray(logged.args));
-		assert.deepEqual(logged.args.slice(-8), [
+		assert.ok(Array.isArray(logged["args"]));
+		assert.deepEqual(logged["args"].slice(-8), [
 			"fill",
 			"#field",
 			...payloads,
@@ -1417,10 +1421,10 @@ console.log(JSON.stringify({
 			ctx,
 		);
 		const parsed = parseJsonRecord(getFirstText(jsonRes.content));
-		assert.equal(parsed.success, true);
-		assert.equal(expectRecord(parsed.data, "parsed data").title, "Example Domain");
+		assert.equal(parsed["success"], true);
+		assert.equal(expectRecord(parsed["data"], "parsed data")["title"], "Example Domain");
 
-		env.PI_AGENT_BROWSER_BIN = join(dir, "does-not-exist-binary");
+		env["PI_AGENT_BROWSER_BIN"] = join(dir, "does-not-exist-binary");
 		const missing = await tool.execute("c9", { args: ["--version"] }, undefined, undefined, ctx);
 		assert.equal(missing.isError, true);
 		const missingText = getFirstText(missing.content);
@@ -1460,17 +1464,17 @@ console.log(JSON.stringify({
 			undefined,
 			ctx,
 		);
-		env.AGENT_BROWSER_BACKGROUND = "0";
+		env["AGENT_BROWSER_BACKGROUND"] = "0";
 		await tool.execute("bg4", { args: ["get", "title"] }, undefined, undefined, ctx);
 
 		const records = readFileSync(logPath, "utf8")
 			.trim()
 			.split("\n")
 			.map((line) => parseJsonRecord(line));
-		assert.equal(records[0]?.backgroundEnv, "1");
-		assert.equal(records[1]?.backgroundEnv, undefined);
-		assert.equal(records[2]?.backgroundEnv, undefined);
-		assert.equal(records[3]?.backgroundEnv, "0");
+		assert.equal(records[0]?.["backgroundEnv"], "1");
+		assert.equal(records[1]?.["backgroundEnv"], undefined);
+		assert.equal(records[2]?.["backgroundEnv"], undefined);
+		assert.equal(records[3]?.["backgroundEnv"], "0");
 	});
 
 	await it("analyzes stdin batch steps once across validation and watchdog setup", async (t) => {
@@ -1554,9 +1558,9 @@ if (args.includes("sleep-long")) {
 		assert.equal(jsonErr.isError, true);
 		const payloadText = getFirstText(jsonErr.content);
 		const payload = parseJsonRecord(payloadText.length > 0 ? payloadText : "{}");
-		assert.equal(payload.code, "outcome_unknown");
+		assert.equal(payload["code"], "outcome_unknown");
 		assert.match(
-			typeof payload.error === "string" ? payload.error : "",
+			typeof payload["error"] === "string" ? payload["error"] : "",
 			/may or may not have run/u,
 		);
 		assert.equal(jsonErr.details.errorCode, "outcome_unknown");

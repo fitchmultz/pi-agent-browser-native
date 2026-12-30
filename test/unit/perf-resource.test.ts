@@ -31,24 +31,26 @@ import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing
 import { resolveSharedProfileDir } from "../../extensions/agent-browser/lib/config.js";
 import { parseArgv } from "../../src/portable/argv.js";
 import { withDefaultIdleTimeoutEnv } from "../../extensions/agent-browser/lib/process.js";
+import { matchesAgentBrowserDaemonProcess } from "../../extensions/agent-browser/lib/process-identity.js";
 import {
-	matchesAgentBrowserDaemonProcess,
 	probeProcess,
 	readProcessCreationTimeSync,
-} from "../../extensions/agent-browser/lib/process-identity.js";
+} from "../../extensions/agent-browser/lib/process-observation.js";
 import {
 	buildRootSessionName,
 	planSessionRoute,
+	daemonInventory,
 } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSessionAttachedLocked,
-	ensureSharedHost,
-	stopSharedHost,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
-	daemonInventory,
+	ensureSharedHost,
+	stopSharedHost,
+} from "../../extensions/agent-browser/lib/shared-profile-host.js";
+import {
 	scopedMarkerPath,
 	sessionPath,
 } from "../../extensions/agent-browser/lib/shared-session.js";
@@ -330,7 +332,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 		});
 		try {
 			await ensureSharedHost({ config, cwd: dir, env });
-			pid = Number(parseJsonRecord(readFileSync(log, "utf8")).pid);
+			pid = Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]);
 			watch = watcherPid(profile);
 			assert.ok(watch !== undefined);
 			const active = watch;
@@ -343,7 +345,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 		} finally {
 			stopFixture(watch ?? watcherPid(profile));
 			if (existsSync(log)) {
-				stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8")).pid));
+				stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]));
 			}
 		}
 	});
@@ -392,7 +394,8 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 						"--input-type=module",
 						"-e",
 						`
- import {ensureSharedHost,withSharedSessionOwner} from "./extensions/agent-browser/lib/shared-browser.ts";
+ import {withSharedSessionOwner} from "./extensions/agent-browser/lib/shared-browser.ts";
+ import {ensureSharedHost} from "./extensions/agent-browser/lib/shared-profile-host.ts";
  import {browserTiming} from "./extensions/agent-browser/lib/browser-timing.ts";
  Object.assign(browserTiming,{hostWatchIntervalMs:100,hostWatchGraceMs:200});
  import {writeFileSync} from "node:fs";
@@ -411,7 +414,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 				let watcher: number | undefined;
 				try {
 					await waitUntil(() => existsSync(ready));
-					hostPid = Number(parseJsonRecord(readFileSync(log, "utf8")).pid);
+					hostPid = Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]);
 					watcher = watcherPid(profileDir);
 					assert.ok(watcher !== undefined);
 					const pid = hostPid,
@@ -447,7 +450,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 					await exited;
 					stopFixture(watcher ?? watcherPid(profileDir));
 					if (existsSync(log)) {
-						stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8")).pid));
+						stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]));
 					}
 				}
 			},
@@ -461,7 +464,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			const log = join(dir, "browser.log");
 			const stop = () => {
 				if (existsSync(log)) {
-					stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8")).pid));
+					stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]));
 				}
 			};
 			const cdp = await startCdpWithWsClose([], stop);
@@ -1002,7 +1005,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 			assert.ok(unrelatedPid !== undefined);
 			try {
 				await ensureSharedHost({ config, cwd: dir, env });
-				hostPid = Number(parseJsonRecord(readFileSync(log, "utf8")).pid);
+				hostPid = Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]);
 				const watcher = watcherPid(profileDir);
 				assert.ok(watcher !== undefined);
 				mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
@@ -1045,7 +1048,7 @@ console.log(JSON.stringify({success:true,data:{confirmation_required:true}}));
 				stopFixture(hostPid);
 				stopFixture(watcherPid(profileDir));
 				if (existsSync(log)) {
-					stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8")).pid));
+					stopFixture(Number(parseJsonRecord(readFileSync(log, "utf8"))["pid"]));
 				}
 			}
 		},
@@ -1103,7 +1106,7 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 					const marker = readSessionMarker(path);
 					assert.ok(marker?.port !== undefined);
 					assert.equal(marker.targetId, override ?? "1");
-					assert.equal(env.AGENT_BROWSER_NO_VERSION_CHECK, override);
+					assert.equal(env["AGENT_BROWSER_NO_VERSION_CHECK"], override);
 				});
 			}
 		},
@@ -1135,7 +1138,7 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 			};
 			const profileDir = join(dir, "profile");
 			const browserId = "/devtools/browser/fixture";
-			const pid = Number(env.FAKE_DAEMON_PID);
+			const pid = Number(env["FAKE_DAEMON_PID"]);
 			const pidFile = join(dir, `${sessionName}.pid`);
 			mkdirSync(profileDir);
 			mkdirSync(join(dir, ".pi-tabs"));
@@ -1273,10 +1276,10 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 
 			const host = await ensureSharedHost({ config, cwd: dir, env });
 			const launch = parseJsonRecord(readFileSync(launchLog, "utf8").trim());
-			hostPid = typeof launch.pid === "number" ? launch.pid : 0;
+			hostPid = typeof launch["pid"] === "number" ? launch["pid"] : 0;
 			assert.ok(hostPid > 0);
 			try {
-				const args = Array.isArray(launch.args) ? launch.args : [];
+				const args = Array.isArray(launch["args"]) ? launch["args"] : [];
 				for (const flag of [
 					"--mute-audio",
 					"--disable-background-networking",
@@ -1477,8 +1480,8 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 				cwd: dir,
 				env,
 			});
-			defaultPid = Number(parseJsonRecord(readFileSync(defaultLog, "utf8").trim()).pid);
-			workPid = Number(parseJsonRecord(readFileSync(workLog, "utf8").trim()).pid);
+			defaultPid = Number(parseJsonRecord(readFileSync(defaultLog, "utf8").trim())["pid"]);
+			workPid = Number(parseJsonRecord(readFileSync(workLog, "utf8").trim())["pid"]);
 			assert.ok(defaultPid > 0 && workPid > 0);
 			try {
 				const tabsDir = join(dir, ".pi-tabs");
@@ -1537,7 +1540,7 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 					env,
 				});
 				const workLaunches = readFileSync(workLog, "utf8").trim().split("\n");
-				workPid = Number(parseJsonRecord(workLaunches.at(-1) ?? "{}").pid);
+				workPid = Number(parseJsonRecord(workLaunches.at(-1) ?? "{}")["pid"]);
 				assert.equal(existsSync(deadDefaultMarker), false, "crashed default marker must be reaped");
 				assert.equal(
 					defaultCdp.browserCloseCalls(),
@@ -1614,14 +1617,14 @@ console.log(JSON.stringify({success:true, data:{targetId: process.env.AGENT_BROW
 
 		// Child env gets AGENT_BROWSER_IDLE_TIMEOUT_MS=300000 only when unset.
 		const defaultedEnv = withDefaultIdleTimeoutEnv({}, freshOpen.defaultIdleTimeoutMs);
-		assert.equal(defaultedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, "300000");
+		assert.equal(defaultedEnv["AGENT_BROWSER_IDLE_TIMEOUT_MS"], "300000");
 		const preservedEnv = withDefaultIdleTimeoutEnv(
 			{ AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000" },
 			freshOpen.defaultIdleTimeoutMs,
 		);
-		assert.equal(preservedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, "900000");
+		assert.equal(preservedEnv["AGENT_BROWSER_IDLE_TIMEOUT_MS"], "900000");
 		const untouchedEnv = withDefaultIdleTimeoutEnv({}, freshHeaded.defaultIdleTimeoutMs);
-		assert.equal(untouchedEnv.AGENT_BROWSER_IDLE_TIMEOUT_MS, undefined);
+		assert.equal(untouchedEnv["AGENT_BROWSER_IDLE_TIMEOUT_MS"], undefined);
 	});
 
 	await it(
@@ -1656,7 +1659,7 @@ cat ${JSON.stringify(psOutputFile)}
 			});
 
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_BIN: fakeDaemon,
 			});
 			// Event loop ticks remain responsive while async ps runs.

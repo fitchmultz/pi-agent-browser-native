@@ -40,30 +40,37 @@ import {
 import {
 	countLiveOwnersReadOnlyAsync,
 	disconnectDaemon,
-	hasHeadedOrDebugHold,
 	maybeStopUnusedSharedHost,
-	probeProfileEndpoint,
 	reapDeadSessionsForEnsure,
 	reapDeadTabMarkers,
 	reapWatchedHost,
 } from "../../extensions/agent-browser/lib/shared-reap.js";
-import { daemonInventory, sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
-import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-identity.js";
+import {
+	hasHeadedOrDebugHold,
+	probeProfileEndpoint,
+} from "../../extensions/agent-browser/lib/shared-host-probe.js";
+import {
+	daemonInventory,
+	buildRootSessionName,
+} from "../../extensions/agent-browser/lib/session.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-observation.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	browserTiming,
 	CDP_CLOSE_TIMEOUT_MS,
 	DAEMON_CLOSE_TIMEOUT_MS,
 } from "../../extensions/agent-browser/lib/browser-timing.js";
-import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSessionAttachedLocked,
+	withSharedSessionOwner,
+} from "../../extensions/agent-browser/lib/shared-browser.js";
+import {
 	ensureSharedHost,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
-	withSharedSessionOwner,
-} from "../../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import { didUnexpectedlyLaunchLocalBrowser } from "../../src/portable/tab-sync.js";
 import {
 	closeServer,
@@ -597,11 +604,11 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 			writeFileSync(join(cwd, `${sessionName}.pid`), String(pid));
 			const options = { cwd, env: testEnv, sessionName, host, precheckedDaemonPid: pid };
 			await ensureSessionAttachedToSharedHost(options);
-			assert.equal(parseJsonRecord(readFileSync(path, "utf8")).targetId, "T3");
+			assert.equal(parseJsonRecord(readFileSync(path, "utf8"))["targetId"], "T3");
 			assert.equal(lists, 1);
 			writeSessionMarker(path, legacy);
 			await ensureSessionAttachedToSharedHost({ ...options, forceReattach: true });
-			assert.equal(parseJsonRecord(readFileSync(path, "utf8")).targetId, "T3");
+			assert.equal(parseJsonRecord(readFileSync(path, "utf8"))["targetId"], "T3");
 			assert.equal(lists, 2);
 		},
 	);
@@ -797,7 +804,7 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 		);
 		const records = readdirSync(retired)
 			.filter((file) => file !== "bad.json")
-			.map((file) => parseJsonRecord(readFileSync(join(retired, file), "utf8")).markerPath);
+			.map((file) => parseJsonRecord(readFileSync(join(retired, file), "utf8"))["markerPath"]);
 		assert.deepEqual(new Set(records), new Set([legacy, scoped]));
 	});
 
@@ -1095,8 +1102,8 @@ await describe("shared persistent browser lifecycle", async () => {
 		assert.equal(readFileSync(log, "utf8").split('"tab","new"').length - 1, 1);
 		const readOwners = (): unknown[] => {
 			const parsed = parseJsonRecord(readFileSync(marker, "utf8"));
-			assert.ok(Array.isArray(parsed.owners));
-			return parsed.owners;
+			assert.ok(Array.isArray(parsed["owners"]));
+			return parsed["owners"];
 		};
 		const kept = async (event: Parameters<ShutdownTestHandler>[0]) => {
 			await worker()(event, root);
@@ -1410,12 +1417,18 @@ await describe("shared persistent browser lifecycle", async () => {
 			.slice(callsBeforeOptOut)
 			.map((line) => parseJsonRecord(line));
 		const optOutAttach = optOutCalls.find(
-			(c) => Array.isArray(c.args) && c.args.includes("pi-root-optout") && c.args.includes("new"),
+			(c) =>
+				Array.isArray(c["args"]) &&
+				c["args"].includes("pi-root-optout") &&
+				c["args"].includes("new"),
 		);
 		const envZeroAttach = optOutCalls.find(
-			(c) => Array.isArray(c.args) && c.args.includes("pi-root-envzero") && c.args.includes("new"),
+			(c) =>
+				Array.isArray(c["args"]) &&
+				c["args"].includes("pi-root-envzero") &&
+				c["args"].includes("new"),
 		);
-		assert.equal(optOutAttach?.backgroundEnv, undefined);
-		assert.equal(envZeroAttach?.backgroundEnv, "0");
+		assert.equal(optOutAttach?.["backgroundEnv"], undefined);
+		assert.equal(envZeroAttach?.["backgroundEnv"], "0");
 	});
 });

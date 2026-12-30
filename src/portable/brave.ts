@@ -391,23 +391,24 @@ function extractBraveSnippet(
 function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
 	if (
 		!isRecord(item) ||
-		!isSearchList(item.extra_snippets) ||
-		![item.title, item.page_age, item.age, item.description].every(isSearchText)
+		!isSearchList(item["extra_snippets"]) ||
+		![item["title"], item["page_age"], item["age"], item["description"]].every(isSearchText)
 	) {
 		return undefined;
 	}
-	const itemUrl = nonEmptyTrimmed(item.url);
+	const itemUrl = nonEmptyTrimmed(item["url"]);
 	if (itemUrl === undefined) {
 		return undefined;
 	}
-	const cleanedTitle = typeof item.title === "string" ? decodeBraveHtmlEntities(item.title) : "";
+	const cleanedTitle =
+		typeof item["title"] === "string" ? decodeBraveHtmlEntities(item["title"]) : "";
 	const title = cleanedTitle.length > 0 ? cleanedTitle : itemUrl;
-	const publishedDate = nonEmptyTrimmed(item.page_age) ?? nonEmptyTrimmed(item.age);
+	const publishedDate = nonEmptyTrimmed(item["page_age"]) ?? nonEmptyTrimmed(item["age"]);
 	return {
 		title,
 		url: itemUrl,
 		...(publishedDate !== undefined ? { publishedDate } : {}),
-		snippet: extractBraveSnippet(item.description, item.extra_snippets),
+		snippet: extractBraveSnippet(item["description"], item["extra_snippets"]),
 	};
 }
 
@@ -418,15 +419,15 @@ export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchRes
 	const raw = await fetchBraveJson(req.fetcher, url, req.apiKey, timeoutMs, req.signal);
 	if (
 		!isRecord(raw) ||
-		raw.type === "ErrorResponse" ||
+		raw["type"] === "ErrorResponse" ||
 		Object.hasOwn(raw, "error") ||
-		(raw.web !== undefined && raw.web !== null && !isRecord(raw.web)) ||
-		!isSearchList(raw.web?.results)
+		(raw["web"] !== undefined && raw["web"] !== null && !isRecord(raw["web"])) ||
+		!isSearchList(raw["web"]?.["results"])
 	) {
 		throw new Error("Brave search returned an unexpected response shape.");
 	}
 	const results: WebSearchResultItem[] = [];
-	for (const item of raw.web?.results ?? []) {
+	for (const item of raw["web"]?.["results"] ?? []) {
 		const parsed = parseBraveResultItem(item);
 		if (parsed !== undefined) {
 			results.push(parsed);

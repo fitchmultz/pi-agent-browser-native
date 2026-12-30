@@ -134,7 +134,9 @@ const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Map<string, Promise<
 function hasDaemonInfo(
 	env: unknown,
 ): env is { connection: { info: (signal?: AbortSignal) => unknown } } {
-	return isRecord(env) && isRecord(env.connection) && typeof env.connection.info === "function";
+	return (
+		isRecord(env) && isRecord(env["connection"]) && typeof env["connection"]["info"] === "function"
+	);
 }
 
 async function daemonSupportsStdin({ env, context }: Machine): Promise<boolean | undefined> {
@@ -152,10 +154,10 @@ async function daemonSupportsStdin({ env, context }: Machine): Promise<boolean |
 	}
 	signal?.throwIfAborted();
 	if (isRecord(info)) {
-		if (Array.isArray(info.features)) {
-			return info.features.includes("execStdin");
+		if (Array.isArray(info["features"])) {
+			return info["features"].includes("execStdin");
 		}
-		if (typeof info.protocol === "number") {
+		if (typeof info["protocol"] === "number") {
 			return false;
 		}
 	}
@@ -401,10 +403,10 @@ export async function invoke(
 	const plain = parsed.isInspection || parsed.isStatelessLocal;
 	const defaults: Record<string, string> = {};
 	if (!plain && !parsed.explicitHeaded && parsed.explicitBackground !== false) {
-		defaults.AGENT_BROWSER_BACKGROUND = "1";
+		defaults["AGENT_BROWSER_BACKGROUND"] = "1";
 	}
 	if (idle && !parsed.explicitIdleTimeout && !parsed.explicitHeaded && !parsed.isClose) {
-		defaults.AGENT_BROWSER_IDLE_TIMEOUT_MS = "300000";
+		defaults["AGENT_BROWSER_IDLE_TIMEOUT_MS"] = "300000";
 	}
 	const json = !plain && parsed.explicitJson === undefined ? ["--json"] : [];
 	const result = await run(
@@ -438,9 +440,9 @@ export function closeAllSucceeded(proc: BrowserProcessResult): boolean {
 		);
 	}
 	return (
-		raw.success !== false &&
-		raw.confirmation_required !== true &&
-		(!isRecord(raw.data) || raw.data.confirmation_required !== true)
+		raw["success"] !== false &&
+		raw["confirmation_required"] !== true &&
+		(!isRecord(raw["data"]) || raw["data"]["confirmation_required"] !== true)
 	);
 }
 export function tracksFreshSession(proc: BrowserProcessResult, hasLiveApproval: boolean): boolean {

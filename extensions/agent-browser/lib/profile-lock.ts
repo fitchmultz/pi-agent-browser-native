@@ -18,12 +18,8 @@ import {
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_TIMEOUT_MS, MAX_DERIVED_EVAL_WATCHDOG_MS } from "./process.js";
-import {
-	getLocalMachineId,
-	isLocalMachine,
-	probeProcess,
-	readProcessCreationTime,
-} from "./process-identity.js";
+import { getLocalMachineId, isLocalMachine } from "./machine-id.js";
+import { probeProcess, readProcessCreationTime } from "./process-observation.js";
 
 const LOCK_RETRY_MS = [4, 8, 16, 50];
 const CREATION_TIME_RECHECK_MS = 250;

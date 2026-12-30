@@ -126,17 +126,17 @@ function strings(raw: unknown): raw is string[] {
 function validPending(raw: unknown): raw is Pending {
 	return (
 		isRecord(raw) &&
-		typeof raw.id === "string" &&
-		typeof raw.action === "string" &&
-		typeof raw.machineId === "string" &&
-		optionalString(raw.commandSummary) &&
-		optionalString(raw.command) &&
-		optionalString(raw.sessionName) &&
-		optionalString(raw.daemonStamp) &&
-		optionalString(raw.browserId) &&
-		optionalNumber(raw.daemonPid) &&
-		optionalNumber(raw.port) &&
-		validAction(raw.tabAction)
+		typeof raw["id"] === "string" &&
+		typeof raw["action"] === "string" &&
+		typeof raw["machineId"] === "string" &&
+		optionalString(raw["commandSummary"]) &&
+		optionalString(raw["command"]) &&
+		optionalString(raw["sessionName"]) &&
+		optionalString(raw["daemonStamp"]) &&
+		optionalString(raw["browserId"]) &&
+		optionalNumber(raw["daemonPid"]) &&
+		optionalNumber(raw["port"]) &&
+		validAction(raw["tabAction"])
 	);
 }
 function validAction(action: unknown): boolean {
@@ -148,10 +148,10 @@ function validLeases(value: unknown): value is BrowserLease[] {
 		value.every(
 			(item: unknown) =>
 				isRecord(item) &&
-				typeof item.id === "string" &&
-				Number.isFinite(item.expiresAt) &&
-				optionalNumber(item.ownerPid) &&
-				optionalString(item.ownerCreationTime),
+				typeof item["id"] === "string" &&
+				Number.isFinite(item["expiresAt"]) &&
+				optionalNumber(item["ownerPid"]) &&
+				optionalString(item["ownerCreationTime"]),
 		)
 	);
 }
@@ -166,47 +166,51 @@ function optionalBoolean(value: unknown): boolean {
 }
 function validHost(raw: Record<string, unknown>): boolean {
 	return [
-		raw.namespace,
-		raw.endpoint,
-		raw.profileDir,
-		raw.configPath,
-		raw.targetId,
-		raw.rootTargetId,
-		raw.hostSession,
-		raw.profileKey,
-		raw.attachedBy,
-		raw.daemonStamp,
+		raw["namespace"],
+		raw["endpoint"],
+		raw["profileDir"],
+		raw["configPath"],
+		raw["targetId"],
+		raw["rootTargetId"],
+		raw["hostSession"],
+		raw["profileKey"],
+		raw["attachedBy"],
+		raw["daemonStamp"],
 	].every(optionalString);
 }
 function validMarker(raw: unknown): raw is Marker {
 	if (
 		!isRecord(raw) ||
-		typeof raw.rootId !== "string" ||
-		typeof raw.machineId !== "string" ||
-		typeof raw.sessionName !== "string" ||
-		typeof raw.ownerInstanceId !== "string"
+		typeof raw["rootId"] !== "string" ||
+		typeof raw["machineId"] !== "string" ||
+		typeof raw["sessionName"] !== "string" ||
+		typeof raw["ownerInstanceId"] !== "string"
 	) {
 		return false;
 	}
-	if (!validLeases(raw.leases) || !strings(raw.ownedTargetIds) || !validAction(raw.tabAction)) {
+	if (
+		!validLeases(raw["leases"]) ||
+		!strings(raw["ownedTargetIds"]) ||
+		!validAction(raw["tabAction"])
+	) {
 		return false;
 	}
 	return (
 		validHost(raw) &&
-		optionalBoolean(raw.rootTargetClosed) &&
-		optionalBoolean(raw.pendingCleanup) &&
-		(raw.pendingApproval === undefined || validPending(raw.pendingApproval))
+		optionalBoolean(raw["rootTargetClosed"]) &&
+		optionalBoolean(raw["pendingCleanup"]) &&
+		(raw["pendingApproval"] === undefined || validPending(raw["pendingApproval"]))
 	);
 }
 function validTombstone(raw: unknown): raw is MarkerTombstone {
 	return (
 		isRecord(raw) &&
-		raw.deleted === true &&
-		typeof raw.machineId === "string" &&
-		typeof raw.rootId === "string" &&
-		typeof raw.sessionName === "string" &&
-		Number.isSafeInteger(raw.fence) &&
-		Number.isSafeInteger(raw.seq)
+		raw["deleted"] === true &&
+		typeof raw["machineId"] === "string" &&
+		typeof raw["rootId"] === "string" &&
+		typeof raw["sessionName"] === "string" &&
+		Number.isSafeInteger(raw["fence"]) &&
+		Number.isSafeInteger(raw["seq"])
 	);
 }
 function formatSeq(seq: number): string {
@@ -535,20 +539,20 @@ async function mayHaveLiveOwner(
 ): Promise<boolean> {
 	if (
 		!isRecord(record) ||
-		record.machineId !== address.machineId ||
-		record.sessionName !== sessionName
+		record["machineId"] !== address.machineId ||
+		record["sessionName"] !== sessionName
 	) {
 		return true;
 	}
 	if (!mayShareProfile(record, profileKey, endpoints)) {
 		return false;
 	}
-	if (!validLeases(record.leases)) {
+	if (!validLeases(record["leases"])) {
 		return true;
 	}
 	try {
 		return (
-			(await liveLeases(address, path, record.leases)).length > 0 ||
+			(await liveLeases(address, path, record["leases"])).length > 0 ||
 			(await sessionBusy(address, sessionName))
 		);
 	} catch {

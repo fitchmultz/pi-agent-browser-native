@@ -48,10 +48,10 @@ import {
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	closeSharedAttachedSession,
-	ensureSharedHost,
 	ensureSessionAttachedLocked,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { ensureSharedHost } from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
 	readSessionMarker,
@@ -77,6 +77,7 @@ import {
 	createTestEventsPi,
 	createTestExtensionHarness,
 	createTestToolContext,
+	expectRecord,
 	getFirstText,
 	parseJsonRecord,
 } from "../helpers.js";
@@ -375,25 +376,22 @@ await describe("agentBrowserExtension registration", async () => {
 				`package.json must not declare ${forbiddenField}`,
 			);
 		}
-		assert.equal(manifest.os, undefined);
-		assert.deepEqual(manifest.engines, { node: ">=24.22.3 <25 || >=26.13.1" });
+		assert.equal(manifest["os"], undefined);
+		assert.deepEqual(manifest["engines"], { node: ">=24.22.3 <25 || >=26.13.1" });
 		assert.match(MINIMUM_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
 		assert.match(TARGET_AGENT_BROWSER_VERSION, /^\d+\.\d+\.\d+$/u);
-		const devDeps =
-			typeof manifest.devDependencies === "object" && manifest.devDependencies !== null
-				? manifest.devDependencies
-				: {};
+		const devDeps = expectRecord(manifest["devDependencies"], "devDependencies");
 		const peerDeps =
-			typeof manifest.peerDependencies === "object" && manifest.peerDependencies !== null
-				? manifest.peerDependencies
+			typeof manifest["peerDependencies"] === "object" && manifest["peerDependencies"] !== null
+				? manifest["peerDependencies"]
 				: {};
 		assert.equal("agent-browser" in devDeps, false, "Do not bundle agent-browser in devDeps");
 		assert.equal("agent-browser" in peerDeps, false, "Do not declare agent-browser in peerDeps");
-		const piDevVersion: unknown = Reflect.get(devDeps, "@earendil-works/pi-coding-agent");
+		const piDevVersion = devDeps["@earendil-works/pi-coding-agent"];
 		assert.ok(typeof piDevVersion === "string");
 		assert.match(piDevVersion, /^\d+\.\d+\.\d+$/u);
-		assert.equal(Reflect.get(devDeps, "@earendil-works/pi-ai"), piDevVersion);
-		assert.equal(Reflect.get(devDeps, "@earendil-works/pi-tui"), piDevVersion);
+		assert.equal(devDeps["@earendil-works/pi-ai"], piDevVersion);
+		assert.equal(devDeps["@earendil-works/pi-tui"], piDevVersion);
 
 		const cli = { cwd: repoRoot, encoding: "utf8" as const };
 		const isSourceFile = (path: string) => /\.[cm]?[jt]sx?$/u.test(path);
@@ -533,7 +531,7 @@ await describe("agentBrowserExtension registration", async () => {
 			writeFileSync(fakePi, '#!/bin/sh\necho "$PI_TEST_VERSION"\n', { mode: 0o755 });
 			const doctorEnv: NodeJS.ProcessEnv = {
 				...cleanEnv,
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_BIN: fakeBin,
 				AB_TEST_VERSION: MINIMUM_AGENT_BROWSER_VERSION,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath,
@@ -635,7 +633,7 @@ await describe("agentBrowserExtension registration", async () => {
 					} finally {
 						await Promise.try(() => child.session.dispose());
 					}
-					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					assert.equal(readFileSync(pidFile, "utf8"), env["FAKE_DAEMON_PID"]);
 					assert.deepEqual(readSessionMarker(path), handedOff);
 					await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 					assert.equal(existsSync(pidFile), false);
@@ -698,7 +696,7 @@ await describe("agentBrowserExtension registration", async () => {
 					await Promise.try(() => child.session.dispose());
 				}
 				assert.deepEqual(cdp.closedTargets, []);
-				assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+				assert.equal(readFileSync(pidFile, "utf8"), env["FAKE_DAEMON_PID"]);
 				assert.deepEqual(readSessionMarker(path), handedOff);
 				await parent.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				assert.deepEqual(cdp.closedTargets, ["T2"]);
@@ -756,7 +754,7 @@ await describe("agentBrowserExtension registration", async () => {
 						});
 					}
 					const expected = sibling ? [process.pid, process.ppid] : [process.pid];
-					env.PI_AGENT_BROWSER_MODE = "ephemeral";
+					env["PI_AGENT_BROWSER_MODE"] = "ephemeral";
 					await session.reload();
 					assert.deepEqual(readSessionMarker(marker)?.sharedOwners, expected);
 					await call("direct");
@@ -819,7 +817,7 @@ await describe("agentBrowserExtension registration", async () => {
 				const pendingApproval = {
 					id: "parked",
 					action: "click",
-					daemonPid: Number(env.FAKE_DAEMON_PID),
+					daemonPid: Number(env["FAKE_DAEMON_PID"]),
 				};
 				writeSessionMarker(path, { ...attached, pendingApproval });
 				const loader = new DefaultResourceLoader({
@@ -849,7 +847,7 @@ await describe("agentBrowserExtension registration", async () => {
 					await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 					assert.deepEqual(readSessionMarker(path), { ...attached, pendingApproval });
 					assert.deepEqual(cdp.closedTargets, []);
-					assert.equal(readFileSync(pidFile, "utf8"), env.FAKE_DAEMON_PID);
+					assert.equal(readFileSync(pidFile, "utf8"), env["FAKE_DAEMON_PID"]);
 					await closeSharedAttachedSession({
 						sessionName,
 						cwd,
@@ -954,19 +952,19 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 					reloadBypassCall !== undefined &&
 					quitClose !== undefined,
 			);
-			assert.equal(bypassCall.idleTimeoutMs, "300000");
+			assert.equal(bypassCall["idleTimeoutMs"], "300000");
 			assert.equal(
-				JSON.stringify(bypassCall.argv).includes("--idle-timeout"),
+				JSON.stringify(bypassCall["argv"]).includes("--idle-timeout"),
 				false,
 				"must use AGENT_BROWSER_IDLE_TIMEOUT_MS env instead of overriding CLI flags",
 			);
-			assert.match(JSON.stringify(bypassCall.argv), /"pi-bypass-/u);
-			assert.match(JSON.stringify(explicitCall.argv), /"caller-owned"/u);
-			const reloadCloses = [JSON.stringify(close1.argv), JSON.stringify(close2.argv)];
+			assert.match(JSON.stringify(bypassCall["argv"]), /"pi-bypass-/u);
+			assert.match(JSON.stringify(explicitCall["argv"]), /"caller-owned"/u);
+			const reloadCloses = [JSON.stringify(close1["argv"]), JSON.stringify(close2["argv"])];
 			assert.ok(reloadCloses.some((line) => /"pi-fresh-[^"]+","close"/u.test(line)));
 			assert.ok(reloadCloses.some((line) => /"pi-bypass-[^"]+","close"/u.test(line)));
-			assert.match(JSON.stringify(reloadBypassCall.argv), /"pi-bypass-/u);
-			assert.match(JSON.stringify(quitClose.argv), /"--session","pi-bypass-[^"]+","close"/u);
+			assert.match(JSON.stringify(reloadBypassCall["argv"]), /"pi-bypass-/u);
+			assert.match(JSON.stringify(quitClose["argv"]), /"--session","pi-bypass-[^"]+","close"/u);
 		} finally {
 			await fixture.cleanup();
 			rmSync(dir, { recursive: true, force: true });
@@ -1213,7 +1211,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 					ctx,
 				]);
 			}
-			const fakeBin = env.PI_AGENT_BROWSER_BIN;
+			const fakeBin = env["PI_AGENT_BROWSER_BIN"];
 			assert.ok(typeof fakeBin === "string");
 			writeFileSync(
 				fakeBin,

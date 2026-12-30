@@ -61,7 +61,7 @@ try {
 	const selected = hosts.selectDevelopmentHost(source, host, env);
 	const receipt = { flavor, provenance: host.provenance, ...selected };
 	console.log(JSON.stringify(receipt));
-	const envEvidence = process.env.PI_COMPAT_EVIDENCE_DIR;
+	const envEvidence = process.env["PI_COMPAT_EVIDENCE_DIR"];
 	const evidence =
 		envEvidence !== undefined && envEvidence.length > 0
 			? envEvidence

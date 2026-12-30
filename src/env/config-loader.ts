@@ -50,7 +50,7 @@ async function configPaths(options: ConfigOptions): Promise<string[]> {
 	const suffix = [".pi", "config", "pi-agent-browser-native", "config.json"];
 	const paths: string[] = [];
 	const home = await targetHome(env, context, options.homeDir, envVars);
-	const globalPath = trimmed(envVars.PI_AGENT_BROWSER_GLOBAL_CONFIG);
+	const globalPath = trimmed(envVars["PI_AGENT_BROWSER_GLOBAL_CONFIG"]);
 	if (globalPath !== undefined) {
 		paths.push(await resolveTargetPath(env, context, cwd, globalPath, home));
 	} else if (home !== undefined) {
@@ -59,7 +59,7 @@ async function configPaths(options: ConfigOptions): Promise<string[]> {
 	if (projectTrusted(cwd, options.trust)) {
 		paths.push(await join(env, context, cwd, ...suffix));
 	}
-	const explicit = trimmed(envVars.PI_AGENT_BROWSER_CONFIG);
+	const explicit = trimmed(envVars["PI_AGENT_BROWSER_CONFIG"]);
 	if (explicit !== undefined) {
 		paths.push(await resolveTargetPath(env, context, cwd, explicit, home));
 	}
@@ -82,7 +82,10 @@ async function readLayer(
 	try {
 		const layer: unknown = JSON.parse(result.value);
 		return isRecord(layer) ? layer : undefined;
-	} catch {
+	} catch (error: unknown) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
 		return undefined;
 	}
 }
@@ -107,14 +110,14 @@ export async function loadEnvConfig(options: ConfigOptions): Promise<ResolvedCon
 			continue;
 		}
 		sources.push(path);
-		if (isRecord(layer.browser)) {
-			browser = mergeBrowserLayer(browser, layer.browser);
+		if (isRecord(layer["browser"])) {
+			browser = mergeBrowserLayer(browser, layer["browser"]);
 		}
-		if (isRecord(layer.webSearch)) {
-			webSearch = mergeWebSearchLayer(webSearch, layer.webSearch);
+		if (isRecord(layer["webSearch"])) {
+			webSearch = mergeWebSearchLayer(webSearch, layer["webSearch"]);
 		}
 	}
-	const mode = parseMode(options.envVars?.PI_AGENT_BROWSER_MODE) ?? browser.mode;
+	const mode = parseMode(options.envVars?.["PI_AGENT_BROWSER_MODE"]) ?? browser.mode;
 	return {
 		browser: { ...browser, mode },
 		webSearch: effectiveWebSearch(options.webSearch, webSearch),

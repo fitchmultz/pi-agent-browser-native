@@ -616,7 +616,7 @@ function readSpilledApprovalFields(
 	const confirmation =
 		command === "confirm" || command === "deny" ? readSpilledConfirmation(doc, data) : undefined;
 	const approval =
-		readSpilledApproval(doc, data, tabAction) ?? approvalFromResult(confirmation?.result);
+		readSpilledApproval(doc, data, tabAction) ?? approvalFromResult(confirmation?.["result"]);
 	return {
 		...(approval !== undefined ? { approval } : {}),
 		...(confirmation !== undefined ? { confirmation } : {}),

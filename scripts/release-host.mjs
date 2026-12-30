@@ -54,7 +54,7 @@ for (const key of /** @type {const} */ ([
 }
 if (hostFlavor === "fork") {
 	assert.ok(
-		isRecord(host.provenance) && host.provenance.ref === requireOption(values, "fork-ref"),
+		isRecord(host.provenance) && host.provenance["ref"] === requireOption(values, "fork-ref"),
 		"fork host provenance ref differs from expected fork-ref",
 	);
 } else {
@@ -64,7 +64,7 @@ if (hostFlavor === "fork") {
 	);
 }
 const selected = hosts.selectDevelopmentHost(source, host, env);
-const executablePath = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
+const executablePath = process.env["AGENT_BROWSER_EXECUTABLE_PATH"];
 const runtime = {
 	...env,
 	PI_COMPAT_HOST: hostFlavor,

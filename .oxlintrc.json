@@ -1,6 +1,7 @@
 {
 	"$schema": "./node_modules/oxlint/configuration_schema.json",
 	"plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise", "node"],
+	"jsPlugins": ["./scripts/oxlint-directives-plugin.mjs"],
 	"categories": {
 		"correctness": "error",
 		"suspicious": "error",
@@ -18,6 +19,7 @@
 		"respectEslintDisableDirectives": false
 	},
 	"rules": {
+		"directives/ban-directives": "error",
 		"array-callback-return": [
 			"error",
 			{
@@ -293,7 +295,6 @@
 				"checkArrowFunctionBody": false
 			}
 		],
-		"unicorn/no-abusive-eslint-disable": "error",
 		"typescript/prefer-readonly-parameter-types": "off",
 		"no-await-in-loop": "off",
 		"oxc/no-async-endpoint-handlers": "off",
@@ -302,6 +303,7 @@
 		"typescript/consistent-return": "off",
 		"no-underscore-dangle": "off",
 		"unicorn/consistent-function-scoping": "off",
+		"unicorn/prefer-add-event-listener": "off",
 		"unicorn/require-post-message-target-origin": "off",
 		"unicorn/no-array-sort": "off",
 		"unicorn/no-array-reverse": "off",
@@ -380,11 +382,21 @@
 				"jsx-a11y/no-noninteractive-tabindex": "error",
 				"jsx-a11y/prefer-tag-over-role": "off",
 				"jsx-a11y/no-autofocus": "off",
-				"jsx-a11y/no-redundant-roles": "off"
+				"jsx-a11y/no-redundant-roles": "error"
 			}
 		},
 		{
-			"files": ["test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"],
+			"files": [
+				"**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/tests/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/test-support/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/test-fixtures/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/*.test-fixtures.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+				"**/*.test-support.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+			],
 			"rules": {
 				"no-empty-function": "off",
 				"typescript/no-unnecessary-condition": [
@@ -441,7 +453,20 @@
 			}
 		},
 		{
-			"files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
+			"files": ["**/*.{js,mjs,cjs}"],
+			"rules": {
+				"typescript/consistent-type-imports": [
+					"error",
+					{
+						"prefer": "type-imports",
+						"fixStyle": "inline-type-imports",
+						"disallowTypeAnnotations": false
+					}
+				]
+			}
+		},
+		{
+			"files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
 			"rules": {
 				"no-empty-function": "off",
 				"typescript/ban-ts-comment": [

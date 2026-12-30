@@ -366,11 +366,11 @@ function resolveBatchStepArgs(
 	step: Record<string, unknown>,
 	fallbackStepArgs: readonly (readonly string[])[] | undefined,
 ): readonly string[] | undefined {
-	if (Array.isArray(step.command)) {
-		return step.command.filter((item): item is string => typeof item === "string");
+	if (Array.isArray(step["command"])) {
+		return step["command"].filter((item): item is string => typeof item === "string");
 	}
-	if (typeof step.index === "number" && Number.isInteger(step.index) && step.index >= 0) {
-		return fallbackStepArgs?.[step.index];
+	if (typeof step["index"] === "number" && Number.isInteger(step["index"]) && step["index"] >= 0) {
+		return fallbackStepArgs?.[step["index"]];
 	}
 	return undefined;
 }
@@ -416,7 +416,7 @@ function extractRequestedUrl(
 		const stepArgs = resolveBatchStepArgs(step, fallbackStepArgs);
 		const parsedStep =
 			stepArgs !== undefined ? parseArgv(stepArgs, { batchItem: true }) : undefined;
-		if (step.success === false) {
+		if (step["success"] === false) {
 			if (requested === undefined && isUrlNavStep(parsedStep)) {
 				requested = extractNavArgUrl(parsedStep?.command, stepArgs, true);
 			}
@@ -438,11 +438,11 @@ interface PageCandidate {
 }
 
 function readCandidateUrl(value: Record<string, unknown>): string | undefined {
-	if (typeof value.url === "string" && value.url.length > 0) {
-		return value.url;
+	if (typeof value["url"] === "string" && value["url"].length > 0) {
+		return value["url"];
 	}
-	if (typeof value.origin === "string" && value.origin.length > 0) {
-		return value.origin;
+	if (typeof value["origin"] === "string" && value["origin"].length > 0) {
+		return value["origin"];
 	}
 	return undefined;
 }
@@ -452,9 +452,12 @@ function candidateFromObject(value: unknown): PageCandidate | undefined {
 		return undefined;
 	}
 	const url = readCandidateUrl(value);
-	const title = typeof value.title === "string" && value.title.length > 0 ? value.title : undefined;
+	const title =
+		typeof value["title"] === "string" && value["title"].length > 0 ? value["title"] : undefined;
 	const snapshot =
-		typeof value.snapshot === "string" && value.snapshot.length > 0 ? value.snapshot : undefined;
+		typeof value["snapshot"] === "string" && value["snapshot"].length > 0
+			? value["snapshot"]
+			: undefined;
 	if (url === undefined && title === undefined && snapshot === undefined) {
 		return undefined;
 	}
@@ -480,12 +483,12 @@ function readBatchStepCandidate(
 	step: Record<string, unknown>,
 	parsedStep: ParsedArgv | undefined,
 ): PageCandidate | undefined {
-	const candidate = candidateFromObject(step.result) ?? candidateFromObject(step.data);
+	const candidate = candidateFromObject(step["result"]) ?? candidateFromObject(step["data"]);
 	if (candidate !== undefined) {
 		return candidate;
 	}
 	if (parsedStep?.command === "get" && parsedStep.subcommand === "url") {
-		const url = readNonEmptyString(step.result) ?? readNonEmptyString(step.data);
+		const url = readNonEmptyString(step["result"]) ?? readNonEmptyString(step["data"]);
 		return url !== undefined ? { url } : undefined;
 	}
 	return undefined;
@@ -536,7 +539,7 @@ function applyBatchStep(
 		}
 		return candidate;
 	}
-	if (isNavigation && step.success === false) {
+	if (isNavigation && step["success"] === false) {
 		return current;
 	}
 	const base = isNavigation ? {} : current;
