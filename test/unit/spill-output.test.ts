@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../../src/portable/argv.js";
+import { canReattach } from "../../src/portable/tab-sync.js";
 import {
 	buildJsonEnvelopeResult,
 	collectScreenshotPaths,
@@ -328,6 +329,36 @@ nodeDescribe("spill JSON windows and envelope metadata", () => {
 		},
 	);
 
+	nodeIt("does not replay a partial read-only batch after a late JSON decode failure", () => {
+		const payload = `[{"success":true,"result":{"text":"${"x".repeat(270 * 1024)}\\q"}},{"success":false,"code":"tab_gone"}]`;
+		const parsed = parseArgv(["batch", "get title", "get url"]);
+		assert.equal(parsed.isReadOnly, true);
+		withDocument(payload, (doc, cwd) => {
+			const spill = renderOverflow(doc.file, "", 1, {
+				cwd,
+				command: "batch",
+				outputPath: "batch.txt",
+				json: true,
+				explicitJson: false,
+				maxScreenshots: 0,
+			});
+			assert.equal(spill?.ok, false);
+			assert.equal(spill.errorCode, "tab_gone");
+			assert.equal(spill.tabGone, true);
+			assert.ok(spill.path !== undefined);
+			assert.equal(readFileSync(spill.path, "utf8"), payload, "expected malformed JSON fallback");
+			assert.equal(
+				canReattach(
+					parsed,
+					{ stdout: "", stderr: "", exitCode: 1, aborted: false, timedOut: false, spill },
+					"pre-dispatch",
+				),
+				false,
+			);
+			assert.equal(spill.partialBatch, true);
+		});
+	});
+
 	nodeIt("does not recognize failure markers until a complete word has been read", () => {
 		function renderError(error: string) {
 			const payload = JSON.stringify({ success: false, error });
@@ -491,6 +522,24 @@ nodeDescribe("spill JSON windows and envelope metadata", () => {
 				assert.doesNotMatch(summary, /nested hidden token/u);
 			});
 		}
+	});
+
+	nodeIt("redacts oversized nested batch arguments without reading the whole string", (t) => {
+		const command = ["batch", `eval '${"x".repeat(270 * 1024)}'`, "get title"];
+		withDocument(JSON.stringify({ command }), (doc) => {
+			const readString = t.mock.method(doc, "readString");
+			const root = doc.span(0);
+			const summary = readRedactedCommandSummary(doc, doc.field(root, "command"));
+			const saved = parseJsonRecord([...doc.json(root)].join(""));
+			assert.equal(
+				readString.mock.calls.some(
+					({ arguments: [span] }) => span.end - span.start > SPILL_BLOCK_BYTES,
+				),
+				false,
+			);
+			assert.equal(summary, "batch [REDACTED] get title");
+			assert.deepEqual(saved.command, ["batch", "[REDACTED]", "get title"]);
+		});
 	});
 
 	nodeIt("decodes and redacts small values split at the 32 KiB boundary", () => {

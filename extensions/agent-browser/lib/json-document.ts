@@ -168,6 +168,9 @@ function nestedBatchCommandIndex(
 }
 
 function redactNestedBatchArg(doc: JsonDocument, span: Span): string {
+	if (span.end - span.start > SPILL_BLOCK_BYTES) {
+		return "[REDACTED]";
+	}
 	const arg = doc.readString(span);
 	// The portable redactor uses splitBatchCommand and preserves unchanged shell quoting.
 	return redactArgv(["batch", arg])[1] ?? arg;

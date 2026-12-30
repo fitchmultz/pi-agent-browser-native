@@ -822,7 +822,7 @@ function resolveInitialOverflowContent(
 function renderNonEnvelopeOverflow(
 	doc: Document,
 	initial: { readonly ok: boolean; readonly content: Iterable<string> },
-	known?: Pick<RenderedOverflow, "errorCode" | "tabGone">,
+	known?: Pick<RenderedOverflow, "errorCode" | "tabGone" | "partialBatch">,
 ): RenderedOverflow {
 	return {
 		ok: initial.ok,
@@ -832,6 +832,7 @@ function renderNonEnvelopeOverflow(
 			? { structured: { kind: "textFromHead" } }
 			: failureMetadata(doc, { start: 0, end: doc.file.bytes }, known?.errorCode, false)),
 		...(known?.tabGone === true ? { tabGone: true } : {}),
+		...(known?.partialBatch === true ? { partialBatch: true } : {}),
 	};
 }
 
