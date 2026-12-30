@@ -15,7 +15,7 @@ import {
 import { createServer, type Server } from "node:http";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
-import { afterEach, beforeEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -210,35 +210,32 @@ afterEach(async () => {
 	}
 });
 
-nodeIt(
-	"uses a mock Keychain only for a macOS browser home without Keychains or an explicit store",
-	(t) => {
-		const dir = mkdtempSync(join(tmpdir(), "piab-keychains-"));
-		t.after(() => rmSync(dir, { recursive: true, force: true }));
-		t.mock.property(process, "platform", "darwin");
-		const env = makeIsolatedTestEnv(dir, {});
-		assert.ok(buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
-		assert.equal(
-			buildDirectBrowserFlags({ ...env, AGENT_BROWSER_ARGS: "--use-mock-keychain" }, dir).filter(
-				(arg) => arg === "--use-mock-keychain",
-			).length,
-			1,
-		);
-		assert.ok(
-			!buildDirectBrowserFlags(
-				{
-					...env,
-					AGENT_BROWSER_ARGS: "--password-store=basic",
-				},
-				dir,
-			).includes("--use-mock-keychain"),
-		);
-		mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
-		assert.ok(!buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
-	},
-);
+await it("uses a mock Keychain only for a macOS browser home without Keychains or an explicit store", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-keychains-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	t.mock.property(process, "platform", "darwin");
+	const env = makeIsolatedTestEnv(dir, {});
+	assert.ok(buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
+	assert.equal(
+		buildDirectBrowserFlags({ ...env, AGENT_BROWSER_ARGS: "--use-mock-keychain" }, dir).filter(
+			(arg) => arg === "--use-mock-keychain",
+		).length,
+		1,
+	);
+	assert.ok(
+		!buildDirectBrowserFlags(
+			{
+				...env,
+				AGENT_BROWSER_ARGS: "--password-store=basic",
+			},
+			dir,
+		).includes("--use-mock-keychain"),
+	);
+	mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+	assert.ok(!buildDirectBrowserFlags(env, dir).includes("--use-mock-keychain"));
+});
 
-nodeIt(
+await it(
 	"waits for Chrome identity to settle both before capture and after DevToolsActivePort appears",
 	{ skip: process.platform === "win32" },
 	async () => {
@@ -304,7 +301,7 @@ nodeIt(
 	},
 );
 
-nodeIt(
+await it(
 	"waits for a bash wrapper launcher to exec Chrome and still rejects a wrapper that execs an unrelated process",
 	{ skip: process.platform === "win32" },
 	async () => {
@@ -380,7 +377,7 @@ exec ${JSON.stringify(process.execPath)} -e "process.on('SIGTERM', () => process
 	},
 );
 
-nodeIt(
+await it(
 	"aborting an unverified launch terminates only its child and retires its watcher",
 	{ skip: process.platform === "win32" },
 	async () => {
@@ -427,13 +424,13 @@ nodeIt(
 	},
 );
 
-nodeDescribe("direct clean auth & real-keychain shared host", () => {
+await describe("direct clean auth & real-keychain shared host", async () => {
 	beforeEach((t) => {
 		if ("mock" in t) {
 			t.mock.property(browserTiming, "hostWatchEnabled", false);
 		}
 	});
-	nodeIt(
+	await it(
 		"never publishes the PID of a launcher that exits zero during the startup check",
 		{
 			skip: process.platform === "win32",
@@ -462,7 +459,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 		},
 	);
 
-	nodeIt(
+	await it(
 		"keeps the live host marker if SIGTERM does not stop it and never sends CDP to a reused port",
 		{
 			skip: process.platform === "win32",
@@ -538,7 +535,7 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 		},
 	);
 
-	nodeIt(
+	await it(
 		"CLI status reports an unverified host while showing the launch executable override",
 		{
 			skip: process.platform === "win32",
@@ -605,356 +602,342 @@ nodeDescribe("direct clean auth & real-keychain shared host", () => {
 			}
 		},
 	);
-	nodeIt(
-		"launches /browser-auth cleanly without remote debugging or mock keychain and switches to direct headless host",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-direct-auth-"));
-			tempDirs.push(dir);
-			mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
-			const logPath = join(dir, "browser-launches.jsonl");
-			const agentLogPath = join(dir, "agent-calls.jsonl");
-			const cdp = await startMockCdpServer();
-			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
-			const fakeAgentBin = makeFakeAgentBin(dir, agentLogPath, cdp.port);
+	await it("launches /browser-auth cleanly without remote debugging or mock keychain and switches to direct headless host", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-direct-auth-"));
+		tempDirs.push(dir);
+		mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+		const logPath = join(dir, "browser-launches.jsonl");
+		const agentLogPath = join(dir, "agent-calls.jsonl");
+		const cdp = await startMockCdpServer();
+		const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port);
+		const fakeAgentBin = makeFakeAgentBin(dir, agentLogPath, cdp.port);
 
-			const env = makeIsolatedTestEnv(dir, {
-				// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
-				PI_AGENT_BROWSER_BIN: fakeAgentBin,
-				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
-				AGENT_BROWSER_ARGS: "--lang=en-US,--disable-gpu",
-				AGENT_BROWSER_PROXY: "http://proxy.internal:8080/",
-				NO_PROXY: "localhost,127.0.0.1",
-				AGENT_BROWSER_USER_AGENT: "CustomAgent/1.0",
-				AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "1",
+		const env = makeIsolatedTestEnv(dir, {
+			// Setting PI_AGENT_BROWSER_BIN must NOT silently disable clean direct auth or direct headless host.
+			PI_AGENT_BROWSER_BIN: fakeAgentBin,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles-root"),
+			AGENT_BROWSER_ARGS: "--lang=en-US,--disable-gpu",
+			AGENT_BROWSER_PROXY: "http://proxy.internal:8080/",
+			NO_PROXY: "localhost,127.0.0.1",
+			AGENT_BROWSER_USER_AGENT: "CustomAgent/1.0",
+			AGENT_BROWSER_IGNORE_HTTPS_ERRORS: "1",
+		});
+		assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
+		const config = {
+			mode: "shared" as const,
+			idleTimeoutMs: 0,
+			executablePath: fakeBrowser,
+		};
+
+		try {
+			const auth = await openSharedAuthWindow({
+				config,
+				cwd: dir,
+				env,
+				url: "https://accounts.google.com",
 			});
-			assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
-			const config = {
-				mode: "shared" as const,
-				idleTimeoutMs: 0,
-				executablePath: fakeBrowser,
-			};
+			assert.equal(auth.headed, true);
+			assert.equal(auth.cleanAuth, true);
+			assert.equal(auth.port, undefined);
+			assert.ok(typeof auth.pid === "number" && auth.pid > 0);
 
-			try {
-				const auth = await openSharedAuthWindow({
-					config,
-					cwd: dir,
-					env,
-					url: "https://accounts.google.com",
-				});
-				assert.equal(auth.headed, true);
-				assert.equal(auth.cleanAuth, true);
-				assert.equal(auth.port, undefined);
-				assert.ok(typeof auth.pid === "number" && auth.pid > 0);
+			const launches1 = await waitForLaunchEntries(logPath, 1);
+			const authArgs = launches1[0]?.args ?? [];
+			assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
+			assert.ok(authArgs.includes("https://accounts.google.com"));
+			assert.ok(authArgs.includes("--lang=en-US"));
+			assert.ok(authArgs.includes("--disable-gpu"));
+			assert.ok(authArgs.includes("--proxy-server=http://proxy.internal:8080"));
+			assert.ok(authArgs.includes("--proxy-bypass-list=localhost,127.0.0.1"));
+			assert.ok(authArgs.includes("--user-agent=CustomAgent/1.0"));
+			assert.ok(authArgs.includes("--ignore-certificate-errors"));
+			assert.ok(!authArgs.some((a) => a.startsWith("--remote-debugging-port")));
+			assert.ok(!authArgs.includes("--enable-automation"));
+			assert.ok(!authArgs.includes("--use-mock-keychain"));
+			assert.ok(!authArgs.includes("--password-store=basic"));
+			assert.ok(!authArgs.includes("--disable-sync"));
 
-				const launches1 = await waitForLaunchEntries(logPath, 1);
-				const authArgs = launches1[0]?.args ?? [];
-				assert.ok(authArgs.includes(`--user-data-dir=${auth.profileDir}`));
-				assert.ok(authArgs.includes("https://accounts.google.com"));
-				assert.ok(authArgs.includes("--lang=en-US"));
-				assert.ok(authArgs.includes("--disable-gpu"));
-				assert.ok(authArgs.includes("--proxy-server=http://proxy.internal:8080"));
-				assert.ok(authArgs.includes("--proxy-bypass-list=localhost,127.0.0.1"));
-				assert.ok(authArgs.includes("--user-agent=CustomAgent/1.0"));
-				assert.ok(authArgs.includes("--ignore-certificate-errors"));
-				assert.ok(!authArgs.some((a) => a.startsWith("--remote-debugging-port")));
-				assert.ok(!authArgs.includes("--enable-automation"));
-				assert.ok(!authArgs.includes("--use-mock-keychain"));
-				assert.ok(!authArgs.includes("--password-store=basic"));
-				assert.ok(!authArgs.includes("--disable-sync"));
+			const statusDuringAuth = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(statusDuringAuth.running, false);
+			assert.equal(statusDuringAuth.authWindowPid, auth.pid);
 
-				const statusDuringAuth = await inspectSharedHostStatus(config, undefined, env);
-				assert.equal(statusDuringAuth.running, false);
-				assert.equal(statusDuringAuth.authWindowPid, auth.pid);
+			await assert.rejects(
+				() => ensureSharedHost({ config, cwd: dir, env }),
+				/sign-in window is currently open/iu,
+			);
 
-				await assert.rejects(
-					() => ensureSharedHost({ config, cwd: dir, env }),
-					/sign-in window is currently open/iu,
-				);
+			const headless = await openSharedAuthWindow({
+				config,
+				cwd: dir,
+				env,
+				headless: true,
+			});
+			assert.equal(headless.headed, false);
+			assert.equal(headless.port, cdp.port);
 
-				const headless = await openSharedAuthWindow({
-					config,
-					cwd: dir,
-					env,
-					headless: true,
-				});
-				assert.equal(headless.headed, false);
-				assert.equal(headless.port, cdp.port);
+			const launches2 = await waitForLaunchEntries(logPath, 2);
+			const hostArgs = launches2[1]?.args ?? [];
+			assert.ok(hostArgs.includes("--remote-debugging-port=0"));
+			assert.ok(hostArgs.includes("--headless=new"));
+			assert.ok(hostArgs.includes("--disable-blink-features=AutomationControlled"));
+			assert.ok(hostArgs.includes("--lang=en-US"));
+			assert.ok(hostArgs.includes("--proxy-server=http://proxy.internal:8080"));
+			assert.ok(hostArgs.includes("--ignore-certificate-errors"));
+			assert.ok(!hostArgs.includes("--use-mock-keychain"));
+			assert.ok(!hostArgs.includes("--password-store=basic"));
 
-				const launches2 = await waitForLaunchEntries(logPath, 2);
-				const hostArgs = launches2[1]?.args ?? [];
-				assert.ok(hostArgs.includes("--remote-debugging-port=0"));
-				assert.ok(hostArgs.includes("--headless=new"));
-				assert.ok(hostArgs.includes("--disable-blink-features=AutomationControlled"));
-				assert.ok(hostArgs.includes("--lang=en-US"));
-				assert.ok(hostArgs.includes("--proxy-server=http://proxy.internal:8080"));
-				assert.ok(hostArgs.includes("--ignore-certificate-errors"));
-				assert.ok(!hostArgs.includes("--use-mock-keychain"));
-				assert.ok(!hostArgs.includes("--password-store=basic"));
+			const statusAfterHeadless = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(statusAfterHeadless.running, true);
+			assert.equal(statusAfterHeadless.port, cdp.port);
+			assert.equal(statusAfterHeadless.authWindowPid, undefined);
 
-				const statusAfterHeadless = await inspectSharedHostStatus(config, undefined, env);
-				assert.equal(statusAfterHeadless.running, true);
-				assert.equal(statusAfterHeadless.port, cdp.port);
-				assert.equal(statusAfterHeadless.authWindowPid, undefined);
+			await stopSharedHost({ config, cwd: dir, env });
+			assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
+			assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
 
-				await stopSharedHost({ config, cwd: dir, env });
-				assert.equal(existsSync(join(auth.profileDir, ".pi-host.json")), false);
-				assert.equal(existsSync(join(auth.profileDir, "DevToolsActivePort")), false);
+			// Positive idleTimeoutMs delegates BOTH headed /browser-auth and headless host to agent-browser
+			// so both share the same keychain mode and honor --idle-timeout without --args.
+			const idleAuth = await openSharedAuthWindow({
+				config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+				cwd: dir,
+				env,
+			});
+			assert.equal(idleAuth.cleanAuth, false);
+			assert.equal(idleAuth.headed, true);
+			assert.equal(idleAuth.port, cdp.port);
+			await stopSharedHost({
+				config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+				cwd: dir,
+				env,
+			});
 
-				// Positive idleTimeoutMs delegates BOTH headed /browser-auth and headless host to agent-browser
-				// so both share the same keychain mode and honor --idle-timeout without --args.
-				const idleAuth = await openSharedAuthWindow({
-					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
-					cwd: dir,
-					env,
-				});
-				assert.equal(idleAuth.cleanAuth, false);
-				assert.equal(idleAuth.headed, true);
-				assert.equal(idleAuth.port, cdp.port);
-				await stopSharedHost({
-					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
-					cwd: dir,
-					env,
-				});
+			const idleHost = await ensureSharedHost({
+				config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+				cwd: dir,
+				env,
+			});
+			assert.equal(idleHost.port, cdp.port);
+			const agentCalls = parseLaunchEntries(agentLogPath);
+			const idleOpen = agentCalls.find((c) => c.args.includes("45000"));
+			assert.ok(idleOpen !== undefined);
+			assert.ok(idleOpen.args.includes("--idle-timeout"));
+			assert.ok(!idleOpen.args.includes("--args"));
 
-				const idleHost = await ensureSharedHost({
-					config: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
-					cwd: dir,
-					env,
-				});
-				assert.equal(idleHost.port, cdp.port);
-				const agentCalls = parseLaunchEntries(agentLogPath);
-				const idleOpen = agentCalls.find((c) => c.args.includes("45000"));
-				assert.ok(idleOpen !== undefined);
-				assert.ok(idleOpen.args.includes("--idle-timeout"));
-				assert.ok(!idleOpen.args.includes("--args"));
+			// Immediate non-zero exit rejects BOTH headed openSharedAuthWindow and headless ensureSharedHost.
+			const failingBrowser = join(dir, "failing-chrome");
+			writeFileSync(failingBrowser, "#!/bin/sh\nexit 1\n");
+			chmodSync(failingBrowser, 0o755);
+			await assert.rejects(
+				() =>
+					openSharedAuthWindow({
+						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+						profileOverride: "failing-auth-profile",
+						cwd: dir,
+						env,
+					}),
+				/exited immediately/iu,
+			);
+			await assert.rejects(
+				() =>
+					ensureSharedHost({
+						config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
+						profileOverride: "failing-host-profile",
+						cwd: dir,
+						env,
+					}),
+				/exited immediately|exited before DevToolsActivePort/iu,
+			);
+		} finally {
+			killLoggedPids(logPath);
+		}
+	});
 
-				// Immediate non-zero exit rejects BOTH headed openSharedAuthWindow and headless ensureSharedHost.
-				const failingBrowser = join(dir, "failing-chrome");
-				writeFileSync(failingBrowser, "#!/bin/sh\nexit 1\n");
-				chmodSync(failingBrowser, 0o755);
-				await assert.rejects(
-					() =>
-						openSharedAuthWindow({
-							config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
-							profileOverride: "failing-auth-profile",
-							cwd: dir,
-							env,
-						}),
-					/exited immediately/iu,
-				);
-				await assert.rejects(
-					() =>
-						ensureSharedHost({
-							config: { mode: "shared", idleTimeoutMs: 0, executablePath: failingBrowser },
-							profileOverride: "failing-host-profile",
-							cwd: dir,
-							env,
-						}),
-					/exited immediately|exited before DevToolsActivePort/iu,
-				);
-			} finally {
-				killLoggedPids(logPath);
-			}
-		},
-	);
+	await it("delegates authenticated proxy launches to agent-browser while keeping unauthenticated proxy direct", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-proxy-auth-"));
+		tempDirs.push(dir);
+		const cdp = await startMockCdpServer();
+		const browserLog = join(dir, "cred-browser.jsonl");
+		const agentLog = join(dir, "cred-agent.jsonl");
+		const fakeBrowser = makeFakeBrowser(dir, browserLog, cdp.port);
+		const fakeAgent = makeFakeAgentBin(dir, agentLog, cdp.port);
+		const credEnv = makeIsolatedTestEnv(dir, {
+			PI_AGENT_BROWSER_BIN: fakeAgent,
+			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
+			AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080/",
+		});
+		const credConfig = {
+			mode: "shared" as const,
+			idleTimeoutMs: 0,
+			executablePath: fakeBrowser,
+		};
+		try {
+			const host = await ensureSharedHost({ config: credConfig, cwd: dir, env: credEnv });
+			assert.equal(host.port, cdp.port);
+			assert.equal(existsSync(browserLog), false);
+			assert.equal(existsSync(agentLog), true);
 
-	nodeIt(
-		"delegates authenticated proxy launches to agent-browser while keeping unauthenticated proxy direct",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-proxy-auth-"));
-			tempDirs.push(dir);
-			const cdp = await startMockCdpServer();
-			const browserLog = join(dir, "cred-browser.jsonl");
-			const agentLog = join(dir, "cred-agent.jsonl");
-			const fakeBrowser = makeFakeBrowser(dir, browserLog, cdp.port);
-			const fakeAgent = makeFakeAgentBin(dir, agentLog, cdp.port);
-			const credEnv = makeIsolatedTestEnv(dir, {
+			const delegatedAuth = await openSharedAuthWindow({
+				config: credConfig,
+				cwd: dir,
+				env: credEnv,
+			});
+			assert.equal(delegatedAuth.cleanAuth, false);
+			assert.equal(delegatedAuth.headed, true);
+			assert.equal(delegatedAuth.port, cdp.port);
+			assert.equal(existsSync(browserLog), false);
+
+			const unauthEnv = makeIsolatedTestEnv(dir, {
 				PI_AGENT_BROWSER_BIN: fakeAgent,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
-				AGENT_BROWSER_PROXY: "http://alice:s3cr3t@auth-proxy.corp:8080/",
+				AGENT_BROWSER_PROXY: "http://plain-proxy.corp:8080/",
 			});
-			const credConfig = {
-				mode: "shared" as const,
-				idleTimeoutMs: 0,
-				executablePath: fakeBrowser,
-			};
-			try {
-				const host = await ensureSharedHost({ config: credConfig, cwd: dir, env: credEnv });
-				assert.equal(host.port, cdp.port);
-				assert.equal(existsSync(browserLog), false);
-				assert.equal(existsSync(agentLog), true);
+			assert.equal(resolveUpstreamLaunchFlags(unauthEnv, dir).hasProxyAuth, false);
+			await openSharedAuthWindow({ config: credConfig, cwd: dir, env: unauthEnv });
+			const entries = await waitForLaunchEntries(browserLog, 1);
+			const joinedArgs = (entries[0]?.args ?? []).join(" ");
+			assert.ok(joinedArgs.includes("--proxy-server=http://plain-proxy.corp:8080"));
+		} finally {
+			killLoggedPids(browserLog);
+		}
+	});
 
-				const delegatedAuth = await openSharedAuthWindow({
-					config: credConfig,
-					cwd: dir,
-					env: credEnv,
-				});
-				assert.equal(delegatedAuth.cleanAuth, false);
-				assert.equal(delegatedAuth.headed, true);
-				assert.equal(delegatedAuth.port, cdp.port);
-				assert.equal(existsSync(browserLog), false);
+	await it("settles standalone CLI `pi-agent-browser auth` and `auth --headless` cleanly without exit 13", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-cli-auth-"));
+		tempDirs.push(dir);
+		const logPath = join(dir, "cli-browser.jsonl");
+		const agentLogPath = join(dir, "cli-agent.jsonl");
+		const cdp = await startMockCdpServer();
+		const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port, 150);
+		const fakeAgent = makeFakeAgentBin(dir, agentLogPath, cdp.port);
 
-				const unauthEnv = makeIsolatedTestEnv(dir, {
-					PI_AGENT_BROWSER_BIN: fakeAgent,
-					PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "cred-profiles"),
-					AGENT_BROWSER_PROXY: "http://plain-proxy.corp:8080/",
-				});
-				assert.equal(resolveUpstreamLaunchFlags(unauthEnv, dir).hasProxyAuth, false);
-				await openSharedAuthWindow({ config: credConfig, cwd: dir, env: unauthEnv });
-				const entries = await waitForLaunchEntries(browserLog, 1);
-				const joinedArgs = (entries[0]?.args ?? []).join(" ");
-				assert.ok(joinedArgs.includes("--proxy-server=http://plain-proxy.corp:8080"));
-			} finally {
-				killLoggedPids(browserLog);
-			}
-		},
-	);
-
-	nodeIt(
-		"settles standalone CLI `pi-agent-browser auth` and `auth --headless` cleanly without exit 13",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-cli-auth-"));
-			tempDirs.push(dir);
-			const logPath = join(dir, "cli-browser.jsonl");
-			const agentLogPath = join(dir, "cli-agent.jsonl");
-			const cdp = await startMockCdpServer();
-			const fakeBrowser = makeFakeBrowser(dir, logPath, cdp.port, 150);
-			const fakeAgent = makeFakeAgentBin(dir, agentLogPath, cdp.port);
-
-			const globalConfig = join(dir, "config.json");
-			writeFileSync(
-				globalConfig,
-				JSON.stringify({ browser: { mode: "shared", executablePath: fakeBrowser } }),
-			);
-			const profileRoot = join(dir, "profiles");
-			const profileDir = join(profileRoot, "profile");
-			const cliModule = pathToFileURL(resolvePath("extensions/agent-browser/cli.ts")).href;
-			const tsxLoader = import.meta.resolve("tsx");
-			const runCliSubprocess = (args: readonly string[], runEnv: NodeJS.ProcessEnv) =>
-				execFileAsync(
-					process.execPath,
-					[
-						"--import",
-						tsxLoader,
-						"--input-type=module",
-						"-e",
-						`import { runCli } from ${JSON.stringify(cliModule)}; process.exitCode = await runCli(process.argv.slice(1));`,
-						...args,
-					],
-					{ cwd: dir, env: runEnv },
-				);
-			const env = makeIsolatedTestEnv(dir, {
-				PI_AGENT_BROWSER_BIN: fakeAgent,
-				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
-				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
-			});
-			assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
-
-			try {
-				const authOut = await runCliSubprocess(["auth", "https://accounts.google.com"], env);
-				assert.match(authOut.stdout, /Opened clean sign-in browser/u);
-				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
-				assert.equal(existsSync(`${profileDir}.lock`), false);
-				assert.equal(existsSync(agentLogPath), false, "cold auth must not spawn a host daemon");
-
-				const headlessOut = await runCliSubprocess(["auth", "--headless"], env);
-				assert.match(headlessOut.stdout, /Switched shared browser/u);
-				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
-				assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
-				assert.equal(existsSync(join(profileDir, ".pi-host-watch.pid")), false);
-				assert.equal(existsSync(`${profileDir}.lock`), false);
-
-				// Delegated CLI auth (positive idleTimeoutMs) states clearly that it is not no-CDP clean sign-in.
-				const delegatedConfig = join(dir, "delegated-config.json");
-				writeFileSync(
-					delegatedConfig,
-					JSON.stringify({
-						browser: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
-					}),
-				);
-				const delegatedOut = await runCliSubprocess(["auth"], {
-					...env,
-					PI_AGENT_BROWSER_GLOBAL_CONFIG: delegatedConfig,
-				});
-				assert.match(delegatedOut.stdout, /Opened delegated sign-in browser via agent-browser/u);
-				assert.match(delegatedOut.stdout, /Google Sign-In may reject it/u);
-			} finally {
-				killLoggedPids(logPath);
-			}
-		},
-	);
-
-	nodeIt(
-		"treats recycled unrelated PIDs in .pi-auth.json and .pi-host.json as stale without sending SIGTERM",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-recycled-pid-"));
-			tempDirs.push(dir);
-			const profileRoot = join(dir, "profiles");
-			const profileDir = join(profileRoot, "profile");
-			mkdirSync(profileDir, { recursive: true });
-			const agentLog = join(dir, "recycled-agent.jsonl");
-			const fakeAgent = makeFakeAgentBin(dir, agentLog, 0);
-			const env = createIsolatedTestEnv({
-				PI_AGENT_BROWSER_BIN: fakeAgent,
-				PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
-			});
-			const config = { mode: "shared" as const, idleTimeoutMs: 0 };
-
-			const unrelated = spawn(
+		const globalConfig = join(dir, "config.json");
+		writeFileSync(
+			globalConfig,
+			JSON.stringify({ browser: { mode: "shared", executablePath: fakeBrowser } }),
+		);
+		const profileRoot = join(dir, "profiles");
+		const profileDir = join(profileRoot, "profile");
+		const cliModule = pathToFileURL(resolvePath("extensions/agent-browser/cli.ts")).href;
+		const tsxLoader = import.meta.resolve("tsx");
+		const runCliSubprocess = (args: readonly string[], runEnv: NodeJS.ProcessEnv) =>
+			execFileAsync(
 				process.execPath,
-				["-e", "setTimeout(() => {}, 30000)", "--", `--user-data-dir=${profileDir}`],
-				{
-					stdio: "ignore",
-				},
+				[
+					"--import",
+					tsxLoader,
+					"--input-type=module",
+					"-e",
+					`import { runCli } from ${JSON.stringify(cliModule)}; process.exitCode = await runCli(process.argv.slice(1));`,
+					...args,
+				],
+				{ cwd: dir, env: runEnv },
 			);
-			const unrelatedPid = unrelated.pid;
-			if (unrelatedPid === undefined) {
-				throw new Error("Expected unrelated test process PID");
-			}
-			try {
-				symlinkSync(`${hostname()}-${unrelatedPid}`, join(profileDir, "SingletonLock"));
-				writeFileSync(
-					join(profileDir, ".pi-auth.json"),
-					JSON.stringify({ pid: unrelatedPid, executablePath: "/usr/bin/chromium" }),
-				);
-				writeFileSync(
-					join(profileDir, ".pi-host.json"),
-					JSON.stringify({ pid: unrelatedPid, port: 65432, executablePath: "/usr/bin/chromium" }),
-				);
+		const env = makeIsolatedTestEnv(dir, {
+			PI_AGENT_BROWSER_BIN: fakeAgent,
+			PI_AGENT_BROWSER_GLOBAL_CONFIG: globalConfig,
+			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		});
+		assert.equal(resolveUpstreamLaunchFlags(env, dir).hasProxyAuth, false);
 
-				const status = await inspectSharedHostStatus(config, undefined, env);
-				assert.equal(status.authWindowPid, undefined);
-				assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
+		try {
+			const authOut = await runCliSubprocess(["auth", "https://accounts.google.com"], env);
+			assert.match(authOut.stdout, /Opened clean sign-in browser/u);
+			assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
+			assert.equal(existsSync(`${profileDir}.lock`), false);
+			assert.equal(existsSync(agentLogPath), false, "cold auth must not spawn a host daemon");
 
-				await stopSharedHost({ config, cwd: dir, env });
-				assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
-				assert.equal(existsSync(agentLog), false, "no delegated daemon to close");
+			const headlessOut = await runCliSubprocess(["auth", "--headless"], env);
+			assert.match(headlessOut.stdout, /Switched shared browser/u);
+			assert.equal(existsSync(join(profileDir, ".pi-auth.json")), false);
+			assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+			assert.equal(existsSync(join(profileDir, ".pi-host-watch.pid")), false);
+			assert.equal(existsSync(`${profileDir}.lock`), false);
 
-				// The unrelated live process must still be alive (never SIGTERMed).
-				assert.doesNotThrow(() => {
-					process.kill(unrelatedPid, 0);
-				});
-			} finally {
-				try {
-					unrelated.kill("SIGTERM");
-				} catch {
-					// Already exited.
-				}
-			}
-		},
-	);
-	nodeIt(
-		"terminates spawned headless browser when AbortSignal fires before readiness",
-		async () => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-abort-host-"));
-			tempDirs.push(dir);
-			const profileDir = join(dir, "profile");
-			mkdirSync(profileDir, { recursive: true });
-			const pidFile = join(dir, "spawned.pid");
-			const fakeChrome = join(dir, "hang-chrome");
+			// Delegated CLI auth (positive idleTimeoutMs) states clearly that it is not no-CDP clean sign-in.
+			const delegatedConfig = join(dir, "delegated-config.json");
 			writeFileSync(
-				fakeChrome,
-				`#!/usr/bin/env node
+				delegatedConfig,
+				JSON.stringify({
+					browser: { mode: "shared", idleTimeoutMs: 45_000, executablePath: fakeBrowser },
+				}),
+			);
+			const delegatedOut = await runCliSubprocess(["auth"], {
+				...env,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: delegatedConfig,
+			});
+			assert.match(delegatedOut.stdout, /Opened delegated sign-in browser via agent-browser/u);
+			assert.match(delegatedOut.stdout, /Google Sign-In may reject it/u);
+		} finally {
+			killLoggedPids(logPath);
+		}
+	});
+
+	await it("treats recycled unrelated PIDs in .pi-auth.json and .pi-host.json as stale without sending SIGTERM", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-recycled-pid-"));
+		tempDirs.push(dir);
+		const profileRoot = join(dir, "profiles");
+		const profileDir = join(profileRoot, "profile");
+		mkdirSync(profileDir, { recursive: true });
+		const agentLog = join(dir, "recycled-agent.jsonl");
+		const fakeAgent = makeFakeAgentBin(dir, agentLog, 0);
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_BIN: fakeAgent,
+			PI_AGENT_BROWSER_PROFILE_ROOT: profileRoot,
+		});
+		const config = { mode: "shared" as const, idleTimeoutMs: 0 };
+
+		const unrelated = spawn(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 30000)", "--", `--user-data-dir=${profileDir}`],
+			{
+				stdio: "ignore",
+			},
+		);
+		const unrelatedPid = unrelated.pid;
+		if (unrelatedPid === undefined) {
+			throw new Error("Expected unrelated test process PID");
+		}
+		try {
+			symlinkSync(`${hostname()}-${unrelatedPid}`, join(profileDir, "SingletonLock"));
+			writeFileSync(
+				join(profileDir, ".pi-auth.json"),
+				JSON.stringify({ pid: unrelatedPid, executablePath: "/usr/bin/chromium" }),
+			);
+			writeFileSync(
+				join(profileDir, ".pi-host.json"),
+				JSON.stringify({ pid: unrelatedPid, port: 65432, executablePath: "/usr/bin/chromium" }),
+			);
+
+			const status = await inspectSharedHostStatus(config, undefined, env);
+			assert.equal(status.authWindowPid, undefined);
+			assert.equal(existsSync(join(profileDir, ".pi-auth.json")), true);
+
+			await stopSharedHost({ config, cwd: dir, env });
+			assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
+			assert.equal(existsSync(agentLog), false, "no delegated daemon to close");
+
+			// The unrelated live process must still be alive (never SIGTERMed).
+			assert.doesNotThrow(() => {
+				process.kill(unrelatedPid, 0);
+			});
+		} finally {
+			try {
+				unrelated.kill("SIGTERM");
+			} catch {
+				// Already exited.
+			}
+		}
+	});
+	await it("terminates spawned headless browser when AbortSignal fires before readiness", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-abort-host-"));
+		tempDirs.push(dir);
+		const profileDir = join(dir, "profile");
+		mkdirSync(profileDir, { recursive: true });
+		const pidFile = join(dir, "spawned.pid");
+		const fakeChrome = join(dir, "hang-chrome");
+		writeFileSync(
+			fakeChrome,
+			`#!/usr/bin/env node
 const fs = require("node:fs");
 const tmp = ${JSON.stringify(`${pidFile}.tmp`)};
 fs.writeFileSync(tmp, String(process.pid));
@@ -962,44 +945,39 @@ fs.renameSync(tmp, ${JSON.stringify(pidFile)});
 process.on("SIGTERM", () => process.exit(0));
 setInterval(() => {}, 60_000);
 `,
-			);
-			chmodSync(fakeChrome, 0o755);
-			const ac = new AbortController();
-			const startPromise = startDirectHeadlessHost({
-				executablePath: fakeChrome,
-				profileDir,
-				cwd: dir,
-				env: createIsolatedTestEnv(),
-				signal: ac.signal,
-			});
-			for (let i = 0; i < 40 && !existsSync(pidFile); i++) {
+		);
+		chmodSync(fakeChrome, 0o755);
+		const ac = new AbortController();
+		const startPromise = startDirectHeadlessHost({
+			executablePath: fakeChrome,
+			profileDir,
+			cwd: dir,
+			env: createIsolatedTestEnv(),
+			signal: ac.signal,
+		});
+		for (let i = 0; i < 40 && !existsSync(pidFile); i++) {
+			await sleep(25);
+		}
+		const spawnedPid = Number(readFileSync(pidFile, "utf8").trim());
+		const marker = await readLiveProcessMarker(join(profileDir, ".pi-host.json"));
+		assert.ok(spawnedPid > 0, `expected fake browser PID > 0, got ${spawnedPid}`);
+		ac.abort();
+		await assert.rejects(startPromise);
+		assert.equal(marker?.identity, "match");
+		assert.equal(marker.pid, spawnedPid);
+		assert.equal(marker.executablePath, fakeChrome);
+		let alive = true;
+		for (let i = 0; i < 40 && alive; i++) {
+			try {
+				process.kill(spawnedPid, 0);
 				await sleep(25);
+			} catch {
+				alive = false;
 			}
-			const spawnedPid = Number(readFileSync(pidFile, "utf8").trim());
-			const marker = await readLiveProcessMarker(join(profileDir, ".pi-host.json"));
-			assert.ok(spawnedPid > 0, `expected fake browser PID > 0, got ${spawnedPid}`);
-			ac.abort();
-			await assert.rejects(startPromise);
-			assert.equal(marker?.identity, "match");
-			assert.equal(marker.pid, spawnedPid);
-			assert.equal(marker.executablePath, fakeChrome);
-			let alive = true;
-			for (let i = 0; i < 40 && alive; i++) {
-				try {
-					process.kill(spawnedPid, 0);
-					await sleep(25);
-				} catch {
-					alive = false;
-				}
-			}
-			assert.equal(
-				alive,
-				false,
-				`aborted startDirectHeadlessHost leaked browser PID ${spawnedPid}`,
-			);
-		},
-	);
-	nodeIt(
+		}
+		assert.equal(alive, false, `aborted startDirectHeadlessHost leaked browser PID ${spawnedPid}`);
+	});
+	await it(
 		"unblocks macOS /browser-auth when the last window closes without killing active or unrelated browsers",
 		{ skip: process.platform === "win32" },
 		async (t) => {
@@ -1110,7 +1088,7 @@ setInterval(() => {}, 60_000);
 		},
 	);
 
-	nodeIt(
+	await it(
 		"spawns detached browsers in caller cwd, keeps AbortError unwrapped despite stderr, escalates SIGKILL, preserves errors over cleanup failures, and decodes truncated UTF-8 stderr safely",
 		{ skip: process.platform === "win32" },
 		async (t) => {
@@ -1250,7 +1228,7 @@ setTimeout(() => process.exit(2), 15);
 		},
 	);
 
-	nodeIt(
+	await it(
 		"threads options.env into process inspection, fails fast on ownership mismatch in endpoint wait, forwards signal to CDP verify and Darwin release, and wraps malformed .pi-delegated.json",
 		{ skip: process.platform === "win32" },
 		async (t) => {
@@ -1523,101 +1501,98 @@ printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(
 		},
 	);
 
-	nodeIt(
-		"deduplicates Linux container flags, falls back on empty macOS HOME, and trims executable paths including win32 env override",
-		(t) => {
-			const dir = mkdtempSync(join(tmpdir(), "piab-d10-flags-exe-"));
-			tempDirs.push(dir);
+	await it("deduplicates Linux container flags, falls back on empty macOS HOME, and trims executable paths including win32 env override", (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-d10-flags-exe-"));
+		tempDirs.push(dir);
 
-			// Linux container flag deduplication against AGENT_BROWSER_ARGS.
-			const platformMock = t.mock.property(process, "platform", "linux");
-			const linuxFlags = buildDirectBrowserFlags(
-				makeIsolatedTestEnv(dir, {
-					CI: "1",
-					AGENT_BROWSER_ARGS: "--no-sandbox,--disable-dev-shm-usage,--lang=en-US",
-				}),
-				dir,
+		// Linux container flag deduplication against AGENT_BROWSER_ARGS.
+		const platformMock = t.mock.property(process, "platform", "linux");
+		const linuxFlags = buildDirectBrowserFlags(
+			makeIsolatedTestEnv(dir, {
+				CI: "1",
+				AGENT_BROWSER_ARGS: "--no-sandbox,--disable-dev-shm-usage,--lang=en-US",
+			}),
+			dir,
+		);
+		assert.equal(linuxFlags.filter((f) => f === "--no-sandbox").length, 1);
+		assert.equal(linuxFlags.filter((f) => f === "--disable-dev-shm-usage").length, 1);
+		assert.ok(linuxFlags.includes("--lang=en-US"));
+
+		// macOS HOME="" falls back to real home instead of checking relative ./Library/Keychains.
+		platformMock.mock.restore();
+		const darwinMock = t.mock.property(process, "platform", "darwin");
+		const savedCwd = process.cwd();
+		mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+		process.chdir(dir);
+		try {
+			const emptyHomeFlags = buildDirectBrowserFlags(makeIsolatedTestEnv(dir, { HOME: "" }), dir);
+			const realHasKeychains = existsSync(join(process.env.HOME ?? "", "Library", "Keychains"));
+			assert.equal(emptyHomeFlags.includes("--use-mock-keychain"), !realHasKeychains);
+		} finally {
+			process.chdir(savedCwd);
+			darwinMock.mock.restore();
+		}
+
+		// Trimming config.executablePath and env.AGENT_BROWSER_EXECUTABLE_PATH on Unix.
+		if (process.platform !== "win32") {
+			const fakeBin = join(dir, "trimmed-chrome");
+			writeFileSync(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+			assert.equal(
+				resolveDirectBrowserExecutable(
+					{ mode: "shared", idleTimeoutMs: 0, executablePath: `  ${fakeBin}  ` },
+					makeIsolatedTestEnv(dir, {}),
+					dir,
+				),
+				fakeBin,
 			);
-			assert.equal(linuxFlags.filter((f) => f === "--no-sandbox").length, 1);
-			assert.equal(linuxFlags.filter((f) => f === "--disable-dev-shm-usage").length, 1);
-			assert.ok(linuxFlags.includes("--lang=en-US"));
-
-			// macOS HOME="" falls back to real home instead of checking relative ./Library/Keychains.
-			platformMock.mock.restore();
-			const darwinMock = t.mock.property(process, "platform", "darwin");
-			const savedCwd = process.cwd();
-			mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
-			process.chdir(dir);
-			try {
-				const emptyHomeFlags = buildDirectBrowserFlags(makeIsolatedTestEnv(dir, { HOME: "" }), dir);
-				const realHasKeychains = existsSync(join(process.env.HOME ?? "", "Library", "Keychains"));
-				assert.equal(emptyHomeFlags.includes("--use-mock-keychain"), !realHasKeychains);
-			} finally {
-				process.chdir(savedCwd);
-				darwinMock.mock.restore();
-			}
-
-			// Trimming config.executablePath and env.AGENT_BROWSER_EXECUTABLE_PATH on Unix.
-			if (process.platform !== "win32") {
-				const fakeBin = join(dir, "trimmed-chrome");
-				writeFileSync(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
-				assert.equal(
-					resolveDirectBrowserExecutable(
-						{ mode: "shared", idleTimeoutMs: 0, executablePath: `  ${fakeBin}  ` },
-						makeIsolatedTestEnv(dir, {}),
-						dir,
-					),
-					fakeBin,
-				);
-				assert.equal(
-					resolveDirectBrowserExecutable(
-						{ mode: "shared", idleTimeoutMs: 0 },
-						makeIsolatedTestEnv(dir, { AGENT_BROWSER_EXECUTABLE_PATH: `  ${fakeBin}  ` }),
-						dir,
-					),
-					fakeBin,
-				);
-			}
-
-			// On win32, trimmed AGENT_BROWSER_EXECUTABLE_PATH is checked before deferring to upstreamExecutablePath.
-			const missingUpstream = join(dir, "missing-upstream.json");
-			const winExe = join(dir, "chrome.exe");
-			const header = Buffer.alloc(512);
-			header.write("MZ");
-			header.writeUInt32LE(64, 60);
-			header.write("PE\0\0", 64);
-			header.writeUInt16LE(0x8664, 68);
-			header.writeUInt16LE(1, 70);
-			header.writeUInt16LE(240, 84);
-			header.writeUInt16LE(2, 86);
-			header.writeUInt16LE(0x20b, 88);
-			writeFileSync(winExe, header);
-			const isRealWin32 = process.platform === "win32";
-			t.mock.property(process, "platform", "win32");
 			assert.equal(
 				resolveDirectBrowserExecutable(
 					{ mode: "shared", idleTimeoutMs: 0 },
+					makeIsolatedTestEnv(dir, { AGENT_BROWSER_EXECUTABLE_PATH: `  ${fakeBin}  ` }),
+					dir,
+				),
+				fakeBin,
+			);
+		}
+
+		// On win32, trimmed AGENT_BROWSER_EXECUTABLE_PATH is checked before deferring to upstreamExecutablePath.
+		const missingUpstream = join(dir, "missing-upstream.json");
+		const winExe = join(dir, "chrome.exe");
+		const header = Buffer.alloc(512);
+		header.write("MZ");
+		header.writeUInt32LE(64, 60);
+		header.write("PE\0\0", 64);
+		header.writeUInt16LE(0x8664, 68);
+		header.writeUInt16LE(1, 70);
+		header.writeUInt16LE(240, 84);
+		header.writeUInt16LE(2, 86);
+		header.writeUInt16LE(0x20b, 88);
+		writeFileSync(winExe, header);
+		const isRealWin32 = process.platform === "win32";
+		t.mock.property(process, "platform", "win32");
+		assert.equal(
+			resolveDirectBrowserExecutable(
+				{ mode: "shared", idleTimeoutMs: 0 },
+				makeIsolatedTestEnv(dir, {
+					AGENT_BROWSER_EXECUTABLE_PATH: `  ${winExe}  `,
+					AGENT_BROWSER_CONFIG: missingUpstream,
+				}),
+				dir,
+			),
+			isRealWin32 ? winExe : undefined,
+		);
+		// Whitespace-only AGENT_BROWSER_EXECUTABLE_PATH must defer to upstream config (and trigger strict lookup).
+		assert.throws(
+			() =>
+				resolveDirectBrowserExecutable(
+					{ mode: "shared", idleTimeoutMs: 0 },
 					makeIsolatedTestEnv(dir, {
-						AGENT_BROWSER_EXECUTABLE_PATH: `  ${winExe}  `,
+						AGENT_BROWSER_EXECUTABLE_PATH: "   ",
 						AGENT_BROWSER_CONFIG: missingUpstream,
 					}),
 					dir,
 				),
-				isRealWin32 ? winExe : undefined,
-			);
-			// Whitespace-only AGENT_BROWSER_EXECUTABLE_PATH must defer to upstream config (and trigger strict lookup).
-			assert.throws(
-				() =>
-					resolveDirectBrowserExecutable(
-						{ mode: "shared", idleTimeoutMs: 0 },
-						makeIsolatedTestEnv(dir, {
-							AGENT_BROWSER_EXECUTABLE_PATH: "   ",
-							AGENT_BROWSER_CONFIG: missingUpstream,
-						}),
-						dir,
-					),
-				/Agent-browser config not found/u,
-			);
-		},
-	);
+			/Agent-browser config not found/u,
+		);
+	});
 });

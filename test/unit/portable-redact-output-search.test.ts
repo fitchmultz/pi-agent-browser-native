@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { describe, it } from "node:test";
 import { parseArgv } from "../../src/portable/argv.js";
 import { resetBraveRateLimiter, searchBrave } from "../../src/portable/brave.js";
 import {
@@ -43,8 +43,8 @@ function requestUrl(input: string | URL | Request): string {
 	return input instanceof Request ? input.url : String(input);
 }
 
-nodeDescribe("portable browser output", () => {
-	nodeIt("strips lifecycle only at envelope boundaries", () => {
+await describe("portable browser output", async () => {
+	await it("strips lifecycle only at envelope boundaries", () => {
 		const single = JSON.stringify({
 			success: true,
 			data: {
@@ -97,7 +97,7 @@ nodeDescribe("portable browser output", () => {
 		assert.deepEqual(step1Result.result, { lifecycle: "app-value" });
 	});
 
-	nodeIt("preserves raw non-envelope JSON output", () => {
+	await it("preserves raw non-envelope JSON output", () => {
 		const parsed = parseArgv(["eval", "1", "--json", "false"]);
 		const titleText = '{"title":"Only Title"}';
 		const title = renderBrowser(proc(titleText), parsed);
@@ -111,7 +111,7 @@ nodeDescribe("portable browser output", () => {
 		assert.equal(idRendered.structured.text, largeId);
 	});
 
-	nodeIt("matches JSON.stringify semantics in stringify iterative RangeError fallback", () => {
+	await it("matches JSON.stringify semantics in stringify iterative RangeError fallback", () => {
 		const sparse: unknown[] = [];
 		sparse[0] = 1;
 		sparse[2] = undefined;
@@ -165,103 +165,97 @@ nodeDescribe("portable browser output", () => {
 		);
 	});
 
-	nodeIt(
-		"validates JSON values iteratively with cycle, DAG, prototype, and sparse-hole checks",
-		() => {
-			const cycle: unknown[] = [];
-			cycle.push(cycle);
-			assert.equal(isJson(cycle), false);
+	await it("validates JSON values iteratively with cycle, DAG, prototype, and sparse-hole checks", () => {
+		const cycle: unknown[] = [];
+		cycle.push(cycle);
+		assert.equal(isJson(cycle), false);
 
-			const objA: Record<string, unknown> = {};
-			const objB: Record<string, unknown> = { a: objA };
-			objA.b = objB;
-			assert.equal(isJson(objA), false);
+		const objA: Record<string, unknown> = {};
+		const objB: Record<string, unknown> = { a: objA };
+		objA.b = objB;
+		assert.equal(isJson(objA), false);
 
-			let dag: unknown = { leaf: 1 };
-			for (let i = 0; i < 60; i++) {
-				dag = [dag, dag];
-			}
-			assert.equal(isJson(dag), true);
+		let dag: unknown = { leaf: 1 };
+		for (let i = 0; i < 60; i++) {
+			dag = [dag, dag];
+		}
+		assert.equal(isJson(dag), true);
 
-			const nullProto: unknown = Object.create(null);
-			Object.defineProperty(nullProto, "ok", {
-				value: [true, null, "text", 42],
-				enumerable: true,
-			});
-			assert.equal(isJson(nullProto), true);
+		const nullProto: unknown = Object.create(null);
+		Object.defineProperty(nullProto, "ok", {
+			value: [true, null, "text", 42],
+			enumerable: true,
+		});
+		assert.equal(isJson(nullProto), true);
 
-			assert.equal(isJson(new Date()), false);
-			assert.equal(isJson(new Map()), false);
-			assert.equal(isJson(/abc/u), false);
-			assert.equal(isJson(new Number(1)), false);
-			const sparse: unknown[] = [];
-			sparse[1] = "only-second";
-			assert.equal(isJson(sparse), false);
-		},
-	);
+		assert.equal(isJson(new Date()), false);
+		assert.equal(isJson(new Map()), false);
+		assert.equal(isJson(/abc/u), false);
+		assert.equal(isJson(new Number(1)), false);
+		const sparse: unknown[] = [];
+		sparse[1] = "only-second";
+		assert.equal(isJson(sparse), false);
+	});
 
-	nodeIt(
-		"trims stdout before stderr fallback and aligns failed batch error/lifecycle parity",
-		() => {
-			const whitespaceStdout: BrowserProcessResult = {
-				stdout: "   \n\t ",
-				stderr: "  stderr diagnostic  ",
-				exitCode: 0,
-				timedOut: false,
-				aborted: false,
-			};
-			assert.equal(
-				renderBrowser(whitespaceStdout, parseArgv(["eval", "1", "--json"])).full,
-				"stderr diagnostic",
-			);
-			assert.equal(
-				renderBrowser(whitespaceStdout, parseArgv(["eval", "1"])).full,
-				"stderr diagnostic",
-			);
+	await it("trims stdout before stderr fallback and aligns failed batch error/lifecycle parity", () => {
+		const whitespaceStdout: BrowserProcessResult = {
+			stdout: "   \n\t ",
+			stderr: "  stderr diagnostic  ",
+			exitCode: 0,
+			timedOut: false,
+			aborted: false,
+		};
+		assert.equal(
+			renderBrowser(whitespaceStdout, parseArgv(["eval", "1", "--json"])).full,
+			"stderr diagnostic",
+		);
+		assert.equal(
+			renderBrowser(whitespaceStdout, parseArgv(["eval", "1"])).full,
+			"stderr diagnostic",
+		);
 
-			const failedWithTopError = JSON.stringify({
-				success: false,
-				error: "Batch aborted with Bearer secret-token-1234",
-				data: {
-					results: [{ command: ["click"], success: false, error: "Element missing" }],
-				},
-			});
-			const failedRendered = renderBrowser(proc(failedWithTopError), parseArgv(["batch"]));
-			assert.match(
-				failedRendered.full,
-				/^Error: Batch aborted with Bearer \[REDACTED\]\n\nOne or more batch steps failed:\n- Step 1 \(click\): Element missing\n\n/u,
-			);
+		const failedWithTopError = JSON.stringify({
+			success: false,
+			error: "Batch aborted with Bearer secret-token-1234",
+			data: {
+				results: [{ command: ["click"], success: false, error: "Element missing" }],
+			},
+		});
+		const failedRendered = renderBrowser(proc(failedWithTopError), parseArgv(["batch"]));
+		assert.match(
+			failedRendered.full,
+			/^Error: Batch aborted with Bearer \[REDACTED\]\n\nOne or more batch steps failed:\n- Step 1 \(click\): Element missing\n\n/u,
+		);
 
-			const failedWithoutTopError = JSON.stringify({
-				success: false,
-				data: {
-					results: [{ command: ["click"], success: false, error: "Element missing" }],
-				},
-			});
-			const noTopRendered = renderBrowser(proc(failedWithoutTopError), parseArgv(["batch"]));
-			assert.match(noTopRendered.full, /^One or more batch steps failed:\n- Step 1 \(click\):/u);
+		const failedWithoutTopError = JSON.stringify({
+			success: false,
+			data: {
+				results: [{ command: ["click"], success: false, error: "Element missing" }],
+			},
+		});
+		const noTopRendered = renderBrowser(proc(failedWithoutTopError), parseArgv(["batch"]));
+		assert.match(noTopRendered.full, /^One or more batch steps failed:\n- Step 1 \(click\):/u);
 
-			const wrappedWithRootLifecycle = JSON.stringify({
-				success: true,
-				lifecycle: { launched: true },
-				data: {
-					count: 1,
-					lifecycle: { inner: true },
-					results: [{ command: ["open"], success: true, result: { url: "https://example.com" } }],
-				},
-			});
-			const wrappedRendered = renderEnvelope(
-				proc(wrappedWithRootLifecycle),
-				parseArgv(["batch", "--json"]),
-				{ stripLifecycle: true },
-			);
-			const parsedWrapped = parseJsonRecord(wrappedRendered.full);
-			assert.equal(Object.hasOwn(parsedWrapped, "lifecycle"), false);
-			assert.equal(Object.hasOwn(expectRecord(parsedWrapped.data), "lifecycle"), false);
-		},
-	);
+		const wrappedWithRootLifecycle = JSON.stringify({
+			success: true,
+			lifecycle: { launched: true },
+			data: {
+				count: 1,
+				lifecycle: { inner: true },
+				results: [{ command: ["open"], success: true, result: { url: "https://example.com" } }],
+			},
+		});
+		const wrappedRendered = renderEnvelope(
+			proc(wrappedWithRootLifecycle),
+			parseArgv(["batch", "--json"]),
+			{ stripLifecycle: true },
+		);
+		const parsedWrapped = parseJsonRecord(wrappedRendered.full);
+		assert.equal(Object.hasOwn(parsedWrapped, "lifecycle"), false);
+		assert.equal(Object.hasOwn(expectRecord(parsedWrapped.data), "lifecycle"), false);
+	});
 
-	nodeIt("guards batch snapshot --json=true and skips re-stringifying unchanged batches", () => {
+	await it("guards batch snapshot --json=true and skips re-stringifying unchanged batches", () => {
 		const snapshotData = {
 			snapshot: '- button "Go" [ref=e1]',
 			refs: { e1: { role: "button", name: "Go" } },
@@ -290,8 +284,8 @@ nodeDescribe("portable browser output", () => {
 	});
 });
 
-nodeDescribe("portable redaction hardening", () => {
-	nodeIt("redacts OAuth fragments, normalized keys, and malformed URLs", () => {
+await describe("portable redaction hardening", async () => {
+	await it("redacts OAuth fragments, normalized keys, and malformed URLs", () => {
 		const oauth = redactUrl(
 			"https://app.example.com/cb#access_token=tok123&state=keep&id-token=jwt999",
 		);
@@ -323,72 +317,69 @@ nodeDescribe("portable redaction hardening", () => {
 		assert.ok(!badIpv6.includes("secret"));
 	});
 
-	nodeIt(
-		"matches schemes, bearer casing, headers, sensitive keys, and horizontal whitespace consistently",
-		() => {
-			const sample = [
-				"bearer abcdefgh12345678 and BEARER zzzzzzzz99999999",
-				"basic settings stay visible while Basic dXNlcjpwYXNz is hidden",
-				"WS://u:p@socket.test/feed?token=t1",
-				"wss://socket.test/feed#access_token=t2",
-				"SOCKS5://proxyuser:proxypass@127.0.0.1:1080",
-				"socks5h://proxyuser:proxypass@127.0.0.1:1080",
-				"X-Subscription-Token: sub-secret-99",
-				"Api-Key: api-secret-88",
-				"Proxy-Authorization: proxy-secret-77",
-				"Cookie:\nTitle: Public page",
-				"Cookie:   \nAnother: Visible",
-				"Cookie:   ",
-			].join("\n");
-			const textOut = redactText(sample);
-			for (const secret of [
-				"abcdefgh12345678",
-				"zzzzzzzz99999999",
-				"dXNlcjpwYXNz",
-				"t1",
-				"t2",
-				"proxypass",
-				"sub-secret-99",
-				"api-secret-88",
-				"proxy-secret-77",
-			]) {
-				assert.ok(!textOut.includes(secret), `leaked ${secret}`);
-			}
-			assert.ok(textOut.includes("basic settings stay visible"));
-			assert.ok(textOut.includes("Cookie:\nTitle: Public page"));
-			assert.ok(textOut.includes("Cookie:   \nAnother: Visible"));
-			assert.ok(textOut.endsWith("Cookie:   "));
+	await it("matches schemes, bearer casing, headers, sensitive keys, and horizontal whitespace consistently", () => {
+		const sample = [
+			"bearer abcdefgh12345678 and BEARER zzzzzzzz99999999",
+			"basic settings stay visible while Basic dXNlcjpwYXNz is hidden",
+			"WS://u:p@socket.test/feed?token=t1",
+			"wss://socket.test/feed#access_token=t2",
+			"SOCKS5://proxyuser:proxypass@127.0.0.1:1080",
+			"socks5h://proxyuser:proxypass@127.0.0.1:1080",
+			"X-Subscription-Token: sub-secret-99",
+			"Api-Key: api-secret-88",
+			"Proxy-Authorization: proxy-secret-77",
+			"Cookie:\nTitle: Public page",
+			"Cookie:   \nAnother: Visible",
+			"Cookie:   ",
+		].join("\n");
+		const textOut = redactText(sample);
+		for (const secret of [
+			"abcdefgh12345678",
+			"zzzzzzzz99999999",
+			"dXNlcjpwYXNz",
+			"t1",
+			"t2",
+			"proxypass",
+			"sub-secret-99",
+			"api-secret-88",
+			"proxy-secret-77",
+		]) {
+			assert.ok(!textOut.includes(secret), `leaked ${secret}`);
+		}
+		assert.ok(textOut.includes("basic settings stay visible"));
+		assert.ok(textOut.includes("Cookie:\nTitle: Public page"));
+		assert.ok(textOut.includes("Cookie:   \nAnother: Visible"));
+		assert.ok(textOut.endsWith("Cookie:   "));
 
-			const streamingLine =
-				"prefix X-Subscription-Token: sub-secret-99 Proxy-Authorization: proxy-secret-77 Cookie:\nTitle: Public";
-			const expectedStream = redactText(streamingLine);
-			for (let cut = 1; cut < streamingLine.length; cut++) {
-				const chunked = [
-					...redactChunks([streamingLine.slice(0, cut), streamingLine.slice(cut)]),
-				].join("");
-				assert.equal(chunked, expectedStream);
-			}
+		const streamingLine =
+			"prefix X-Subscription-Token: sub-secret-99 Proxy-Authorization: proxy-secret-77 Cookie:\nTitle: Public";
+		const expectedStream = redactText(streamingLine);
+		for (let cut = 1; cut < streamingLine.length; cut++) {
+			const chunked = [
+				...redactChunks([streamingLine.slice(0, cut), streamingLine.slice(cut)]),
+			].join("");
+			assert.equal(chunked, expectedStream);
+		}
 
-			const safeObj = expectRecord(
-				redactValue({
-					auth_token: "s1",
-					"auth-token": "s2",
-					session_token: "s3",
-					secret_key: "s4",
-					"x-subscription-token": "s5",
-					publicField: "visible",
-				}),
-			);
-			assert.equal(safeObj.auth_token, "[REDACTED]");
-			assert.equal(safeObj["auth-token"], "[REDACTED]");
-			assert.equal(safeObj.session_token, "[REDACTED]");
-			assert.equal(safeObj.secret_key, "[REDACTED]");
-			assert.equal(safeObj["x-subscription-token"], "[REDACTED]");
-			assert.equal(safeObj.publicField, "visible");
-		},
-	);
+		const safeObj = expectRecord(
+			redactValue({
+				auth_token: "s1",
+				"auth-token": "s2",
+				session_token: "s3",
+				secret_key: "s4",
+				"x-subscription-token": "s5",
+				publicField: "visible",
+			}),
+		);
+		assert.equal(safeObj.auth_token, "[REDACTED]");
+		assert.equal(safeObj["auth-token"], "[REDACTED]");
+		assert.equal(safeObj.session_token, "[REDACTED]");
+		assert.equal(safeObj.secret_key, "[REDACTED]");
+		assert.equal(safeObj["x-subscription-token"], "[REDACTED]");
+		assert.equal(safeObj.publicField, "visible");
+	});
 
-	nodeIt("uses explicit command/positional-slot state in ArgvRedactor", () => {
+	await it("uses explicit command/positional-slot state in ArgvRedactor", () => {
 		assert.deepEqual(
 			redactArgv([
 				"--session",
@@ -518,15 +509,15 @@ nodeDescribe("portable redaction hardening", () => {
 	});
 });
 
-nodeDescribe("portable web search core", () => {
-	nodeIt("maps top-level Exa error type values", async () => {
+await describe("portable web search core", async () => {
+	await it("maps top-level Exa error type values", async () => {
 		const code = await readSearchHttpErrorCode(
 			Response.json({ type: "invalid_request_error" }, { status: 400 }),
 		);
 		assert.equal(code, "INVALID_REQUEST_ERROR");
 	});
 
-	nodeIt("retains Brave results whose extra_snippets is null", async () => {
+	await it("retains Brave results whose extra_snippets is null", async () => {
 		resetBraveRateLimiter();
 		const fetcher: BrowserFetcher = async () =>
 			Response.json({
@@ -559,7 +550,7 @@ nodeDescribe("portable web search core", () => {
 		assert.match(formatWebSearchText("q", response), /Null snippets[\s\S]*Description stays/u);
 	});
 
-	nodeIt("maps provider error codes without leaking raw bodies", async () => {
+	await it("maps provider error codes without leaking raw bodies", async () => {
 		const braveInvalid = formatSearchHttpError("Brave", 422, "SUBSCRIPTION_TOKEN_INVALID");
 		const braveParams = formatSearchHttpError("Brave", 422, "VALIDATION");
 		assert.match(braveInvalid, /API key was rejected/u);
@@ -624,7 +615,7 @@ nodeDescribe("portable web search core", () => {
 		);
 	});
 
-	nodeIt("slices UTF-8 heads safely and clamps single-line synthesis within budget", () => {
+	await it("slices UTF-8 heads safely and clamps single-line synthesis within budget", () => {
 		assert.equal(sliceUtf8Head("hello", 10), "hello");
 		assert.equal(sliceUtf8Head("hello", 3), "hel");
 		assert.equal(sliceUtf8Head("éé", 3), "é");
@@ -686,184 +677,178 @@ nodeDescribe("portable web search core", () => {
 		assert.ok(budgetedBytes > DEFAULT_MAX_BYTES - 1_000);
 	});
 
-	nodeIt(
-		"decodes Brave HTML entities in one pass, validates before rate limit, and rejects error shapes",
-		async () => {
-			resetBraveRateLimiter();
+	await it("decodes Brave HTML entities in one pass, validates before rate limit, and rejects error shapes", async () => {
+		resetBraveRateLimiter();
+		await assert.rejects(
+			() =>
+				searchBrave({
+					apiKey: "k",
+					fetcher: async () => Response.json({ web: { results: [] } }),
+					query: "q",
+					count: 1,
+					endpoint: "not-a-valid-url",
+					rateLimitMs: 10_000,
+				}),
+			TypeError,
+		);
+		const start = performance.now();
+		const decoded = await searchBrave({
+			apiKey: "k",
+			fetcher: async () =>
+				Response.json({
+					web: {
+						results: [
+							{
+								title: "&#38;lt;tag&#x26;quot; &#xD800; &#57343; &#x1F600; &quot;ok&quot;",
+								url: "https://example.com/entities",
+								description: "&amp;lt;script&amp;gt;",
+							},
+						],
+					},
+				}),
+			query: "q",
+			count: 1,
+			endpoint: "https://brave.test/web/search",
+			rateLimitMs: 10_000,
+		});
+		assert.ok(performance.now() - start < 2_000);
+		const firstDecoded = decoded.results[0];
+		assert.ok(firstDecoded !== undefined);
+		assert.equal(firstDecoded.title, '&lt;tag&quot; &#xD800; &#57343; 😀 "ok"');
+		assert.equal(firstDecoded.snippet, "&lt;script&gt;");
+
+		for (const payload of [
+			{ type: "ErrorResponse", web: { results: [] } },
+			{ error: { code: "BAD" } },
+		]) {
 			await assert.rejects(
 				() =>
 					searchBrave({
 						apiKey: "k",
-						fetcher: async () => Response.json({ web: { results: [] } }),
+						fetcher: async () => Response.json(payload),
 						query: "q",
 						count: 1,
-						endpoint: "not-a-valid-url",
-						rateLimitMs: 10_000,
+						endpoint: "https://brave.test/web/search",
+						rateLimitMs: 0,
 					}),
-				TypeError,
+				/unexpected response shape/u,
 			);
-			const start = performance.now();
-			const decoded = await searchBrave({
-				apiKey: "k",
-				fetcher: async () =>
-					Response.json({
-						web: {
-							results: [
-								{
-									title: "&#38;lt;tag&#x26;quot; &#xD800; &#57343; &#x1F600; &quot;ok&quot;",
-									url: "https://example.com/entities",
-									description: "&amp;lt;script&amp;gt;",
-								},
-							],
+		}
+	});
+
+	await it("handles nullable Exa fields, surrogate-safe highlight slicing, locked bodies, aborts, and NaN guards", async () => {
+		const emojiText = `${"a".repeat(1999)}😀tail`;
+		const exa = await searchExa({
+			apiKey: "k",
+			fetcher: async () =>
+				Response.json({
+					output: {
+						content: "Summary",
+						grounding: [
+							{
+								url: null,
+								title: null,
+								citations: [{ url: "https://example.com/cite", title: "Cite" }],
+							},
+						],
+					},
+					notices: [{ code: null, path: null, message: "Notice ok" }],
+					costDollars: { total: null },
+					results: [{ url: "https://example.com/doc", title: "Doc", text: emojiText }],
+				}),
+			query: "q",
+			searchType: "deep",
+			count: 1,
+			endpoint: "https://exa.test/search",
+		});
+		assert.deepEqual(exa.grounding, [{ url: "https://example.com/cite", title: "Cite" }]);
+		assert.deepEqual(exa.notices, ["Notice ok"]);
+		assert.equal(exa.costUsd, undefined);
+		const firstExaResult = exa.results[0];
+		assert.ok(firstExaResult !== undefined);
+		const snippet = firstExaResult.snippet;
+		assert.equal(snippet.length, 1999);
+		assert.equal(snippet.isWellFormed(), true);
+
+		const lockedResponse = new Response('{"code":"ERR"}', { status: 400 });
+		const lockedReader = lockedResponse.body?.getReader();
+		assert.equal(await readSearchHttpErrorCode(lockedResponse), undefined);
+		await lockedReader?.cancel();
+
+		const preAborted = new AbortController();
+		preAborted.abort("stop");
+		let fetcherCalled = false;
+		await assert.rejects(
+			() =>
+				searchExa({
+					apiKey: "k",
+					fetcher: async () => {
+						fetcherCalled = true;
+						return Response.json({ results: [] });
+					},
+					query: "q",
+					searchType: "auto",
+					count: 1,
+					signal: preAborted.signal,
+				}),
+			/Exa search aborted/u,
+		);
+		assert.equal(fetcherCalled, false);
+
+		for (const provider of ["exa", "brave"] as const) {
+			const ac = new AbortController();
+			const abortingErrorResponse = (): Response =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							ac.abort("cancelled");
+							controller.error(new Error("aborted"));
 						},
 					}),
-				query: "q",
-				count: 1,
-				endpoint: "https://brave.test/web/search",
-				rateLimitMs: 10_000,
-			});
-			assert.ok(performance.now() - start < 2_000);
-			const firstDecoded = decoded.results[0];
-			assert.ok(firstDecoded !== undefined);
-			assert.equal(firstDecoded.title, '&lt;tag&quot; &#xD800; &#57343; 😀 "ok"');
-			assert.equal(firstDecoded.snippet, "&lt;script&gt;");
-
-			for (const payload of [
-				{ type: "ErrorResponse", web: { results: [] } },
-				{ error: { code: "BAD" } },
-			]) {
-				await assert.rejects(
-					() =>
-						searchBrave({
-							apiKey: "k",
-							fetcher: async () => Response.json(payload),
-							query: "q",
-							count: 1,
-							endpoint: "https://brave.test/web/search",
-							rateLimitMs: 0,
-						}),
-					/unexpected response shape/u,
+					{ status: 500 },
 				);
-			}
-		},
-	);
-
-	nodeIt(
-		"handles nullable Exa fields, surrogate-safe highlight slicing, locked bodies, aborts, and NaN guards",
-		async () => {
-			const emojiText = `${"a".repeat(1999)}😀tail`;
-			const exa = await searchExa({
-				apiKey: "k",
-				fetcher: async () =>
-					Response.json({
-						output: {
-							content: "Summary",
-							grounding: [
-								{
-									url: null,
-									title: null,
-									citations: [{ url: "https://example.com/cite", title: "Cite" }],
-								},
-							],
-						},
-						notices: [{ code: null, path: null, message: "Notice ok" }],
-						costDollars: { total: null },
-						results: [{ url: "https://example.com/doc", title: "Doc", text: emojiText }],
-					}),
-				query: "q",
-				searchType: "deep",
-				count: 1,
-				endpoint: "https://exa.test/search",
-			});
-			assert.deepEqual(exa.grounding, [{ url: "https://example.com/cite", title: "Cite" }]);
-			assert.deepEqual(exa.notices, ["Notice ok"]);
-			assert.equal(exa.costUsd, undefined);
-			const firstExaResult = exa.results[0];
-			assert.ok(firstExaResult !== undefined);
-			const snippet = firstExaResult.snippet;
-			assert.equal(snippet.length, 1999);
-			assert.equal(snippet.isWellFormed(), true);
-
-			const lockedResponse = new Response('{"code":"ERR"}', { status: 400 });
-			const lockedReader = lockedResponse.body?.getReader();
-			assert.equal(await readSearchHttpErrorCode(lockedResponse), undefined);
-			await lockedReader?.cancel();
-
-			const preAborted = new AbortController();
-			preAborted.abort("stop");
-			let fetcherCalled = false;
 			await assert.rejects(
 				() =>
-					searchExa({
-						apiKey: "k",
-						fetcher: async () => {
-							fetcherCalled = true;
-							return Response.json({ results: [] });
-						},
-						query: "q",
-						searchType: "auto",
-						count: 1,
-						signal: preAborted.signal,
-					}),
-				/Exa search aborted/u,
+					provider === "exa"
+						? searchExa({
+								apiKey: "k",
+								fetcher: async () => abortingErrorResponse(),
+								query: "q",
+								searchType: "auto",
+								count: 1,
+								signal: ac.signal,
+								endpoint: "https://exa.test/search",
+							})
+						: searchBrave({
+								apiKey: "k",
+								fetcher: async () => abortingErrorResponse(),
+								query: "q",
+								count: 1,
+								signal: ac.signal,
+								endpoint: "https://brave.test/web/search",
+								rateLimitMs: 0,
+							}),
+				provider === "exa" ? /Exa search aborted/u : /Brave search aborted/u,
 			);
-			assert.equal(fetcherCalled, false);
+		}
 
-			for (const provider of ["exa", "brave"] as const) {
-				const ac = new AbortController();
-				const abortingErrorResponse = (): Response =>
-					new Response(
-						new ReadableStream({
-							start(controller) {
-								ac.abort("cancelled");
-								controller.error(new Error("aborted"));
-							},
-						}),
-						{ status: 500 },
-					);
-				await assert.rejects(
-					() =>
-						provider === "exa"
-							? searchExa({
-									apiKey: "k",
-									fetcher: async () => abortingErrorResponse(),
-									query: "q",
-									searchType: "auto",
-									count: 1,
-									signal: ac.signal,
-									endpoint: "https://exa.test/search",
-								})
-							: searchBrave({
-									apiKey: "k",
-									fetcher: async () => abortingErrorResponse(),
-									query: "q",
-									count: 1,
-									signal: ac.signal,
-									endpoint: "https://brave.test/web/search",
-									rateLimitMs: 0,
-								}),
-					provider === "exa" ? /Exa search aborted/u : /Brave search aborted/u,
-				);
-			}
+		assert.equal(normalizeSearchTimeoutMs(undefined, 15_000), 15_000);
+		assert.equal(normalizeSearchTimeoutMs(Number.NaN, 15_000), 15_000);
+		assert.equal(normalizeSearchTimeoutMs(Number.POSITIVE_INFINITY, 15_000), 15_000);
+		assert.equal(normalizeSearchTimeoutMs(0, 15_000), 1);
+		assert.equal(normalizeSearchTimeoutMs(9_999_999_999, 15_000), 2_147_483_647);
+		assert.equal(normalizeSearchTimeoutMs(1234.9, 15_000), 1234);
 
-			assert.equal(normalizeSearchTimeoutMs(undefined, 15_000), 15_000);
-			assert.equal(normalizeSearchTimeoutMs(Number.NaN, 15_000), 15_000);
-			assert.equal(normalizeSearchTimeoutMs(Number.POSITIVE_INFINITY, 15_000), 15_000);
-			assert.equal(normalizeSearchTimeoutMs(0, 15_000), 1);
-			assert.equal(normalizeSearchTimeoutMs(9_999_999_999, 15_000), 2_147_483_647);
-			assert.equal(normalizeSearchTimeoutMs(1234.9, 15_000), 1234);
+		const nanPayload = buildExaPayload({
+			apiKey: "k",
+			query: "q",
+			searchType: "auto",
+			count: Number.NaN,
+		});
+		assert.equal(nanPayload.numResults, 1);
+	});
 
-			const nanPayload = buildExaPayload({
-				apiKey: "k",
-				query: "q",
-				searchType: "auto",
-				count: Number.NaN,
-			});
-			assert.equal(nanPayload.numResults, 1);
-		},
-	);
-
-	nodeIt("validates provider-specific options before and after automatic selection", () => {
+	await it("validates provider-specific options before and after automatic selection", () => {
 		const exa = parseSearchInputs({
 			query: "q",
 			includeDomains: ["a.com"],
@@ -919,7 +904,7 @@ nodeDescribe("portable web search core", () => {
 		assert.deepEqual(whitespaceItems.inputs.exaOnlyParams, []);
 	});
 
-	nodeIt("dispatches provider options and shared search filters", async () => {
+	await it("dispatches provider options and shared search filters", async () => {
 		const exaCalls: Record<string, unknown>[] = [];
 		const exaFetcher: BrowserFetcher = async (input, init) => {
 			assert.equal(requestUrl(input), "https://exa.test/search");

@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { it as nodeIt } from "node:test";
+import { it } from "node:test";
 import {
 	readLiveProcessMarker,
 	runSharedAuthWindowLocked,
@@ -37,7 +37,7 @@ import {
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { createIsolatedTestEnv } from "../helpers.js";
 
-nodeIt(
+await it(
 	"suppresses sync ps stderr and deduplicates process identity reads only within one pass",
 	{ skip: process.platform === "win32" },
 	(t) => {
@@ -107,7 +107,7 @@ process.stdout.write(value ?? "undefined");
 	},
 );
 
-nodeIt(
+await it(
 	"falls back to per-PID ps lookups after a batch fails, skips confirmed dead PIDs, and filters non-PIDs",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -192,7 +192,7 @@ cat ${JSON.stringify(startFile)}
 	},
 );
 
-nodeIt(
+await it(
 	"bounds concurrent per-PID ps fallbacks after a failed batch",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -253,7 +253,7 @@ cat ${JSON.stringify(startFile)}
 	},
 );
 
-nodeIt(
+await it(
 	"skips per-PID ps fallback when ps is missing or the batch times out",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -342,7 +342,7 @@ process.stdout.write(results.join("\\n"));
 	},
 );
 
-nodeIt(
+await it(
 	"splits ps batches in half when the argument list exceeds ARG_MAX",
 	{ skip: process.platform === "win32" },
 	() => {
@@ -400,7 +400,7 @@ process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefi
 	},
 );
 
-nodeIt(
+await it(
 	"splits ps batches in half when batch output exceeds maxBuffer",
 	{ skip: process.platform === "win32" },
 	() => {
@@ -462,7 +462,7 @@ process.stdout.write(\`\${calls}:\${pids.map((pid) => values.get(pid) ?? "undefi
 	},
 );
 
-nodeIt(
+await it(
 	"matches the full Linux Chromium profile even when part of its name looks like a switch",
 	{ skip: process.platform === "win32" },
 	(t) => {
@@ -529,7 +529,7 @@ nodeIt(
 	},
 );
 
-nodeIt(
+await it(
 	"matches macOS Chrome/Brave names and symlinked recorded executable paths without deleting markers on status",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -650,25 +650,16 @@ nodeIt(
 	},
 );
 
-nodeIt(
-	"identifies a Windows daemon by its executable, never by a path mentioned in arguments",
-	() => {
-		const daemon = "C:\\Program Files\\agent-browser.exe";
-		const unrelated = "C:\\Tools\\other.exe";
-		assert.equal(
-			matchesWindowsDaemonExecutable("c:/program files/AGENT-BROWSER.EXE", daemon),
-			true,
-		);
-		assert.equal(matchesWindowsDaemonExecutable(unrelated, daemon), false);
-		assert.equal(
-			matchesWindowsDaemonExecutable(`"${unrelated}" --input "${daemon}"`, daemon),
-			false,
-		);
-		assert.equal(matchesWindowsDaemonExecutable("C:\\Tools\\agent-browser.exe", daemon), false);
-	},
-);
+await it("identifies a Windows daemon by its executable, never by a path mentioned in arguments", () => {
+	const daemon = "C:\\Program Files\\agent-browser.exe";
+	const unrelated = "C:\\Tools\\other.exe";
+	assert.equal(matchesWindowsDaemonExecutable("c:/program files/AGENT-BROWSER.EXE", daemon), true);
+	assert.equal(matchesWindowsDaemonExecutable(unrelated, daemon), false);
+	assert.equal(matchesWindowsDaemonExecutable(`"${unrelated}" --input "${daemon}"`, daemon), false);
+	assert.equal(matchesWindowsDaemonExecutable("C:\\Tools\\agent-browser.exe", daemon), false);
+});
 
-nodeIt(
+await it(
 	"keeps Windows profiles occupied when a live browser marker cannot be verified",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -758,7 +749,7 @@ printf '%s\\n' '${JSON.stringify({ ExecutablePath: "C:\\other.exe", CreationDate
 	},
 );
 
-nodeIt(
+await it(
 	"keeps live markers when ps, procfs, or SingletonLock inspection fails, and rejects recycled browser PIDs",
 	{
 		skip: process.platform === "win32",
@@ -869,7 +860,7 @@ nodeIt(
 	},
 );
 
-nodeIt("retains a malformed process marker without treating it as confirmed dead", async (t) => {
+await it("retains a malformed process marker without treating it as confirmed dead", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "piab-malformed-marker-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const marker = join(dir, ".pi-host.json");
@@ -881,7 +872,7 @@ nodeIt("retains a malformed process marker without treating it as confirmed dead
 	assert.equal(readFileSync(marker, "utf8"), '{"pid":');
 });
 
-nodeIt(
+await it(
 	"Windows requires a browser image and an exact profile argv; headless rechecks the auth birth after host preflight",
 	{
 		skip: process.platform === "win32",
@@ -955,7 +946,7 @@ esac
 	},
 );
 
-nodeIt(
+await it(
 	"requires token boundaries in isHostWatcher raw cmdline and preserves unknown SingletonLock owner probes",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -1001,7 +992,7 @@ nodeIt(
 	},
 );
 
-nodeIt(
+await it(
 	"re-probes daemon liveness after verification and matches stacked env/node interpreters without matching eval",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -1049,7 +1040,7 @@ nodeIt(
 	},
 );
 
-nodeIt(
+await it(
 	"bounds Windows PowerShell prefetch concurrency and skips confirmed dead PIDs",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -1114,7 +1105,7 @@ printf '%s\\n' '{"ExecutablePath":"C:\\\\chrome.exe","CreationDate":"2030-01-01"
 	},
 );
 
-nodeIt(
+await it(
 	"short-circuits empty PID batches and salvages partial ps rows from non-zero batch exits",
 	{ skip: process.platform === "win32" },
 	async (t) => {

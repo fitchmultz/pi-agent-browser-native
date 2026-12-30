@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { it as nodeIt } from "node:test";
+import { it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgv } from "../../src/portable/argv.js";
 import {
@@ -21,7 +21,7 @@ import {
 import { writeSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
 import { createIsolatedTestEnv } from "../helpers.js";
 
-nodeIt(
+await it(
 	"coalesceFreshVerification keys probes by freshKey+name, races AbortSignal without cancelling peers, and throws on unknown daemon for non-close calls",
 	{ skip: process.platform === "win32" },
 	async (t) => {
@@ -126,7 +126,7 @@ exit 1
 	},
 );
 
-nodeIt(
+await it(
 	"findFreshApprovalSession gates ledger activeFreshSession by namespace and machine and avoids re-reading checked markers",
 	{ skip: process.platform === "win32" },
 	(t) => {

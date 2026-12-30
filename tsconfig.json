@@ -22,7 +22,7 @@
 		"checkJs": true,
 		"skipLibCheck": true,
 		"forceConsistentCasingInFileNames": true,
-		"types": ["node"]
+		"types": ["node", "ws"]
 	},
 	"files": ["node_modules/@earendil-works/pi-roam/src/api/v1/web/css.d.ts"],
 	"include": [

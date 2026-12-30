@@ -293,7 +293,10 @@ async function withShutdownBudget<T>(
 ): Promise<
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
+	// AbortSignal.timeout() is unref'd in Node; keep a ref'd timer until settlement so a stalled
+	// managedHost.ready promise cannot drain the event loop before the shutdown budget expires.
 	const signal = AbortSignal.timeout(budgetMs);
+	const keepAlive = setTimeout(() => undefined, budgetMs);
 	try {
 		return { ok: true, value: await run(signal) };
 	} catch (error) {
@@ -301,6 +304,8 @@ async function withShutdownBudget<T>(
 			throw error;
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
+	} finally {
+		clearTimeout(keepAlive);
 	}
 }
 
