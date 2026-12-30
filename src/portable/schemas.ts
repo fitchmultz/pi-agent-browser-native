@@ -1,4 +1,18 @@
-import { EXA_MAX_DOMAINS, EXA_MAX_RESULTS } from "./config-keys.js";
+import {
+	EXA_MAX_DOMAINS,
+	EXA_MAX_RESULTS,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
+	type ExaSearchType,
+	type WebSearchProvider,
+} from "./config-keys.js";
+
+interface ToolParameterSchema<Args> {
+	readonly type: "object";
+	readonly required: readonly (keyof Args)[];
+	readonly properties: Readonly<Record<keyof Args, Argument & { readonly description?: string }>>;
+	readonly additionalProperties: false;
+}
 
 export const BROWSER_TOOL_PARAMETERS_SCHEMA = {
 	type: "object",
@@ -42,7 +56,7 @@ export const BROWSER_TOOL_PARAMETERS_SCHEMA = {
 		},
 	},
 	additionalProperties: false,
-} as const;
+} as const satisfies ToolParameterSchema<BrowserToolArgs>;
 
 export const BROWSER_TOOL_OUTPUT_SCHEMA = {
 	type: "object",
@@ -80,7 +94,7 @@ export const WEB_SEARCH_TOOL_PARAMETERS_SCHEMA = {
 		query: { type: "string", minLength: 1 },
 		searchType: {
 			type: "string",
-			enum: ["deep", "deep-lite", "auto", "lite"],
+			enum: [...VALID_SEARCH_TYPES],
 			description:
 				"Exa only: configured defaultSearchType, else deep (multi-step cited synthesis). deep-lite: fast synthesis; auto: ranked URLs; lite: cached.",
 		},
@@ -126,14 +140,14 @@ export const WEB_SEARCH_TOOL_PARAMETERS_SCHEMA = {
 		},
 		provider: {
 			type: "string",
-			enum: ["auto", "exa", "brave"],
+			enum: ["auto", ...VALID_SEARCH_PROVIDERS],
 			description: "Default: auto. For Brave omit searchType, even auto.",
 		},
 		offset: { type: "integer", minimum: 0, maximum: 9, description: "Brave page offset." },
 		searchLang: { type: "string", description: "Brave search_lang (en, ja, zh-hans)." },
 	},
 	additionalProperties: false,
-} as const;
+} as const satisfies ToolParameterSchema<WebSearchParams>;
 
 export const WEB_SEARCH_TOOL_OUTPUT_SCHEMA = {
 	type: "object",
@@ -186,7 +200,7 @@ export interface BrowserToolArgs {
 }
 export interface WebSearchParams {
 	readonly query: string;
-	readonly searchType?: "deep" | "deep-lite" | "auto" | "lite";
+	readonly searchType?: ExaSearchType;
 	readonly objective?: string;
 	readonly synthesize?: boolean;
 	readonly additionalQueries?: readonly string[];
@@ -196,7 +210,7 @@ export interface WebSearchParams {
 	readonly freshness?: "pd" | "pw" | "pm" | "py";
 	readonly country?: string;
 	readonly safesearch?: "off" | "moderate" | "strict";
-	readonly provider?: "auto" | "exa" | "brave";
+	readonly provider?: "auto" | WebSearchProvider;
 	readonly offset?: number;
 	readonly searchLang?: string;
 }
@@ -205,8 +219,9 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 interface Argument {
-	readonly anyOf?: readonly { readonly const: string }[];
+	readonly anyOf?: readonly { readonly type: "string"; readonly const: string }[];
 	readonly type?: string;
+	readonly items?: { readonly type: "string" };
 	readonly enum?: readonly string[];
 	readonly minLength?: number;
 	readonly minimum?: number;
@@ -215,6 +230,9 @@ interface Argument {
 	readonly maxItems?: number;
 	readonly pattern?: string;
 }
+
+const PATTERN_CACHE = new Map<string, RegExp>();
+
 function isStringParam(value: unknown, spec: Argument): boolean {
 	if (typeof value !== "string" || value.length < (spec.minLength ?? 0)) {
 		return false;
@@ -222,15 +240,32 @@ function isStringParam(value: unknown, spec: Argument): boolean {
 	if (spec.enum && !spec.enum.includes(value)) {
 		return false;
 	}
-	return spec.pattern === undefined || new RegExp(spec.pattern, "u").test(value);
+	if (spec.pattern === undefined) {
+		return true;
+	}
+	let pattern = PATTERN_CACHE.get(spec.pattern);
+	if (pattern === undefined) {
+		pattern = new RegExp(spec.pattern, "u");
+		PATTERN_CACHE.set(spec.pattern, pattern);
+	}
+	return pattern.test(value);
 }
 function validArray(value: unknown, spec: Argument): boolean {
-	return (
-		Array.isArray(value) &&
-		value.length >= (spec.minItems ?? 0) &&
-		value.length <= (spec.maxItems ?? Infinity) &&
-		value.every((v: unknown) => typeof v === "string")
-	);
+	if (
+		spec.items?.type !== "string" ||
+		!Array.isArray(value) ||
+		value.length < (spec.minItems ?? 0) ||
+		value.length > (spec.maxItems ?? Infinity) ||
+		Object.hasOwn(value, "every")
+	) {
+		return false;
+	}
+	for (let i = 0; i < value.length; i++) {
+		if (!Object.hasOwn(value, i) || typeof value[i] !== "string") {
+			return false;
+		}
+	}
+	return true;
 }
 function valid(value: unknown, spec: Argument): boolean {
 	if (spec.anyOf) {
@@ -272,8 +307,8 @@ function validateArgs(
 		}
 	}
 	for (const [key, value] of Object.entries(raw)) {
-		const spec = schema.properties[key];
-		if (!Object.hasOwn(schema.properties, key) || !spec || !valid(value, spec)) {
+		const spec = Object.hasOwn(schema.properties, key) ? schema.properties[key] : undefined;
+		if (spec === undefined || !valid(value, spec)) {
 			throw new Error(`Invalid parameter: ${key}. Check the tool schema.`);
 		}
 	}
