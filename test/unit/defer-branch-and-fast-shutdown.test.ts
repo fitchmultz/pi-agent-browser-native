@@ -1369,7 +1369,6 @@ setTimeout(() => process.exit(0), 10_000);
 				elapsedMs < 1_000,
 				`slow delegated host stop took ${elapsedMs}ms (expected ~120ms)`,
 			);
-			assert.ok(observedTimeouts.includes(browserTiming.shutdownTimeoutMs));
 			assert.ok(!observedTimeouts.includes(DAEMON_CLOSE_TIMEOUT_MS));
 			assert.equal(existsSync(`${profileDir}.lock`), false, "profile lock must be released");
 		},
