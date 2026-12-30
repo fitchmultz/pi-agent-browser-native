@@ -1,6 +1,5 @@
-import { execSync, spawn } from "node:child_process";
+import { exec, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { addAbortListener } from "node:events";
 import {
 	accessSync,
 	closeSync,
@@ -117,81 +116,27 @@ function runShellSecretCommand(
 	signal: AbortSignal,
 ): Promise<string> {
 	return new Promise<string>((resolvePromise, rejectPromise) => {
-		const child = spawn(command, {
-			shell: true,
-			cwd: resolveWorkingDirectory(),
-			env,
-			signal,
-			stdio: ["ignore", "pipe", "ignore"],
-			windowsHide: true,
-		});
-		const chunks: Buffer[] = [];
-		let totalBytes = 0;
-		let settled = false;
-		const cleanup = (terminate: boolean): void => {
-			clearTimeout(timer);
-			abortListener[Symbol.dispose]();
-			child.stdout.off("data", onData);
-			child.off("close", onClose);
-			if (terminate) {
-				child.stdout.destroy();
-				if (child.exitCode === null && child.signalCode === null) {
-					child.kill();
+		const child = exec(
+			command,
+			{
+				cwd: resolveWorkingDirectory(),
+				encoding: "utf8",
+				timeout: SECRET_COMMAND_TIMEOUT_MS,
+				maxBuffer: SECRET_COMMAND_MAX_STDOUT_BYTES,
+				env,
+				signal,
+				windowsHide: true,
+			},
+			(error, stdout) => {
+				if (error !== null) {
+					rejectPromise(new Error(error.message, { cause: error }));
+					return;
 				}
-			}
-		};
-		const finish = (error: Error | undefined, stdout?: string): void => {
-			if (settled) {
-				return;
-			}
-			settled = true;
-			chunks.length = 0;
-			cleanup(error !== undefined);
-			if (error !== undefined) {
-				rejectPromise(error);
-				return;
-			}
-			resolvePromise(stdout ?? "");
-		};
-		const onData = (chunk: Buffer): void => {
-			if (settled) {
-				return;
-			}
-			totalBytes += chunk.length;
-			if (totalBytes > SECRET_COMMAND_MAX_STDOUT_BYTES) {
-				finish(
-					new Error(
-						`Secret command stdout exceeded maxBuffer (${SECRET_COMMAND_MAX_STDOUT_BYTES} bytes).`,
-					),
-				);
-				return;
-			}
-			chunks.push(chunk);
-		};
-		const onError = (error: Error): void => {
-			finish(new Error(error.message, { cause: error }));
-		};
-		const onClose = (code: number | null, exitSignal: NodeJS.Signals | null): void => {
-			if (code === 0 && exitSignal === null) {
-				const output = Buffer.concat(chunks, totalBytes).toString("utf8");
-				finish(undefined, output);
-				return;
-			}
-			const reason =
-				exitSignal !== null ? `signal ${exitSignal}` : `exit code ${String(code ?? "unknown")}`;
-			finish(new Error(`Secret command failed (${reason}).`));
-		};
-		const abortListener = addAbortListener(signal, () => {
-			finish(new Error("Secret command aborted.", { cause: signal.reason }));
-		});
-		const timer = setTimeout(() => {
-			finish(new Error(`Secret command timed out after ${SECRET_COMMAND_TIMEOUT_MS}ms.`));
-		}, SECRET_COMMAND_TIMEOUT_MS);
-		timer.unref();
-		child.stdout.on("error", onError);
-		child.stdout.on("data", onData);
-		child.on("error", onError);
-		child.on("close", onClose);
+				resolvePromise(stdout);
+			},
+		);
+		// Match synchronous stdio:"ignore" so helpers probing stdin receive immediate EOF instead of hanging.
+		child.stdin?.end();
 	});
 }
 

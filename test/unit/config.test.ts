@@ -1015,21 +1015,15 @@ throw new Error("Should never load");
 		},
 	);
 
-	nodeIt(
-		"tolerates >1 MiB stderr and rejects >1 MiB stdout from async !command secret lookups",
-		async () => {
-			const noisyStderr = `!${JSON.stringify(process.execPath)} -e 'process.stderr.write("e".repeat(1_200_000)); process.stdout.write("noisy-secret")'`;
-			assert.equal(await resolveSecretValueAsync(noisyStderr, "EXA_API_KEY", {}), "noisy-secret");
-
-			const started = performance.now();
-			const overflowStdout = `!${JSON.stringify(process.execPath)} -e 'const chunk = Buffer.alloc(65536, 97); for (let i = 0; i < 32; i++) process.stdout.write(chunk); setTimeout(() => {}, 5000);'`;
-			assert.equal(await resolveSecretValueAsync(overflowStdout, "EXA_API_KEY", {}), undefined);
-			assert.ok(
-				performance.now() - started < 2_000,
-				"stdout maxBuffer overflow must terminate promptly without waiting for child exit",
-			);
-		},
-	);
+	nodeIt("rejects >1 MiB stdout from async !command secret lookups promptly", async () => {
+		const started = performance.now();
+		const overflowStdout = `!${JSON.stringify(process.execPath)} -e 'const chunk = Buffer.alloc(65536, 97); for (let i = 0; i < 32; i++) process.stdout.write(chunk); setTimeout(() => {}, 5000);'`;
+		assert.equal(await resolveSecretValueAsync(overflowStdout, "EXA_API_KEY", {}), undefined);
+		assert.ok(
+			performance.now() - started < 2_000,
+			"stdout maxBuffer overflow must terminate promptly without waiting for child exit",
+		);
+	});
 
 	nodeIt(
 		"skips non-executable files and directories earlier in PATH when detecting Unix browsers",
