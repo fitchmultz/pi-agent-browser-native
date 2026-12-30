@@ -18,6 +18,7 @@ const OS_PATTERNS = /** @type {const} */ ([
 	["windows", /(?:^|[-_])windows(?:$|[-_])|^windows-/u],
 ]);
 const DOUBLE_SHELL_OPS = new Set(["&&", "||", "|&"]);
+const SHELL_REDIRECT_RE = /^(?:<<<|<<-?|<>|<&|>>|>\||>&|[<>]|&>>?)/u;
 const AGENT_BROWSER_SPEC_RE = /^agent-browser@.+$/u;
 
 const wordSet = (/** @type {string} */ s) => new Set(s.split(" "));
@@ -39,6 +40,8 @@ const ALLOWLISTED_AGENT_BROWSER_FLAGS = wordSet(
  * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[] }} CheckContext
  * @typedef {{ rawValue: unknown; lineNode: unknown }} MapEntry
  * @typedef {{ rootDir: string | undefined; targets: string[]; help: boolean }} CliOptions
+ * @typedef {{ delimiter: string; quoted: boolean; stripTabs: boolean }} HereDoc
+ * @typedef {{ kind: "word"; text: string; quoted: boolean; end: number } | { kind: "redirect"; operator: string; end: number } | { kind: "separator"; ch: string; end: number } | { kind: "ignored"; end: number }} ShellToken
  */
 
 /** @type {ReadonlyMap<string, WrapperSpec>} */
@@ -285,124 +288,227 @@ function readDoubleQuoteEscape(script, i) {
 	return { chunk: '"\\$`'.includes(next) ? next : `\\${next}`, step: 2 };
 }
 
-/** @param {string} script @param {number} start @param {string[]} nested */
+/** @param {string} script @param {number} open @param {string[] | undefined} nested @param {HereDoc[]} [docs] @returns {number} */
+function readShellGroup(script, open, nested, docs) {
+	if (script[open + 1] === "(") {
+		// Arithmetic shifts are not redirections.
+		const group = readBalancedParen(script, open + 1);
+		if (script[group.end + 1] === ")") {
+			if (nested !== undefined) {
+				scanExpansions(group.inner, nested);
+			}
+			return group.end + 2;
+		}
+	}
+	const { end, docs: pendingDocs } = parseShellScript(script, open + 1);
+	// A subshell can close on the same line as a heredoc whose body follows it.
+	docs?.push(...pendingDocs);
+	nested?.push(script.slice(open + 1, end));
+	return Math.min(end + 1, script.length);
+}
+
+/** @param {string} script @param {number} i @param {string[] | undefined} nested @param {boolean} [inDoubleQuote] */
+function readShellExpansion(script, i, nested, inDoubleQuote = false) {
+	if (script[i] === "$" && script[i + 1] === "(") {
+		return readShellGroup(script, i + 1, nested);
+	}
+	if (script[i] === "`") {
+		const bt = readBacktick(script, i, inDoubleQuote);
+		nested?.push(bt.inner);
+		return bt.end + 1;
+	}
+	return;
+}
+
+/** @param {string} script @param {number} start @param {string[] | undefined} nested */
 function readDoubleQuoted(script, start, nested) {
 	let text = "";
 	let i = start + 1;
 	while (i < script.length) {
 		const ch = script[i] ?? "";
 		if (ch === '"') {
-			return { text, end: i };
+			return { text, end: i + 1 };
 		}
 		if (ch === "\\" && i + 1 < script.length) {
 			const esc = readDoubleQuoteEscape(script, i);
 			text += esc.chunk;
 			i += esc.step;
-		} else if (ch === "$" && script[i + 1] === "(") {
-			const sub = readBalancedParen(script, i + 1);
-			nested.push(sub.inner);
-			text += script.slice(i, sub.end + 1);
-			i = sub.end + 1;
-		} else if (ch === "`") {
-			const bt = readBacktick(script, i, true);
-			nested.push(bt.inner);
-			text += script.slice(i, bt.end + 1);
-			i = bt.end + 1;
 		} else {
-			text += ch;
-			i += 1;
+			const end = readShellExpansion(script, i, nested, true) ?? i + 1;
+			text += script.slice(i, end);
+			i = end;
 		}
 	}
-	return { text, end: script.length - 1 };
+	return { text, end: script.length };
 }
 
-/** @param {string} script @param {number} i @param {string[]} nested */
-function readWordPiece(script, i, nested) {
-	const ch = script[i] ?? "";
-	if (ch === "\\" && i + 1 < script.length) {
-		const next = script[i + 1] ?? "";
-		if (next === "\n" || (next === "\r" && script[i + 2] === "\n")) {
-			return { text: "", end: i + (next === "\r" ? 2 : 1), joined: false };
+/** @param {string} script @param {number} start @param {string[] | undefined} nested */
+function readShellWord(script, start, nested) {
+	let text = "";
+	let quoted = false;
+	let i = start;
+	while (i < script.length) {
+		const ch = script.charAt(i);
+		if (" \t\r\n;|&<>()".includes(ch) || (ch === "#" && text === "" && !quoted)) {
+			break;
 		}
-		return { text: next, end: i + 1, joined: true };
+		if (ch === "\\" && i + 1 < script.length) {
+			const esc = readDoubleQuoteEscape(script, i);
+			if (esc.chunk !== "") {
+				quoted = true;
+				text += script.charAt(i + 1);
+			}
+			i += esc.step;
+		} else if (ch === "'") {
+			quoted = true;
+			const close = script.indexOf("'", i + 1);
+			const end = close === -1 ? script.length : close;
+			text += script.slice(i + 1, end);
+			i = end + 1;
+		} else if (ch === '"') {
+			quoted = true;
+			const dq = readDoubleQuoted(script, i, nested);
+			text += dq.text;
+			i = dq.end;
+		} else {
+			const end = readShellExpansion(script, i, nested) ?? i + 1;
+			text += script.slice(i, end);
+			i = end;
+		}
 	}
-	if (ch === "'") {
-		const close = script.indexOf("'", i + 1);
-		const end = close === -1 ? script.length : close;
-		return { text: script.slice(i + 1, end), end, joined: true };
-	}
-	if (ch === '"') {
-		const dq = readDoubleQuoted(script, i, nested);
-		return { text: dq.text, end: dq.end, joined: true };
-	}
-	if (ch === "$" && script[i + 1] === "(") {
-		const sub = readBalancedParen(script, i + 1);
-		nested.push(sub.inner);
-		return { text: script.slice(i, sub.end + 1), end: sub.end, joined: true };
-	}
-	if (ch === "`") {
-		const bt = readBacktick(script, i, false);
-		nested.push(bt.inner);
-		return { text: script.slice(i, bt.end + 1), end: bt.end, joined: true };
-	}
-	return;
+	return { text, quoted, end: i };
 }
 
-/** @param {string} script */
-function parseShellScript(script) {
+/** @param {string} script @param {number} i @param {string[] | undefined} nested @param {HereDoc[]} docs @returns {ShellToken} */
+function readShellToken(script, i, nested, docs) {
+	const ch = script.charAt(i);
+	const operator = "<>&".includes(ch) ? SHELL_REDIRECT_RE.exec(script.slice(i))?.[0] : undefined;
+	if (operator !== undefined) {
+		return { kind: "redirect", operator, end: i + operator.length };
+	}
+	if (" \t\r".includes(ch)) {
+		return { kind: "ignored", end: i + 1 };
+	}
+	if (ch === "#") {
+		const nl = script.indexOf("\n", i);
+		return { kind: "ignored", end: nl === -1 ? script.length : nl };
+	}
+	if (ch === "(") {
+		return { kind: "separator", ch, end: readShellGroup(script, i, nested, docs) };
+	}
+	if ("\n;|&)".includes(ch)) {
+		const step = DOUBLE_SHELL_OPS.has(script.slice(i, i + 2)) ? 2 : 1;
+		return { kind: "separator", ch, end: i + step };
+	}
+	const word = readShellWord(script, i, nested);
+	return word.text === "" && !word.quoted
+		? { kind: "ignored", end: word.end }
+		: { kind: "word", ...word };
+}
+
+/** @param {string} script @param {string[]} nested */
+function scanExpansions(script, nested) {
+	for (let i = 0; i < script.length;) {
+		i = script[i] === "\\" ? i + 2 : (readShellExpansion(script, i, nested) ?? i + 1);
+	}
+}
+
+/** @param {string} script @param {number} start @param {HereDoc[]} docs @param {string[] | undefined} nested */
+function skipHereDocs(script, start, docs, nested) {
+	let i = start;
+	for (const { delimiter, quoted, stripTabs } of docs) {
+		let body = "";
+		let line = "";
+		while (i < script.length) {
+			const nl = script.indexOf("\n", i);
+			line += script.slice(i, nl === -1 ? script.length : nl);
+			i = nl === -1 ? script.length : nl + 1;
+			// In an expanding body, an unescaped backslash joins physical lines before matching the delimiter.
+			if (!quoted && nl !== -1 && /(?:^|[^\\])(?:\\\\)*\\$/u.test(line)) {
+				line = line.slice(0, -1);
+				continue;
+			}
+			if (stripTabs) {
+				line = line.replace(/^\t+/u, "");
+			}
+			if (line === delimiter) {
+				break;
+			}
+			if (!quoted && nested !== undefined) {
+				body += `${line}\n`;
+			}
+			line = "";
+		}
+		if (!quoted && nested !== undefined) {
+			scanExpansions(body, nested);
+		}
+	}
+	return i;
+}
+
+/** @param {string} text @param {boolean} quoted @param {string} next */
+function isRedirectFd(text, quoted, next) {
+	return !quoted && (next === "<" || next === ">") && /^[0-9]+$/u.test(text);
+}
+
+/** @param {string} script @param {number} [start] @returns {{ commands: string[][]; nestedScripts: string[]; docs: HereDoc[]; end: number }} */
+function parseShellScript(script, start = 0) {
 	/** @type {string[][]} */
 	const commands = [];
 	/** @type {string[]} */
 	const nestedScripts = [];
+	// A nonzero start is a lookahead for a matching ')', without collecting substitutions.
+	const nested = start === 0 ? nestedScripts : undefined;
+	/** @type {HereDoc[]} */
+	const docs = [];
 	/** @type {string[]} */
 	let args = [];
-	let word = "";
-	let inWord = false;
-	const flushWord = () => {
-		if (inWord) {
-			args.push(word);
-			word = "";
-			inWord = false;
-		}
-	};
+	/** @type {string | undefined} */
+	let redirect;
 	const flushCmd = () => {
-		flushWord();
 		if (args.length > 0) {
 			commands.push(args);
 			args = [];
 		}
+		redirect = undefined;
 	};
 
-	for (let i = 0; i < script.length; i += 1) {
-		const piece = readWordPiece(script, i, nestedScripts);
-		if (piece !== undefined) {
-			word += piece.text;
-			inWord = inWord || piece.joined;
-			i = piece.end;
-			continue;
-		}
-		const ch = script[i] ?? "";
-		if (ch === "(" && !inWord) {
-			const sub = readBalancedParen(script, i);
-			nestedScripts.push(sub.inner);
-			i = sub.end;
-		} else if (ch === "#" && !inWord) {
-			const nl = script.indexOf("\n", i);
-			i = nl === -1 ? script.length : nl - 1;
-		} else if ("\n;|&".includes(ch)) {
-			flushCmd();
-			if (DOUBLE_SHELL_OPS.has(script.slice(i, i + 2))) {
-				i += 1;
-			}
-		} else if (" \t\r".includes(ch)) {
-			flushWord();
-		} else {
-			word += ch;
-			inWord = true;
+	let i = start;
+	while (i < script.length) {
+		const isHereDoc = redirect === "<<" || redirect === "<<-";
+		const token = readShellToken(script, i, isHereDoc ? undefined : nested, docs);
+		i = token.end;
+		switch (token.kind) {
+			case "redirect":
+				redirect = token.operator;
+				break;
+			case "separator":
+				flushCmd();
+				if (token.ch === ")" && start > 0) {
+					return { commands, nestedScripts, docs, end: i - 1 };
+				}
+				if (token.ch === "\n") {
+					i = skipHereDocs(script, i, docs, nested);
+					docs.length = 0;
+				}
+				break;
+			case "word":
+				if (isHereDoc) {
+					docs.push({ delimiter: token.text, quoted: token.quoted, stripTabs: redirect === "<<-" });
+				} else if (
+					redirect === undefined &&
+					!isRedirectFd(token.text, token.quoted, script.charAt(i))
+				) {
+					args.push(token.text);
+				}
+				redirect = undefined;
+				break;
+			case "ignored":
+				break;
 		}
 	}
 	flushCmd();
-	return { commands, nestedScripts };
+	return { commands, nestedScripts, docs, end: i };
 }
 
 /** @param {string} flag @param {string | undefined} nextArg */

@@ -99,7 +99,7 @@ jobs:
           node scripts/check-workflows.mjs
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
-        run: npm run format:check && npm run check:size && npm run check:waivers
+        run: npm run format:check && npm run check:size && node scripts/check-waivers.mjs
       - name: Run static checks, host-agnostic unit tests, and package smoke
         if: needs.scope.outputs.docs-only != 'true'
         run: npm run check:static

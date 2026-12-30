@@ -400,6 +400,63 @@ await describe("standards gate scripts", async () => {
 				assert.match(result.stderr, entry.pattern);
 			}
 		});
+
+		await it("keeps redirections out of argv and scans only expanded heredoc content", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-redirections-"));
+			const relPath = ".github/workflows/ci.yml";
+			const safe = [
+				"cat <<'EOF'\nnpm ci\n$(npm ci)\nEOF",
+				"cat <<EOF\nnpm ci\nEOF",
+				"cat <<- 'EOF'\n\tnpm ci\n\tEOF",
+				'cat <<"EOF"\n`npm ci`\nEOF',
+				"cat <<\\EOF\n$(npm ci)\nEOF",
+				"cat >/dev/null 3<<EOF <<-'END'\nnpm ci\nEOF\n\t$(npm ci)\n\tEND",
+				"cat <<EOF\n\\$(npm ci)\n\\`npm ci\\`\nEOF",
+				"cat <<EOF\njoined \\\nEOF\nnpm ci\nEOF",
+				"echo $(cat <<'EOF'\n)\nnpm ci\nEOF\n)",
+				"(cat <<EOF)\nnpm ci\nEOF",
+				"npm --ignore-scripts > install.log ci 2>&1",
+				"npm install --global agent-browser@0.45.0 >install.log 2>&1",
+			];
+			const unsafe = [
+				">install.log npm ci",
+				"> install.log npm ci",
+				"2>/dev/null npm ci",
+				"2> err.log npm ci",
+				"npm ci >install.log 2>&1",
+				"npm > --ignore-scripts ci",
+				">>out <in 3<>rw >|clobber 0<&3 npm ci &>>combined",
+				"&>combined npm 3<<<data ci",
+				'echo >"$(npm ci)"',
+				"echo >`npm ci`",
+				"cat <<EOF\n$(npm ci)\nEOF",
+				"cat <<EOF\n`npm ci`\nEOF",
+				"cat <<EOF\n'$(npm ci)'\nEOF",
+				"cat <<'EOF' <<-END\n$(npm ci)\nEOF\n\t$(npm ci)\n\tEND",
+				"cat <<'EOF'\nnpm ci\nEOF\nnpm ci",
+				"echo $((1 << 2))\nnpm ci",
+			];
+			for (const [status, scripts] of [
+				[0, safe],
+				[1, unsafe],
+			] as const) {
+				for (const script of scripts) {
+					const body = script.replaceAll(/^/gmu, "          ");
+					writeRepoFile(
+						dir.path,
+						relPath,
+						`jobs:\n  test:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: |\n${body}\n`,
+					);
+					const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path, relPath], dir.path);
+					assert.equal(result.status, status, `${script}\n${result.stderr}`);
+					if (status === 1) {
+						assert.match(result.stderr, /"npm ci" in workflow run block/u, script);
+					} else {
+						assert.equal(result.stderr, "", script);
+					}
+				}
+			}
+		});
 	});
 
 	await describe("scripts/check-waivers.mjs", async () => {
