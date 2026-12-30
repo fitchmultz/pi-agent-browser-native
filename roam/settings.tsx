@@ -57,7 +57,7 @@ type ProfileEditor = {
 	value: string | undefined;
 	edit: (value: string) => void;
 	started: () => void;
-	settled: (saved: boolean) => void;
+	settled: (saved: boolean, submitted: string | undefined) => void;
 };
 
 type ProfileDraft =
@@ -90,22 +90,33 @@ export function settleProfileDraft(
 	submitted: string | undefined,
 	live: string | undefined,
 ): ProfileDraft {
-	const match = saved ? submitted : live;
-	return current?.owner === owner && current.value === match ? undefined : current;
+	if (current?.owner !== owner) {
+		return current;
+	}
+	if (saved) {
+		return submitted !== undefined && profileName(current.value) === profileName(submitted)
+			? undefined
+			: current;
+	}
+	return current.value === live ? undefined : current;
 }
 
-function staleProfileDraft(
+export function staleProfileDraft(
 	draft: ProfileDraft,
 	owner: object,
 	sharedProfile: string,
 	pending: boolean,
 ): boolean {
+	if (draft === undefined) {
+		return false;
+	}
+	if (draft.owner !== owner) {
+		return true;
+	}
 	return (
-		draft !== undefined &&
-		draft.owner === owner &&
 		!pending &&
 		draft.base !== sharedProfile &&
-		profileName(draft.value) === sharedProfile
+		(profileName(draft.value) === sharedProfile || profileName(draft.value) === draft.base)
 	);
 }
 
@@ -113,7 +124,7 @@ export function BrowserMake({ overrides, ...props }: Make): ReactNode {
 	return overrides === undefined ? (
 		<MakeForm {...props} start={DEFAULTS} />
 	) : (
-		<FromThing {...props} thing={overrides} />
+		<FromThing key={overrides} {...props} thing={overrides} />
 	);
 }
 
@@ -151,14 +162,19 @@ function profileProblem(name: string): "profileLength" | "profileCharacters" | u
 	return undefined;
 }
 
+function profileIssueMessage(issue: "profileLength" | "profileCharacters") {
+	return issue === "profileLength"
+		? messages.message("profileLength", PROFILE_LIMIT)
+		: messages.message("profileCharacters");
+}
+
 function MakeForm({ blocked, onState, prefill, start }: Make & { start: BrowserInput }) {
 	const { t } = useMessages(messages);
 	const [input, set] = useState({ ...start, ...prefill });
-	const [lastProfile, remember] = useState(() =>
-		profileProblem(start.sharedProfile) === undefined
-			? profileName(start.sharedProfile)
-			: DEFAULTS.sharedProfile,
-	);
+	const [lastProfile, remember] = useState(() => {
+		const initial = profileName(input.sharedProfile);
+		return profileProblem(initial) === undefined ? initial : DEFAULTS.sharedProfile;
+	});
 	const draft = profileName(input.sharedProfile);
 	const problem = profileProblem(draft);
 	const profile = problem === undefined ? draft : lastProfile;
@@ -174,10 +190,16 @@ function MakeForm({ blocked, onState, prefill, start }: Make & { start: BrowserI
 		() =>
 			issue === undefined
 				? { kind: "ready", input: { ...input, sharedProfile: profile } }
-				: { kind: "missing", line: t(issue) },
+				: { kind: "missing", line: t.render(profileIssueMessage(issue)) },
 		[input, profile, issue, t],
 	);
-	return <BrowserRows input={input} busy={blocked} update={blocked ? undefined : update} />;
+	return (
+		<BrowserRows
+			input={blocked ? { ...input, sharedProfile: profile } : input}
+			busy={blocked}
+			update={blocked ? undefined : update}
+		/>
+	);
 }
 
 export function BrowserSettings({
@@ -232,9 +254,9 @@ function CurrentSettings({ held, readOnly }: Pick<Settings, "held" | "readOnly">
 					setDraft(editProfileDraft(draftOwner, next, sharedProfile, profileAction.pending));
 				},
 				started: () => setDismissedProfileError(undefined),
-				settled: (saved) => {
+				settled: (saved, submitted) => {
 					const live = latestProfile.current;
-					setDraft((current) => settleProfileDraft(current, draftOwner, saved, draft?.value, live));
+					setDraft((current) => settleProfileDraft(current, draftOwner, saved, submitted, live));
 				},
 			}}
 			input={{ disabled, defaultMode, sharedProfile, searchProvider }}
@@ -267,12 +289,14 @@ function LiveRows({
 				await actions[change.tool].run((ctx) => edit.switchTool(change, ctx));
 			} else {
 				const key = setting(change);
-				if (key === "sharedProfile") {
-					draft.started();
-				}
-				const result = await actions[key].run((ctx) => edit.setSettings(change, ctx));
+				const result = await actions[key].run((ctx) => {
+					if (key === "sharedProfile") {
+						draft.started();
+					}
+					return edit.setSettings(change, ctx);
+				});
 				if (key === "sharedProfile" && result.kind !== "busy") {
-					draft.settled(result.kind === "done");
+					draft.settled(result.kind === "done", change.sharedProfile);
 				}
 			}
 		});
@@ -280,7 +304,7 @@ function LiveRows({
 	return (
 		<BrowserRows
 			input={shown}
-			busy={Object.values(actions).some((action) => action.pending)}
+			busy={false}
 			actions={actions}
 			draft={draft}
 			update={edit ? update : undefined}
@@ -330,22 +354,24 @@ function Tools(props: Rows) {
 							{...(update ? { onChange: (on: boolean) => update({ tool, on }) } : {})}
 						/>
 						<RowError action={actions?.[tool]} />
-						{tool === "web_search" && webSearchEnabled(input) ? (
+						{tool === "web_search" ? (
 							<Fragment>
-								<PickRow<BrowserInput["searchProvider"]>
-									presentation="dropdown"
-									label={t("provider")}
-									description={t("providerNote")}
-									pending={actions?.searchProvider.pending === true}
-									value={input.searchProvider}
-									options={PROVIDERS.map((value) => ({ value, label: t(value) }))}
-									{...(update
-										? {
-												onPick: (searchProvider: BrowserInput["searchProvider"]) =>
-													update({ searchProvider }),
-											}
-										: {})}
-								/>
+								{webSearchEnabled(input) ? (
+									<PickRow<BrowserInput["searchProvider"]>
+										presentation="dropdown"
+										label={t("provider")}
+										description={t("providerNote")}
+										pending={actions?.searchProvider.pending === true}
+										value={input.searchProvider}
+										options={PROVIDERS.map((value) => ({ value, label: t(value) }))}
+										{...(update
+											? {
+													onPick: (searchProvider: BrowserInput["searchProvider"]) =>
+														update({ searchProvider }),
+												}
+											: {})}
+									/>
+								) : null}
 								<RowError action={actions?.searchProvider} />
 							</Fragment>
 						) : null}
@@ -396,14 +422,22 @@ function Choices<V extends string>({
 					current={option.value === value}
 					end={option.value === value ? <CheckIcon /> : null}
 					disabled={pending || pick === undefined}
-					{...(pick ? { onChoose: () => pick(option.value) } : {})}
+					{...(pick
+						? {
+								onChoose: () => {
+									if (option.value !== value) {
+										pick(option.value);
+									}
+								},
+							}
+						: {})}
 				/>
 			))}
 		</RowList>
 	);
 }
 
-function BrowserRows(props: Rows): ReactNode {
+export function BrowserRows(props: Rows): ReactNode {
 	const { input, actions, busy, update } = props;
 	const { t } = useMessages(messages);
 	return (
@@ -422,7 +456,11 @@ function BrowserRows(props: Rows): ReactNode {
 					pick={update ? (defaultMode) => update({ defaultMode }) : undefined}
 				/>
 				<Problem text={actions?.defaultMode.error} />
-				{input.defaultMode === "shared" ? <Profile {...props} /> : null}
+				{input.defaultMode === "shared" ? (
+					<Profile {...props} />
+				) : (
+					<Problem text={actions?.sharedProfile.error} />
+				)}
 			</div>
 		</Stack>
 	);
@@ -450,23 +488,28 @@ export function Profile({
 	const issue = profileProblem(typed);
 	const action = actions?.sharedProfile;
 	const save = () => {
-		if (
-			update &&
-			typed !== input.sharedProfile &&
-			action?.pending !== true &&
-			issue === undefined
-		) {
+		if (action?.pending === true || issue !== undefined) {
+			return;
+		}
+		if (typed === input.sharedProfile) {
+			if (value !== input.sharedProfile) {
+				draft?.edit(input.sharedProfile);
+			}
+			return;
+		}
+		if (update) {
 			update({ sharedProfile: typed });
 		}
 	};
 	if (!update) {
+		const saved = profileName(input.sharedProfile);
 		return (
-			<RowList>
-				<ValueRow
-					label={t("profile")}
-					value={input.sharedProfile === "" ? t("defaultValue") : input.sharedProfile}
-				/>
-			</RowList>
+			<>
+				<RowList>
+					<ValueRow label={t("profile")} value={saved === "" ? t("defaultValue") : saved} />
+				</RowList>
+				<Problem text={action?.error} />
+			</>
 		);
 	}
 	return (
@@ -493,9 +536,7 @@ export function Profile({
 					}
 				/>
 			</RowList>
-			{actions === undefined ? null : (
-				<Problem text={issue === undefined ? action?.error : t(issue)} />
-			)}
+			<Problem text={issue === undefined ? action?.error : t.render(profileIssueMessage(issue))} />
 		</>
 	);
 }
