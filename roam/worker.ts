@@ -217,6 +217,11 @@ function searchEnv(env?: ExecutionEnv): EnvVars {
 	);
 }
 
+async function searchCapabilities(env: ExecutionEnv, context: Context) {
+	const home = await env.absolutePath("~", context);
+	return { ...(home.ok ? { homeDir: home.value } : {}), envVars: searchEnv(env) };
+}
+
 function readinessOf(things: readonly HeldMachine[]): MachineReadiness {
 	return new Map(
 		things
@@ -261,16 +266,15 @@ export async function searchAvailable(
 			if (!env) {
 				return;
 			}
-			const home = await env.absolutePath("~", probes.context);
+			const capabilities = await searchCapabilities(env, probes.context);
 			probes.context.abortSignal?.throwIfAborted();
 			if (
-				home.ok &&
-				(await runtime.hasWebSearchProvider(
+				await runtime.hasWebSearchProvider(
 					env,
 					location.folder === "" ? env.cwd : location.folder,
-					{ homeDir: home.value, envVars: searchEnv(env) },
+					capabilities,
 					probes.context,
-				))
+				)
 			) {
 				found.resolve(true);
 			}
@@ -576,10 +580,8 @@ export default defineFacet((host, facet) => {
 								),
 							);
 						}
-						const home = await env.absolutePath("~", context);
 						const capabilities = {
-							...(home.ok ? { homeDir: home.value } : {}),
-							envVars: searchEnv(env),
+							...(await searchCapabilities(env, context)),
 							fetcher: fetches.value.fetch(env, context),
 						};
 						const configured = await calls.run({ ...check(), env, cwd, context }, () =>

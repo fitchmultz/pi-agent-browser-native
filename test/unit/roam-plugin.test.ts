@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { createHost, defineFacet as hostFacet } from "@earendil-works/chord";
 import { HostProvider } from "@earendil-works/chord/react";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { ExecutionError } from "@earendil-works/pi-durable/env";
+import { ExecutionError, FileError } from "@earendil-works/pi-durable/env";
 import {
 	BACKGROUND_CONTEXT as context,
 	awaitWithContext,
@@ -1597,6 +1597,38 @@ await test("provider discovery skips offline machines and isolates remote enviro
 		),
 		true,
 	);
+});
+
+await test("provider discovery uses HOME or an explicit config when the machine cannot expand tilde", async (t) => {
+	const dir = await fixture(t);
+	const home = join(dir, "home");
+	const homeConfig = join(home, ".pi", "config", "pi-agent-browser-native");
+	const explicitConfig = join(dir, "search.json");
+	const providerConfig = JSON.stringify({ webSearch: { exaApiKey: "fixture" } });
+	await mkdir(homeConfig, { recursive: true });
+	await writeFile(join(homeConfig, "config.json"), providerConfig);
+	await writeFile(explicitConfig, providerConfig);
+
+	const at = { machine: kit.ids.thing("remote", Machine), folder: kit.ids.folder(dir) };
+	const runtime = durable.createEnvBrowserRuntime({ sessionId: session });
+	t.after(() => runtime.dispose());
+	for (const [envVars, expected] of [
+		[{}, false],
+		[{ HOME: home }, true],
+		[{ PI_AGENT_BROWSER_CONFIG: explicitConfig }, true],
+	] as const) {
+		const env = Object.assign(new Remote({ cwd: dir }), { env: envVars });
+		const absolutePath = env.absolutePath.bind(env);
+		t.mock.method(
+			env,
+			"absolutePath",
+			async (...[path, ctx]: Parameters<typeof env.absolutePath>) =>
+				path === "~"
+					? { ok: false, error: new FileError("not_supported", "Cannot expand tilde") }
+					: absolutePath(path, ctx),
+		);
+		assert.equal(await searchAvailable(runtime, [at], async () => env, context), expected);
+	}
 });
 
 await test("provider discovery cancels losing locations and preserves caller aborts", async () => {
