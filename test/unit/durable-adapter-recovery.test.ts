@@ -1236,6 +1236,85 @@ await test("orphan cleanup ignores stale endpoint claims and an expired self lea
 	await assert.rejects(readFile(portFile), { code: "ENOENT" });
 });
 
+for (const replaced of [false, true]) {
+	await test(
+		replaced
+			? "orphan cleanup rechecks the stored endpoint and leaves a replacement daemon running"
+			: "a launch orphaned by lock loss is closed after its malformed peer is repaired",
+		async (t) => {
+			const env = new Remote(await temp(t));
+			const original = runtime(t);
+			const root = await original.resolveRootId(1);
+			const { address: peer, marker } = await markerFixture(env, "malformed-peer", {
+				endpoint: env.endpoint,
+				leases: [{ id: "peer", expiresAt: Date.now() + 60_000 }],
+			});
+			await writeFile(peer.path, JSON.stringify({ ...marker, pendingApproval: { id: "bad" } }));
+			const inventory = join(env.directory, hash(env.id) + ".lock");
+			const rename = env.renameFile.bind(env);
+			let lost = false;
+			t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+				const [from, to] = args;
+				if (
+					!lost &&
+					to.startsWith(join(env.directory, root + ".")) &&
+					to.endsWith(".json") &&
+					!to.includes(".lock/")
+				) {
+					const pendingWrite: unknown = JSON.parse(await readFile(from, "utf8"));
+					if (adapter.isRecord(pendingWrite) && pendingWrite.endpoint === env.endpoint) {
+						lost = true;
+						// The host has launched, but another worker can now take inventory.
+						await rm(inventory, { recursive: true });
+					}
+				}
+				return rename(...args);
+			});
+			const args = { args: ["get", "title"] };
+			assert.match(plain(await original.executeBrowser(args, env.context)), /lock lease lost/u);
+			assert.equal(env.hostCloses, 0);
+			assert.equal((await liveMarker(env, root))?.hostSession, undefined);
+			const probe = await markerAddress(peer.machine, env.profileRoot, root, root, "reader");
+			const [orphan] = await pendingCleanupPeers(probe);
+			assert.ok(orphan, "Deferred orphan must remain discoverable by a fresh runtime.");
+			const launch = env.calls.find(({ argv }) => argv.includes("--profile"));
+			assert.ok(launch);
+			const host = argument(launch.argv, "--session");
+			const profileDir = argument(launch.argv, "--profile");
+			assert.equal(orphan.marker.hostSession, host);
+			assert.equal(orphan.marker.profileDir, profileDir);
+			assert.equal(orphan.marker.endpoint, env.endpoint);
+			assert.notEqual(orphan.marker.sessionName, root);
+
+			const retry = runtime(t, { mode: "auto-connect" });
+			success(await retry.executeBrowser(args, env.context));
+			assert.equal((await pendingCleanupPeers(probe)).length, 1);
+			assert.equal(env.hostCloses, 0);
+			await writeFile(peer.path, JSON.stringify({ ...marker, leases: [] }));
+			const port = join(profileDir, "DevToolsActivePort");
+			const replacementPort = "9889\n/devtools/browser/replacement";
+			if (replaced) {
+				env.cdpUrl = "ws://127.0.0.1:9889/devtools/browser/replacement";
+				await writeFile(port, replacementPort);
+			}
+			const beforeRetry = env.calls.length;
+			success(await retry.executeBrowser(args, env.context));
+			assert.ok(
+				env.calls
+					.slice(beforeRetry)
+					.some(({ argv }) => argv.includes(host) && argv.includes("cdp-url")),
+			);
+			assert.equal((await pendingCleanupPeers(probe)).length, 0);
+			assert.equal(env.hostCloses, replaced ? 0 : 1);
+			if (replaced) {
+				assert.equal(await readFile(port, "utf8"), replacementPort);
+			} else {
+				await assert.rejects(readFile(port), { code: "ENOENT" });
+			}
+		},
+	);
+}
+
 await test("a verified host ownership mismatch completes close without touching the successor", async (t) => {
 	const env = new Remote(await temp(t));
 	const r = runtime(t);
