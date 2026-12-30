@@ -403,6 +403,50 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
 	});
 
+	nodeIt("keeps attached screenshot selectors out of global short-option groups", () => {
+		for (const selector of ["-s#hero", "-s#panel", "-s#p"]) {
+			const parsed = parseArgv(["--json", "screenshot", selector, "out.png"]);
+			assert.equal(parsed.isInspection, false, selector);
+			assert.equal(parsed.bypassesSharedHost, false, selector);
+			assert.equal(parsed.bypassSignature, undefined, selector);
+			assert.equal(parsed.screenshotPath, "out.png", selector);
+			assert.equal(parsed.subcommand, "out.png", selector);
+		}
+		const trailingProvider = parseArgv([
+			"screenshot",
+			"-s#p",
+			"--provider",
+			"browserbase",
+			"out.png",
+		]);
+		assert.equal(trailingProvider.bypassSignature, "provider=browserbase");
+		assert.equal(trailingProvider.screenshotPath, "out.png");
+		const selectorOperand = parseArgv(["screenshot", "--selector", "-s#p", "out.png"]);
+		assert.equal(selectorOperand.bypassesSharedHost, false);
+		assert.equal(selectorOperand.screenshotPath, "out.png");
+	});
+
+	nodeIt("keeps attached short values scoped to their owning command", () => {
+		const depth = parseArgv(["snapshot", "-d3", "-d3h", "-d3p", "--delta"]);
+		assert.equal(depth.isInspection, false);
+		assert.equal(depth.bypassesSharedHost, false);
+		assert.equal(depth.snapshotUpdatesDelta, true);
+		assert.equal(parseArgv(["snapshot", "-d3", "-h"]).isInspection, true);
+		assert.equal(parseArgv(["diff", "snapshot", "-s#hero"]).isInspection, false);
+
+		const open = parseArgv(["open", "-s", "https://example.com"]);
+		assert.equal(open.command, "open");
+		assert.equal(open.subcommand, "https://example.com");
+		assert.equal(open.bypassesSharedHost, false);
+
+		const literal = parseArgv(["screenshot", "-s#hero", "--", "-s#panel", "out.png"]);
+		assert.equal(literal.subcommand, "-s#panel");
+		assert.equal(literal.screenshotPath, "out.png");
+		const session = parseArgv(["screenshot", "-s#hero", "--session", "-s#named", "out.png"]);
+		assert.equal(session.explicitSession, "-s#named");
+		assert.equal(session.screenshotPath, "out.png");
+	});
+
 	nodeIt("only consumes local option operands after their owning command", () => {
 		for (const flag of ["--filter", "--llms", "--selector", "-s", "--threshold", "--timeout"]) {
 			assert.equal(GLOBAL_VALUE_OPTIONS.has(flag), false, flag);

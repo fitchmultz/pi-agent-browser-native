@@ -69,6 +69,17 @@ const STATELESS_SUBCOMMANDS = new Map<string, ReadonlySet<string>>([
 	["auth", new Set(["list", "show", "save", "delete"])],
 	["state", new Set(["list", "show", "clean", "clear", "rename"])],
 ]);
+/** Short aliases for command-local values, without the leading dash. */
+const COMMAND_SHORT_VALUES: ReadonlyMap<string, string> = new Map([
+	["a11y", "s"],
+	["screenshot", "s"],
+	["scroll", "s"],
+	["snapshot", "ds"],
+	["diff snapshot", "bsd"],
+	["diff screenshot", "bost"],
+	["diff url", "sd"],
+	["wait", "ulftd"],
+]);
 
 export interface ParsedArgv {
 	readonly command: string | undefined;
@@ -347,6 +358,12 @@ function applyInlineOption(state: ScanState, token: OptionToken, raw: string): v
 	applyPositional(state, raw, token.index);
 }
 
+function commandShortValueAliases(state: Readonly<ScanState>): string {
+	const { command, subcommand } = state;
+	const key = command === "diff" ? `diff ${subcommand ?? ""}` : (command ?? "");
+	return COMMAND_SHORT_VALUES.get(key) ?? "";
+}
+
 function consumesCommandValue(state: Readonly<ScanState>, raw: string): boolean {
 	switch (raw) {
 		case "--filter":
@@ -357,16 +374,7 @@ function consumesCommandValue(state: Readonly<ScanState>, raw: string): boolean 
 			return state.command === "read";
 		case "--selector":
 		case "-s":
-			return (
-				state.command === "snapshot" ||
-				state.command === "screenshot" ||
-				state.command === "a11y" ||
-				state.command === "scroll" ||
-				(state.command === "diff" &&
-					(state.subcommand === "snapshot" ||
-						state.subcommand === "screenshot" ||
-						state.subcommand === "url"))
-			);
+			return commandShortValueAliases(state).includes("s");
 		case "--threshold":
 			return (
 				state.command === "screenshot" ||
@@ -529,19 +537,69 @@ function analyzeWaitRest(tokens: string[]) {
 	};
 }
 
-function scanArgvTokens(args: readonly string[], batchItem: boolean): ScanState {
-	const { tokens } = parseArgs({
+function tokenizeArgv(args: readonly string[]): ParsedToken[] {
+	return parseArgs({
 		args,
 		options: GLOBAL_PARSE_OPTIONS,
 		strict: false,
 		allowPositionals: true,
 		tokens: true,
-	});
+	}).tokens;
+}
+
+function isAttachedShortValue(arg: string, aliases: string): boolean {
+	return arg.length > 2 && arg.startsWith("-") && aliases.includes(arg.charAt(1));
+}
+
+function tokenizeCommandTail(
+	args: readonly string[],
+	start: number,
+	aliases: string,
+): ParsedToken[] {
+	// Mask only attached values so parseArgs cannot split their contents into global flags
+	// or consume the next token as an operand of a fabricated short option.
+	const tail = args
+		.slice(start)
+		.map((arg) => (isAttachedShortValue(arg, aliases) ? `--${arg}` : arg));
+	const tokens: ParsedToken[] = [];
+	for (const token of tokenizeArgv(tail)) {
+		const index = start + token.index;
+		const raw = args[index];
+		if (token.kind === "option" && raw !== tail[token.index]) {
+			continue;
+		}
+		if (token.kind === "option" && token.inlineValue === false) {
+			tokens.push({ ...token, index, value: args[index + 1] ?? token.value });
+		} else if (token.kind === "positional") {
+			tokens.push({ ...token, index, value: raw ?? token.value });
+		} else {
+			tokens.push({ ...token, index });
+		}
+	}
+	return tokens;
+}
+
+function scanArgvTokens(args: readonly string[], batchItem: boolean): ScanState {
+	let tokens = tokenizeArgv(args);
 	const state = createScanState();
+	let normalizedTail = false;
 	let consumedIndex: number | undefined;
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
-		if (!token || token.index === consumedIndex) {
+		if (!token) {
+			continue;
+		}
+		if (!normalizedTail && token.kind === "option") {
+			const aliases = commandShortValueAliases(state);
+			if (isAttachedShortValue(args[token.index] ?? "", aliases)) {
+				// Only reparse once the command (and any required subcommand) owns the flag.
+				tokens = tokenizeCommandTail(args, token.index, aliases);
+				normalizedTail = true;
+				i = -1;
+				continue;
+			}
+		}
+		if (token.index === consumedIndex) {
 			continue;
 		}
 		if (token.kind === "positional") {
