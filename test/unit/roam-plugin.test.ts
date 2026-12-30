@@ -12,19 +12,23 @@ import { promisify } from "node:util";
 import { createHost, defineFacet as hostFacet } from "@earendil-works/chord";
 import { HostProvider } from "@earendil-works/chord/react";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { ExecutionError, FileError } from "@earendil-works/pi-durable/env";
 import {
 	BACKGROUND_CONTEXT as context,
+	awaitWithContext,
 	collectedByKey,
 	collectedByPlugin,
 	contribute,
 	createLanguage,
 	defineFacet,
+	int,
 	type IdOf,
 	type InterfaceRef,
 	memoryLinkPair,
 	type PiRoamPrincipal,
 	type RefState,
 	Translations,
+	Session,
 	translationsFacet,
 	type Watchable,
 	type Writable,
@@ -69,6 +73,7 @@ import { createElement as h, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as durable from "../../dist/durable/index.js";
 import {
+	AgentBrowserId,
 	AgentBrowserKind as Kind,
 	BROWSER_SWITCHES,
 	DEFAULTS,
@@ -78,9 +83,10 @@ import {
 import { browserResult } from "../../src/env/browser-result.ts";
 import { parseArgv } from "../../src/portable/argv.ts";
 import { machineCapabilities } from "../../roam/machine.ts";
+import { agentBrowserPlugin } from "../../roam/plugin.ts";
 import server, { AgentBrowserStore } from "../../roam/server.ts";
 import * as ui from "../../roam/settings.tsx";
-import { forTranscript, searchAvailable } from "../../roam/worker.ts";
+import browserWorker, { forTranscript, searchAvailable } from "../../roam/worker.ts";
 import { installedTool } from "../../node_modules/@earendil-works/pi-roam/dist/plugins/harness/installed-tool.js";
 import {
 	heldStoreOf,
@@ -122,10 +128,13 @@ await test(
 await test("Roam plugin declares an independent package and seeded browser contract", async () => {
 	const manifest: unknown = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));
 	const pkg: unknown = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-	assert.ok(durable.isRecord(manifest) && durable.isRecord(pkg));
+	const parentPkg: unknown = JSON.parse(await readFile(join(root, "../package.json"), "utf8"));
+	assert.ok(durable.isRecord(manifest) && durable.isRecord(pkg) && durable.isRecord(parentPkg));
 	assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
 	assert.equal(manifest.name, name);
-	assert.equal(typeof manifest.version, "string");
+	assert.equal(manifest.version, pkg.version);
+	assert.equal(manifest.version, parentPkg.version);
+	assert.deepEqual(manifest.requires, ["pi.harness", "pi.environments"]);
 	assert.equal(pkg.name, "pi-agent-browser-native-roam");
 	assert.equal(pkg.private, true);
 	assert.equal(pkg.type, "module");
@@ -164,6 +173,39 @@ async function world(t: TestContext) {
 	t.after(() => store.release());
 	return { n, workspace, store };
 }
+
+await test("cancelled settings removal leaves the row for the thing's deleted hook", async (t) => {
+	const Rows = agentBrowserPlugin.local("test-count", {
+		version: 1,
+		params: { thing: AgentBrowserId },
+		members: { count: int() },
+	});
+	const watcher = defineFacet((host) => {
+		host.serve(Rows, ({ thing }, self) => ({
+			count: self.count(self.get(AgentBrowserStore, {}).settings.ofBrowser, { thing }),
+		}));
+	});
+	const n = await kit.kindServer({ name, root, server }, Kind, context, [
+		{ name: "test.count", facet: watcher },
+	]);
+	t.after(() => n.close());
+	const workspace = await n.workspace(session);
+	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
+	await n.host.root(async (ctx) => {
+		const rows = await ctx.get(Rows, { thing });
+		const store = await ctx.get(AgentBrowserStore, {});
+		await until(rows.count, (count) => count === 1, kit.within("initial settings row", ctx));
+		const abort = withAbortSignal(AbortSignal.abort(), ctx);
+		await assert.rejects(store.remove({ thing }, abort));
+		const deleted = until(
+			rows.count,
+			(count) => count === 0,
+			kit.within("deleted settings row", ctx),
+		);
+		await n.things.remove({ workspace, thing }, ctx);
+		await deleted;
+	}, context);
+});
 
 await test("one SQLite row per browser, concurrent edits merge, and viewers cannot change settings", async (t) => {
 	const { n, workspace, store } = await world(t);
@@ -236,6 +278,38 @@ await test("the commit checks current policy before initial writes, switch chang
 	}
 });
 
+await test("no-op and undefined settings edits leave the stored row untouched", async (t) => {
+	const { n, workspace, store } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
+	const read = async () => (await store.settings.ofBrowser.page({ thing }, 1, context)).items;
+	assert.deepEqual(await read(), [DEFAULTS]);
+	const change = { sharedProfile: "Team", searchProvider: "off" } as const;
+	const commits = n.count("chord.store.commits");
+	await store.setSettings({ thing, change }, context);
+	assert.equal(n.count("chord.store.commits"), commits + 1);
+	const statements = n.count("chord.store.statements");
+	await store.setSettings(
+		{ thing, change: { sharedProfile: " Team ", searchProvider: "off" } },
+		context,
+	);
+	// An untyped caller can still send explicit undefined values.
+	await Reflect.apply(store.setSettings, store, [
+		{
+			thing,
+			change: { defaultMode: undefined, sharedProfile: undefined, searchProvider: undefined },
+		},
+		context,
+	]);
+	await store.set({ thing, input: { ...DEFAULTS, ...change } }, context);
+	assert.equal(n.count("chord.store.statements"), statements);
+	assert.deepEqual(await read(), [{ ...DEFAULTS, ...change }]);
+	assert.deepEqual(
+		await store.switchTool({ thing, change: { tool: "web_search", on: true } }, context),
+		[],
+	);
+	assert.deepEqual(await read(), [{ ...DEFAULTS, sharedProfile: "Team" }]);
+});
+
 const loopback = "http://127.0.0.1:9888/json/";
 const endpoint = "ws://127.0.0.1:9888/devtools/browser/fixture";
 
@@ -246,6 +320,21 @@ function machines(dir = "") {
 	const tabs = new Set<string>();
 	const cleanup: string[] = [];
 	function browserReply(argv: readonly string[]) {
+		if (argv.includes("batch")) {
+			const steps: unknown = JSON.parse(argv.at(-1) ?? "null");
+			if (Array.isArray(steps)) {
+				return steps.map((command: unknown) => ({
+					command,
+					success: true,
+					data: {
+						path:
+							Array.isArray(command) && typeof command.at(-1) === "string"
+								? String(command.at(-1))
+								: undefined,
+					},
+				}));
+			}
+		}
 		if (argv.includes("click")) {
 			return { confirmation_required: true, confirmation_id: "approval-3", action: "click" };
 		}
@@ -349,6 +438,8 @@ type MachineControl = {
 	readonly name: Writable<string>;
 	readonly status: Writable<"ready" | "unavailable">;
 	readonly state: Writable<RefState>;
+	readonly locations: Writable<OpenHarness["locations"]["value"]>;
+	readonly env: sdk.NodeExecutionEnv;
 	readonly watched: {
 		readonly name: Watchable<string>;
 		readonly status: Watchable<"ready" | "unavailable">;
@@ -375,7 +466,13 @@ async function packagedBrowser(t: TestContext) {
 	return { packageDir, plugin, dir, config };
 }
 
-async function loadedWorker(t: TestContext) {
+async function loadedWorker(
+	t: TestContext,
+	resolveEnv?: (
+		env: sdk.NodeExecutionEnv,
+		...args: Parameters<OpenHarness["env"]>
+	) => ReturnType<OpenHarness["env"]>,
+) {
 	const { plugin, dir, config } = await packagedBrowser(t);
 	const machine = machines(dir);
 	let machineControl: MachineControl | undefined;
@@ -388,21 +485,23 @@ async function loadedWorker(t: TestContext) {
 			const machineName = self.writable("Local");
 			const machineStatus = self.writable<"ready" | "unavailable">("ready");
 			const machineRefState = self.writable<RefState>({ kind: "live" });
-			machineControl = {
-				name: machineName,
-				status: machineStatus,
-				state: machineRefState,
-				watched: {
-					name: self.derive([machineName], ([value]) => value),
-					status: self.derive([machineStatus], ([value]) => value),
-				},
-			};
 			const locationValues = self.writable<OpenHarness["locations"]["value"]>({
 				[kit.ROOT_CONVERSATION]: {
 					machine: kit.ids.thing("local", Machine),
 					folder: kit.ids.folder(dir),
 				},
 			});
+			machineControl = {
+				name: machineName,
+				status: machineStatus,
+				state: machineRefState,
+				locations: locationValues,
+				env,
+				watched: {
+					name: self.derive([machineName], ([value]) => value),
+					status: self.derive([machineStatus], ([value]) => value),
+				},
+			};
 			const locations = self.derive([locationValues], ([value]) => value);
 			self.contribute(SessionHarness, {
 				get durable(): OpenHarness["durable"] {
@@ -418,7 +517,7 @@ async function loadedWorker(t: TestContext) {
 				objects: undefined,
 				location: async () => undefined,
 				locations,
-				env: async () => env,
+				env: async (at, ctx) => (resolveEnv === undefined ? env : resolveEnv(env, at, ctx)),
 				ready: async () => {},
 				submit: () => unusedHarnessField(),
 			} satisfies OpenHarness);
@@ -511,6 +610,47 @@ await test("the session offers one script-only browser on its first request and 
 			assert.deepEqual(names(agent.callable), ["agent_browser", "agent_browser_web_search"]);
 			const holding = (await worker.host.registry(HeldThings, context)).value;
 			assert.ok(holding && open.objects);
+			const declaration = (await worker.host.registry(KindTools, context)).value.get(
+				Kind.name,
+			)?.value;
+			assert.ok(declaration);
+			const tools = { tools: declaration.tools(open.objects) };
+			assert.deepEqual(kit.toolNames(tools), ["config", "configure", "switch"]);
+			const activeSession = (await worker.host.registry(sdk.WorkerRuntime, context)).value.session;
+			const things = await kit.thingsStore(host.host, context);
+			const { person } = await kit.owner(host, context);
+			const by = { kind: "person", person } as const;
+			const thing = await things.make(
+				{
+					workspace: activeSession,
+					name: "Test browser",
+					kind: Kind.name,
+					input: DEFAULTS,
+					by,
+				},
+				context,
+			);
+			await things.setRole(
+				{
+					workspace: activeSession,
+					thing,
+					party: { kind: "agent", session: activeSession },
+					role: "admin",
+					by,
+					source: by,
+				},
+				context,
+			);
+			const chordContext = sdk.withChordHost(worker.host, context);
+			const run = async (tool: string, args: object = {}): Promise<unknown> =>
+				JSON.parse(await kit.runTool(tools, tool, { thing, ...args }, chordContext));
+			assert.deepEqual(await run("config"), DEFAULTS);
+			assert.deepEqual(
+				await run("configure", { change: { sharedProfile: " Test", searchProvider: "off" } }),
+				{ thing },
+			);
+			assert.deepEqual(await run("switch", { change: { tool: "web_search", on: true } }), []);
+			assert.deepEqual(await run("config"), { ...DEFAULTS, sharedProfile: "Test" });
 			// End the real session pair, not just an individual browser grant.
 			holding.agent.release();
 			await nextTurn();
@@ -541,6 +681,88 @@ type MachineHarness = (
 
 function machinePart(value: unknown): value is MachineHarness {
 	return typeof value === "function";
+}
+
+function followPart(give: () => HarnessPart, onGive: (part: HarnessPart) => void) {
+	let stop: (() => void) | undefined;
+	const refresh = () => {
+		const part = give();
+		const before = stop;
+		stop = part.again?.(refresh);
+		before?.();
+		onGive(part);
+	};
+	refresh();
+	return () => stop?.();
+}
+
+for (const starts of [false, true]) {
+	await test(`the worker releases its end callback after ${starts ? "normal disposal" : "failed initialization"}`, async () => {
+		const host = createHost({
+			address: Session({ session }),
+			principal: { kind: "worker", session } as const,
+			onError: () => {},
+		});
+		const ended = new Set<Parameters<sdk.WorkerRuntime["atEnd"]>[0]>();
+		const registered = Promise.withResolvers<undefined>();
+		const unregistered = Promise.withResolvers<undefined>();
+		const runtimeStub = defineFacet((registries) => {
+			registries.serve(sdk.WorkerRuntime, {
+				compose: () => ({
+					session: starts ? session : kit.ids.session(""),
+					get host(): never {
+						return unusedHarnessField();
+					},
+					get store(): never {
+						return unusedHarnessField();
+					},
+					get images(): never {
+						return unusedHarnessField();
+					},
+					dir: "",
+					idleMs: 0,
+					codemode: { worker: undefined },
+					ending: false,
+					close: () => {},
+					end: () => {},
+					atEnd: (step) => {
+						ended.add(step);
+						registered.resolve(undefined);
+						return () => {
+							ended.delete(step);
+							unregistered.resolve(undefined);
+						};
+					},
+				}),
+			});
+			registries.serve(MachineProcesses, { compose: () => machines().processes });
+			registries.serve(MachineFetches, { compose: () => machines().fetches });
+			registries.serve(SessionHarness, { compose: () => undefined });
+			registries.serve(ThingHarnessParts, { compose: () => new Map() });
+			registries.serve(InterfaceHarnessParts, { compose: () => new Map() });
+			registries.serve(KindTools, { compose: () => new Map() });
+		});
+		try {
+			type WorkerPrincipal = Extract<PiRoamPrincipal, { kind: "worker" }>;
+			await host.load(
+				[
+					{ name: "test.runtime", facet: hostFacet<WorkerPrincipal>(runtimeStub.setup) },
+					{ name, facet: hostFacet<WorkerPrincipal>(browserWorker.setup) },
+				],
+				context,
+			);
+			const deadline = kit.within("browser worker lifecycle", context);
+			await awaitWithContext(registered.promise, deadline);
+			if (starts) {
+				assert.equal(ended.size, 1);
+				await host.close(context);
+			}
+			await awaitWithContext(unregistered.promise, deadline);
+			assert.equal(ended.size, 0);
+		} finally {
+			await host.close(context);
+		}
+	});
 }
 
 async function invoke(
@@ -675,6 +897,9 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			process.env.EXA_API_KEY = "fixture";
 			await disconnected.ready?.(ctx);
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			assert.deepEqual(kit.toolNames(part([], objects)), []);
+			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
+			await give().ready?.(ctx);
 			initial = give();
 			await assertMatchesDurableTools(initial, session);
 			const stdin = "document.title";
@@ -733,6 +958,26 @@ await test("real worker facet follows live switches, routes Durable calls to the
 				[{ type: "image", data: png, mimeType: "image/png" }],
 				relative.output,
 			);
+			await writeFile(join(project, "second.png"), Buffer.from(png, "base64"));
+			const batch = [
+				"batch",
+				JSON.stringify([
+					["screenshot", "page.png"],
+					["screenshot", "second.png"],
+				]),
+			];
+			const images = await invoke(
+				initial,
+				dir,
+				"codemode",
+				{
+					code: `const result = await tools.agent_browser({ args: ${JSON.stringify(batch)} });
+					for (const block of result.images) image(block);
+					return result.images.length;`,
+				},
+				project,
+			);
+			assert.deepEqual(images.images, [relative.images[0], relative.images[0]], images.output);
 			const moved = { file, remote: true };
 			const image = await invoke(initial, dir, "codemode", screenshot(shot), dir, moved);
 			assert.equal(image.id, first.id);
@@ -866,6 +1111,36 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			assert.deepEqual(kit.toolNames(give()), []);
 			await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
 			const before = give();
+			const overrideWorkspace = await n.workspace(session);
+			const override = await n.thingIn(overrideWorkspace, "Nearest", {
+				...DEFAULTS,
+				sharedProfile: "nearest",
+			});
+			await n.holding(
+				{ kind: "worker", session },
+				overrideWorkspace,
+				override,
+				async (overrideRef) => {
+					const switched = part(
+						[
+							held,
+							{
+								...held,
+								workspace: overrideWorkspace,
+								thing: override,
+								ref: overrideRef,
+								granted: overrideRef.granted,
+							},
+						],
+						objects,
+					);
+					assert.deepEqual(kit.toolNames(switched), ["agent_browser"]);
+					await assert.rejects(
+						kit.runTool(before, "agent_browser", {}, ctx),
+						/settings no longer apply/u,
+					);
+				},
+			);
 			assert.deepEqual(kit.toolNames(part([], objects)), []);
 			await kit.refused(kit.runTool(before, "agent_browser", {}, ctx));
 			const granted = give();
@@ -880,6 +1155,121 @@ await test("real worker facet follows live switches, routes Durable calls to the
 	assert.deepEqual(worker.errors, []);
 	assert.ok(machine.cleanup.slice(beforeClosing).includes(loopback + "close/target"));
 	assert.ok(machine.calls.some((argv) => argv.includes("close")));
+});
+
+await test("search rechecks settings after machine configuration and only reads secret stdout", async (t) => {
+	const { n, workspace, store } = await world(t);
+	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
+	const { start, dir, config, machine } = await loadedWorker(t);
+	const fetch = t.mock.method(machine.fetches, "fetch");
+	const worker = await start();
+	t.after(() => worker.close(context));
+	const entry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
+		Kind.name,
+	)?.value;
+	assert.ok(entry && browserPart(entry.part));
+	const part = entry.part;
+	await n.holding({ kind: "worker", session }, workspace, thing, async (ref, ctx) => {
+		const here = await ctx.get(Workspace, { workspace });
+		const objects = {
+			here,
+			get agent(): never {
+				return unusedHarnessField();
+			},
+			given: async () => unusedHarnessField(),
+		};
+		const held = {
+			thing,
+			workspace,
+			ref,
+			depth: 0,
+			kind: Kind.name,
+			implements: AgentTools.name,
+			granted: ref.granted,
+		};
+		const give = () => part([held], objects);
+		await give().ready?.(ctx);
+		const read = withTicks(ref, "use");
+		assert.ok(read);
+		const env = new sdk.NodeExecutionEnv({ cwd: dir });
+		const query = { query: "fixture" };
+		const run = () => invoke(give(), env, "agent_browser_web_search", query);
+		const entered = Promise.withResolvers<undefined>();
+		const release = Promise.withResolvers<undefined>();
+		const readTextFile = env.readTextFile.bind(env);
+		const gating = t.mock.method(
+			env,
+			"readTextFile",
+			async (...[path, callContext]: Parameters<typeof env.readTextFile>) => {
+				if (path === config) {
+					entered.resolve(undefined);
+					await release.promise;
+				}
+				return readTextFile(path, callContext);
+			},
+		);
+		await writeFile(config, JSON.stringify({ webSearch: { exaApiKey: "!fixture" } }));
+		const inFlight = run();
+		try {
+			await awaitWithContext(entered.promise, kit.within("remote config setup", ctx));
+			await store.setSettings({ thing, change: { searchProvider: "off" } }, ctx);
+			await until(
+				read.searchProvider,
+				(provider) => provider === "off",
+				kit.within("search disabled", ctx),
+			);
+		} finally {
+			release.resolve(undefined);
+		}
+		assert.match((await inFlight).output, /tool is no longer available/u);
+		assert.deepEqual(machine.requests, []);
+		assert.equal(fetch.mock.callCount(), 1, "search must not allocate a cleanup fetcher");
+		gating.mock.restore();
+		await store.setSettings({ thing, change: { searchProvider: "auto" } }, ctx);
+		await until(
+			read.searchProvider,
+			(provider) => provider === "auto",
+			kit.within("search restored", ctx),
+		);
+		delete process.env.EXA_API_KEY;
+		await give().ready?.(ctx);
+		for (const outcome of ["timeout", "aborted", "empty", "stdout"] as const) {
+			const command = t.mock.method(
+				env,
+				"exec",
+				async (...[_command, options, callContext]: Parameters<typeof env.exec>) => {
+					assert.equal(options?.timeout, 10);
+					if (outcome === "timeout" || outcome === "aborted") {
+						return {
+							ok: false,
+							error: new ExecutionError(outcome, "private command detail"),
+						} as const;
+					}
+					assert.ok(options.onOutput);
+					Reflect.apply(options.onOutput, undefined, ["unattributed", callContext]);
+					options.onOutput("private stderr", callContext, { stream: "stderr" });
+					if (outcome === "stdout") {
+						options.onOutput("  fixture\n", callContext, { stream: "stdout" });
+					}
+					return { ok: true, value: { exitCode: 0 } } as const;
+				},
+			);
+			try {
+				const result = await run();
+				assert.equal(command.mock.callCount(), 1);
+				assert.doesNotMatch(result.output, /unattributed|private stderr|private command detail/u);
+				if (outcome === "stdout") {
+					assert.match(result.output, /Search fixture/u);
+					assert.equal(machine.requests.length, 1);
+				} else {
+					assert.match(result.output, /secret command/u);
+					assert.deepEqual(machine.requests, []);
+				}
+			} finally {
+				command.mock.restore();
+			}
+		}
+	});
 });
 
 await test("settled nested browser approval keeps its pending approval card", async (t) => {
@@ -1018,10 +1408,16 @@ await test("failed browser spills keep fallback text and in-budget structured da
 	});
 });
 
-await test("machine readiness toggles web search across disconnect and reconnect", async (t) => {
-	const { n, workspace } = await world(t);
+await test("search probes follow relevant revisions and stop with their harness give", async (t) => {
+	const { n, workspace, store } = await world(t);
 	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
-	const { start, control } = await loadedWorker(t);
+	let resolved = 0;
+	let pause: ((signal: AbortSignal) => Promise<sdk.ExecutionEnv | undefined>) | undefined;
+	const { start, control } = await loadedWorker(t, async (env, _at, ctx) => {
+		resolved++;
+		assert.ok(ctx.abortSignal);
+		return pause === undefined ? env : pause(ctx.abortSignal);
+	});
 	const worker = await start();
 	t.after(() => worker.close(context));
 	const kindEntry = (await worker.host.registry(ThingHarnessParts, context)).value.get(
@@ -1081,44 +1477,89 @@ await test("machine readiness toggles web search across disconnect and reconnect
 			} satisfies InterfaceRef<typeof Machine>,
 		} satisfies InterfaceHeld<typeof Machine>;
 		const give = () => browserHarness([held], objects);
-		const publishMachines = () => machineHarness([heldMachine], objects);
+		let heldMachines = [heldMachine];
+		const publishMachines = () => machineHarness(heldMachines, objects);
 		const stops = new Set<() => void>();
-		const watch = (result: HarnessPart, resolve: () => void) => {
-			assert.ok(result.again);
-			stops.add(result.again(resolve));
-		};
+		let latest: HarnessPart = {};
+		let observed = Promise.withResolvers<undefined>();
 		const waitForTools = async (count: number) => {
-			for (let attempt = 0; attempt < 50 && kit.toolNames(give()).length !== count; attempt++) {
-				await delay(5);
+			const deadline = kit.within(`browser exposes ${count} tools`, ctx);
+			while (kit.toolNames(latest).length !== count) {
+				await awaitWithContext(observed.promise, deadline);
 			}
 		};
 		try {
-			let machineResult = publishMachines();
-			let machineDone = Promise.withResolvers<boolean>();
-			watch(machineResult, () => machineDone.resolve(true));
-			const part = give();
-			await part.ready?.(ctx);
-			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
-			const browserDone = Promise.withResolvers<boolean>();
-			watch(part, () => browserDone.resolve(true));
-
-			signals.status.set("unavailable");
-			await machineDone.promise;
-			machineResult = publishMachines();
-			await browserDone.promise;
-			await waitForTools(1);
-			assert.deepEqual(kit.toolNames(give()), ["agent_browser"]);
-
-			machineDone = Promise.withResolvers<boolean>();
-			watch(machineResult, () => machineDone.resolve(true));
-			const reconnectDone = Promise.withResolvers<boolean>();
-			watch(give(), () => reconnectDone.resolve(true));
-			signals.status.set("ready");
-			await machineDone.promise;
-			publishMachines();
-			await reconnectDone.promise;
+			stops.add(followPart(publishMachines, () => {}));
+			const stopBrowser = followPart(give, (part) => {
+				latest = part;
+				observed.resolve(undefined);
+				observed = Promise.withResolvers<undefined>();
+			});
+			stops.add(stopBrowser);
 			await waitForTools(2);
-			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
+			const first = resolved;
+			const duplicate = kit.ids.conversation("duplicate");
+			signals.locations.set({
+				...signals.locations.value,
+				[duplicate]: {
+					machine: machineThing,
+					folder: kit.ids.folder(signals.env.cwd),
+				},
+			});
+			const other = { ...heldMachine, thing: kit.ids.thing("unrelated", Machine) };
+			heldMachines = [heldMachine, other];
+			publishMachines();
+			const refreshed = observed.promise;
+			await store.setSettings(
+				{ thing, change: { defaultMode: "ephemeral", sharedProfile: "Team" } },
+				ctx,
+			);
+			await awaitWithContext(refreshed, kit.within("refresh-only settings", ctx));
+			assert.equal(resolved, first);
+			heldMachines = [heldMachine];
+			signals.status.set("unavailable");
+			await waitForTools(1);
+			signals.status.set("ready");
+			await waitForTools(2);
+			assert.deepEqual(kit.toolNames(latest), ["agent_browser", "agent_browser_web_search"]);
+			const entered = Promise.withResolvers<AbortSignal>();
+			const result = Promise.withResolvers<sdk.ExecutionEnv | undefined>();
+			pause = (signal) => {
+				entered.resolve(signal);
+				return result.promise;
+			};
+			signals.locations.set({
+				[kit.ROOT_CONVERSATION]: {
+					machine: machineThing,
+					folder: kit.ids.folder(join(signals.env.cwd, "changed")),
+				},
+			});
+			const pending = await awaitWithContext(
+				entered.promise,
+				kit.within("moved location probe", ctx),
+			);
+			assert.deepEqual(kit.toolNames(latest), ["agent_browser"]);
+			const cancelled = new AbortController();
+			const readiness = latest.ready?.(withAbortSignal(cancelled.signal, ctx));
+			assert.ok(readiness);
+			cancelled.abort();
+			await assert.rejects(readiness);
+			assert.equal(pending.aborted, false);
+			const next = Promise.withResolvers<AbortSignal>();
+			pause = (signal) => {
+				next.resolve(signal);
+				return new Promise(() => {});
+			};
+			await store.setSettings({ thing, change: { searchProvider: "exa" } }, ctx);
+			const superseding = await awaitWithContext(
+				next.promise,
+				kit.within("provider change probe", ctx),
+			);
+			assert.equal(pending.aborted, true);
+			result.resolve(signals.env);
+			assert.deepEqual(kit.toolNames(latest), ["agent_browser"]);
+			stopBrowser();
+			assert.equal(superseding.aborted, true);
 		} finally {
 			for (const stop of stops) {
 				stop();
@@ -1158,6 +1599,95 @@ await test("provider discovery skips offline machines and isolates remote enviro
 	);
 });
 
+await test("provider discovery uses HOME or an explicit config when the machine cannot expand tilde", async (t) => {
+	const dir = await fixture(t);
+	const home = join(dir, "home");
+	const homeConfig = join(home, ".pi", "config", "pi-agent-browser-native");
+	const explicitConfig = join(dir, "search.json");
+	const providerConfig = JSON.stringify({ webSearch: { exaApiKey: "fixture" } });
+	await mkdir(homeConfig, { recursive: true });
+	await writeFile(join(homeConfig, "config.json"), providerConfig);
+	await writeFile(explicitConfig, providerConfig);
+
+	const at = { machine: kit.ids.thing("remote", Machine), folder: kit.ids.folder(dir) };
+	const runtime = durable.createEnvBrowserRuntime({ sessionId: session });
+	t.after(() => runtime.dispose());
+	for (const [envVars, expected] of [
+		[{}, false],
+		[{ HOME: home }, true],
+		[{ PI_AGENT_BROWSER_CONFIG: explicitConfig }, true],
+	] as const) {
+		const env = Object.assign(new Remote({ cwd: dir }), { env: envVars });
+		const absolutePath = env.absolutePath.bind(env);
+		t.mock.method(
+			env,
+			"absolutePath",
+			async (...[path, ctx]: Parameters<typeof env.absolutePath>) =>
+				path === "~"
+					? { ok: false, error: new FileError("not_supported", "Cannot expand tilde") }
+					: absolutePath(path, ctx),
+		);
+		assert.equal(await searchAvailable(runtime, [at], async () => env, context), expected);
+	}
+});
+
+await test("provider discovery cancels losing locations and preserves caller aborts", async () => {
+	const env = new Remote({ cwd: "/" });
+	const slow = { machine: kit.ids.thing("slow", Machine), folder: kit.ids.folder("/slow") };
+	const fast = { machine: kit.ids.thing("fast", Machine), folder: kit.ids.folder("/fast") };
+	const pending = Promise.withResolvers<boolean>();
+	const entered = Promise.withResolvers<AbortSignal>();
+	const runtime = {
+		hasWebSearchProvider: async (
+			_env: unknown,
+			cwd: string,
+			_caps: unknown,
+			ctx?: durable.DurableContext,
+		) => {
+			if (cwd === fast.folder) {
+				// Both machine probes must be running before either can complete.
+				await entered.promise;
+				return true;
+			}
+			assert.ok(ctx?.abortSignal);
+			entered.resolve(ctx.abortSignal);
+			return pending.promise;
+		},
+	};
+	const limit = kit.within("parallel discovery", context);
+	assert.equal(await searchAvailable(runtime, [slow, fast], async () => env, limit), true);
+	assert.equal((await entered.promise).aborted, true);
+	pending.resolve(false);
+
+	const waiting = Promise.withResolvers<undefined>();
+	const finish = Promise.withResolvers<boolean>();
+	const failed = searchAvailable(
+		{
+			hasWebSearchProvider: async () => {
+				waiting.resolve(undefined);
+				return finish.promise;
+			},
+		},
+		[fast],
+		async () => env,
+		limit,
+	);
+	await awaitWithContext(waiting.promise, limit);
+	finish.resolve(false);
+	assert.equal(await failed, false);
+
+	const abort = new AbortController();
+	const cancelled = searchAvailable(
+		runtime,
+		[slow],
+		() => new Promise(() => {}),
+		withAbortSignal(abort.signal, context),
+	);
+	const reason = new Error("caller cancelled");
+	abort.abort(reason);
+	await assert.rejects(cancelled, (error) => error === reason);
+});
+
 await test("the machine bridge decodes split output, closes stdin, and binds cleanup separately", async (t) => {
 	const dir = await fixture(t);
 	const env = new sdk.NodeExecutionEnv({ cwd: dir });
@@ -1193,7 +1723,7 @@ await test("the machine bridge decodes split output, closes stdin, and binds cle
 	assert.ok(caps.processRunner?.supportsStdin === true && caps.fetcher && caps.cleanupFetcher);
 	const options = {
 		argv: ["agent-browser", "batch"],
-		cwd: dir,
+		cwd: "",
 		stdin: "[]",
 		timeoutMs: 1000,
 		signal: signal.signal,
@@ -1230,6 +1760,65 @@ await test("the machine bridge decodes split output, closes stdin, and binds cle
 	await assert.rejects(caps.fetcher(url), { name: "AbortError" });
 	assert.equal((await caps.cleanupFetcher(url)).ok, true);
 	assert.deepEqual(contexts, [caller, caller, context]);
+});
+
+await test("the machine bridge tolerates missing home and reports startup, write, and connection failures", async (t) => {
+	const dir = await fixture(t);
+	const env = new Remote({ cwd: dir });
+	t.mock.method(env, "absolutePath", async () => ({ ok: false, error: new Error("no home") }));
+	const options = { argv: ["agent-browser", "snapshot"], cwd: dir, stdin: "[]", timeoutMs: 1000 };
+	const exited = Promise.withResolvers<number>();
+	let closed = 0;
+	const normal = {
+		write: () => {},
+		closeStdin: () => {},
+		close: () => {
+			closed++;
+		},
+		exited: Promise.resolve(0),
+	};
+	const starters: MachineProcessStarter["start"][] = [
+		async () => {
+			throw new Error("could not spawn");
+		},
+		async () => ({
+			...normal,
+			exited: exited.promise,
+			write: () => {
+				throw new Error("stdin was closed");
+			},
+			close: () => {
+				closed++;
+				exited.reject(new Error("connection closed"));
+			},
+		}),
+		async () => ({
+			...normal,
+			// oxlint-disable-next-line typescript/prefer-promise-reject-errors -- exercise a non-Error transport rejection
+			exited: Promise.reject("transport gone"),
+		}),
+		async () => normal,
+	];
+	for (const [index, spawnError] of [
+		"could not spawn",
+		"stdin was closed",
+		"The browser process connection was lost.",
+		undefined,
+	].entries()) {
+		const start = starters[index];
+		assert.ok(start);
+		const capabilities = await machineCapabilities(env, context, { start }, machines().fetches);
+		assert.equal("homeDir" in capabilities, false);
+		assert.ok(capabilities.processRunner);
+		const result = await capabilities.processRunner.run(
+			env,
+			{ ...options, timeoutMs: index === 3 ? Number.NaN : options.timeoutMs },
+			context,
+		);
+		assert.equal(result.spawnError, spawnError);
+		assert.equal(result.exitCode, index === 3 ? 0 : null);
+	}
+	assert.equal(closed, 2);
 });
 
 for (const reason of ["abort", "context cancellation", "timeout"]) {

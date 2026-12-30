@@ -75,7 +75,11 @@ function migrateStoredInput(old: JsonValue, from: number): StoredInput {
 			"fitchmultz.agent-browser.settings.input: version 1 value has an unsupported shape",
 		);
 	}
-	return { ...old, sharedProfile: profileName(old.sharedProfile) };
+	return {
+		...old,
+		disabled: BROWSER_SWITCHES.filter((name) => old.disabled.includes(name)),
+		sharedProfile: profileName(old.sharedProfile),
+	};
 }
 
 const RowsV1Legacy = agentBrowserPlugin.table("settings", {
@@ -107,6 +111,16 @@ export const AgentBrowserStore = agentBrowserPlugin.local("store", {
 	},
 });
 
+function sameInput(from: BrowserInput, to: BrowserInput): boolean {
+	return (
+		from.defaultMode === to.defaultMode &&
+		from.sharedProfile === to.sharedProfile &&
+		from.searchProvider === to.searchProvider &&
+		from.disabled.length === to.disabled.length &&
+		from.disabled.every((name, index) => name === to.disabled[index])
+	);
+}
+
 export default defineFacet((host) => {
 	host.serve(AgentBrowserStore, (_params, self) => {
 		// pi-roam's things-host test runtime omits store; keep this lookup optional.
@@ -128,7 +142,8 @@ export default defineFacet((host) => {
 			ctx: Context,
 			change: (from: BrowserInput) => BrowserInput,
 		) {
-			const from = (await tx.get(rows, { thing }))?.input ?? DEFAULTS;
+			const existing = await tx.get(rows, { thing });
+			const from = existing?.input ?? DEFAULTS;
 			const next = change(from);
 			const to = { ...next, sharedProfile: profileName(next.sharedProfile) };
 			tx.check(() =>
@@ -140,7 +155,9 @@ export default defineFacet((host) => {
 					ctx,
 				),
 			);
-			tx.put(rows, { thing, input: to });
+			if (existing === undefined || !sameInput(from, to)) {
+				tx.put(rows, { thing, input: to });
+			}
 			return to;
 		}
 		return {
@@ -173,11 +190,18 @@ export default defineFacet((host) => {
 				}, ctx),
 			setSettings: ({ thing, change }, ctx) =>
 				self.tx(async (tx) => {
-					await update(tx, thing, ctx, (from) => ({ ...from, ...change }));
+					const { defaultMode, sharedProfile, searchProvider } = change;
+					await update(tx, thing, ctx, (from) => ({
+						...from,
+						...(defaultMode === undefined ? {} : { defaultMode }),
+						...(sharedProfile === undefined ? {} : { sharedProfile }),
+						...(searchProvider === undefined ? {} : { searchProvider }),
+					}));
 					return null;
 				}, ctx),
 			remove: ({ thing }, ctx) =>
 				self.tx(async (tx) => {
+					ctx.abortSignal?.throwIfAborted();
 					tx.delete(rows, { thing });
 					return null;
 				}, ctx),

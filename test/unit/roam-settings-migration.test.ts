@@ -157,7 +157,7 @@ async function seededServer(
 		{ plugins: [ROAM_ROOT], dataDir, recording: "none" },
 		context,
 	);
-	return { server, sqlitePath };
+	return { server, sqlitePath, dataDir };
 }
 
 type RecordedTable = NonNullable<ReturnType<ChordStore["table"]>>;
@@ -183,17 +183,22 @@ async function readSettings(host: Awaited<ReturnType<typeof kit.testServer>>["ho
 }
 
 await test("legacy v1 settings migrate to v2 and keep settings usable", async (t) => {
-	const { server, sqlitePath } = await seededServer(t, LEGACY_PATTERN, LEGACY_FINGERPRINT, {
-		...DEFAULTS,
-		disabled: ["web_search"],
-		defaultMode: "ephemeral",
-		sharedProfile: "  legacy-profile  ",
-		searchProvider: "brave",
-	});
+	const { server, sqlitePath, dataDir } = await seededServer(
+		t,
+		LEGACY_PATTERN,
+		LEGACY_FINGERPRINT,
+		{
+			...DEFAULTS,
+			disabled: ["manage", "web_search", "manage", "browser"],
+			defaultMode: "ephemeral",
+			sharedProfile: "  legacy-profile  ",
+			searchProvider: "brave",
+		},
+	);
 	try {
 		assert.deepEqual(server.errors, []);
 		assert.deepEqual(await readSettings(server.host), {
-			disabled: ["web_search"],
+			disabled: ["browser", "web_search", "manage"],
 			defaultMode: "ephemeral",
 			sharedProfile: "legacy-profile",
 			searchProvider: "brave",
@@ -216,6 +221,21 @@ await test("legacy v1 settings migrate to v2 and keep settings usable", async (t
 		assert.equal(recorded.version, 2);
 		assert.equal(recorded.state, "ready");
 		assert.equal(recorded.fingerprint, MIGRATED_FINGERPRINT);
+		const reopened = await kit.testServer(
+			{ plugins: [ROAM_ROOT], dataDir, recording: "none" },
+			context,
+		);
+		try {
+			assert.deepEqual(reopened.errors, []);
+			assert.deepEqual(await readSettings(reopened.host), {
+				disabled: ["browser", "web_search", "manage"],
+				defaultMode: "ephemeral",
+				sharedProfile: "Team Projects",
+				searchProvider: "brave",
+			});
+		} finally {
+			await reopened.close(context);
+		}
 	} finally {
 		await server.close(context);
 	}
@@ -323,6 +343,53 @@ await test("fresh stores create the migrated settings table and serve settings",
 			defaultMode: "ephemeral",
 			sharedProfile: "fresh-profile",
 		});
+		await server.stop(context);
+		const recorded = await recordedTable(join(dataDir, "server", "store.sqlite"));
+		assert.equal(recorded.version, 2);
+		assert.equal(recorded.state, "ready");
+		assert.equal(recorded.fingerprint, MIGRATED_FINGERPRINT);
+	} finally {
+		await server.close(context);
+	}
+});
+
+await test("invalid v1 JSON shapes are refused without replacing the stored value", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "roam-invalid-settings-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const dataDir = join(root, "data");
+	await mkdir(join(dataDir, "server"), { recursive: true });
+	const sqlitePath = join(dataDir, "server", "store.sqlite");
+	await seedOldStore(sqlitePath, LEGACY_PATTERN, LEGACY_FINGERPRINT, DEFAULTS);
+	const invalid = JSON.stringify({ ...DEFAULTS, disabled: [false] });
+	const db = await openNodeSqliteDatabase(sqlitePath);
+	try {
+		await db.run(`UPDATE "${TABLE_SQL}" SET input = ? WHERE thing = ?`, invalid, seededThing);
+	} finally {
+		await db.close();
+	}
+	const server = await kit.testServer(
+		{ plugins: [ROAM_ROOT], dataDir, recording: "none" },
+		context,
+	);
+	try {
+		await assert.rejects(readSettings(server.host), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.match(error.message, /migrate from version 1 threw/u);
+			assert.ok(error.cause instanceof Error);
+			assert.match(error.cause.message, /version 1 value has an unsupported shape/u);
+			return true;
+		});
+		await server.stop(context);
+		const persisted = await openNodeSqliteDatabase(sqlitePath);
+		try {
+			const row = await persisted.get<{ input: string }>(
+				`SELECT input FROM "${TABLE_SQL}" WHERE thing = ?`,
+				seededThing,
+			);
+			assert.equal(row?.input, invalid);
+		} finally {
+			await persisted.close();
+		}
 	} finally {
 		await server.close(context);
 	}
