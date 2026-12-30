@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type {
@@ -293,27 +294,23 @@ export async function withShutdownBudget<T>(
 ): Promise<
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
-	const controller = new AbortController();
-	const { signal } = controller;
-	const timeout = Promise.withResolvers<never>();
-	const timer = setTimeout(() => {
-		const reason = new DOMException("The operation was aborted due to timeout", "TimeoutError");
-		controller.abort(reason);
-		timeout.reject(reason);
-	}, budgetMs);
-	timer.unref();
-	const operation = Promise.try(() => run(signal));
-	// Prevent late rejections from turning into unhandled rejections after the budget expires.
-	operation.catch(() => undefined);
+	const signal = AbortSignal.timeout(budgetMs);
+	const aborted = Promise.withResolvers<never>();
+	const listener = addAbortListener(signal, () => {
+		aborted.reject(signal.reason);
+	});
 	try {
-		return { ok: true, value: await Promise.race([operation, timeout.promise]) };
+		return {
+			ok: true,
+			value: await Promise.race([Promise.try(() => run(signal)), aborted.promise]),
+		};
 	} catch (error) {
 		if (!signal.aborted) {
 			throw error;
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
 	} finally {
-		clearTimeout(timer);
+		listener[Symbol.dispose]();
 	}
 }
 
