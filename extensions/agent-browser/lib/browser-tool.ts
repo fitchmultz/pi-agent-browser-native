@@ -65,6 +65,16 @@ export const AgentBrowserOutputSchema = Type.Object({
 	error: Type.Optional(Type.String()),
 	outputPath: Type.Optional(Type.String()),
 	screenshotPath: Type.Optional(Type.String()),
+	approval: Type.Optional(
+		Type.Object({
+			id: Type.String(),
+			action: Type.String(),
+			confirm: Type.String(),
+			deny: Type.String(),
+			message: Type.String(),
+			tabAction: Type.Optional(Type.String()),
+		}),
+	),
 });
 
 export type AgentBrowserParams = Static<typeof AgentBrowserParamsSchema>;

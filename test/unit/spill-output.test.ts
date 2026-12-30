@@ -12,28 +12,39 @@ import fs, {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
-import { DEFAULT_MAX_BYTES } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { parseArgv } from "../../src/portable/argv.js";
 import {
 	buildJsonEnvelopeResult,
 	collectScreenshotPaths,
 } from "../../extensions/agent-browser/lib/browser-output.js";
-import { applyOutputPathOrTruncate } from "../../extensions/agent-browser/lib/output-save.js";
+import { writeAllSync } from "../../extensions/agent-browser/lib/atomic-write.js";
+import {
+	applyOutputPathOrTruncate,
+	writeSpillFile,
+} from "../../extensions/agent-browser/lib/output-save.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	JsonDocument,
 	SPILL_BLOCK_BYTES,
+	readRedactedCommandSummary,
 } from "../../extensions/agent-browser/lib/json-document.js";
 import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
 import { redactArgv, redactChunks, redactText } from "../../src/portable/redact.js";
 import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
 import { renderOverflow } from "../../extensions/agent-browser/lib/spill.js";
+import { writeSpillStream } from "../../extensions/agent-browser/lib/spill-write.js";
+import {
+	buildInlineStructuredPayload,
+	finalizeBoundedStructured,
+} from "../../extensions/agent-browser/lib/structured-output.js";
 import {
 	createIsolatedTestEnv,
 	createTestEventsPi,
@@ -163,20 +174,325 @@ afterEach(() => {
 	}
 });
 
-function withDocument(input: string | Buffer, check: (doc: JsonDocument) => void): void {
+function withDocument(
+	input: string | Buffer,
+	check: (doc: JsonDocument, cwd: string) => void,
+): void {
 	const dir = mkdtempSync(join(tmpdir(), "piab-json-"));
 	tempDirs.push(dir);
 	const file = join(dir, "response.json");
 	writeFileSync(file, input);
 	const fd = openSync(file, "r");
 	try {
-		check(new JsonDocument({ fd, bytes: Buffer.byteLength(input), lines: 1 }));
+		check(new JsonDocument({ fd, bytes: Buffer.byteLength(input), lines: 1 }), dir);
 	} finally {
 		closeSync(fd);
 	}
 }
 
 nodeDescribe("spill JSON windows and envelope metadata", () => {
+	nodeIt("does not open a temp spill until the rendered stream exceeds a preview limit", (t) => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-temp-spill-"));
+		tempDirs.push(cwd);
+		const spillDir = join(cwd, "pi-agent-browser-output");
+		t.mock.method(os, "tmpdir", () => cwd);
+		syncBuiltinESMExports();
+		try {
+			const first = "x".repeat(DEFAULT_MAX_BYTES);
+			assert.equal(writeSpillStream([first], cwd, undefined).path, undefined);
+			assert.equal(
+				writeSpillStream(["x\n".repeat(DEFAULT_MAX_LINES)], cwd, undefined).path,
+				undefined,
+			);
+			assert.equal(existsSync(spillDir), false, "small results must not touch the destination");
+			for (const chunks of [
+				[first, "😀"],
+				["x\n".repeat(DEFAULT_MAX_LINES), "last"],
+			]) {
+				const result = writeSpillStream(chunks, cwd, undefined);
+				assert.ok(result.path !== undefined);
+				assert.equal(readFileSync(result.path, "utf8"), chunks.join(""));
+				assert.match(result.path, /output-[0-9a-f-]{36}\.txt$/u);
+			}
+			const stale = join(spillDir, "output-stale.txt");
+			const unrelated = join(spillDir, "unrelated.txt");
+			for (const file of [stale, unrelated]) {
+				writeFileSync(file, "stale");
+				utimesSync(file, new Date(0), new Date(0));
+			}
+			symlinkSync(unrelated, join(spillDir, "output-link.txt"));
+			const fresh = writeSpillFile("fresh");
+			assert.match(fresh, /output-[0-9a-f-]{36}\.txt$/u);
+			assert.equal(readFileSync(fresh, "utf8"), "fresh");
+			assert.equal(existsSync(stale), false);
+			assert.equal(readFileSync(unrelated, "utf8"), "stale");
+			assert.equal(lstatSync(join(spillDir, "output-link.txt")).isSymbolicLink(), true);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+
+	nodeIt("fails an atomic write immediately when writeSync makes no progress", (t) => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-zero-write-"));
+		tempDirs.push(cwd);
+		const fd = openSync(join(cwd, "file.txt"), "wx");
+		let calls = 0;
+		t.mock.method(fs, "writeSync", () => calls++);
+		syncBuiltinESMExports();
+		try {
+			assert.throws(() => writeAllSync(fd, Buffer.from("x")), /write made no progress/u);
+			assert.equal(calls, 1);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			closeSync(fd);
+		}
+	});
+
+	nodeIt("keeps deep JSON, own __proto__ data, repeated references, and finite cycles", () => {
+		const shared = { nested: true };
+		const root: Record<string, unknown> = { first: shared, second: shared };
+		Object.defineProperty(root, "__proto__", { value: { browserData: true }, enumerable: true });
+		root.self = root;
+		let deep: unknown = root;
+		for (let i = 0; i < 7000; i++) {
+			deep = [deep];
+		}
+		const payload = buildInlineStructuredPayload(deep, "");
+		const result = finalizeBoundedStructured({}, payload, undefined, undefined);
+		let value: unknown = expectRecord(result.structured).data;
+		for (let i = 0; i < 7000; i++) {
+			assert.ok(Array.isArray(value));
+			const items: readonly unknown[] = value;
+			value = items[0];
+		}
+		const data = expectRecord(value);
+		assert.equal(Object.getPrototypeOf(data), Object.prototype);
+		assert.equal(Object.hasOwn(data, "__proto__"), true);
+		assert.deepEqual(data.__proto__, { browserData: true });
+		assert.deepEqual(data.first, shared);
+		assert.deepEqual(data.second, shared);
+		assert.equal(data.self, null);
+	});
+
+	nodeIt(
+		"counts UTF-8, escapes, keys, and array punctuation at the exact structured budget",
+		() => {
+			const escaped = '\n\u0001\t"\\é中😀\ud800';
+			const sample = (tail: string) => ({
+				data: { [escaped]: [true, null, 100, `${escaped}${tail}`] },
+			});
+			const available = DEFAULT_MAX_BYTES - Buffer.byteLength(JSON.stringify(sample("")));
+			for (const extra of [0, 1]) {
+				const payload = sample("a".repeat(available + extra));
+				const result = finalizeBoundedStructured({}, payload, undefined, () => "budget.txt");
+				assert.deepEqual(result.structured, extra === 0 ? payload : { outputPath: "budget.txt" });
+			}
+			assert.equal(
+				buildInlineStructuredPayload(undefined, "a".repeat(DEFAULT_MAX_BYTES + 1)),
+				undefined,
+			);
+		},
+	);
+
+	nodeIt(
+		"falls back atomically on early and late malformed JSON while retaining failure markers",
+		() => {
+			for (const input of [
+				'{"success":false,"error":"Bearer secret123 outcome_unknown tab_gone","token":"json-secret","bad":[}]}',
+				`{"success":false,"error":"Bearer secret123","command":["cookies","set","sid","nested-secret"],"data":"${"x".repeat(270 * 1024)}\\q outcome_unknown tab_gone"}`,
+			]) {
+				withDocument(input, (doc, cwd) => {
+					const spill = renderOverflow(doc.file, "", 1, {
+						cwd,
+						outputPath: "saved.txt",
+						json: true,
+						explicitJson: true,
+						maxScreenshots: 0,
+					});
+					assert.equal(spill?.ok, false);
+					assert.equal(spill.errorCode, "outcome_unknown");
+					assert.equal(spill.tabGone, true);
+					assert.equal(spill.path, join(cwd, "saved.txt"));
+					assert.equal(
+						readFileSync(spill.path, "utf8"),
+						input
+							.replace("secret123", "[REDACTED]")
+							.replace("json-secret", "[REDACTED]")
+							.replace('["cookies","set","sid","nested-secret"]', '"[REDACTED]"'),
+					);
+					assert.deepEqual(readdirSync(cwd).sort(), ["response.json", "saved.txt"]);
+				});
+			}
+		},
+	);
+
+	nodeIt("does not recognize failure markers until a complete word has been read", () => {
+		function renderError(error: string) {
+			const payload = JSON.stringify({ success: false, error });
+			let result: ReturnType<typeof renderOverflow>;
+			withDocument(payload, (doc, cwd) => {
+				result = renderOverflow(doc.file, "", 1, {
+					cwd,
+					outputPath: "error.txt",
+					json: true,
+					explicitJson: false,
+					maxScreenshots: 0,
+				});
+			});
+			return result;
+		}
+		for (const marker of ["outcome_unknown", "tab_gone"]) {
+			const atBoundary = `${" ".repeat(SPILL_BLOCK_BYTES - marker.length)}${marker}`;
+			const miss = renderError(`${atBoundary}x`);
+			assert.equal(miss?.errorCode, undefined, marker);
+			assert.equal(miss?.tabGone, undefined, marker);
+			const hit = renderError(
+				`${atBoundary} ${marker === "tab_gone" ? "outcome_unknown" : "TAB_GONE"}`,
+			);
+			assert.equal(hit?.errorCode, "outcome_unknown");
+			assert.equal(hit.tabGone, true);
+		}
+	});
+
+	nodeIt(
+		"unwraps bounded batch data, preserves warning text, and strips only lifecycle boundaries",
+		() => {
+			const lifecycle = { debug: "x".repeat(270 * 1024) };
+			const steps = [
+				{
+					success: true,
+					lifecycle,
+					result: { lifecycle, data: { lifecycle, nested: { lifecycle: "user value" } } },
+					data: { lifecycle, text: "step data" },
+				},
+			];
+			const cleanSteps = [
+				{
+					success: true,
+					result: { data: { nested: { lifecycle: "user value" } } },
+					data: { text: "step data" },
+				},
+			];
+			const raw = JSON.stringify({
+				success: true,
+				warning: "partial",
+				lifecycle,
+				data: { results: steps, lifecycle },
+			});
+			withDocument(raw, (doc, cwd) => {
+				for (const explicitJson of [true, false]) {
+					const spill = renderOverflow(doc.file, "", 0, {
+						command: "batch",
+						cwd,
+						json: true,
+						explicitJson,
+						maxScreenshots: 0,
+					});
+					assert.equal(spill?.ok, true);
+					assert.equal(spill.path, undefined);
+					assert.deepEqual(spill.structuredData, { results: cleanSteps });
+					if (explicitJson) {
+						assert.deepEqual(parseJsonRecord(spill.head), {
+							success: true,
+							warning: "partial",
+							data: { results: cleanSteps },
+						});
+					} else {
+						assert.match(spill.head, /^Warning: partial\n/u);
+						assert.deepEqual(parseJsonRecord(spill.head.slice("Warning: partial\n".length)), {
+							results: cleanSteps,
+						});
+					}
+				}
+			});
+			withDocument(JSON.stringify(steps), (doc, cwd) => {
+				const spill = renderOverflow(doc.file, "", 0, {
+					cwd,
+					json: true,
+					explicitJson: false,
+					maxScreenshots: 0,
+				});
+				assert.equal(spill?.path, undefined);
+				assert.deepEqual(spill?.structuredData, cleanSteps);
+			});
+		},
+	);
+
+	nodeIt("retains the first failing batch code and tab loss from either envelope level", () => {
+		for (const [stepCode, outerError] of [
+			["outcome_unknown", "tab_gone"],
+			["FIRST_STEP_FAILED", "generic envelope failure"],
+		] as const) {
+			const payload = JSON.stringify({
+				success: false,
+				error: outerError,
+				code: "OUTER_CODE",
+				data: {
+					results: [
+						{ success: false, code: stepCode },
+						{ success: false, error: outerError === "tab_gone" ? "another failure" : "tab_gone" },
+					],
+				},
+			});
+			withDocument(payload, (doc, cwd) => {
+				const spill = renderOverflow(doc.file, "", 1, {
+					command: "batch",
+					cwd,
+					json: true,
+					explicitJson: false,
+					maxScreenshots: 0,
+				});
+				assert.equal(spill?.errorCode, stepCode);
+				assert.equal(spill.tabGone, true);
+				assert.equal(spill.partialBatch, true);
+			});
+		}
+	});
+
+	nodeIt(
+		"bounds block reads, rejects malformed delimiters and commas, and keeps UTF-16 pairs intact",
+		() => {
+			withDocument("x".repeat(SPILL_BLOCK_BYTES + 1), (doc) => {
+				assert.equal(doc.readBlock({ start: 0, end: SPILL_BLOCK_BYTES }).length, SPILL_BLOCK_BYTES);
+				assert.throws(() => doc.readBlock({ start: 0, end: SPILL_BLOCK_BYTES + 1 }), RangeError);
+			});
+			withDocument('{"data":[1}}', (doc) => assert.throws(() => doc.span(0), SyntaxError));
+			for (const malformed of ["[1, ]", '{"x":1, }']) {
+				withDocument(malformed, (doc) =>
+					assert.throws(() => [...doc.members(doc.span(0))], SyntaxError),
+				);
+			}
+			for (const value of ["a😀z", `a😀${"x".repeat(SPILL_BLOCK_BYTES)}`]) {
+				withDocument(JSON.stringify(value), (doc) => {
+					const span = doc.span(0);
+					assert.deepEqual(doc.readStringPrefix(span, 2), { prefix: "a", isComplete: false });
+					assert.deepEqual(doc.readStringPrefix(span, 3), { prefix: "a😀", isComplete: false });
+				});
+			}
+		},
+	);
+
+	nodeIt("redacts quoted nested batch arguments in saved JSON and failure summaries", () => {
+		for (const flags of [["--namespace", "scope"], Array.from({ length: 34 }, () => "--debug")]) {
+			const command = [
+				...flags,
+				"batch",
+				"cookies set sid 'nested hidden token'",
+				'open "https://example.com/"',
+			];
+			withDocument(JSON.stringify({ command }), (doc) => {
+				const root = doc.span(0);
+				const expected = redactArgv(command);
+				assert.deepEqual(parseJsonRecord([...doc.json(root)].join("")).command, expected);
+				const summary = readRedactedCommandSummary(doc, doc.field(root, "command"), 40);
+				assert.equal(summary, expected.join(" "));
+				assert.doesNotMatch(summary, /nested hidden token/u);
+			});
+		}
+	});
+
 	nodeIt("decodes and redacts small values split at the 32 KiB boundary", () => {
 		for (const [raw, split, expected] of [
 			['"Save changes"', 5, "Save changes"],
@@ -492,7 +808,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 
 	nodeIt(
 		"redacts cookies, writes outputPath, spills >DEFAULT_MAX_BYTES via Pi truncateHead, and never emits empty text",
-		async () => {
+		async (t) => {
 			const dir = mkdtempSync(join(tmpdir(), "piab-tool-out-"));
 			tempDirs.push(dir);
 			const logPath = join(dir, "calls.jsonl");
@@ -512,7 +828,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 			const outFile = join(dir, "saved", "out.txt");
 			const savedRes = await tool.execute(
 				"c6",
-				{ args: ["huge"], outputPath: outFile },
+				{ args: ["huge"], outputPath: ` ${outFile} \t` },
 				undefined,
 				undefined,
 				ctx,
@@ -526,6 +842,7 @@ nodeDescribe("agent_browser output formatting, redaction & spill contracts", () 
 			assert.ok(spilledText.includes("Output truncated"));
 			const spilledPath = spilledRes.details.outputPath;
 			assert.ok(spilledPath !== undefined && existsSync(spilledPath));
+			t.after(() => rmSync(spilledPath, { force: true }));
 
 			const emptyRes = await tool.execute(
 				"c7b",
@@ -736,7 +1053,8 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args, bg: process.env.AGENT_BROWSER_BACKGROUND }) + "\\n");
 if (args.includes("plain-out")) {
-	process.stdout.write("Plain human text\\n");
+	process.stdout.write("  \\n");
+	process.stderr.write("Plain human text\\n");
 	return;
 }
 if (args.includes("small-in-large-envelope")) {
@@ -776,12 +1094,13 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 			const plainRes = await tool.execute(
 				"j1",
-				{ args: ["--json", "false", "plain-out"] },
+				{ args: ["--session", "named", "--json", "false", "plain-out"] },
 				undefined,
 				undefined,
 				ctx,
 			);
 			assert.equal(plainRes.isError, false);
+			assert.equal(plainRes.details.session, "named");
 			assert.equal(getFirstText(plainRes.content), "Plain human text");
 			const firstCall = parseJsonRecord(
 				readFileSync(logPath, "utf8").trim().split("\n")[0] ?? "{}",
@@ -794,7 +1113,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 			const smallRes = await tool.execute(
 				"j2",
-				{ args: ["get", "text", "small-in-large-envelope"] },
+				{ args: ["get", "text", "small-in-large-envelope"], outputPath: " \t " },
 				undefined,
 				undefined,
 				ctx,
@@ -819,20 +1138,19 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 
 			const utf8Res = await tool.execute(
 				"j3",
-				{ args: ["get", "text", "utf8-boundary"] },
+				{ args: ["get", "text", "utf8-boundary"], outputPath: "  emoji.txt \t" },
 				undefined,
 				undefined,
 				ctx,
 			);
 			assert.equal(utf8Res.isError, false);
+			assert.equal(utf8Res.details.outputPath, join(dir, "emoji.txt"));
+			assert.equal(readFileSync(join(dir, "emoji.txt"), "utf8"), `A${"😀".repeat(70_000)}`);
 			const utf8Text = getFirstText(utf8Res.content);
 			assert.ok(
 				!utf8Text.includes("\uFFFD"),
 				"spill head must never split a multi-byte UTF-8 rune",
 			);
-			if (typeof utf8Res.details.outputPath === "string") {
-				rmSync(utf8Res.details.outputPath, { force: true });
-			}
 		},
 	);
 
@@ -1144,9 +1462,16 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 							span: { start: number; end: number };
 							chunks: Iterable<string>;
 						},
+						stripLifecycle?: (value: { start: number; end: number }) => boolean,
 					): unknown {
 						jsonCalls.push({ start: span.start, end: span.end });
-						return Reflect.apply(originalJson, this, [span, cookieArray, cookie, preRendered]);
+						return Reflect.apply(originalJson, this, [
+							span,
+							cookieArray,
+							cookie,
+							preRendered,
+							stripLifecycle,
+						]);
 					},
 				});
 				let spill: ReturnType<typeof renderOverflow>;
@@ -1529,6 +1854,36 @@ console.log(JSON.stringify({
 			);
 		},
 	);
+
+	nodeIt("only advertises regular screenshots from successful batch steps", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-image-path-"));
+		tempDirs.push(cwd);
+		mkdirSync(join(cwd, "directory.png"));
+		for (const name of ["fallback.png", "failed.png"]) {
+			writeFileSync(join(cwd, name), TINY_PNG);
+		}
+		assert.deepEqual(collectScreenshotPaths("screenshot", "directory.png", undefined, cwd), []);
+		assert.deepEqual(
+			collectScreenshotPaths(
+				"batch",
+				undefined,
+				{
+					ok: true,
+					isBatch: true,
+					error: undefined,
+					code: undefined,
+					warning: undefined,
+					data: [
+						{ success: true, data: { path: "fallback.png" } },
+						{ success: false, result: { path: "failed.png" } },
+						{ success: true, result: { path: "directory.png" } },
+					],
+				},
+				cwd,
+			),
+			[join(cwd, "fallback.png")],
+		);
+	});
 
 	nodeIt("resolves screenshot paths strictly against the selected working directory", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-screenshot-cwd-"));

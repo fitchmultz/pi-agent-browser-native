@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { lstatSync, opendirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { writeStringAtomically } from "./atomic-write.js";
+import { removeFileQuietly, writeStringAtomically } from "./atomic-write.js";
 import { resolvePathWithinWorkingDirectory } from "./config.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
 import { redactText } from "../../../src/portable/redact.js";
@@ -77,11 +79,63 @@ export function prependWarning(warning: string | undefined, text: string): strin
 	return warning === undefined ? text : `${warning}\n\n${text}`;
 }
 
+const SPILL_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_SPILL_ENTRIES_TO_SCAN = 256;
+
+function tempSpillDirectory(): string {
+	return join(tmpdir(), "pi-agent-browser-output");
+}
+
+export function newTempSpillPath(): string {
+	return join(tempSpillDirectory(), `output-${randomUUID()}.txt`);
+}
+
+function pruneSpillEntry(path: string, cutoff: number): void {
+	try {
+		const stats = lstatSync(path, { throwIfNoEntry: false });
+		if (stats?.isFile() === true && stats.mtimeMs < cutoff) {
+			removeFileQuietly(path);
+		}
+	} catch {
+		// Retention is best effort, including when another process removes a file.
+	}
+}
+
+export function pruneTempSpills(activePath: string): void {
+	try {
+		const dir = opendirSync(tempSpillDirectory());
+		const cutoff = Date.now() - SPILL_RETENTION_MS;
+		try {
+			for (let i = 0; i < MAX_SPILL_ENTRIES_TO_SCAN; i++) {
+				const entry = dir.readSync();
+				if (entry === null) {
+					break;
+				}
+				const path = join(dir.path, entry.name);
+				if (path !== activePath && entry.isFile() && /^output-.*\.txt$/u.test(entry.name)) {
+					pruneSpillEntry(path, cutoff);
+				}
+			}
+		} finally {
+			dir.closeSync();
+		}
+	} catch {
+		// Retention must not turn a successful save into a warning.
+	}
+}
+
 export function writeSpillFile(content: string): string {
-	const dir = join(tmpdir(), "pi-agent-browser-output");
-	const filePath = join(dir, `output-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+	const filePath = newTempSpillPath();
 	writeStringAtomically(filePath, content);
+	pruneTempSpills(filePath);
 	return filePath;
+}
+
+export function formatSavedOutputPreview(path: string, text: string, bytes: number): string {
+	const head = sliceUtf8Head(text, 800);
+	const size = formatSize(bytes);
+	const preview = head.length < text.length ? `${head}\n... (${size} total)` : text;
+	return `Saved output (${size}) to ${path}\n\n${preview}`;
 }
 
 function saveOutputPath(fullText: string, outputPath: string, cwd: string): OutputApplication {
@@ -95,12 +149,8 @@ function saveOutputPath(fullText: string, outputPath: string, cwd: string): Outp
 			saveWarning: formatSaveFailureWarning(resolved ?? outputPath, error),
 		};
 	}
-	const bytes = Buffer.byteLength(fullText, "utf8");
-	const head = sliceUtf8Head(fullText, 800);
-	const preview =
-		head.length < fullText.length ? `${head}\n... (${formatSize(bytes)} total)` : fullText;
 	return {
-		visibleText: `Saved output (${formatSize(bytes)}) to ${resolved}\n\n${preview}`,
+		visibleText: formatSavedOutputPreview(resolved, fullText, Buffer.byteLength(fullText, "utf8")),
 		savedPath: resolved,
 	};
 }
@@ -130,7 +180,7 @@ export function applyOutputPathOrTruncate(
 	outputPath: string | undefined,
 	cwd: string,
 ): OutputApplication {
-	if (outputPath !== undefined && outputPath.trim().length > 0) {
+	if (outputPath !== undefined) {
 		return saveOutputPath(fullText, outputPath, cwd);
 	}
 	return truncateOrSpill(fullText);

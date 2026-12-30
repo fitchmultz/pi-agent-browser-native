@@ -9,10 +9,12 @@ import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { sanitizeProfileName, type BrowserConfig } from "./config.js";
 import type { BrowserToolRuntime } from "./managed-sessions.js";
 import { getLocalMachineId } from "./machine-id.js";
-import type { SessionRoute } from "./session.js";
-import type { DaemonInventory } from "./shared-session.js";
+import { readPersistedRootProfile, resolveRootProfileSelection } from "./root-profile.js";
+import { buildRootSessionName, type SessionRoute } from "./session.js";
+import { scopedMarkerPath, type DaemonInventory } from "./shared-session.js";
 import { getOwnedTargets, readLocalSessionMarker, type SharedSessionRecord } from "./tab-sync.js";
 import type { TabSyncAction } from "../../../src/portable/tab-sync.js";
+import { hasText } from "../../../src/portable/text.js";
 
 interface BrowserStateContext {
 	readonly sessionId: string;
@@ -62,6 +64,53 @@ export function restoredSharedProfile(
 		}
 	}
 	return state.profileOverride;
+}
+
+export function resolveCallSharedProfile(options: {
+	readonly profile: string | undefined;
+	readonly defaultProfile: string | undefined;
+	readonly runtime: BrowserToolRuntime;
+	readonly sessionId: string;
+	readonly rootSessionId: string;
+	readonly inventory: DaemonInventory;
+	readonly env: NodeJS.ProcessEnv;
+}): ReturnType<typeof resolveRootProfileSelection> & {
+	readonly effectiveSharedProfile: string | undefined;
+	readonly rootMarker: SharedSessionRecord | undefined;
+} {
+	const { profile, runtime, sessionId, rootSessionId, inventory, env } = options;
+	const readMarker = (name?: string): SharedSessionRecord | undefined =>
+		inventory.socketDir === ""
+			? undefined
+			: readLocalSessionMarker(
+					scopedMarkerPath(buildRootSessionName(rootSessionId, name), inventory, env),
+				);
+	let base: { readonly marker: SharedSessionRecord | undefined } | undefined;
+	const readBaseMarker = (): SharedSessionRecord | undefined => {
+		base ??= { marker: readMarker() };
+		return base.marker;
+	};
+	const restoredProfile =
+		profile === undefined
+			? restoredSharedProfile(runtime, sessionId, rootSessionId, inventory)
+			: undefined;
+	const selection = resolveRootProfileSelection({
+		profileParam: profile,
+		restoredProfile,
+		persistedProfile:
+			profile === undefined && restoredProfile === undefined
+				? (readPersistedRootProfile(buildRootSessionName(rootSessionId), inventory, env) ??
+					readBaseMarker()?.sharedProfile)
+				: undefined,
+	});
+	const effectiveSharedProfile = (selection.profileOverride ?? options.defaultProfile)?.trim();
+	return {
+		...selection,
+		effectiveSharedProfile,
+		rootMarker: hasText(effectiveSharedProfile)
+			? readMarker(effectiveSharedProfile)
+			: readBaseMarker(),
+	};
 }
 
 function logicalProfile(ctx: BrowserStateContext): string | null {
@@ -260,7 +309,7 @@ function freshApprovalUpdate(
 		};
 	}
 	const clearApproval =
-		current.approval?.sessionName === route.sessionName || options.approvalDenied === true;
+		current.approval?.sessionName !== undefined || options.approvalDenied === true;
 	return {
 		...(clearApproval ? { approval: null } : {}),
 		...reconcileApproval(current, record, options.freshApprovalRecorded, options.approvalDenied),
@@ -293,6 +342,14 @@ function publishSharedState(
 ): void {
 	const route = ctx.route;
 	if (route.sessionName === undefined) {
+		return;
+	}
+	if (
+		options.closed === true &&
+		(options.preserveProfileOverride === true ||
+			(current.tabMarker !== undefined && current.tabMarker.sessionName !== route.sessionName))
+	) {
+		ledger.publish(reduceLogicalState(current, update));
 		return;
 	}
 	const record = options.path === undefined ? undefined : readLocalSessionMarker(options.path);

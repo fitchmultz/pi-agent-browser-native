@@ -110,49 +110,29 @@ function unwrapSingleTextField(doc: Document, data: Span | undefined): Span | un
 	return single ?? data;
 }
 
-function lifecycleStripPredicate(
+function addLifecycleBoundary(
 	doc: Document,
+	boundaries: Set<number>,
+	span: Span | undefined,
+): void {
+	if (span !== undefined && doc.byte(span.start) === 123) {
+		boundaries.add(span.start);
+	}
+}
+
+function lifecycleStripPredicate(boundaries: ReadonlySet<number>): (span: Span) => boolean {
+	return (span) => boundaries.has(span.start);
+}
+
+function envelopeLifecycleBoundaries(
+	doc: Document,
+	root: Span,
 	data: Span | undefined,
-	command: string | undefined,
-	root?: Span,
-): ((span: Span) => boolean) | undefined {
-	if (data === undefined && root === undefined) {
-		return undefined;
-	}
-	const boundaries = new Set<string>();
-	const add = (span: Span | undefined): void => {
-		if (span !== undefined && doc.byte(span.start) === 123) {
-			boundaries.add(`${span.start}:${span.end}`);
-		}
-	};
-	add(root);
-	const addStep = (step: Span): void => {
-		add(step);
-		const result = doc.field(step, "result");
-		if (result !== undefined && doc.byte(result.start) === 123) {
-			add(result);
-			add(doc.field(result, "data"));
-		}
-		add(doc.field(step, "data"));
-	};
-	add(data);
-	if (data !== undefined && command === "batch") {
-		if (doc.byte(data.start) === 91) {
-			for (const { value } of doc.members(data)) {
-				addStep(value);
-			}
-		} else if (doc.byte(data.start) === 123) {
-			const results = doc.field(data, "results");
-			if (results !== undefined && doc.byte(results.start) === 91) {
-				for (const { value } of doc.members(results)) {
-					addStep(value);
-				}
-			}
-		}
-	}
-	return boundaries.size > 0
-		? (span: Span) => boundaries.has(`${span.start}:${span.end}`)
-		: undefined;
+): Set<number> {
+	const boundaries = new Set<number>();
+	addLifecycleBoundary(doc, boundaries, root);
+	addLifecycleBoundary(doc, boundaries, data);
+	return boundaries;
 }
 
 function renderValueBody(
@@ -313,12 +293,7 @@ function readBoundedJsonData(
 		}
 	}
 	const joined = parts.join("");
-	let spec: OverflowStructuredSpec;
-	try {
-		spec = { kind: "data", value: JSON.parse(joined) };
-	} catch {
-		spec = { kind: "oversized" };
-	}
+	const spec: OverflowStructuredSpec = { kind: "data", value: JSON.parse(joined) };
 	return retainChunks ? { spec, chunks: [joined] } : { spec };
 }
 
@@ -404,21 +379,29 @@ function failureMetadata(
 	doc: Document,
 	span: Span | undefined,
 	code?: string,
+	decodeString = true,
 ): Pick<RenderedOverflow, "errorCode" | "tabGone"> {
 	let tabGone = code === "tab_gone";
 	let errorCode = code;
+	const scan = (text: string): boolean => {
+		tabGone ||= hasTabGoneText(text);
+		if (errorCode !== "outcome_unknown" && /\boutcome_unknown\b/u.test(text)) {
+			errorCode = "outcome_unknown";
+		}
+		return tabGone && errorCode === "outcome_unknown";
+	};
 	if (span !== undefined) {
 		let tail = "";
-		for (const chunk of doc.chunks(span, doc.byte(span.start) === 34)) {
+		for (const chunk of doc.chunks(span, decodeString && doc.byte(span.start) === 34)) {
 			const piece = tail + chunk;
-			if (hasTabGoneText(piece)) {
-				tabGone = true;
+			// A word at the end of this piece may continue in the next one.
+			if (scan(`${piece}x`)) {
+				return { tabGone: true, errorCode: "outcome_unknown" };
 			}
-			if (/\boutcome_unknown\b/u.test(piece)) {
-				errorCode = "outcome_unknown";
-			}
-			tail = piece.slice(-16);
+			// Keep a left boundary before either marker and mask a word cut at the overlap start.
+			tail = piece.length > 17 ? `x${piece.slice(-17)}` : piece;
 		}
+		scan(tail);
 	}
 	return { ...(tabGone ? { tabGone } : {}), ...(errorCode === undefined ? {} : { errorCode }) };
 }
@@ -429,8 +412,17 @@ function inspectBatchStep(
 	stepNumber: number,
 	options: OverflowOptions,
 	captureFailureSummary: boolean,
+	boundaries: Set<number>,
 ): BatchStepFinding {
-	const result = doc.field(step, "result") ?? doc.field(step, "data");
+	const stepResult = doc.field(step, "result");
+	const stepData = doc.field(step, "data");
+	const result = stepResult ?? stepData;
+	addLifecycleBoundary(doc, boundaries, step);
+	addLifecycleBoundary(doc, boundaries, stepResult);
+	addLifecycleBoundary(doc, boundaries, stepData);
+	if (stepResult !== undefined) {
+		addLifecycleBoundary(doc, boundaries, doc.field(stepResult, "data"));
+	}
 	const unexpectedLocalBrowser = isUnexpectedLocalBrowserInData(doc, result);
 	const failed =
 		isNonEmptyJsonString(doc, doc.field(step, "error")) ||
@@ -466,6 +458,7 @@ function collectBatchFindings(
 	doc: Document,
 	root: Span,
 	options: OverflowOptions,
+	boundaries: Set<number>,
 ): BatchStepFinding[] {
 	const findings: BatchStepFinding[] = [];
 	let failureSummaries = 0;
@@ -478,6 +471,7 @@ function collectBatchFindings(
 			stepNumber,
 			options,
 			failureSummaries < MAX_BATCH_FAILURE_SUMMARIES,
+			boundaries,
 		);
 		if (finding.failureLine !== undefined) {
 			failureSummaries += 1;
@@ -515,7 +509,8 @@ function renderBatchOverflow(
 	options: OverflowOptions,
 	initialOk: boolean,
 ): RenderedOverflow {
-	const findings = collectBatchFindings(doc, root, options);
+	const boundaries = new Set<number>();
+	const findings = collectBatchFindings(doc, root, options, boundaries);
 	const ok = initialOk && findings.every((f) => !f.failed);
 	const failureLines = findings.flatMap((f) =>
 		f.failureLine !== undefined ? [f.failureLine] : [],
@@ -525,14 +520,9 @@ function renderBatchOverflow(
 				...new Set(findings.flatMap((f) => (f.screenshot !== undefined ? [f.screenshot] : []))),
 			].slice(0, options.maxScreenshots)
 		: [];
-	const stripLifecycle = lifecycleStripPredicate(doc, root, options.command);
-	const content =
-		!ok && !options.explicitJson
-			? withBatchFailureHeader(
-					failureLines,
-					doc.json(root, false, false, undefined, stripLifecycle),
-				)
-			: doc.json(root, false, false, undefined, stripLifecycle);
+	const stripLifecycle = lifecycleStripPredicate(boundaries);
+	const body = doc.json(root, false, false, undefined, stripLifecycle);
+	const content = !ok && !options.explicitJson ? withBatchFailureHeader(failureLines, body) : body;
 	return {
 		ok,
 		content,
@@ -540,6 +530,18 @@ function renderBatchOverflow(
 		...batchMetadata(findings),
 		...(ok ? { structured: { kind: "batchFromHead" } } : {}),
 	};
+}
+
+function renderExplicitEnvelope(
+	doc: Document,
+	root: Span,
+	data: Span | undefined,
+	chunks: Iterable<string> | undefined,
+	stripLifecycle: ((span: Span) => boolean) | undefined,
+): Iterable<string> {
+	const preRendered =
+		data !== undefined && chunks !== undefined ? { key: "data", span: data, chunks } : undefined;
+	return doc.json(root, false, false, preRendered, stripLifecycle);
 }
 
 function selectObjectOverflowContent(
@@ -557,19 +559,13 @@ function selectObjectOverflowContent(
 	},
 ): Iterable<string> {
 	if (options.explicitJson) {
-		return state.data !== undefined && state.preRenderedData !== undefined
-			? doc.json(
-					root,
-					false,
-					false,
-					{
-						key: "data",
-						span: state.data,
-						chunks: state.preRenderedData,
-					},
-					state.stripLifecycle,
-				)
-			: doc.json(root, false, false, undefined, state.stripLifecycle);
+		return renderExplicitEnvelope(
+			doc,
+			root,
+			state.data,
+			state.preRenderedData,
+			state.stripLifecycle,
+		);
 	}
 	const error = doc.field(root, "error");
 	if (!state.ok && error && doc.byte(error.start) === 34) {
@@ -609,18 +605,6 @@ function resolveObjectStructuredData(
 		return { spec: { kind: "textFromHead" } };
 	}
 	return readBoundedJsonData(doc, data, DEFAULT_MAX_BYTES, retainChunks, stripLifecycle);
-}
-
-function buildNonEnvelopeOverflow(initial: {
-	readonly ok: boolean;
-	readonly content: Iterable<string>;
-}): RenderedOverflow {
-	return {
-		ok: initial.ok,
-		content: initial.content,
-		screenshots: [],
-		...(initial.ok ? { structured: { kind: "textFromHead" } } : {}),
-	};
 }
 
 function readSpilledApprovalFields(
@@ -668,7 +652,7 @@ function buildObjectContentAndStructured(
 			? unwrapSingleTextField(doc, data)
 			: undefined;
 	const retainChunks = shouldRetainDataChunks(doc, data, unwrapped, state.ok, options.explicitJson);
-	const stripLifecycle = lifecycleStripPredicate(doc, data, options.command, root);
+	const stripLifecycle = lifecycleStripPredicate(envelopeLifecycleBoundaries(doc, root, data));
 	const { spec: structured, chunks: dataChunks } = resolveObjectStructuredData(
 		doc,
 		data,
@@ -686,16 +670,33 @@ function buildObjectContentAndStructured(
 	return { content, ...(structured !== undefined ? { structured } : {}) };
 }
 
+function mergeBatchFailure(
+	steps: ReturnType<typeof batchMetadata>,
+	envelope: ReturnType<typeof failureMetadata>,
+): ReturnType<typeof batchMetadata> {
+	// Outcome uncertainty from either level must still prevent retry.
+	const errorCode =
+		envelope.errorCode === "outcome_unknown"
+			? envelope.errorCode
+			: (steps.errorCode ?? envelope.errorCode);
+	return {
+		...steps,
+		...(errorCode === undefined ? {} : { errorCode }),
+		...(steps.tabGone === true || envelope.tabGone === true ? { tabGone: true } : {}),
+	};
+}
+
 function renderObjectBatchOverflow(
 	doc: Document,
 	root: Span,
-	data: Span | undefined,
+	data: Span,
 	batchResults: Span,
 	options: OverflowOptions,
 	initial: { readonly ok: boolean; readonly content: Iterable<string> },
 	success: Span,
 ): RenderedOverflow {
-	const findings = collectBatchFindings(doc, batchResults, options);
+	const boundaries = envelopeLifecycleBoundaries(doc, root, data);
+	const findings = collectBatchFindings(doc, batchResults, options, boundaries);
 	const ok =
 		initial.ok && doc.byte(success.start) === 116 && findings.every((finding) => !finding.failed);
 	const failureLines = findings.flatMap((finding) =>
@@ -710,10 +711,17 @@ function renderObjectBatchOverflow(
 				),
 			].slice(0, options.maxScreenshots)
 		: [];
-	const stripLifecycle = lifecycleStripPredicate(doc, data, options.command, root);
+	const stripLifecycle = lifecycleStripPredicate(boundaries);
+	const { spec: structured, chunks } = resolveObjectStructuredData(
+		doc,
+		data,
+		ok,
+		true,
+		stripLifecycle,
+	);
 	const body = options.explicitJson
-		? doc.json(root, false, false, undefined, stripLifecycle)
-		: doc.json(data !== undefined ? data : root, false, false, undefined, stripLifecycle);
+		? renderExplicitEnvelope(doc, root, data, chunks, stripLifecycle)
+		: (chunks ?? doc.json(data, false, false, undefined, stripLifecycle));
 	const envelopeErrorSpan = ok ? undefined : doc.field(root, "error");
 	const envelopeError = isNonEmptyJsonString(doc, envelopeErrorSpan)
 		? readRedactedStringPrefix(doc, envelopeErrorSpan, MAX_BATCH_ERROR_SUMMARY_CHARS)
@@ -729,11 +737,15 @@ function renderObjectBatchOverflow(
 			: body;
 	return {
 		ok,
-		content,
+		content: options.explicitJson
+			? content
+			: withWarningPrefix(doc, doc.field(root, "warning"), content),
 		screenshots,
-		...batchMetadata(findings),
-		...failureMetadata(doc, envelopeErrorSpan, readSmallJsonString(doc, doc.field(root, "code"))),
-		...(ok ? { structured: { kind: "batchFromHead" } } : {}),
+		...mergeBatchFailure(
+			batchMetadata(findings),
+			failureMetadata(doc, envelopeErrorSpan, readSmallJsonString(doc, doc.field(root, "code"))),
+		),
+		...(structured === undefined ? {} : { structured }),
 	};
 }
 
@@ -779,12 +791,12 @@ function renderObjectOverflow(
 ): RenderedOverflow {
 	const success = doc.field(root, "success");
 	if (!success || ![116, 102].includes(doc.byte(success.start))) {
-		return buildNonEnvelopeOverflow(initial);
+		return renderNonEnvelopeOverflow(doc, initial);
 	}
 	const data = doc.field(root, "data");
 	const batchResults =
 		options.command === "batch" && data !== undefined ? doc.field(data, "results") : undefined;
-	if (batchResults !== undefined && doc.byte(batchResults.start) === 91) {
+	if (data !== undefined && batchResults !== undefined && doc.byte(batchResults.start) === 91) {
 		return renderObjectBatchOverflow(doc, root, data, batchResults, options, initial, success);
 	}
 	return renderObjectSingleOverflow(doc, root, data, options, initial, success, hasStderr);
@@ -792,17 +804,35 @@ function renderObjectOverflow(
 
 function resolveInitialOverflowContent(
 	doc: Document,
-	source: FileOutput,
 	stderr: string | FileOutput,
 	ok: boolean,
 	options: OverflowOptions,
+	malformedJson = false,
 ): Iterable<string> {
-	if (!ok && !options.explicitJson && options.json && hasOutput(stderr) && source !== stderr) {
+	if (!ok && !options.explicitJson && options.json && hasOutput(stderr) && doc.file !== stderr) {
 		return typeof stderr === "string"
 			? redactChunks([stderr.trim()])
 			: redactChunks(new Document(stderr).chunks({ start: 0, end: stderr.bytes }));
 	}
-	return redactChunks(doc.chunks({ start: 0, end: source.bytes }));
+	return redactChunks(
+		malformedJson ? doc.malformedJsonChunks() : doc.chunks({ start: 0, end: doc.file.bytes }),
+	);
+}
+
+function renderNonEnvelopeOverflow(
+	doc: Document,
+	initial: { readonly ok: boolean; readonly content: Iterable<string> },
+	known?: Pick<RenderedOverflow, "errorCode" | "tabGone">,
+): RenderedOverflow {
+	return {
+		ok: initial.ok,
+		content: initial.content,
+		screenshots: [],
+		...(initial.ok
+			? { structured: { kind: "textFromHead" } }
+			: failureMetadata(doc, { start: 0, end: doc.file.bytes }, known?.errorCode, false)),
+		...(known?.tabGone === true ? { tabGone: true } : {}),
+	};
 }
 
 function tryRenderJsonOverflow(
@@ -813,10 +843,7 @@ function tryRenderJsonOverflow(
 ): RenderedOverflow {
 	const start = doc.space(0);
 	if (!options.json || (doc.byte(start) !== 123 && doc.byte(start) !== 91)) {
-		return {
-			...buildNonEnvelopeOverflow(initial),
-			...(!initial.ok ? failureMetadata(doc, { start: 0, end: doc.file.bytes }) : {}),
-		};
+		return renderNonEnvelopeOverflow(doc, initial);
 	}
 	try {
 		const root = doc.span(start);
@@ -827,7 +854,10 @@ function tryRenderJsonOverflow(
 		if (!(error instanceof SyntaxError)) {
 			throw error;
 		}
-		return buildNonEnvelopeOverflow(initial);
+		return renderNonEnvelopeOverflow(doc, {
+			ok: initial.ok,
+			content: resolveInitialOverflowContent(doc, stderr, initial.ok, options, true),
+		});
 	}
 }
 
@@ -908,12 +938,29 @@ export function renderOverflow(
 	}
 	const doc = new Document(source);
 	const initialOk = exitCode === 0;
-	const initialContent = resolveInitialOverflowContent(doc, source, stderr, initialOk, options);
+	const initialContent = (malformedJson = false) =>
+		resolveInitialOverflowContent(doc, stderr, initialOk, options, malformedJson);
 	const rendered = tryRenderJsonOverflow(doc, stderr, options, {
 		ok: initialOk,
-		content: initialContent,
+		content: initialContent(),
 	});
 	const forceKeep = rendered.ok && rendered.structured?.kind === "oversized";
-	const written = writeSpillStream(rendered.content, options.cwd, options.outputPath, forceKeep);
-	return buildSpillResultRecord(rendered, written);
+	try {
+		const written = writeSpillStream(rendered.content, options.cwd, options.outputPath, forceKeep);
+		return buildSpillResultRecord(rendered, written);
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) {
+			throw error;
+		}
+		// Lazy string decoding can fail after the stream has written to its atomic temp file.
+		const fallback = renderNonEnvelopeOverflow(
+			doc,
+			{ ok: rendered.ok, content: initialContent(true) },
+			rendered,
+		);
+		return buildSpillResultRecord(
+			fallback,
+			writeSpillStream(fallback.content, options.cwd, options.outputPath),
+		);
+	}
 }
