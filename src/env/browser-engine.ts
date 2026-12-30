@@ -778,7 +778,8 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const next = reduceLogicalState(state, {
 			pendingCleanup: persistedPending || hasOutstandingBindings(root.id),
 			...logicalMarker(session, state, call.parsed, route.shared),
-			...(route.fresh && tracksFreshSession(call, session.proc)
+			...(route.fresh &&
+			tracksFreshSession(session.proc, session.marker.pendingApproval !== undefined)
 				? { activeFreshSession: route.session }
 				: {}),
 		});

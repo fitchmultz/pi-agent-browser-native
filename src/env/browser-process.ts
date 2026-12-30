@@ -391,7 +391,8 @@ export async function run(
 	}
 	return exec(machine, options);
 }
-export function invoke(
+const invokedResults = new WeakSet<BrowserProcessResult>();
+export async function invoke(
 	call: BrowserCall,
 	flags: readonly string[],
 	idle: boolean,
@@ -406,13 +407,15 @@ export function invoke(
 		defaults.AGENT_BROWSER_IDLE_TIMEOUT_MS = "300000";
 	}
 	const json = !plain && parsed.explicitJson === undefined ? ["--json"] : [];
-	return run(
+	const result = await run(
 		machine,
 		[...flags, ...json, ...params.args],
 		resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
 		params.stdin,
 		defaults,
 	);
+	invokedResults.add(result);
+	return result;
 }
 export function synthetic(data: unknown): BrowserProcessResult {
 	return {
@@ -440,17 +443,12 @@ export function closeAllSucceeded(proc: BrowserProcessResult): boolean {
 		(!isRecord(raw.data) || raw.data.confirmation_required !== true)
 	);
 }
-export function tracksFreshSession(call: BrowserCall, proc: BrowserProcessResult): boolean {
-	if (proc.spawnError !== undefined || proc.aborted || proc.timedOut) {
-		return false;
-	}
-	const { command } = call.parsed;
-	if (proc.exitCode === 1 && (command === "confirm" || command === "deny")) {
-		const raw = parseProcessJson(proc);
-		return (
-			!isRecord(raw) ||
-			raw.error !== "No pending confirmation on this machine. Retry the original command."
-		);
-	}
-	return true;
+export function tracksFreshSession(proc: BrowserProcessResult, hasLiveApproval: boolean): boolean {
+	// A verified pending approval already has a daemon, even when replaying it without invoking the CLI.
+	return (
+		(invokedResults.has(proc) || hasLiveApproval) &&
+		proc.spawnError === undefined &&
+		!proc.aborted &&
+		!proc.timedOut
+	);
 }

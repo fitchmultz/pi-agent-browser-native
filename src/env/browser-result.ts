@@ -6,7 +6,6 @@ import {
 	renderBrowser,
 	stringify,
 } from "../portable/browser-output.js";
-import { nonEmptyString } from "../portable/config-sources.js";
 import { appendLoginWallHint } from "../portable/login-hint.js";
 import { redactArgv, redactText } from "../portable/redact.js";
 import { isRecord } from "../portable/schemas.js";
@@ -68,7 +67,32 @@ function rethrowInterruption(error: unknown, context: DurableContext): undefined
 			: new Error("The browser operation was aborted.", { cause: error });
 	}
 }
-async function canReadScreenshot(machine: Machine, path: string): Promise<boolean> {
+function isSmallImage({ kind, size }: { kind: string; size: number }): boolean {
+	return kind === "file" && size > 0 && size <= MAX_IMAGE_BYTES;
+}
+async function readableSymlinkTarget(
+	{ env, context }: Machine,
+	path: string,
+): Promise<string | undefined> {
+	const canonical = await env.canonicalPath?.(path, context);
+	context.abortSignal?.throwIfAborted();
+	if (canonical === undefined) {
+		return undefined;
+	}
+	if (!canonical.ok) {
+		if (isAbortFailure(canonical.error)) {
+			unwrap(canonical);
+		}
+		return undefined;
+	}
+	const info = await env.fileInfo(canonical.value, context);
+	context.abortSignal?.throwIfAborted();
+	if (!info.ok && isAbortFailure(info.error)) {
+		unwrap(info);
+	}
+	return info.ok && isSmallImage(info.value) ? canonical.value : undefined;
+}
+async function screenshotReadPath(machine: Machine, path: string): Promise<string | undefined> {
 	const { env, context } = machine;
 	const info = await env.fileInfo(path, context);
 	context.abortSignal?.throwIfAborted();
@@ -76,10 +100,14 @@ async function canReadScreenshot(machine: Machine, path: string): Promise<boolea
 		if (isAbortFailure(info.error)) {
 			unwrap(info);
 		}
-		return info.error.code !== "not_found" && info.error.code !== "permission_denied";
+		return info.error.code === "not_found" || info.error.code === "permission_denied"
+			? undefined
+			: path;
 	}
-	const { kind, size } = info.value;
-	return kind === "symlink" || (kind === "file" && size > 0 && size <= MAX_IMAGE_BYTES);
+	if (info.value.kind === "symlink") {
+		return readableSymlinkTarget(machine, path);
+	}
+	return isSmallImage(info.value) ? path : undefined;
 }
 async function readScreenshot(machine: Machine, path: string): Promise<Screenshot | undefined> {
 	const mimeType = IMAGE_MIME_BY_EXT.get(path.slice(path.lastIndexOf(".")).toLowerCase());
@@ -89,10 +117,11 @@ async function readScreenshot(machine: Machine, path: string): Promise<Screensho
 	const { env, context } = machine;
 	const absolute = await resolveMachinePath(machine, path);
 	context.abortSignal?.throwIfAborted();
-	if (!(await canReadScreenshot(machine, absolute))) {
+	const readable = await screenshotReadPath(machine, absolute);
+	if (readable === undefined) {
 		return undefined;
 	}
-	const file = await env.readBinaryFile(absolute, context);
+	const file = await env.readBinaryFile(readable, context);
 	context.abortSignal?.throwIfAborted();
 	if (!file.ok && !isAbortFailure(file.error)) {
 		return undefined;
@@ -213,7 +242,9 @@ async function display(
 }> {
 	const { full, inline, structured } = rendered;
 	const truncated = truncateHead(inline);
-	const explicit = nonEmptyString(call.params.outputPath);
+	const { outputPath } = call.params;
+	const explicit =
+		outputPath !== undefined && outputPath.trim().length > 0 ? outputPath : undefined;
 	if (explicit === undefined && !truncated.truncated && bound(structured) === structured) {
 		return { text: inline, spilled: false, structured };
 	}

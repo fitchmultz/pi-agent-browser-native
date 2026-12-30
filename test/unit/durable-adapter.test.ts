@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { mkdtemp, rm, mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
+import {
+	mkdtemp,
+	rm,
+	mkdir,
+	readFile,
+	readdir,
+	stat,
+	symlink,
+	truncate,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -31,7 +41,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { compile } from "@earendil-works/pi-schema";
 import * as adapter from "../../src/durable/index.js";
 import { redactValue } from "../../src/portable/redact.js";
-import { isJson, stringify } from "../../src/portable/browser-output.js";
+import { isJson, MAX_IMAGE_BYTES, stringify } from "../../src/portable/browser-output.js";
 import { parseArgv } from "../../src/portable/argv.js";
 import { DEFAULT_MAX_BYTES } from "../../src/portable/text.js";
 import {
@@ -1478,11 +1488,7 @@ await test("blank per-call profiles clear the saved override and blank root hint
 	}
 });
 
-await test("bare non-JSON confirmation follows its bypass daemon rather than the shared default", async (t) => {
-	const env = new Local(await temp(t));
-	const r = runtime(t);
-	const rootId = await r.resolveRootId(1);
-	const sessionName = "pi-bypass-approval";
+async function approvalExecution(env: Local, rootId: string, sessionName: string) {
 	const pidFile = join(env.cwd, sessionName + ".pid");
 	await writeFile(pidFile, "42");
 	const info = await stat(pidFile);
@@ -1504,10 +1510,17 @@ await test("bare non-JSON confirmation follows its bypass daemon rather than the
 			return env.runner.run(...args);
 		},
 	};
-	const execution = {
+	return {
 		...env.context,
 		capabilities: { ...env.context.capabilities, processRunner: runner },
 	};
+}
+
+await test("bare non-JSON confirmation follows its bypass daemon rather than the shared default", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const sessionName = "pi-bypass-approval";
+	const execution = await approvalExecution(env, await r.resolveRootId(1), sessionName);
 	env.response = () => ok({ action: "click", approved: true });
 	success(await r.executeBrowser({ args: ["--json", "false", "confirm", "choice"] }, execution));
 	assert.equal(argument(env.calls[0]?.argv ?? [], "--session"), sessionName);
@@ -1528,6 +1541,29 @@ await test("fresh confirm or deny without a pending approval does not invent an 
 		assert.equal(r.getLogicalState()?.activeFreshSession, undefined);
 		assert.deepEqual(env.calls, []);
 	}
+});
+
+await test("a real fresh confirmation stays tracked even when its error matches the synthetic response", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const rootId = await r.resolveRootId(1);
+	const sessionName = "pi-fresh-" + rootId.replace(/^pi-root-/u, "");
+	const execution = await approvalExecution(env, rootId, sessionName);
+	env.response = () =>
+		result(
+			{
+				success: false,
+				error: "No pending confirmation on this machine. Retry the original command.",
+			},
+			1,
+		);
+	const reply = await r.executeBrowser(
+		{ args: ["confirm", "choice"], sessionMode: "fresh" },
+		execution,
+	);
+	assert.ok(reply.isError);
+	assert.equal(env.calls[0]?.argv.includes("confirm"), true);
+	assert.equal(r.getLogicalState()?.activeFreshSession, sessionName);
 });
 
 await test("provider visibility honors both pre-aborted calls and cancellation during config resolution", async (t) => {
@@ -1659,7 +1695,7 @@ function render(
 	);
 }
 
-await test("single screenshots fall back to the CLI path, skip unreadable files, and accept symlinks", async (t) => {
+await test("single screenshots fall back to the CLI path and skip unreadable files", async (t) => {
 	const env = new Local(await temp(t));
 	const shot = join(env.cwd, "shot.png");
 	const args = ["screenshot", "shot.png"];
@@ -1695,14 +1731,47 @@ await test("single screenshots fall back to the CLI path, skip unreadable files,
 		read.mock.calls.map((call) => call.arguments[0]),
 		Array.from({ length: 4 }, () => shot),
 	);
-	if (process.platform !== "win32") {
-		read.mock.restore();
-		await symlink(shot, join(env.cwd, "linked.png"));
-		const reply = await render(env, { args }, ok({ path: "linked.png" }));
-		assert.equal(success(reply).screenshotPath, join(env.cwd, "linked.png"));
-		assert.deepEqual(reply.output[1], { type: "image", mimeType: "image/png", data: "AQID" });
-	}
 });
+
+await test(
+	"symlinked screenshots check target type and size before reading",
+	posixOnly,
+	async (t) => {
+		const env = new Local(await temp(t));
+		const shot = join(env.cwd, "shot.png");
+		const oversized = join(env.cwd, "oversized.png");
+		const empty = join(env.cwd, "empty.png");
+		await writeFile(shot, new Uint8Array([1, 2, 3]));
+		await writeFile(oversized, "");
+		await truncate(oversized, MAX_IMAGE_BYTES + 1);
+		await writeFile(empty, "");
+		const read = t.mock.method(env, "readBinaryFile");
+		for (const target of [oversized, empty, env.cwd, join(env.cwd, "missing.png")]) {
+			const link = join(env.cwd, "unchecked.png");
+			await symlink(target, link);
+			const reply = await render(env, { args: ["screenshot", link] }, ok({ path: link }));
+			assert.equal(reply.output.length, 1);
+			assert.equal(read.mock.callCount(), 0);
+			await rm(link);
+		}
+		const link = join(env.cwd, "linked.png");
+		await symlink(shot, link);
+		const reply = await render(env, { args: ["screenshot", link] }, ok({ path: link }));
+		assert.equal(success(reply).screenshotPath, link);
+		assert.deepEqual(reply.output[1], { type: "image", mimeType: "image/png", data: "AQID" });
+		assert.equal(read.mock.callCount(), 1);
+
+		t.mock.method(env, "canonicalPath", async () => ({
+			ok: false as const,
+			error: new FileError("aborted", "cancelled resolving screenshot link"),
+		}));
+		await assert.rejects(render(env, { args: ["screenshot", link] }, ok({ path: link })), {
+			code: "aborted",
+			message: "cancelled resolving screenshot link",
+		});
+		assert.equal(read.mock.callCount(), 1);
+	},
+);
 
 await test(
 	"batch screenshots load concurrently in input order and propagate host aborts",
@@ -1786,6 +1855,20 @@ await test("explicit browser output is atomic and cleans temporary siblings afte
 	hostRename.mock.mockImplementation(rename);
 	assert.equal(success(await render(env, params, proc)).outputPath, outputPath);
 	assert.equal(await readFile(outputPath, "utf8"), "replacement");
+});
+
+await test("nonblank output filenames preserve literal trailing spaces", posixOnly, async (t) => {
+	const env = new Local(await temp(t));
+	await writeFile(join(env.cwd, "report.txt"), "original");
+	env.response = () => ok({ title: "new report" });
+	const r = runtime(t, { mode: "ephemeral" });
+	const reply = await r.executeBrowser(
+		{ args: ["get", "title"], outputPath: "report.txt " },
+		env.context,
+	);
+	assert.equal(success(reply).outputPath, join(env.cwd, "report.txt "));
+	assert.equal(await readFile(join(env.cwd, "report.txt "), "utf8"), "new report");
+	assert.equal(await readFile(join(env.cwd, "report.txt"), "utf8"), "original");
 });
 
 await test("long single lines get a UTF-8-safe preview on both spill success and spill failure", async (t) => {
