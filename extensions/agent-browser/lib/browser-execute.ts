@@ -246,6 +246,7 @@ function syncSharedTabsAfterRun(
 		if (ordered.length > 0) {
 			const gone = syncAttachedSessionTabs({
 				path,
+				env: ctx.env,
 				parsed: ctx.parsed,
 				stdout: proc.stdout,
 				spillUpdates: ordered,
@@ -421,11 +422,12 @@ async function runAttachedShared(
 		if (command !== "tab" && (command !== "batch" || ctx.readOnlyInvocation)) {
 			return dispatchLocked();
 		}
-		const marker = readLocalSessionMarker(path);
+		const marker = readLocalSessionMarker(path, ctx.env);
 		return withTabProfileLock(
 			marker?.port === undefined ? undefined : marker.profileDir,
 			dispatchLocked,
 			ctx.signal,
+			ctx.env,
 		);
 	};
 	const result = await (ctx.parsed.readsExplicitUrl

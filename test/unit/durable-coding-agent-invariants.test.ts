@@ -255,34 +255,33 @@ await it("journals only logical changes, rebuilds the selected branch, and saves
 	assert.equal(readFileSync(f.marker, "utf8"), before);
 });
 
-await it("restores a local approval using the extension's supplied machine ID", async () => {
-	const cwd = tempDir();
-	const machineId = `${getLocalMachineId()}:extension`;
-	const env = createIsolatedTestEnv({
-		HOME: cwd,
-		PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "missing"),
-		PI_AGENT_BROWSER_MACHINE_ID: machineId,
+for (const mode of ["shared", "fresh"]) {
+	await it(`round-trips a published ${mode} approval using the extension's supplied machine ID`, async () => {
+		const f = await setup();
+		const machineId = `${getLocalMachineId()}:extension`;
+		f.env.PI_AGENT_BROWSER_MACHINE_ID = machineId;
+		const first = await worker(f);
+		const args = ["--confirm-actions", "read", "read", "https://example.org"];
+		const fresh = mode === "fresh" ? await first.fresh(args) : undefined;
+		if (mode === "shared") {
+			assert.equal((await first.run(args)).isError, false);
+		}
+		const published = first.latest();
+		assert.equal(published.lastMachineId, machineId);
+		assert.ok(published.approval);
+		assert.equal(published.approval.machineId, machineId);
+		assert.equal(published.approval.action, "read");
+		assert.equal(published.approval.sessionName, fresh);
+
+		const next = await worker(f, { branch: [...first.branch], trusted: true });
+		await next.emit("session_start", { reason: "resume" });
+		await next.emit("working_session_save", { appendEntry: next.appendEntry });
+		const restored = next.latest();
+		assert.deepEqual(restored.approval, published.approval);
+		assert.equal(restored.expiredApprovalId, undefined);
+		assert.equal(restored.lastMachineId, machineId);
 	});
-	const approval = { id: "pending", action: "click", machineId };
-	const initial = createInitialLogicalState({
-		sessionNamespace: root,
-		rootId: root,
-		lastMachineId: machineId,
-	});
-	const next = await worker(
-		{ cwd, env },
-		{
-			branch: [
-				{ type: "custom", customType: LOGICAL_STATE_CUSTOM_TYPE, data: { ...initial, approval } },
-			],
-		},
-	);
-	await next.emit("session_start", { reason: "resume" });
-	await next.emit("working_session_save", { appendEntry: next.appendEntry });
-	assert.deepEqual(next.latest().approval, approval);
-	assert.equal(next.latest().expiredApprovalId, undefined);
-	assert.equal(next.latest().lastMachineId, machineId);
-});
+}
 
 await it("reuses only verified live fresh sessions in the original machine and root", async () => {
 	const f = await setup();

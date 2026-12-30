@@ -69,7 +69,7 @@ function findFreshApprovalSession(options: {
 			return undefined;
 		}
 		checkedFiles.add(path);
-		const record = readLocalSessionMarker(path);
+		const record = readLocalSessionMarker(path, env);
 		return record?.pendingApproval?.id === id ? name : undefined;
 	};
 	const active = check(runtime.activeFreshSessions?.get(freshKey));
@@ -85,7 +85,7 @@ function findFreshApprovalSession(options: {
 			continue;
 		}
 		checkedFiles.add(file);
-		const record = readLocalSessionMarker(file);
+		const record = readLocalSessionMarker(file, env);
 		if (
 			record?.sessionName !== undefined &&
 			record.socketDir === inventory.socketDir &&
@@ -175,6 +175,7 @@ function resolveSavedFreshSession(
 	runtime: BrowserToolRuntime,
 	rootSessionId: string,
 	sessionId: string,
+	env: NodeJS.ProcessEnv,
 ): string | undefined {
 	const state = runtime.ledger?.current;
 	if (state?.rootId !== rootSessionId || state.sessionNamespace !== sessionId) {
@@ -184,7 +185,7 @@ function resolveSavedFreshSession(
 	if (
 		fresh === undefined ||
 		!isRootFreshSession(rootSessionId, fresh) ||
-		isCrossMachineMove(state, getLocalMachineId())
+		isCrossMachineMove(state, getLocalMachineId(env))
 	) {
 		return undefined;
 	}
@@ -236,7 +237,7 @@ export function resolveFreshCallState(options: {
 		env,
 		rootMarker,
 	} = options;
-	const savedFresh = resolveSavedFreshSession(runtime, rootSessionId, sessionId);
+	const savedFresh = resolveSavedFreshSession(runtime, rootSessionId, sessionId, env);
 	const resolution = resolveManagedFreshSession(
 		params.sessionMode,
 		parsed,

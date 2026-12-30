@@ -17,6 +17,7 @@ import type { TabSyncAction } from "../../../src/portable/tab-sync.js";
 import { hasText } from "../../../src/portable/text.js";
 
 interface BrowserStateContext {
+	readonly env: NodeJS.ProcessEnv;
 	readonly sessionId: string;
 	readonly rootSessionId: string;
 	readonly runtime: BrowserToolRuntime;
@@ -84,6 +85,7 @@ export function resolveCallSharedProfile(options: {
 			? undefined
 			: readLocalSessionMarker(
 					scopedMarkerPath(buildRootSessionName(rootSessionId, name), inventory, env),
+					env,
 				);
 	let base: { readonly marker: SharedSessionRecord | undefined } | undefined;
 	const readBaseMarker = (): SharedSessionRecord | undefined => {
@@ -130,6 +132,7 @@ function sharedSummary(
 	record: SharedSessionRecord | undefined,
 	sessionName: string,
 	action: TabSyncAction | undefined,
+	machineId: string,
 ): LogicalStateUpdate {
 	const pending = record?.pendingApproval;
 	const attached = record?.port === undefined ? undefined : record;
@@ -149,7 +152,7 @@ function sharedSummary(
 				: {
 						id: pending.id,
 						action: pending.action,
-						machineId: getLocalMachineId(),
+						machineId,
 						...(pending.tabAction === undefined ? {} : { tabAction: pending.tabAction }),
 					},
 	};
@@ -205,6 +208,7 @@ function nextRoute(
 	ctx: BrowserStateContext,
 	current: AgentBrowserLogicalState,
 	options: BrowserStateOptions,
+	machineId: string,
 ): LogicalStateUpdate {
 	const temporary = ctx.route.isFresh || ctx.route.effectiveMode === "bypass";
 	const preserve = options.preserveProfileOverride === true;
@@ -213,16 +217,15 @@ function nextRoute(
 		options.clearProfileOverride === true ? { ...ctx, profileOverride: undefined } : ctx;
 	const profile = temporary || preserve ? (current.profile ?? null) : logicalProfile(effectiveCtx);
 	const overrideUpdate = profileOverrideUpdate(effectiveCtx, temporary, options);
-	const machine = getLocalMachineId();
 	return {
 		mode,
 		profile,
 		...overrideUpdate,
-		lastMachineId: machine,
+		lastMachineId: machineId,
 		incrementGeneration:
 			current.mode !== mode ||
 			current.profile !== (profile ?? undefined) ||
-			current.lastMachineId !== machine,
+			current.lastMachineId !== machineId,
 		surfaceGating: {
 			projectTrusted: ctx.projectTrusted,
 			searchVisible: ctx.runtime.ledger?.surface.searchVisible ?? false,
@@ -289,6 +292,7 @@ function freshApprovalUpdate(
 	record: SharedSessionRecord | undefined,
 	route: SessionRoute,
 	options: BrowserStateOptions,
+	machineId: string,
 ): LogicalStateUpdate {
 	if (!route.isFresh || route.sessionName === undefined) {
 		return {};
@@ -299,7 +303,7 @@ function freshApprovalUpdate(
 			approval: {
 				id: pending.id,
 				action: pending.action,
-				machineId: getLocalMachineId(),
+				machineId,
 				...(pending.tabAction === undefined ? {} : { tabAction: pending.tabAction }),
 				sessionName: route.sessionName,
 			},
@@ -339,6 +343,7 @@ function publishSharedState(
 	current: AgentBrowserLogicalState,
 	update: LogicalStateUpdate,
 	options: BrowserStateOptions,
+	machineId: string,
 ): void {
 	const route = ctx.route;
 	if (route.sessionName === undefined) {
@@ -352,12 +357,13 @@ function publishSharedState(
 		ledger.publish(reduceLogicalState(current, update));
 		return;
 	}
-	const record = options.path === undefined ? undefined : readLocalSessionMarker(options.path);
+	const record =
+		options.path === undefined ? undefined : readLocalSessionMarker(options.path, ctx.env);
 	const action = options.tabAction ?? current.tabMarker?.tabAction;
 	ledger.publish(
 		reduceLogicalState(current, {
 			...update,
-			...sharedSummary(record, route.sessionName, action),
+			...sharedSummary(record, route.sessionName, action, machineId),
 			...reconcileApproval(current, record, options.freshApprovalRecorded, options.approvalDenied),
 			pendingCleanup: record !== undefined || current.activeFreshSession !== undefined,
 		}),
@@ -370,15 +376,18 @@ function publishNonSharedState(
 	current: AgentBrowserLogicalState,
 	update: LogicalStateUpdate,
 	options: BrowserStateOptions,
+	machineId: string,
 ): void {
 	const route = ctx.route;
 	const record =
-		route.isFresh && options.path !== undefined ? readLocalSessionMarker(options.path) : undefined;
+		route.isFresh && options.path !== undefined
+			? readLocalSessionMarker(options.path, ctx.env)
+			: undefined;
 	ledger.publish(
 		reduceLogicalState(current, {
 			...update,
 			...freshState(current, route, options.activeFresh, options.closed),
-			...freshApprovalUpdate(current, record, route, options),
+			...freshApprovalUpdate(current, record, route, options, machineId),
 		}),
 	);
 }
@@ -394,14 +403,15 @@ export function publishBrowserState(ctx: BrowserStateContext, options: BrowserSt
 		return;
 	}
 	const current = forSession(ctx);
-	const update = nextRoute(ctx, current, options);
+	const machineId = getLocalMachineId(ctx.env);
+	const update = nextRoute(ctx, current, options, machineId);
 	if (options.cleared === true) {
 		publishClearedState(ledger, current, update);
 		return;
 	}
 	if (route.kind === "shared") {
-		publishSharedState(ctx, ledger, current, update, options);
+		publishSharedState(ctx, ledger, current, update, options, machineId);
 		return;
 	}
-	publishNonSharedState(ctx, ledger, current, update, options);
+	publishNonSharedState(ctx, ledger, current, update, options, machineId);
 }
