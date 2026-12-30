@@ -403,7 +403,7 @@ export default function agentBrowserExtension(
 	options: AgentBrowserExtensionOptions = {},
 ): void {
 	const env = options.env ?? process.env;
-	const ledger = new LogicalLedger(pi);
+	const ledger = new LogicalLedger(pi, env);
 	const runtime: BrowserToolRuntime = { ledger };
 	// A replacement worker can inherit a lease before it runs any tools. A forced
 	// shutdown may also precede session_start, so only skip after a known fresh start.

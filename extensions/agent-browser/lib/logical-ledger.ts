@@ -22,16 +22,18 @@ export class LogicalLedger {
 	current: AgentBrowserLogicalState | undefined;
 	surface: LogicalSurfaceGatingState = { projectTrusted: false, searchVisible: false };
 	private readonly journal: Journal;
+	private readonly env: NodeJS.ProcessEnv;
 
-	constructor(journal: Journal) {
+	constructor(journal: Journal, env: NodeJS.ProcessEnv = process.env) {
 		this.journal = journal;
+		this.env = env;
 	}
 
 	restore(entries: readonly unknown[], surface: LogicalSurfaceGatingState): boolean {
 		const state = extractLatestLogicalStateFromEntries(entries);
 		this.persisted = state;
 		this.surface = surface;
-		const local = getLocalMachineId();
+		const local = getLocalMachineId(this.env);
 		const moved = isCrossMachineMove(state, local);
 		const approval = state?.approval;
 		const expired =
@@ -66,6 +68,7 @@ export class LogicalLedger {
 			state.approval.action !== pending.action
 		) {
 			this.current = reduceLogicalState(state, { approval: null, expiredApprovalId: pending.id });
+			this.save(this.journal);
 		}
 	}
 

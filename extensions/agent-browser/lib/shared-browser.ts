@@ -70,7 +70,7 @@ import {
 	clearAttachingProfileDir,
 	getOwnedTargets,
 	omitOwnerCreationTimesRecord,
-	readLocalSessionMarker as readSessionMarker,
+	readLocalSessionMarker,
 	refreshOwnersMarkerIfNeeded,
 	type SharedSessionRecord,
 	writeSessionMarker,
@@ -114,15 +114,20 @@ export async function stopSharedHost(options: {
 		options.profileOverride,
 		env,
 	);
-	await withProfileLock(`${profileDir}.lock`, async () => {
-		await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
-		await stopSharedHostLocked({
-			profileDir,
-			hostSession,
-			cwd: options.cwd,
-			env,
-		});
-	});
+	await withProfileLock(
+		`${profileDir}.lock`,
+		async () => {
+			await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
+			await stopSharedHostLocked({
+				profileDir,
+				hostSession,
+				cwd: options.cwd,
+				env,
+			});
+		},
+		undefined,
+		env,
+	);
 }
 
 async function startSharedHostProcess(options: {
@@ -265,6 +270,7 @@ export async function ensureSharedHost(options: {
 			return { ...endpoint, profileDir, hostSession, profileLabel };
 		},
 		signal,
+		env,
 	);
 	await reapDeadSessionsForEnsure({ profileDir, cwd, env, force: true, ...timing });
 	signal?.throwIfAborted();
@@ -302,7 +308,7 @@ async function finishPendingAttachment(
 		return;
 	}
 	try {
-		const current = readSessionMarker(path)?.pendingApproval?.attachment;
+		const current = readLocalSessionMarker(path, env)?.pendingApproval?.attachment;
 		if (current?.port !== pending.port || current.browserId !== pending.browserId) {
 			await stopReleasedHosts([pending], cwd, env, path);
 		}
@@ -404,6 +410,7 @@ export async function withSharedSessionOwner<T>(
 			}
 		},
 		options.signal,
+		env,
 	);
 }
 
@@ -641,7 +648,7 @@ async function attachLocked(
 	const { sessionName, host, cwd, signal } = options;
 	const timing = signal === undefined ? {} : { signal };
 	signal?.throwIfAborted();
-	const record = readSessionMarker(path);
+	const record = readLocalSessionMarker(path, env);
 	const profile = hasText(record?.sharedProfile) ? { sharedProfile: record.sharedProfile } : {};
 	const ownerPid = options.ownerPid ?? process.pid;
 	const ownerState = await claimSharedOwnerWithPrefetch(
@@ -721,6 +728,7 @@ async function attachLocked(
 			});
 		},
 		signal,
+		env,
 	);
 	const alreadyReaped = reapedOnEnsure.delete(host);
 	await reapDeadSessionsForEnsure({
@@ -738,6 +746,7 @@ async function attachLocked(
 /** Synchronize tab changes while holding the root session lock. */
 export function syncAttachedSessionTabs(options: {
 	readonly path: string;
+	readonly env: NodeJS.ProcessEnv;
 	readonly parsed: ParsedArgv;
 	readonly stdout: string;
 	readonly spillUpdates?: readonly TabSyncEvent[];
@@ -747,7 +756,7 @@ export function syncAttachedSessionTabs(options: {
 		return [];
 	}
 	const { path } = options;
-	const record = readSessionMarker(path);
+	const record = readLocalSessionMarker(path, options.env);
 	return record?.port === undefined ? [] : applyTabUpdates(path, record, updates);
 }
 
@@ -773,7 +782,7 @@ async function closeSessionRecordLocked(options: {
 	}
 	if (ownerPid !== undefined) {
 		if (options.handoff) {
-			handoffSharedOwner(location, record, ownerPid, options.sessionId, options.instanceId);
+			handoffSharedOwner(location, record, ownerPid, options.sessionId, options.instanceId, env);
 			return { result: CLOSED };
 		}
 		const released = await releaseSharedOwnerWithPrefetch(
@@ -835,6 +844,7 @@ async function releaseSessionPath(options: {
 		`${path}.lock`,
 		() => closeSessionRecordLocked({ ...options, location: path }),
 		timing.signal,
+		env,
 	);
 	if (!result.closed || releasedRecord === undefined) {
 		return result;
@@ -957,19 +967,24 @@ export async function openSharedAuthWindow(options: {
 		options.profileOverride,
 		env,
 	);
-	return withProfileLock(`${profileDir}.lock`, async () => {
-		mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-		return runSharedAuthWindowLocked({
-			config: options.config,
-			hostSession,
-			profileDir,
-			headed,
-			requestedUrl,
-			cwd: options.cwd,
-			env,
-			authRetryHint: `${quitBrowserHint()} first, then run ${authFollowUpCommand(options.authSurface ?? "slash", profileSource === "named" ? profileLabel : undefined)} again.`,
-		});
-	});
+	return withProfileLock(
+		`${profileDir}.lock`,
+		() => {
+			mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+			return runSharedAuthWindowLocked({
+				config: options.config,
+				hostSession,
+				profileDir,
+				headed,
+				requestedUrl,
+				cwd: options.cwd,
+				env,
+				authRetryHint: `${quitBrowserHint()} first, then run ${authFollowUpCommand(options.authSurface ?? "slash", profileSource === "named" ? profileLabel : undefined)} again.`,
+			});
+		},
+		undefined,
+		env,
+	);
 }
 
 function markerStatus(

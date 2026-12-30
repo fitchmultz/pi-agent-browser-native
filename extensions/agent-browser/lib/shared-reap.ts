@@ -160,11 +160,11 @@ async function unsharedTargets(
 					sameBrowserEndpoint(peer.pendingApproval?.attachment, record)),
 		);
 	return runWithProcessIdentityPassAsync(
-		peers.flatMap((peer) => collectSharedRecordPids(peer)),
+		peers.flatMap((peer) => collectSharedRecordPids(peer, [], env)),
 		() => {
 			const held = new Set<string>();
 			for (const peer of peers) {
-				if (!hasLiveSessionOwner(peer)) {
+				if (!hasLiveSessionOwner(peer, env)) {
 					continue;
 				}
 				if (peer.port !== undefined && sameBrowserEndpoint(peer, record)) {
@@ -205,6 +205,7 @@ export function closeUnsharedTargets<T>(
 			return close(targets, signal);
 		},
 		signal,
+		env,
 	);
 }
 
@@ -258,8 +259,13 @@ const REAP_CALLBACKS = {
 	disconnectDaemon,
 };
 
-export function hasLiveSessionOwner(record: SharedSessionRecord): boolean {
-	return runWithProcessIdentityPass(() => record.owners.some((pid) => isLiveOwnerPid(record, pid)));
+export function hasLiveSessionOwner(
+	record: SharedSessionRecord,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return runWithProcessIdentityPass(() =>
+		record.owners.some((pid) => isLiveOwnerPid(record, pid, env)),
+	);
 }
 
 export function listTabMarkerFiles(env: NodeJS.ProcessEnv): readonly string[] {
@@ -291,7 +297,7 @@ export function readClosingRecord(
 	if (statSync(location, { throwIfNoEntry: false })?.isFile() !== true) {
 		return undefined;
 	}
-	const record = readLocalSessionMarker(location);
+	const record = readLocalSessionMarker(location, env);
 	if (record === undefined || location !== markerPath(getSharedProfilesRoot(env), sessionName)) {
 		return record;
 	}
@@ -316,7 +322,7 @@ function classifyOwnedRootMarker(options: {
 	| { readonly kind: "match"; readonly session: string }
 	| { readonly kind: "verify"; readonly check: PendingRootOwnerCheck }
 	| undefined {
-	const record = readLocalSessionMarker(options.location);
+	const record = readLocalSessionMarker(options.location, options.env);
 	const recordSession = record?.sessionName;
 	if (
 		record === undefined ||
@@ -391,7 +397,7 @@ export async function resolveReleaseTargets(options: {
 			[ownerPid],
 			() => {
 				for (const item of pending) {
-					if (isLiveOwnerPid(item.record, ownerPid)) {
+					if (isLiveOwnerPid(item.record, ownerPid, env)) {
 						targets.set(item.location, item.session);
 					}
 				}
@@ -526,7 +532,7 @@ async function closeDeadOwnerSession(
 }
 
 async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMarkerOutcome> {
-	const { filePath } = options;
+	const { filePath, env } = options;
 	return withSessionLock(
 		`${filePath}.lock`,
 		async () => {
@@ -534,15 +540,14 @@ async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMar
 			if (current === undefined) {
 				return { status: "reaped" };
 			}
-			if (!isLocalMachine(current)) {
+			if (!isLocalMachine(current, env)) {
 				rmSync(filePath, { force: true });
 				return { status: "reaped" };
 			}
 			const live = await runWithProcessIdentityPassAsync(
-				collectSharedRecordPids(current),
-				() => hasLiveSessionOwner(current),
-				options.env,
-				process.platform,
+				collectSharedRecordPids(current, [], env),
+				() => hasLiveSessionOwner(current, env),
+				env,
 			);
 			if (live) {
 				return { status: "live" };
@@ -554,6 +559,7 @@ async function reapSingleDeadMarker(options: DeadMarkerOptions): Promise<DeadMar
 			return { status: "reaped", record: current };
 		},
 		options.signal,
+		env,
 	);
 }
 
@@ -607,22 +613,22 @@ export async function reapDeadTabMarkers(
 	const unreapedRecords: SharedSessionRecord[] = [];
 	let hasUnknownUnreaped = false;
 
-	const markerRecords = listTabMarkerFiles(options.env)
+	const { env } = options;
+	const markerRecords = listTabMarkerFiles(env)
 		.filter((filePath) => filePath !== options.lockedPath)
 		.map((filePath) => ({ filePath, record: readSessionMarker(filePath) }));
-	const pids = markerRecords.flatMap(({ record }) => collectSharedRecordPids(record));
+	const pids = markerRecords.flatMap(({ record }) => collectSharedRecordPids(record, [], env));
 	const candidates = await runWithProcessIdentityPassAsync(
 		pids,
 		() =>
-			markerRecords.flatMap(({ filePath, record }) => {
-				return record !== undefined &&
-					!hasLiveSessionOwner(record) &&
-					(options.profileDir === undefined || holdsHost(record, options.profileDir, undefined))
+			markerRecords.flatMap(({ filePath, record }) =>
+				record !== undefined &&
+				!hasLiveSessionOwner(record, env) &&
+				(options.profileDir === undefined || holdsHost(record, options.profileDir, undefined))
 					? [filePath]
-					: [];
-			}),
-		options.env,
-		process.platform,
+					: [],
+			),
+		env,
 	);
 	const outcomes = await Promise.all(
 		candidates.map((filePath) => processDeadMarker({ ...options, filePath })),
@@ -642,35 +648,13 @@ export async function reapDeadTabMarkers(
 	return { reapedRecords, unreapedRecords, hasUnknownUnreaped };
 }
 
-function countLiveOwnersInRecords(
-	records: readonly (SharedSessionRecord | undefined)[],
-	profileDir: string,
-	endpoint: BrowserEndpoint | undefined,
-): number {
-	let count = 0;
-	for (const record of records) {
-		if (
-			record !== undefined &&
-			hasLiveSessionOwner(record) &&
-			holdsHost(record, profileDir, endpoint)
-		) {
-			count += 1;
-		}
-	}
-	return count;
-}
-
 export async function countLiveOwnersReadOnlyAsync(
 	env: NodeJS.ProcessEnv,
 	profileDir: string,
 	endpoint: BrowserEndpoint | undefined,
 ): Promise<number> {
-	return countLiveOwnersInSnapshot(
-		listTabMarkerFiles(env).map(readSessionMarker),
-		env,
-		profileDir,
-		endpoint,
-	);
+	const records = listTabMarkerFiles(env).map(readSessionMarker);
+	return countLiveOwnersInSnapshot(records, env, profileDir, endpoint);
 }
 
 function countLiveOwnersInSnapshot(
@@ -679,12 +663,20 @@ function countLiveOwnersInSnapshot(
 	profileDir: string,
 	endpoint: BrowserEndpoint | undefined,
 ): Promise<number> {
-	const pids = records.flatMap((record) => collectSharedRecordPids(record));
+	const pids = records.flatMap((record) => collectSharedRecordPids(record, [], env));
 	return runWithProcessIdentityPassAsync(
 		pids,
-		() => countLiveOwnersInRecords(records, profileDir, endpoint),
+		() =>
+			records.reduce(
+				(count, record) =>
+					record !== undefined &&
+					holdsHost(record, profileDir, endpoint) &&
+					hasLiveSessionOwner(record, env)
+						? count + 1
+						: count,
+				0,
+			),
 		env,
-		process.platform,
 	);
 }
 
@@ -915,6 +907,7 @@ async function tryStopCandidateHost(
 					...timing,
 				}),
 			signal,
+			env,
 		);
 	} catch {
 		return "failed";
@@ -947,36 +940,41 @@ export async function reapWatchedHost(
 ): Promise<boolean> {
 	const { profileDir } = watch;
 	const reap = await reapDeadTabMarkers({ profileDir, cwd, env, callbacks: REAP_CALLBACKS });
-	return withProfileLock(`${profileDir}.lock`, async () => {
-		if (watcherPid(profileDir) !== Number(env.PI_AGENT_BROWSER_WATCH_PID)) {
+	return withProfileLock(
+		`${profileDir}.lock`,
+		async () => {
+			if (watcherPid(profileDir) !== Number(env.PI_AGENT_BROWSER_WATCH_PID)) {
+				return true;
+			}
+			const hostPid = Number(env.PI_AGENT_BROWSER_WATCH_HOST_PID);
+			let marker: Awaited<ReturnType<typeof readLiveProcessMarker>>;
+			try {
+				marker = await readUnprunedProcessMarker(hostMarkerPath(profileDir), env);
+			} catch {
+				return false;
+			}
+			if (
+				marker === undefined ||
+				marker.pid !== hostPid ||
+				(await hasHeadedOrDebugHold(profileDir, env))
+			) {
+				await stopHostWatch(profileDir, hostPid);
+				return true;
+			}
+			if (
+				marker.identity === "unknown" ||
+				(await probeProfileEndpoint(profileDir, { env })).kind === "inconclusive" ||
+				hasUnreapedHostOwner(reap, profileDir, marker.endpoint) ||
+				(await hasWatchedHostOwner(env, profileDir, marker.endpoint))
+			) {
+				return false;
+			}
+			await stopSharedHostLocked({ ...watch, cwd, env });
 			return true;
-		}
-		const hostPid = Number(env.PI_AGENT_BROWSER_WATCH_HOST_PID);
-		let marker: Awaited<ReturnType<typeof readLiveProcessMarker>>;
-		try {
-			marker = await readUnprunedProcessMarker(hostMarkerPath(profileDir), env);
-		} catch {
-			return false;
-		}
-		if (
-			marker === undefined ||
-			marker.pid !== hostPid ||
-			(await hasHeadedOrDebugHold(profileDir, env))
-		) {
-			await stopHostWatch(profileDir, hostPid);
-			return true;
-		}
-		if (
-			marker.identity === "unknown" ||
-			(await probeProfileEndpoint(profileDir, { env })).kind === "inconclusive" ||
-			hasUnreapedHostOwner(reap, profileDir, marker.endpoint) ||
-			(await hasWatchedHostOwner(env, profileDir, marker.endpoint))
-		) {
-			return false;
-		}
-		await stopSharedHostLocked({ ...watch, cwd, env });
-		return true;
-	});
+		},
+		undefined,
+		env,
+	);
 }
 
 type UnusedHostReapOptions = DaemonCloseTiming & {

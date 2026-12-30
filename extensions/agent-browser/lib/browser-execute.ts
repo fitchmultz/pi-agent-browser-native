@@ -246,6 +246,7 @@ function syncSharedTabsAfterRun(
 		if (ordered.length > 0) {
 			const gone = syncAttachedSessionTabs({
 				path,
+				env: ctx.env,
 				parsed: ctx.parsed,
 				stdout: proc.stdout,
 				spillUpdates: ordered,
@@ -378,6 +379,7 @@ async function confirmOrDenyShared(
 			onDenied: () => {
 				approvalDenied = true;
 			},
+			...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 			run,
 		});
 	} finally {
@@ -420,11 +422,12 @@ async function runAttachedShared(
 		if (command !== "tab" && (command !== "batch" || ctx.readOnlyInvocation)) {
 			return dispatchLocked();
 		}
-		const marker = readLocalSessionMarker(path);
+		const marker = readLocalSessionMarker(path, ctx.env);
 		return withTabProfileLock(
 			marker?.port === undefined ? undefined : marker.profileDir,
 			dispatchLocked,
 			ctx.signal,
+			ctx.env,
 		);
 	};
 	const result = await (ctx.parsed.readsExplicitUrl
@@ -695,6 +698,7 @@ async function runManagedFresh(
 				expired: ctx.runtime.ledger?.current?.expiredApprovalId === pending.id,
 				confirmationId: ctx.parsed.subcommand,
 				command,
+				...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
 				run: baseRun,
 			});
 		}

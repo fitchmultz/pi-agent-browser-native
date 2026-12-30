@@ -31,6 +31,7 @@ import {
 	classifyDarwinAuthWindowOutput,
 	probeDarwinAuthWindowState,
 } from "../../extensions/agent-browser/lib/darwin-auth-window.js";
+import { getLocalMachineId } from "../../extensions/agent-browser/lib/machine-id.js";
 import {
 	initRuntime,
 	runManaged,
@@ -103,6 +104,55 @@ import {
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
+
+nodeIt("keeps a live registered marker when reaping with an injected machine ID", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-reap-machine-id-"));
+	fixtures.tempDirs.push(dir);
+	const machineId = `${getLocalMachineId()}:reap`;
+	const env = createIsolatedTestEnv({
+		AGENT_BROWSER_SOCKET_DIR: dir,
+		PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+		PI_AGENT_BROWSER_MACHINE_ID: machineId,
+	});
+	const root = "reap-machine-id";
+	const sessionName = buildRootSessionName(root);
+	const path = sessionPath(sessionName, dir, env);
+	await runManaged(
+		{
+			runtime: initRuntime({}),
+			inventory: daemonInventory(dir, env),
+			sessionName,
+			ownerPid: process.pid,
+			sessionId: root,
+			isClose: false,
+			root,
+			env,
+		},
+		async () => ({
+			proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+		}),
+	);
+	const registered = readSessionMarker(path);
+	assert.ok(registered);
+	assert.equal(registered.machineId, machineId);
+	assert.equal(
+		registered.leases?.some((lease) => lease.pid === process.pid),
+		true,
+	);
+	assert.deepEqual(
+		await reapDeadTabMarkers({
+			cwd: dir,
+			env,
+			callbacks: {
+				closeRecordedTarget: async () => assert.fail("live tab must not be closed"),
+				inspectActiveDaemonPid: async () => assert.fail("live owner must be checked first"),
+				disconnectDaemon: async () => assert.fail("live daemon must not be disconnected"),
+			},
+		}),
+		{ reapedRecords: [], unreapedRecords: [], hasUnknownUnreaped: false },
+	);
+	assert.deepEqual(readSessionMarker(path), registered);
+});
 
 for (const outcome of [
 	"peer close",

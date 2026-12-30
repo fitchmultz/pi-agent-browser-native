@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
+import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText } from "../../../src/portable/text.js";
+import { writeStringAtomically } from "./atomic-write.js";
 import {
 	inventoryEnv,
 	scopedMarkerPath,
@@ -32,8 +32,11 @@ export function readRootProfileSelection(
 			"utf8",
 		).trim();
 		return raw.length > 0 ? raw : undefined;
-	} catch {
-		return undefined;
+	} catch (error) {
+		if (isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+			return undefined;
+		}
+		throw error;
 	}
 }
 
@@ -52,15 +55,7 @@ export function writeRootProfileSelection(
 		rmSync(file, { force: true });
 		return;
 	}
-	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-	const temp = `${file}.${randomUUID()}.tmp`;
-	writeFileSync(temp, `${trimmed}\n`, { mode: 0o600 });
-	try {
-		renameSync(temp, file);
-	} catch (error) {
-		rmSync(temp, { force: true });
-		throw error;
-	}
+	writeStringAtomically(file, `${trimmed}\n`);
 }
 
 export async function syncRootProfileSelection(options: {
@@ -105,6 +100,7 @@ export async function syncRootProfileSelection(options: {
 		);
 		const legacy = readLocalSessionMarker(
 			scopedMarkerPath(options.baseRootSession, options.inventory, options.env),
+			options.env,
 		)?.sharedProfile;
 		if (legacy !== undefined) {
 			await setSharedProfileSelection(
@@ -113,6 +109,7 @@ export async function syncRootProfileSelection(options: {
 				scopedEnv,
 				undefined,
 				options.signal,
+				legacy,
 			);
 		}
 	}
@@ -165,19 +162,21 @@ export async function clearRootProfileSelectionIfMatches(options: {
 	const current = readRootProfileSelection(options.baseRootSession, options.inventory, options.env);
 	const legacy = readLocalSessionMarker(
 		scopedMarkerPath(options.baseRootSession, options.inventory, options.env),
+		options.env,
 	)?.sharedProfile;
 	const matchedSidecar = current !== undefined && current === target;
 	const matchedLegacy = legacy !== undefined && legacy === target;
 	if (matchedSidecar) {
 		writeRootProfileSelection(options.baseRootSession, options.inventory, options.env, undefined);
 	}
-	if (matchedLegacy || (matchedSidecar && legacy !== undefined)) {
+	if (legacy !== undefined && (matchedLegacy || matchedSidecar)) {
 		await setSharedProfileSelection(
 			options.baseRootSession,
 			options.cwd,
 			inventoryEnv(options.inventory, options.env),
 			undefined,
 			options.signal,
+			legacy,
 		);
 	}
 	return matchedSidecar || matchedLegacy;

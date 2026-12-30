@@ -17,6 +17,7 @@ import { promisify } from "node:util";
 import {
 	withProfileLock,
 	withSessionLock,
+	withTabProfileLock,
 } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
 	DEFAULT_TIMEOUT_MS,
@@ -29,6 +30,123 @@ import {
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 
 const exec = promisify(execFile);
+
+await it("reclaims empty, dead-owner, and foreign session locks beside a regular marker file", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-reclaim-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const env = { PI_AGENT_BROWSER_MACHINE_ID: "local" };
+	const empty = join(dir, "empty.lock");
+	const dead = join(dir, "dead.lock");
+	const marker = join(dir, "session.json");
+	const foreign = `${marker}.lock`;
+	for (const path of [empty, dead, foreign]) {
+		mkdirSync(path);
+	}
+	const deadPid = 2_147_483_647;
+	const kill = t.mock.method(process, "kill");
+	writeFileSync(join(dead, "owner-dead"), `${deadPid}\n`);
+	writeFileSync(marker, "{}");
+	writeFileSync(join(foreign, "owner-foreign"), `${process.pid}\n\nforeign\n`);
+	for (const path of [empty, dead, foreign]) {
+		assert.equal(
+			await withSessionLock(path, async () => "acquired", AbortSignal.timeout(1_000), env),
+			"acquired",
+		);
+		assert.equal(existsSync(path), false);
+	}
+	assert.deepEqual(
+		kill.mock.calls.map((call) => call.arguments[0]),
+		[deadPid],
+	);
+	assert.equal(readFileSync(marker, "utf8"), "{}");
+});
+
+await it("cleans staging on abort during disk contention and checks abort without a profile", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-staged-abort-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const lock = join(dir, "profile.lock");
+	mkdirSync(lock);
+	writeFileSync(join(lock, "owner-held"), `${process.pid}\n`);
+	const controller = new AbortController();
+	const reason = new Error("cancel the contended call");
+	const unexpected = async () => assert.fail("aborted lock ran its callback");
+	const result = assert.rejects(withProfileLock(lock, unexpected, controller.signal), reason);
+	const ready = AbortSignal.timeout(2_500);
+	try {
+		while (!readdirSync(dir).some((name) => name.startsWith("profile.lock.pending-"))) {
+			await sleep(1, undefined, { signal: ready });
+		}
+	} finally {
+		controller.abort(reason);
+	}
+	await result;
+	assert.deepEqual(readdirSync(dir), ["profile.lock"]);
+	assert.deepEqual(readdirSync(lock), ["owner-held"]);
+	await assert.rejects(withTabProfileLock(undefined, unexpected, controller.signal), reason);
+});
+
+await it("does not mask the callback's result or error when its owner file has vanished", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "piab-lock-missing-owner-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const lock = join(dir, "profile.lock");
+	const removeOwner = () => {
+		const [entry] = readdirSync(lock);
+		assert.ok(entry !== undefined && entry.startsWith("owner-"));
+		rmSync(join(lock, entry));
+	};
+	assert.equal(
+		await withProfileLock(lock, async () => {
+			removeOwner();
+			return "completed";
+		}),
+		"completed",
+	);
+	const failure = new Error("callback failure");
+	await assert.rejects(
+		withProfileLock(lock, async () => {
+			removeOwner();
+			throw failure;
+		}),
+		(error) => error === failure,
+	);
+	assert.deepEqual(readdirSync(dir), []);
+});
+
+await it(
+	"throttles creation-time reads but notices a dead lock owner on the next retry",
+	{
+		skip: process.platform !== "darwin",
+	},
+	async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "piab-lock-identity-retry-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		await withProfileLock(join(dir, "warm.lock"), async () => {});
+		const lock = join(dir, "profile.lock");
+		const ps = join(dir, "ps");
+		const log = join(dir, "ps.log");
+		const creationTime = "Tue Jan  1 01:02:03 2030";
+		writeFileSync(
+			ps,
+			`#!/bin/sh\nprintf '%s\\n' '${creationTime}'\nprintf 'probe\\n' >> '${log}'\n`,
+			{ mode: 0o700 },
+		);
+		mkdirSync(lock);
+		const pid = process.pid;
+		writeFileSync(join(lock, "owner-held"), `${pid}\n${creationTime}\n`);
+		let probes = 0;
+		t.mock.method(performance, "now", () => 0);
+		t.mock.method(process, "kill", () => {
+			if (++probes === 4) {
+				throw Object.assign(new Error("dead"), { code: "ESRCH" });
+			}
+			return true;
+		});
+		await withProfileLock(lock, async () => {}, AbortSignal.timeout(1_000), { PATH: dir });
+		assert.equal(probes, 4);
+		assert.equal(readFileSync(log, "utf8"), "probe\n");
+		assert.equal(existsSync(lock), false);
+	},
+);
 
 await it("hands four local callers the same lock in FIFO order without polling", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "piab-lock-fifo-"));
