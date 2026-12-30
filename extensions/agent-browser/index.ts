@@ -202,7 +202,7 @@ function parseAuthCommandArgs(raw: string): ParsedAuthCommand {
 interface BranchSessionManager {
 	readonly getBranch?: (
 		fromId?: string,
-		options?: { readonly images?: "defer" },
+		options?: { readonly images: "defer" },
 	) => readonly unknown[];
 }
 
