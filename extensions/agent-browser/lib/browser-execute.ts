@@ -1,19 +1,13 @@
 import { removeFileQuietly } from "./atomic-write.js";
-import type {
-	AgentToolResult,
-	ExtensionAPI,
-	ExtensionToolContext,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { withTabProfileLock } from "./profile-lock.js";
+import { publishBrowserState, restoredSharedProfile } from "./browser-state.js";
 import {
-	publishBrowserState,
-	resolveCallSharedProfile,
-	restoredSharedProfile,
-} from "./browser-state.js";
-import { isTrustedDirectory } from "./config-layers.js";
-import type { AgentBrowserParams } from "./browser-tool.js";
-import { parseArgv, type ParsedArgv } from "../../../src/portable/argv.js";
+	prepareBrowserCall,
+	type CallContext,
+	type ExecuteBrowserOptions,
+} from "./browser-call.js";
 import {
 	baseDetails,
 	buildAbortedOrTimedOutResult,
@@ -22,62 +16,39 @@ import {
 	buildSpillResult,
 	collectScreenshotPaths,
 	type AgentBrowserDetails,
-	type BrowserOutputContext,
 } from "./browser-output.js";
 import {
-	isExistingDirectory,
-	loadConfig,
-	resolveWorkingDirectory,
-	type BrowserConfig,
-} from "./config.js";
-import {
-	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 	withBackgroundEnv,
 	withDefaultIdleTimeoutEnv,
 	type RunProcessResult,
 } from "./process.js";
-import { redactArgv, redactText } from "../../../src/portable/redact.js";
+import { redactText } from "../../../src/portable/redact.js";
 import {
 	buildRootSessionName,
 	managedHostReady,
 	planSessionRoute,
-	resolveExecutionCwd,
-	resolveOwnerPid,
-	resolveRootSessionId,
-	type SessionRoute,
+	inventoryEnv,
 } from "./session.js";
 import {
 	closeSharedAttachedSession,
 	ensureSessionAttachedLocked,
-	ensureSharedHost,
 	syncAttachedSessionTabs,
 	withSharedSessionOwner,
 } from "./shared-browser.js";
-import {
-	initRuntime,
-	runManaged,
-	sessionKey,
-	type BrowserToolRuntime,
-} from "./managed-sessions.js";
+import { ensureSharedHost } from "./shared-profile-host.js";
+import { initRuntime, runManaged, type BrowserToolRuntime } from "./managed-sessions.js";
 import { applyOutputPathOrTruncate, prependWarning } from "./output-save.js";
 import {
-	daemonInventory,
-	type DaemonInventory,
 	closeSucceeded,
 	invalidateTabBinding,
-	inventoryEnv,
 	readLiveAttachmentRecord,
 	recordCommandApproval,
 	runSharedConfirmation,
 	scopedMarkerPath,
 } from "./shared-session.js";
 import { reconcileClosedProfileSelection, syncRootProfileSelection } from "./root-profile.js";
-import {
-	coalesceFreshVerification,
-	isApprovalResolutionCommand,
-	resolveFreshCallState,
-} from "./fresh-session.js";
+import { coalesceFreshVerification, isApprovalResolutionCommand } from "./fresh-session.js";
 import { compactCommandSummary, replayApproval } from "../../../src/portable/approval.js";
 import { renderOverflow } from "./spill.js";
 import {
@@ -94,27 +65,6 @@ import {
 	readResponseData,
 	reportsTabGone,
 } from "../../../src/portable/tab-sync.js";
-
-interface CallContext extends BrowserOutputContext {
-	readonly profileOverride: string | undefined;
-	readonly profileExplicit: boolean;
-	readonly profileCleared: boolean;
-	readonly runtime: BrowserToolRuntime;
-	readonly projectTrusted: boolean;
-	readonly params: AgentBrowserParams;
-	readonly config: BrowserConfig;
-	readonly env: NodeJS.ProcessEnv;
-	readonly ownerPid: number;
-	readonly sessionId: string;
-	readonly rootSessionId: string;
-	readonly managedFreshSession: string | undefined;
-	readonly freshNeedsLivenessCheck: boolean;
-	readonly inventory: DaemonInventory;
-	readonly freshKey: string;
-	readonly readOnlyInvocation: boolean;
-	readonly unsupportedWaitTimeout?: string;
-	readonly signal?: AbortSignal;
-}
 
 function buildSharedCloseStructured(
 	ctx: CallContext,
@@ -481,101 +431,6 @@ async function attachAndRunShared(req: SharedRunRequest): Promise<RoutedRunResul
 	);
 }
 
-function buildCallContext(options: {
-	readonly cwd: string;
-	readonly params: AgentBrowserParams;
-	readonly parsed: ParsedArgv;
-	readonly ctx: ExtensionToolContext;
-	readonly runtime: BrowserToolRuntime;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal: AbortSignal | undefined;
-}): CallContext {
-	const { cwd, params, parsed, ctx, runtime, env, signal } = options;
-	const projectTrusted = isTrustedDirectory(ctx, cwd);
-	const config = loadConfig({
-		cwd,
-		isProjectTrusted: projectTrusted,
-		env,
-	});
-	const ownerPid = resolveOwnerPid(ctx);
-	const sessionId = ctx.sessionManager.getSessionId();
-	const rootSessionId = resolveRootSessionId(sessionId, env, ownerPid);
-	const inventory =
-		parsed.isInspection || parsed.isStatelessLocal
-			? { socketDir: "", namespace: "" }
-			: daemonInventory(
-					cwd,
-					parsed.configPath === undefined
-						? env
-						: { ...env, AGENT_BROWSER_CONFIG: parsed.configPath },
-					parsed.namespace,
-				);
-	const freshKey = sessionKey(rootSessionId, inventory);
-	const { profileOverride, profileExplicit, profileCleared, effectiveSharedProfile, rootMarker } =
-		resolveCallSharedProfile({
-			profile: params.profile,
-			defaultProfile: config.browser.sharedProfile,
-			inventory,
-			runtime,
-			sessionId,
-			rootSessionId,
-			env,
-		});
-	const fresh = resolveFreshCallState({
-		params,
-		parsed,
-		rootSessionId,
-		sessionId,
-		runtime,
-		freshKey,
-		inventory,
-		env,
-		rootMarker,
-	});
-	const route: SessionRoute = planSessionRoute({
-		cwd,
-		parsed,
-		config: config.browser,
-		rootSessionId,
-		...(fresh.managedFreshSession !== undefined
-			? { freshSessionName: fresh.managedFreshSession }
-			: {}),
-		...(hasText(profileOverride) ? { profileOverride } : {}),
-	});
-	const outputPath = params.outputPath?.trim();
-	return {
-		runtime,
-		projectTrusted,
-		profileOverride,
-		profileExplicit,
-		profileCleared,
-		...(route.kind === "shared" && hasText(effectiveSharedProfile)
-			? { sharedProfile: effectiveSharedProfile }
-			: {}),
-		parsed,
-		route,
-		params,
-		config: config.browser,
-		env,
-		cwd,
-		ownerPid,
-		sessionId,
-		rootSessionId,
-		managedFreshSession: fresh.managedFreshSession,
-		freshNeedsLivenessCheck: fresh.freshNeedsLivenessCheck,
-		inventory,
-		freshKey,
-		readOnlyInvocation: parsed.isReadOnly,
-		...(parsed.unsupportedWaitTimeout !== undefined
-			? { unsupportedWaitTimeout: parsed.unsupportedWaitTimeout }
-			: {}),
-		redactedArgs: redactArgv(params.args),
-		timeoutMs: resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
-		...(hasText(outputPath) ? { outputPath } : {}),
-		...(signal ? { signal } : {}),
-	};
-}
-
 async function runRoutedBrowserProcess(
 	callCtx: CallContext,
 	useJsonEnvelope: boolean,
@@ -748,15 +603,6 @@ function dispatchManaged(
 	);
 }
 
-interface ExecuteBrowserOptions {
-	readonly pi: Pick<ExtensionAPI, "events">;
-	readonly runtime: BrowserToolRuntime;
-	readonly env: NodeJS.ProcessEnv;
-	readonly params: AgentBrowserParams;
-	readonly signal: AbortSignal | undefined;
-	readonly ctx: ExtensionToolContext;
-}
-
 function errorToolResult(
 	message: string,
 	callCtx: CallContext,
@@ -766,24 +612,6 @@ function errorToolResult(
 		content: [{ type: "text", text: redactText(message) }],
 		details: baseDetails(callCtx, 1),
 	};
-}
-
-function unsupportedWaitResult(
-	callCtx: CallContext,
-): AgentToolResult<AgentBrowserDetails> | undefined {
-	const option = callCtx.unsupportedWaitTimeout;
-	return option === undefined
-		? undefined
-		: {
-				isError: true,
-				content: [
-					{
-						type: "text",
-						text: `Unsupported wait option ${option}. Use "--timeout <ms>" instead.`,
-					},
-				],
-				details: baseDetails(callCtx, 1),
-			};
 }
 
 function dispatchFailureResult(
@@ -846,48 +674,6 @@ async function resumeFreshSession(ctx: CallContext): Promise<CallContext | undef
 	};
 }
 
-function preparationErrorResult(
-	message: string,
-	args: readonly string[],
-): AgentToolResult<AgentBrowserDetails> {
-	return {
-		isError: true,
-		content: [{ type: "text", text: message }],
-		details: { mode: "error", exitCode: 1, args: redactArgv(args) },
-	};
-}
-
-function allowsCwdFallback(parsed: ParsedArgv): boolean {
-	return parsed.isInspection || parsed.isStatelessLocal;
-}
-
-function resolveCallCwd(
-	pi: Pick<ExtensionAPI, "events">,
-	ctx: ExtensionToolContext,
-	params: AgentBrowserParams,
-	parsed: ParsedArgv,
-): string | AgentToolResult<AgentBrowserDetails> {
-	let cwd: string;
-	try {
-		cwd = resolveExecutionCwd(pi, ctx);
-	} catch (error) {
-		if (!allowsCwdFallback(parsed)) {
-			return preparationErrorResult(
-				redactText(error instanceof Error ? error.message : String(error)),
-				params.args,
-			);
-		}
-		cwd = resolveWorkingDirectory();
-	}
-	if (!isExistingDirectory(cwd)) {
-		if (!allowsCwdFallback(parsed)) {
-			return preparationErrorResult(`Execution directory does not exist: ${cwd}`, params.args);
-		}
-		cwd = resolveWorkingDirectory();
-	}
-	return cwd;
-}
-
 function freshApprovalOutcome(
 	callCtx: CallContext,
 	routed: RoutedRunResult,
@@ -902,7 +688,7 @@ function freshApprovalOutcome(
 		return { recorded, denied: false };
 	}
 	const data = routed.proc.spill?.confirmation ?? readResponseData(parseProcessJson(routed.proc));
-	return { recorded, denied: isRecord(data) && data.denied === true };
+	return { recorded, denied: isRecord(data) && data["denied"] === true };
 }
 
 function publishDirectRoutedState(
@@ -989,40 +775,19 @@ async function executePreparedBrowserCall(
 export async function executeBrowser(
 	options: ExecuteBrowserOptions,
 ): Promise<AgentToolResult<AgentBrowserDetails>> {
-	const { pi, runtime, env, params, signal, ctx } = options;
-	const earlyParsed = parseArgv(
-		params.args,
-		params.stdin === undefined ? {} : { batchStdin: params.stdin },
-	);
-	const cwd = resolveCallCwd(pi, ctx, params, earlyParsed);
-	if (typeof cwd !== "string") {
-		return cwd;
-	}
-	const activeRuntime = initRuntime(runtime);
-	let callCtx: CallContext;
-	try {
-		callCtx = buildCallContext({
-			cwd,
-			params,
-			parsed: earlyParsed,
-			ctx,
-			runtime: activeRuntime,
-			env,
-			signal,
-		});
-	} catch (error) {
-		return preparationErrorResult(
-			redactText(error instanceof Error ? error.message : String(error)),
-			params.args,
-		);
-	}
-	const unsupported = unsupportedWaitResult(callCtx);
-	if (unsupported !== undefined) {
-		return unsupported;
+	const callCtx = prepareBrowserCall(options);
+	if ("content" in callCtx) {
+		return callCtx;
 	}
 	const useJsonEnvelope =
 		!callCtx.parsed.isInspection &&
 		!callCtx.parsed.isStatelessLocal &&
 		callCtx.parsed.explicitJson !== false;
-	return executePreparedBrowserCall(callCtx, activeRuntime, useJsonEnvelope, signal, ctx);
+	return executePreparedBrowserCall(
+		callCtx,
+		callCtx.runtime,
+		useJsonEnvelope,
+		options.signal,
+		options.ctx,
+	);
 }

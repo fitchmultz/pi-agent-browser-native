@@ -268,7 +268,7 @@ function reportAgentBrowserProbe(binary, probe, explicitOverride, log) {
  */
 function getAgentBrowserBinary(env = process.env, platform = process.platform) {
 	if (platform === "win32") {
-		const override = normalizeWindowsPathOverride(env.PI_AGENT_BROWSER_BIN);
+		const override = normalizeWindowsPathOverride(env["PI_AGENT_BROWSER_BIN"]);
 		if (override !== undefined) {
 			return isWindowsExecutable(override)
 				? { binary: override, explicitOverride: true }
@@ -277,7 +277,7 @@ function getAgentBrowserBinary(env = process.env, platform = process.platform) {
 		const binary = resolveWindowsAgentBrowser(env);
 		return binary === undefined ? { explicitOverride: false } : { binary, explicitOverride: false };
 	}
-	const override = env.PI_AGENT_BROWSER_BIN?.trim();
+	const override = env["PI_AGENT_BROWSER_BIN"]?.trim();
 	return override !== undefined && override.length > 0
 		? { binary: override, explicitOverride: true }
 		: { binary: "agent-browser", explicitOverride: false };
@@ -336,11 +336,11 @@ function buildAbsolutePathEnv(sourceEnv = process.env, platform = process.platfo
 			}
 			env[key] = value;
 		}
-		env.PATH = dirs.join(";");
-		env.NoDefaultCurrentDirectoryInExePath = "1";
+		env["PATH"] = dirs.join(";");
+		env["NoDefaultCurrentDirectoryInExePath"] = "1";
 		return env;
 	}
-	const dirs = (sourceEnv.PATH ?? "")
+	const dirs = (sourceEnv["PATH"] ?? "")
 		.split(delimiter)
 		.filter((entry) => entry.length > 0 && isAbsolute(entry));
 	if (dirs.length === 0) {
@@ -504,13 +504,11 @@ function readConfiguredExecutablePathFromFile(filePath) {
 	if (!isRecord(parsed)) {
 		return { error: "expected a JSON object" };
 	}
-	if (parsed.browser === undefined) {
+	const browser = parsed["browser"];
+	if (!isRecord(browser)) {
 		return {};
 	}
-	if (!isRecord(parsed.browser)) {
-		return {};
-	}
-	const rawPath = parsed.browser.executablePath;
+	const rawPath = browser["executablePath"];
 	if (typeof rawPath !== "string") {
 		return {};
 	}
@@ -523,7 +521,7 @@ function readConfiguredExecutablePathFromFile(filePath) {
  * @returns {{ executablePath?: string; problems: string[] }}
  */
 function readConfiguredBrowserExecutablePath(env = process.env, cwd) {
-	const globalOverride = env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
+	const globalOverride = env["PI_AGENT_BROWSER_GLOBAL_CONFIG"]?.trim();
 	const globalPath =
 		globalOverride !== undefined && globalOverride.length > 0
 			? resolveDoctorPath(expandHome(globalOverride), cwd)
@@ -537,7 +535,7 @@ function readConfiguredBrowserExecutablePath(env = process.env, cwd) {
 		{ filePath: globalPath, label: "global" },
 		{ filePath: projectPath, label: "project" },
 	];
-	const explicitOverride = env.PI_AGENT_BROWSER_CONFIG?.trim();
+	const explicitOverride = env["PI_AGENT_BROWSER_CONFIG"]?.trim();
 	if (explicitOverride !== undefined && explicitOverride.length > 0) {
 		layers.push({
 			filePath: resolveDoctorPath(expandHome(explicitOverride), cwd),
@@ -639,11 +637,13 @@ function reportBrowserExecutable(label, candidate, platform, log) {
 function collectUnixBrowserDirs(env = process.env, platform = process.platform) {
 	/** @type {Set<string>} */
 	const dirs = new Set();
-	if (env.PREFIX !== undefined && env.PREFIX.length > 0 && isAbsolute(env.PREFIX)) {
-		dirs.add(join(env.PREFIX, "bin"));
+	const prefix = env["PREFIX"];
+	if (prefix !== undefined && prefix.length > 0 && isAbsolute(prefix)) {
+		dirs.add(join(prefix, "bin"));
 	}
-	if (env.PATH !== undefined && env.PATH.length > 0) {
-		for (const entry of env.PATH.split(delimiter)) {
+	const pathValue = env["PATH"];
+	if (pathValue !== undefined && pathValue.length > 0) {
+		for (const entry of pathValue.split(delimiter)) {
 			if (entry.length > 0 && isAbsolute(entry)) {
 				dirs.add(entry);
 			}
@@ -709,7 +709,7 @@ export function checkBrowserBinary(options = {}) {
 			log,
 		);
 	}
-	const rawEnvPath = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	const rawEnvPath = env["AGENT_BROWSER_EXECUTABLE_PATH"]?.trim();
 	const envPath = platform === "win32" ? normalizeWindowsPathOverride(rawEnvPath) : rawEnvPath;
 	if (envPath !== undefined && envPath.length > 0) {
 		return reportBrowserExecutable(

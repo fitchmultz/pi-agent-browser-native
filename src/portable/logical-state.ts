@@ -172,22 +172,22 @@ function parseTabMarker(raw: unknown): LogicalTabMarkerState | undefined {
 	if (record === undefined) {
 		return undefined;
 	}
-	const sessionName = readOptionalNonEmptyString(record.sessionName);
+	const sessionName = readOptionalNonEmptyString(record["sessionName"]);
 	if (
 		sessionName === undefined ||
-		typeof record.hasAttachedTab !== "boolean" ||
-		!isNonNegativeSafeInteger(record.tabCount)
+		typeof record["hasAttachedTab"] !== "boolean" ||
+		!isNonNegativeSafeInteger(record["tabCount"])
 	) {
 		return undefined;
 	}
-	if (record.tabAction !== undefined && !isLogicalTabAction(record.tabAction)) {
+	if (record["tabAction"] !== undefined && !isLogicalTabAction(record["tabAction"])) {
 		return undefined;
 	}
 	return {
 		sessionName,
-		hasAttachedTab: record.hasAttachedTab,
-		tabCount: record.tabCount,
-		...(record.tabAction !== undefined ? { tabAction: record.tabAction } : {}),
+		hasAttachedTab: record["hasAttachedTab"],
+		tabCount: record["tabCount"],
+		...(record["tabAction"] !== undefined ? { tabAction: record["tabAction"] } : {}),
 	};
 }
 
@@ -196,20 +196,20 @@ function parseApproval(raw: unknown): LogicalApprovalState | undefined {
 	if (record === undefined) {
 		return undefined;
 	}
-	const id = readOptionalNonEmptyString(record.id);
-	const action = readOptionalNonEmptyString(record.action);
-	const machine = parseOptionalStringField(record.machineId);
-	const session = parseOptionalStringField(record.sessionName);
+	const id = readOptionalNonEmptyString(record["id"]);
+	const action = readOptionalNonEmptyString(record["action"]);
+	const machine = parseOptionalStringField(record["machineId"]);
+	const session = parseOptionalStringField(record["sessionName"]);
 	if (id === undefined || action === undefined || !machine.ok || !session.ok) {
 		return undefined;
 	}
-	if (record.tabAction !== undefined && !isLogicalTabAction(record.tabAction)) {
+	if (record["tabAction"] !== undefined && !isLogicalTabAction(record["tabAction"])) {
 		return undefined;
 	}
 	return {
 		id,
 		action,
-		...(record.tabAction !== undefined ? { tabAction: record.tabAction } : {}),
+		...(record["tabAction"] !== undefined ? { tabAction: record["tabAction"] } : {}),
 		...(machine.value !== undefined ? { machineId: machine.value } : {}),
 		...(session.value !== undefined ? { sessionName: session.value } : {}),
 	};
@@ -220,12 +220,15 @@ function parseSurfaceGating(raw: unknown): LogicalSurfaceGatingState | undefined
 	if (record === undefined) {
 		return undefined;
 	}
-	if (typeof record.projectTrusted !== "boolean" || typeof record.searchVisible !== "boolean") {
+	if (
+		typeof record["projectTrusted"] !== "boolean" ||
+		typeof record["searchVisible"] !== "boolean"
+	) {
 		return undefined;
 	}
 	return {
-		projectTrusted: record.projectTrusted,
-		searchVisible: record.searchVisible,
+		projectTrusted: record["projectTrusted"],
+		searchVisible: record["searchVisible"],
 	};
 }
 
@@ -260,17 +263,18 @@ interface ParsedNestedLogicalFields {
 function parseOptionalNested(
 	record: Record<string, unknown>,
 ): { readonly ok: true; readonly fields: ParsedNestedLogicalFields } | { readonly ok: false } {
-	const tabMarker = record.tabMarker === undefined ? undefined : parseTabMarker(record.tabMarker);
-	if (record.tabMarker !== undefined && tabMarker === undefined) {
+	const tabMarker =
+		record["tabMarker"] === undefined ? undefined : parseTabMarker(record["tabMarker"]);
+	if (record["tabMarker"] !== undefined && tabMarker === undefined) {
 		return { ok: false };
 	}
-	const approval = record.approval === undefined ? undefined : parseApproval(record.approval);
-	if (record.approval !== undefined && approval === undefined) {
+	const approval = record["approval"] === undefined ? undefined : parseApproval(record["approval"]);
+	if (record["approval"] !== undefined && approval === undefined) {
 		return { ok: false };
 	}
 	const surfaceGating =
-		record.surfaceGating === undefined ? undefined : parseSurfaceGating(record.surfaceGating);
-	if (record.surfaceGating !== undefined && surfaceGating === undefined) {
+		record["surfaceGating"] === undefined ? undefined : parseSurfaceGating(record["surfaceGating"]);
+	if (record["surfaceGating"] !== undefined && surfaceGating === undefined) {
 		return { ok: false };
 	}
 	return {
@@ -298,16 +302,16 @@ function parseOptionalScalars(
 	record: Record<string, unknown>,
 ): { readonly ok: true; readonly fields: ParsedOptionalScalars } | { readonly ok: false } {
 	const entries = [
-		["profile", parseOptionalStringField(record.profile)],
-		["profileOverride", parseOptionalStringField(record.profileOverride)],
-		["profileOverrideNamespace", parseOptionalStringField(record.profileOverrideNamespace)],
-		["profileOverrideInventory", parseOptionalStringField(record.profileOverrideInventory)],
-		["activeFreshSession", parseOptionalStringField(record.activeFreshSession)],
-		["expiredApprovalId", parseOptionalStringField(record.expiredApprovalId)],
-		["lastMachineId", parseOptionalStringField(record.lastMachineId)],
+		["profile", parseOptionalStringField(record["profile"])],
+		["profileOverride", parseOptionalStringField(record["profileOverride"])],
+		["profileOverrideNamespace", parseOptionalStringField(record["profileOverrideNamespace"])],
+		["profileOverrideInventory", parseOptionalStringField(record["profileOverrideInventory"])],
+		["activeFreshSession", parseOptionalStringField(record["activeFreshSession"])],
+		["expiredApprovalId", parseOptionalStringField(record["expiredApprovalId"])],
+		["lastMachineId", parseOptionalStringField(record["lastMachineId"])],
 	] as const;
 	const validCleanup =
-		record.pendingCleanup === undefined || typeof record.pendingCleanup === "boolean";
+		record["pendingCleanup"] === undefined || typeof record["pendingCleanup"] === "boolean";
 	if (!validCleanup || entries.some(([, parsed]) => !parsed.ok)) {
 		return { ok: false };
 	}
@@ -317,28 +321,28 @@ function parseOptionalScalars(
 			fields[key] = parsed.value;
 		}
 	}
-	if (fields.profileOverride === undefined) {
-		delete fields.profileOverrideNamespace;
-		delete fields.profileOverrideInventory;
+	if (fields["profileOverride"] === undefined) {
+		delete fields["profileOverrideNamespace"];
+		delete fields["profileOverrideInventory"];
 	}
-	if (record.pendingCleanup === true) {
-		fields.pendingCleanup = true;
+	if (record["pendingCleanup"] === true) {
+		fields["pendingCleanup"] = true;
 	}
 	return { ok: true, fields };
 }
 
 export function parseLogicalState(raw: unknown): AgentBrowserLogicalState | undefined {
 	const record = asPlainObject(raw);
-	if (record === undefined || record.version !== LOGICAL_STATE_VERSION) {
+	if (record === undefined || record["version"] !== LOGICAL_STATE_VERSION) {
 		return undefined;
 	}
-	const sessionNamespace = readOptionalNonEmptyString(record.sessionNamespace);
-	const rootId = readOptionalNonEmptyString(record.rootId);
+	const sessionNamespace = readOptionalNonEmptyString(record["sessionNamespace"]);
+	const rootId = readOptionalNonEmptyString(record["rootId"]);
 	if (
 		sessionNamespace === undefined ||
 		rootId === undefined ||
-		!isLogicalBrowserMode(record.mode) ||
-		!isNonNegativeSafeInteger(record.routeGeneration)
+		!isLogicalBrowserMode(record["mode"]) ||
+		!isNonNegativeSafeInteger(record["routeGeneration"])
 	) {
 		return undefined;
 	}
@@ -351,8 +355,8 @@ export function parseLogicalState(raw: unknown): AgentBrowserLogicalState | unde
 		version: LOGICAL_STATE_VERSION,
 		sessionNamespace,
 		rootId,
-		mode: record.mode,
-		routeGeneration: record.routeGeneration,
+		mode: record["mode"],
+		routeGeneration: record["routeGeneration"],
 		...scalars.fields,
 		...nested.fields,
 	};
@@ -592,10 +596,10 @@ export function extractLatestLogicalStateFromEntries(
 		if (!isRecord(entry)) {
 			continue;
 		}
-		if (entry.type !== "custom" || entry.customType !== LOGICAL_STATE_CUSTOM_TYPE) {
+		if (entry["type"] !== "custom" || entry["customType"] !== LOGICAL_STATE_CUSTOM_TYPE) {
 			continue;
 		}
-		return parseLogicalState(entry.data);
+		return parseLogicalState(entry["data"]);
 	}
 	return undefined;
 }

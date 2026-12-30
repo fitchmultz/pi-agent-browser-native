@@ -41,13 +41,11 @@ import {
 	type SessionLease,
 } from "./markers.js";
 import { assertIsolatedProfilePath, hostFor, type Host } from "./host-profile.js";
+import { closeDaemon, daemonIdentity, daemonLiveStamp } from "./browser-daemon.js";
 import {
 	cleanupOrphanedHost,
 	ensureHost,
-	daemonIdentity,
-	daemonLiveStamp,
 	targets,
-	closeDaemon,
 	type HostLaunchTracker,
 	type LaunchedHost,
 } from "./shared-host.js";
@@ -175,7 +173,7 @@ async function record(
 			...identity,
 		};
 	} else if (attachment === "new") {
-		const targetId = readResponseData(raw)?.targetId;
+		const targetId = readResponseData(raw)?.["targetId"];
 		if (typeof targetId !== "string" || targetId.length === 0) {
 			throw new Error("Shared tab attachment returned no target ID.");
 		}
@@ -278,7 +276,7 @@ async function finishAttachment(
 	if (
 		interrupted(proc) ||
 		proc.exitCode !== 0 ||
-		(isRecord(envelope) && envelope.success === false)
+		(isRecord(envelope) && envelope["success"] === false)
 	) {
 		return proc;
 	}
@@ -307,20 +305,20 @@ function settle(marker: Marker, pending: Pending, proc: BrowserProcessResult): v
 		return;
 	}
 	const raw = parseProcessJson(proc);
-	if (isRecord(raw) && raw.success === false && raw.error === "No pending confirmation") {
+	if (isRecord(raw) && raw["success"] === false && raw["error"] === "No pending confirmation") {
 		delete marker.pendingApproval;
 		return;
 	}
 	const data = readResponseData(raw);
-	if (proc.exitCode !== 0 || data?.action !== pending.action) {
+	if (proc.exitCode !== 0 || data?.["action"] !== pending.action) {
 		return;
 	}
-	if (data.denied === true) {
+	if (data["denied"] === true) {
 		delete marker.pendingApproval;
 		return;
 	}
-	const replay = data.result;
-	if (data.confirmed !== true || !isRecord(replay) || replay.id !== pending.id) {
+	const replay = data["result"];
+	if (data["confirmed"] !== true || !isRecord(replay) || replay["id"] !== pending.id) {
 		return;
 	}
 	settleReplay(marker, pending, readResponseData(replay));
@@ -331,7 +329,7 @@ function settleReplay(
 	data: Record<string, unknown> | undefined,
 ): void {
 	const next = readApproval(data);
-	const targetId = data?.targetId;
+	const targetId = data?.["targetId"];
 	const { tabAction, ...slot } = pending;
 	const hasTarget = typeof targetId === "string" && targetId.length > 0;
 	if (tabAction !== undefined && hasTarget) {
@@ -713,7 +711,7 @@ function clearsExpiry(
 			parsed.subcommand === expiredId &&
 			!interrupted(proc) &&
 			proc.exitCode === 0 &&
-			readResponseData(parseProcessJson(proc))?.denied === true)
+			readResponseData(parseProcessJson(proc))?.["denied"] === true)
 	);
 }
 function markerUpdate(

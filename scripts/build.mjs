@@ -123,13 +123,8 @@ export async function buildPackage(esbuild, tooling) {
 	writeFileSync(resolve(distDir, "cli/config.d.ts"), declaration.outputText);
 
 	const durableProgram = await compiler.createProgram([durableEntry], {
-		target: ScriptTarget.ES2024,
-		lib: [
-			"lib.es2024.d.ts",
-			"lib.es2025.promise.d.ts",
-			"lib.esnext.disposable.d.ts",
-			"lib.dom.d.ts",
-		],
+		target: ScriptTarget.ES2025,
+		lib: ["lib.es2025.d.ts", "lib.esnext.disposable.d.ts", "lib.dom.d.ts"],
 		module: ModuleKind.NodeNext,
 		moduleResolution: ModuleResolutionKind.NodeNext,
 		strict: true,
@@ -139,7 +134,7 @@ export async function buildPackage(esbuild, tooling) {
 		emitDeclarationOnly: true,
 		rootDir: srcDir,
 		outDir: resolve(distDir, "types"),
-		skipLibCheck: true,
+		skipLibCheck: false,
 		typeRoots: [...tooling.typeRoots],
 		types: ["node"],
 	});

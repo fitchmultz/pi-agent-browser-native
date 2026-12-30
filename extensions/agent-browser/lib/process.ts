@@ -152,7 +152,7 @@ export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): str
 	if (process.platform === "win32") {
 		return resolveWindowsAgentBrowser(env);
 	}
-	const override = env.PI_AGENT_BROWSER_BIN?.trim();
+	const override = env["PI_AGENT_BROWSER_BIN"]?.trim();
 	return override !== undefined && override.length > 0 ? override : "agent-browser";
 }
 
@@ -166,7 +166,7 @@ export function withBackgroundEnv(
 	enableBackground: boolean,
 ): NodeJS.ProcessEnv {
 	const base = env ?? process.env;
-	if (!enableBackground || base.AGENT_BROWSER_BACKGROUND !== undefined) {
+	if (!enableBackground || base["AGENT_BROWSER_BACKGROUND"] !== undefined) {
 		return base;
 	}
 	return { ...base, AGENT_BROWSER_BACKGROUND: "1" };
@@ -180,7 +180,7 @@ export function withDefaultIdleTimeoutEnv(
 	env: NodeJS.ProcessEnv,
 	defaultIdleTimeoutMs: string | undefined,
 ): NodeJS.ProcessEnv {
-	if (defaultIdleTimeoutMs === undefined || env.AGENT_BROWSER_IDLE_TIMEOUT_MS !== undefined) {
+	if (defaultIdleTimeoutMs === undefined || env["AGENT_BROWSER_IDLE_TIMEOUT_MS"] !== undefined) {
 		return env;
 	}
 	return { ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: defaultIdleTimeoutMs };

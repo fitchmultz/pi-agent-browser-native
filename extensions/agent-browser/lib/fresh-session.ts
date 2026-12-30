@@ -5,14 +5,14 @@ import { hasText } from "../../../src/portable/text.js";
 import { getLocalMachineId } from "./machine-id.js";
 import type { AgentBrowserParams } from "./browser-tool.js";
 import type { BrowserToolRuntime } from "./managed-sessions.js";
-import { buildFreshSessionName, isRootFreshSession } from "./session.js";
-import { listTabMarkerFiles } from "./shared-reap.js";
 import {
-	inspectActiveDaemonPid,
+	buildFreshSessionName,
+	isRootFreshSession,
 	inventoryEnv,
-	scopedMarkerPath,
 	type DaemonInventory,
-} from "./shared-session.js";
+} from "./session.js";
+import { listTabMarkerFiles } from "./shared-reap.js";
+import { inspectActiveDaemonPid, scopedMarkerPath } from "./shared-session.js";
 import { readLocalSessionMarker } from "./tab-sync.js";
 
 interface FreshSessionResolution {

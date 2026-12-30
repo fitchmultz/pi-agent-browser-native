@@ -61,8 +61,9 @@
 		"prepare": "node scripts/prepare.mjs",
 		"typecheck": "tsc --noEmit",
 		"typecheck:declarations": "tsc -p tsconfig.declarations.json --noEmit",
-		"lint": "oxlint --deny-warnings .",
-		"lint:agent": "oxlint --deny-warnings --format=agent .",
+		"typecheck:roam": "tsc -p roam/tsconfig.json --noEmit",
+		"lint": "oxlint --type-aware --deny-warnings .",
+		"lint:agent": "oxlint --type-aware --deny-warnings --format=agent .",
 		"lint:fix": "oxlint --fix .",
 		"format": "oxfmt --write .",
 		"format:check": "oxfmt --check .",
@@ -72,8 +73,11 @@
 		"test:real": "PI_AGENT_BROWSER_REAL_UPSTREAM=1 tsx --test --test-force-exit \"test/real/*.test.ts\"",
 		"doctor": "node scripts/doctor.mjs",
 		"verify:package": "node scripts/verify-package.mjs --smoke-pi",
-		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm run typecheck:declarations && npm test",
-		"check:static": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm run typecheck:declarations && npm run test:unit && npm run verify:package",
+		"check:size": "sh scripts/check-size.sh",
+		"check:waivers": "node scripts/check-waivers.mjs --probe",
+		"check:workflows": "node scripts/check-workflows.mjs",
+		"verify": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm run typecheck:declarations && npm run typecheck:roam && npm run check:size && npm run check:waivers && npm run check:workflows && npm test",
+		"check:static": "npm run build && npm run format:check && npm run lint && npm run typecheck && npm run typecheck:declarations && npm run typecheck:roam && npm run check:size && npm run check:waivers && npm run check:workflows && npm run test:unit && npm run verify:package",
 		"check:runtime": "node scripts/compat-host.mjs && npm run build && npm run typecheck && npm run test:host && npm run verify:package",
 		"check:compat": "node scripts/compat-host.mjs && npm run build && npm test && npm run typecheck && npm run verify:package",
 		"prepublishOnly": "npm run verify && npm run verify:package && npm pack --dry-run"
@@ -93,7 +97,8 @@
 		"tsx": "4.23.16",
 		"typebox": "1.4.10",
 		"typescript": "7.1.2",
-		"ws": "8.23.4"
+		"ws": "8.23.4",
+		"yaml": "2.9.1"
 	},
 	"peerDependencies": {
 		"@earendil-works/elanor-react": "*",

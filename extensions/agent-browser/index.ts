@@ -497,8 +497,12 @@ export default function agentBrowserExtension(
 				return;
 			}
 			try {
-				const [{ resolveExecutionCwd }, { formatBrowserAuthMessage, openSharedAuthWindow }] =
-					await Promise.all([import("./lib/session.js"), import("./lib/shared-browser.js")]);
+				const [{ resolveExecutionCwd }, { formatBrowserAuthMessage }, { openSharedAuthWindow }] =
+					await Promise.all([
+						import("./lib/session.js"),
+						import("./lib/auth-messages.js"),
+						import("./lib/shared-profile-host.js"),
+					]);
 				const resolvedCwd = resolveExecutionCwd(pi, ctx);
 				if (!isExistingDirectory(resolvedCwd)) {
 					throw new Error(`Execution directory does not exist: ${resolvedCwd}`);

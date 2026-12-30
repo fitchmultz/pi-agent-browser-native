@@ -355,9 +355,12 @@ await test("pending approvals use Notice.Trigger when detailed, Notice.Title whe
 	const args = ["click", "@e5"];
 	const result = forTranscript(await runtime.executeBrowser({ args }, { api, context }));
 	assert.deepEqual(clicks, ["@e3"]);
-	assert.ok(isRecord(result.structuredOutput) && isRecord(result.structuredOutput.data));
-	assert.ok(typeof result.structuredOutput.data.message === "string");
-	assert.match(result.structuredOutput.data.message, /Previous command pending \(click @e3\)/u);
+	assert.ok(isRecord(result.structuredOutput) && isRecord(result.structuredOutput["data"]));
+	assert.ok(typeof result.structuredOutput["data"]["message"] === "string");
+	assert.match(
+		result.structuredOutput["data"]["message"],
+		/Previous command pending \(click @e3\)/u,
+	);
 	assert.ok(isRecord(result.details));
 	const replayed = card({ kind: "object", value: { args } }, { details: result.details });
 	assert.equal(browserCard.hasResult(replayed), true);

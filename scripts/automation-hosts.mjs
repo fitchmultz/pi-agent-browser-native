@@ -63,7 +63,9 @@ function isHostIdentity(value) {
 		}
 	}
 	return (
-		isStringMap(value.packageDirs) && isStringMap(value.cohort) && isStringMap(value.companions)
+		isStringMap(value["packageDirs"]) &&
+		isStringMap(value["cohort"]) &&
+		isStringMap(value["companions"])
 	);
 }
 

@@ -1,0 +1,50 @@
+{
+	"$schema": "https://fitchhub.com/standards/waivers.schema.json",
+	"standards": [
+		{
+			"slug": "agent-baseline",
+			"version": "v1.8",
+			"url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+		},
+		{
+			"slug": "oxlint-oxfmt",
+			"version": "v6.4",
+			"url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+		}
+	],
+	"waivers": [
+		{
+			"id": "skip-lib-check-root-tsconfig",
+			"rule": "oxlint-oxfmt/4.2-skip-lib-check",
+			"scope": "tsconfig.json",
+			"approvedBy": "standards-audit-primitives-update",
+			"approvedAt": "2026-12-30",
+			"expiresOn": "2027-06-30",
+			"reason": "Transitive declarations in @earendil-works/{chord,pi-roam,pi-env,pi-coding-agent} 1.12.0 fail strict exactOptionalPropertyTypes checks under tsc --noEmit --skipLibCheck false (0 repo-owned diagnostics).",
+			"compensatingCheck": "npm run typecheck:declarations (tsconfig.declarations.json with skipLibCheck: false) and scripts/verify-package.mjs external packed-tarball consumer tsc --noEmit (skipLibCheck: false, exactOptionalPropertyTypes: true).",
+			"removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; out=$(./node_modules/.bin/tsc --noEmit --skipLibCheck false 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; fi; if [ \"$rc\" -ne 1 ] && [ \"$rc\" -ne 2 ]; then exit 2; fi; if printf '%s\\n' \"$out\" | grep -E 'error TS[0-9]+:' | grep -qv '^node_modules/@earendil-works/'; then exit 2; fi; if printf '%s\\n' \"$out\" | grep -q '^node_modules/@earendil-works/'; then exit 1; fi; exit 2"
+		},
+		{
+			"id": "skip-lib-check-roam-tsconfig",
+			"rule": "oxlint-oxfmt/4.2-skip-lib-check",
+			"scope": "roam/tsconfig.json",
+			"approvedBy": "standards-audit-primitives-update",
+			"approvedAt": "2026-12-30",
+			"expiresOn": "2027-06-30",
+			"reason": "roam/tsconfig.json extends @earendil-works/pi-roam/tsconfig.plugin.json and hits transitive declaration errors in @earendil-works/{chord,pi-roam,pi-env} 1.12.0 under tsc -p roam/tsconfig.json --noEmit --skipLibCheck false (0 repo-owned diagnostics).",
+			"compensatingCheck": "npm run typecheck:declarations (tsconfig.declarations.json with skipLibCheck: false) and scripts/verify-package.mjs packaged Roam facet build and durable consumer tsc --noEmit.",
+			"removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; out=$(./node_modules/.bin/tsc -p roam/tsconfig.json --noEmit --skipLibCheck false 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; fi; if [ \"$rc\" -ne 1 ] && [ \"$rc\" -ne 2 ]; then exit 2; fi; if printf '%s\\n' \"$out\" | grep -E 'error TS[0-9]+:' | grep -qv '^node_modules/@earendil-works/'; then exit 2; fi; if printf '%s\\n' \"$out\" | grep -q '^node_modules/@earendil-works/'; then exit 1; fi; exit 2"
+		},
+		{
+			"id": "first-party-release-workflow-main-ref",
+			"rule": "agent-baseline/8-sha-pin-release-callers",
+			"scope": ".github/workflows",
+			"approvedBy": "standards-audit-primitives-update",
+			"approvedAt": "2026-12-30",
+			"expiresOn": "2027-06-30",
+			"reason": "First-party fitchmultz/.github release callers in npm-release.yml and npm-version.yml track @main fleet-wide per pi-ecosystem/AGENTS.md and release-coverage.mjs automationRef parity across repositories.",
+			"compensatingCheck": "scripts/check-workflows.mjs enforces 40-char commit SHA pins on all third-party actions, and npm-release-plan.yml pins exact automation-ref commits per release run."
+		}
+	],
+	"sizeOverrides": []
+}

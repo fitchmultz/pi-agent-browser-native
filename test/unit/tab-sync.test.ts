@@ -332,23 +332,23 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			ctx,
 		);
 		let rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T3");
-		assert.deepEqual(rec.ownedTargetIds, ["T2", "T3"]);
+		assert.equal(rec["targetId"], "T3");
+		assert.deepEqual(rec["ownedTargetIds"], ["T2", "T3"]);
 
 		await tool.execute("s2", { args: ["tab", "t-other"] }, undefined, undefined, ctx);
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T_OTHER");
-		assert.deepEqual(rec.ownedTargetIds, ["T2", "T3"]);
+		assert.equal(rec["targetId"], "T_OTHER");
+		assert.deepEqual(rec["ownedTargetIds"], ["T2", "T3"]);
 
 		await tool.execute("s3", { args: ["tab", "close", "t2"] }, undefined, undefined, ctx);
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T_OTHER");
-		assert.deepEqual(rec.ownedTargetIds, ["T3"]);
+		assert.equal(rec["targetId"], "T_OTHER");
+		assert.deepEqual(rec["ownedTargetIds"], ["T3"]);
 
 		await tool.execute("s4", { args: ["batch", "tab-batch"] }, undefined, undefined, ctx);
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T4");
-		assert.deepEqual(rec.ownedTargetIds, ["T3", "T4"]);
+		assert.equal(rec["targetId"], "T4");
+		assert.deepEqual(rec["ownedTargetIds"], ["T3", "T4"]);
 
 		// Oversized (>256 KiB) single-command tab new / tab switch / tab close spills must still sync .pi-tabs/<session>.json.
 		const spillNewRes = await tool.execute(
@@ -362,8 +362,8 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			rmSync(spillNewRes.details.outputPath, { force: true });
 		}
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T5");
-		assert.deepEqual(rec.ownedTargetIds, ["T3", "T4", "T5"]);
+		assert.equal(rec["targetId"], "T5");
+		assert.deepEqual(rec["ownedTargetIds"], ["T3", "T4", "T5"]);
 
 		const spillSwitchRes = await tool.execute(
 			"s4-spill-switch",
@@ -376,8 +376,8 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			rmSync(spillSwitchRes.details.outputPath, { force: true });
 		}
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T_OTHER");
-		assert.deepEqual(rec.ownedTargetIds, ["T3", "T4", "T5"]);
+		assert.equal(rec["targetId"], "T_OTHER");
+		assert.deepEqual(rec["ownedTargetIds"], ["T3", "T4", "T5"]);
 
 		const spillCloseRes = await tool.execute(
 			"s4-spill-close",
@@ -390,11 +390,11 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 			rmSync(spillCloseRes.details.outputPath, { force: true });
 		}
 		rec = parseJsonRecord(readFileSync(marker, "utf8"));
-		assert.equal(rec.targetId, "T_OTHER");
-		assert.deepEqual(rec.ownedTargetIds, ["T3", "T4"]);
+		assert.equal(rec["targetId"], "T_OTHER");
+		assert.deepEqual(rec["ownedTargetIds"], ["T3", "T4"]);
 
 		// Post-run tab-marker sync failures must not turn a completed command into a tool error.
-		env.FAULT_MARKER_PATH = marker;
+		env["FAULT_MARKER_PATH"] = marker;
 		try {
 			const syncFailRes = await tool.execute(
 				"s4b",
@@ -411,7 +411,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 				[],
 			);
 		} finally {
-			delete env.FAULT_MARKER_PATH;
+			delete env["FAULT_MARKER_PATH"];
 			rmSync(marker, { recursive: true, force: true });
 		}
 
@@ -515,7 +515,9 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 		assert.match(closeSaveFailText, /Warning: Failed to save output to .*after command execution/u);
 		assert.match(closeSaveFailText, /Closed session tab/u);
 		assert.equal(
-			expectRecord(closeSaveFail.structuredContent, "closeSaveFail.structuredContent").outputPath,
+			expectRecord(closeSaveFail.structuredContent, "closeSaveFail.structuredContent")[
+				"outputPath"
+			],
 			undefined,
 		);
 	});
@@ -643,8 +645,8 @@ process.stdin.on("end", () => {
 				.map((line) => parseJsonRecord(line))
 				.filter(
 					(entry) =>
-						JSON.stringify(entry.args).includes(needle) ||
-						(typeof entry.stdin === "string" && entry.stdin.includes(needle)),
+						JSON.stringify(entry["args"]).includes(needle) ||
+						(typeof entry["stdin"] === "string" && entry["stdin"].includes(needle)),
 				).length;
 
 		const staleClick = await tool.execute(

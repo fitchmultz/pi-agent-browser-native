@@ -1,4 +1,3 @@
-import { isJson } from "../portable/browser-output.js";
 import { nonEmptyString } from "../portable/config-sources.js";
 import { randomUUID } from "node:crypto";
 import { parseArgv } from "../portable/argv.js";
@@ -9,14 +8,10 @@ import type {
 	DurableStateDocHandle,
 	DurableToolExecutionApi,
 	DurableToolResult,
-	DurableTx,
 	EnvVars,
 } from "../portable/env-types.js";
 import {
-	createInitialLogicalState,
 	isCrossMachineMove,
-	logicalStateEqual,
-	parseLogicalState,
 	reduceLogicalState,
 	type AgentBrowserLogicalState,
 	type LogicalBrowserMode,
@@ -24,7 +19,6 @@ import {
 } from "../portable/logical-state.js";
 import { parseBrowserToolArgs } from "../portable/schemas.js";
 import { resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
-import { isValidProfileName } from "../portable/config-shared.js";
 import {
 	loadEnvConfig,
 	hasConfiguredEnvSearchProvider,
@@ -72,6 +66,7 @@ import {
 } from "./browser-session.js";
 import { assertIsolatedProfilePath, hostFor, type Host } from "./host-profile.js";
 import { release, type ReleaseResult } from "./shared-host.js";
+import { createRoots, logicalProfile, type Root } from "./durable-root-state.js";
 export type {
 	BrowserMachineCapabilities,
 	BrowserProcessRunner,
@@ -125,10 +120,6 @@ export interface EnvBrowserRuntime {
 	readonly dispose: () => Promise<void>;
 	readonly getLogicalState: () => AgentBrowserLogicalState | undefined;
 }
-interface Root {
-	readonly id: string;
-	readonly owner: number;
-}
 interface Loaded {
 	readonly root: Root;
 	readonly machine: Machine;
@@ -140,20 +131,6 @@ interface Loaded {
 		readonly projectTrusted: boolean;
 		readonly searchVisible: boolean;
 	};
-}
-async function ancestor(tx: DurableTx, id: number): Promise<number> {
-	const seen = new Set<number>();
-	let current = id;
-	while (!seen.has(current)) {
-		seen.add(current);
-		const record = await tx.conversation(current);
-		const owner = record?.owner?.conversationId;
-		if (owner === undefined) {
-			return current;
-		}
-		current = owner;
-	}
-	throw new Error("Cycle in Durable conversation ownership.");
 }
 function machineLease(options: EnvBrowserOptions): Partial<Machine> {
 	return {
@@ -233,117 +210,6 @@ export async function hasEnvWebSearchProvider(
 	context.abortSignal?.throwIfAborted();
 	return hasConfiguredEnvSearchProvider(webSearch, machine.envVars);
 }
-function logicalProfile(value: string | undefined): string | undefined {
-	const name = nonEmptyString(value);
-	return name !== undefined && isValidProfileName(name) ? name : undefined;
-}
-function createRoots(options: EnvBrowserOptions) {
-	const namespace = nonEmptyString(options.sessionId) ?? "";
-	if (namespace.length === 0) {
-		throw new Error(
-			"sessionId must be a non-empty, stable namespace unique to this Durable store.",
-		);
-	}
-	const roots = new Map<number, Root>();
-	const states = new Map<string, AgentBrowserLogicalState>();
-	const dirtyRoots = new Set<string>();
-	let latest: AgentBrowserLogicalState | undefined;
-	function rootFor(id: number): Root {
-		const key = JSON.stringify([
-			namespace,
-			nonEmptyString(options.rootSessionId) ?? null,
-			String(id),
-		]);
-		return { owner: id, id: "pi-root-" + hash(key) };
-	}
-	async function resolve(
-		id: number,
-		api?: DurableToolExecutionApi,
-		context: DurableContext = {},
-	): Promise<Root> {
-		const cached = roots.get(id);
-		if (!api?.commit) {
-			return cached ?? rootFor(id);
-		}
-		const token = options.stateDoc;
-		if (cached && !token) {
-			return cached;
-		}
-		const { root, loaded } = await api.commit(async (tx) => {
-			const next = cached ?? rootFor(await ancestor(tx, id));
-			if (!token || !tx.doc) {
-				return { root: next };
-			}
-			const state = parseLogicalState((await tx.doc(token, next.owner)).state);
-			const valid = state?.sessionNamespace === namespace && state.rootId === next.id;
-			return { root: next, loaded: valid ? state : null };
-		}, context);
-		if (loaded === null) {
-			states.delete(root.id);
-		} else if (loaded !== undefined) {
-			states.set(root.id, loaded);
-			if (latest === undefined || latest.rootId === root.id) {
-				latest = loaded;
-			}
-		}
-		roots.set(id, root);
-		return root;
-	}
-	async function save(
-		root: Root,
-		state: AgentBrowserLogicalState,
-		{ api, context }: BrowserExecutionContext,
-	): Promise<void> {
-		if (!dirtyRoots.has(root.id) && logicalStateEqual(states.get(root.id), state)) {
-			latest = state;
-			return;
-		}
-		const doc = options.stateDoc;
-		if (doc && api.commit) {
-			await api.commit(async (tx) => {
-				if (!tx.doc) {
-					throw new Error("The supplied Durable transaction has no document support.");
-				}
-				const draft = await tx.doc(doc, root.owner);
-				if (!isJson(state)) {
-					throw new Error("Invalid logical state.");
-				}
-				draft.state = state;
-			}, context);
-			dirtyRoots.delete(root.id);
-		}
-		states.set(root.id, state);
-		latest = state;
-	}
-	function stateFor(root: Root): AgentBrowserLogicalState {
-		const existing = states.get(root.id);
-		if (existing !== undefined) {
-			return existing;
-		}
-		const profile = logicalProfile(options.profile);
-		const initial = createInitialLogicalState({
-			sessionNamespace: namespace,
-			rootId: root.id,
-			mode: options.mode ?? "shared",
-			...(profile !== undefined ? { profile } : {}),
-		});
-		states.set(root.id, initial);
-		return initial;
-	}
-	function noteCleanup(rootId: string, pendingCleanup: boolean): void {
-		const state = states.get(rootId);
-		if (!state || (state.pendingCleanup === true) === pendingCleanup) {
-			return;
-		}
-		const next = reduceLogicalState(state, { pendingCleanup });
-		dirtyRoots.add(rootId);
-		states.set(rootId, next);
-		if (latest === undefined || latest.rootId === rootId) {
-			latest = next;
-		}
-	}
-	return { resolve, save, stateFor, noteCleanup, getLogicalState: () => latest };
-}
 function serialQueue() {
 	let tail = Promise.resolve();
 	return <T>(job: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -408,12 +274,12 @@ async function tempProfileRoot(machine: Machine): Promise<string> {
 	if (!env.createTempDir) {
 		throw new Error("Supply homeDir or profileRoot on this machine.");
 	}
-	const runtime = nonEmptyString(envVars.XDG_RUNTIME_DIR);
+	const runtime = nonEmptyString(envVars["XDG_RUNTIME_DIR"]);
 	const machineHash = hash(env.id);
 	const account =
 		runtime === undefined
 			? ((await accountId(machine)) ??
-				hash(envVars.USER ?? envVars.LOGNAME ?? envVars.USERNAME ?? "anon"))
+				hash(envVars["USER"] ?? envVars["LOGNAME"] ?? envVars["USERNAME"] ?? "anon"))
 			: undefined;
 	const suffix = account === undefined ? machineHash : account + "-" + machineHash;
 	return promotePrivateDir(machine, "pi-agent-browser-state-" + suffix, DURABLE_TABS_DIR);
@@ -621,7 +487,8 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	async function profileRoot(machine: Machine): Promise<string> {
 		const { env, context, envVars, homeDir } = machine;
 		const configuredRoot =
-			nonEmptyString(machine.profileRoot) ?? nonEmptyString(envVars?.PI_AGENT_BROWSER_PROFILE_ROOT);
+			nonEmptyString(machine.profileRoot) ??
+			nonEmptyString(envVars?.["PI_AGENT_BROWSER_PROFILE_ROOT"]);
 		if (configuredRoot !== undefined) {
 			const resolved = await resolveMachinePath(machine, configuredRoot);
 			await assertIsolatedProfilePath(machine, resolved);
@@ -820,10 +687,11 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	}
 	async function forgetClosedBindings(call: BrowserCall): Promise<void> {
 		const { machine, parsed } = call;
-		const namespace = parsed.namespace ?? nonEmptyString(machine.envVars?.AGENT_BROWSER_NAMESPACE);
+		const namespace =
+			parsed.namespace ?? nonEmptyString(machine.envVars?.["AGENT_BROWSER_NAMESPACE"]);
 		for (const [key, binding] of bindings) {
 			const boundNamespace =
-				binding.namespace ?? nonEmptyString(binding.machine.envVars?.AGENT_BROWSER_NAMESPACE);
+				binding.namespace ?? nonEmptyString(binding.machine.envVars?.["AGENT_BROWSER_NAMESPACE"]);
 			if (binding.machineId === machine.env.id && boundNamespace === namespace) {
 				await forgetBinding(key);
 			}

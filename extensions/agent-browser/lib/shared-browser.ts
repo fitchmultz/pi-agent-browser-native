@@ -1,36 +1,12 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
-import {
-	type BrowserEndpoint,
-	browserWebSocketUrl,
-	listPageTargets,
-	verifyBrowserEndpoint,
-} from "./browser-cdp.js";
+import { browserWebSocketUrl, listPageTargets, verifyBrowserEndpoint } from "./browser-cdp.js";
 import type { DaemonCloseTiming } from "./browser-timing.js";
 import { type BrowserConfig, resolveSharedProfileDir } from "./config.js";
-import {
-	authMarkerPath,
-	hostMarkerPath,
-	type OpenSharedAuthResult,
-	readLiveProcessMarker,
-	readVerifiedProcessMarker,
-	resolveDirectBrowserExecutable,
-	runSharedAuthWindowLocked,
-	shouldUseDirectSharedBrowser,
-	startAgentBrowserHostProcess,
-	startDirectHeadlessHost,
-	stopSharedHostLocked,
-	tryReleaseWindowlessDarwinAuthBrowser,
-} from "./direct-browser.js";
-import {
-	authFollowUpCommand,
-	formatBrowserAuthMessage,
-	quitBrowserHint,
-	type AuthSurface,
-} from "./auth-messages.js";
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
-import { probeProcess } from "./process-identity.js";
+import { probeProcess } from "./process-observation.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
+import { takeEnsuredReap, type SharedHostInfo } from "./shared-profile-host.js";
 import { clearRetiredHandoffsForIds, recordRetiredHandoff } from "./retired-handoffs.js";
 import {
 	CLOSED,
@@ -41,21 +17,13 @@ import {
 	type HostReference,
 	maybeStopUnusedSharedHost,
 	readClosingRecord,
-	readGenerationHold,
 	reapDeadSessionsForEnsure,
-	probeProfileEndpoint,
 	closeUnsharedTargets,
 	resolveReleaseTargets,
-	verifiedProfileEndpoint,
 } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
-	handoffSharedOwner,
-	claimSharedOwnerWithPrefetch,
-	daemonInventory,
 	sessionPath,
-	releaseSharedOwnerWithPrefetch,
-	inventoryEnv,
 	inspectActiveDaemonPid,
 	ensurePinnedTargetBinding,
 	isSameHost,
@@ -64,6 +32,12 @@ import {
 	readLiveAttachmentRecord,
 	recordAttachmentAttempt,
 } from "./shared-session.js";
+import {
+	handoffSharedOwner,
+	claimSharedOwnerWithPrefetch,
+	releaseSharedOwnerWithPrefetch,
+} from "./shared-ownership.js";
+import { daemonInventory, inventoryEnv } from "./session.js";
 import {
 	applyTabUpdates,
 	type AttachedSessionRecord,
@@ -84,14 +58,6 @@ import {
 	type TabSyncEvent,
 } from "../../../src/portable/tab-sync.js";
 
-export { authFollowUpCommand, formatBrowserAuthMessage, quitBrowserHint };
-
-export interface SharedHostInfo extends BrowserEndpoint {
-	readonly profileDir: string;
-	readonly hostSession: string;
-	readonly profileLabel: string;
-}
-
 function formatFailureDetail(stderr: string, stdout: string, exitCode: number): string {
 	const combined = (stderr.length > 0 ? stderr : stdout).trim();
 	return combined.length > 0 ? combined : `exit ${exitCode}`;
@@ -99,183 +65,6 @@ function formatFailureDetail(stderr: string, stdout: string, exitCode: number): 
 
 function isProcessAlive(pid: number): boolean {
 	return probeProcess(pid) !== "dead";
-}
-
-/** Gracefully stop the persistent shared browser host so cookies and storage flush cleanly. */
-export async function stopSharedHost(options: {
-	readonly config: BrowserConfig;
-	readonly profileOverride?: string;
-	readonly cwd: string;
-	readonly env?: NodeJS.ProcessEnv;
-}): Promise<void> {
-	const env = options.env ?? process.env;
-	const { profileDir, hostSession } = resolveSharedProfileDir(
-		options.config,
-		options.profileOverride,
-		env,
-	);
-	await withProfileLock(
-		`${profileDir}.lock`,
-		async () => {
-			await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
-			await stopSharedHostLocked({
-				profileDir,
-				hostSession,
-				cwd: options.cwd,
-				env,
-			});
-		},
-		undefined,
-		env,
-	);
-}
-
-async function startSharedHostProcess(options: {
-	readonly hostSession: string;
-	readonly profileDir: string;
-	readonly config: BrowserConfig;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly profileFlag?: string;
-	readonly signal?: AbortSignal;
-}): Promise<BrowserEndpoint> {
-	const { hostSession, profileDir, config, cwd, env, signal } = options;
-	const timing = signal === undefined ? {} : { signal };
-	signal?.throwIfAborted();
-	const liveAuth = await readVerifiedProcessMarker(authMarkerPath(profileDir), env);
-	signal?.throwIfAborted();
-	if (liveAuth !== undefined) {
-		const followUp = authFollowUpCommand("slash", options.profileFlag);
-		const stillOpenMessage =
-			`Shared browser sign-in window is currently open (PID ${liveAuth.pid}, profile ${profileDir}). ` +
-			`Finish signing in and ${quitBrowserHint()}, or run ${followUp} so agents can attach.`;
-		const released = await tryReleaseWindowlessDarwinAuthBrowser({
-			profileDir,
-			liveAuth,
-			env,
-			stillRunningMessage: stillOpenMessage,
-			...timing,
-		});
-		signal?.throwIfAborted();
-		if (!released) {
-			throw new Error(stillOpenMessage);
-		}
-	}
-
-	mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-	const directBin = resolveDirectBrowserExecutable(config, env, cwd);
-	if (shouldUseDirectSharedBrowser(directBin, config.idleTimeoutMs, env, cwd)) {
-		await stopSharedHostLocked({
-			profileDir,
-			hostSession,
-			cwd,
-			env,
-			...timing,
-		});
-		signal?.throwIfAborted();
-		return startDirectHeadlessHost({
-			hostSession,
-			executablePath: directBin,
-			profileDir,
-			cwd,
-			env,
-			...timing,
-		});
-	}
-
-	const host = await readVerifiedProcessMarker(hostMarkerPath(profileDir), env);
-	signal?.throwIfAborted();
-	if (host !== undefined) {
-		await stopSharedHostLocked(options);
-	}
-	signal?.throwIfAborted();
-	return startAgentBrowserHostProcess(options);
-}
-
-const reapedOnEnsure = new WeakSet<SharedHostInfo>();
-
-/**
- * Ensure the persistent shared browser host is running for the selected profile and return its live CDP port.
- * Fast path when already running: reads DevToolsActivePort + 1 ms loopback check (zero subprocesses).
- */
-export async function ensureSharedHost(options: {
-	readonly config: BrowserConfig;
-	readonly profileOverride?: string;
-	readonly cwd: string;
-	readonly env?: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<SharedHostInfo> {
-	const env = options.env ?? process.env;
-	const { cwd, signal } = options;
-	const timing = signal === undefined ? {} : { signal };
-	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
-		options.config,
-		options.profileOverride,
-		env,
-	);
-
-	const existing = await probeProfileEndpoint(profileDir, { env, ...timing });
-	signal?.throwIfAborted();
-	if (existing.kind === "match") {
-		const reaped = await reapDeadSessionsForEnsure({
-			profileDir,
-			cwd,
-			env,
-			force: false,
-			...timing,
-		});
-		signal?.throwIfAborted();
-		const info = { ...existing.endpoint, profileDir, hostSession, profileLabel };
-		if (reaped) {
-			reapedOnEnsure.add(info);
-		}
-		return info;
-	}
-
-	const lockPath = `${profileDir}.lock`;
-	const info = await withProfileLock(
-		lockPath,
-		async () => {
-			const rechecked = await probeProfileEndpoint(profileDir, { env, ...timing });
-			signal?.throwIfAborted();
-			if (rechecked.kind === "match") {
-				return { ...rechecked.endpoint, profileDir, hostSession, profileLabel };
-			}
-			if (rechecked.kind === "inconclusive") {
-				if (rechecked.error !== undefined) {
-					throw new Error(rechecked.error);
-				}
-				// An inconclusive CDP probe must not hide a live process whose identity is unknown.
-				try {
-					for (const marker of [authMarkerPath(profileDir), hostMarkerPath(profileDir)]) {
-						await readVerifiedProcessMarker(marker, env);
-						signal?.throwIfAborted();
-					}
-				} catch (error) {
-					signal?.throwIfAborted();
-					throw error;
-				}
-				throw new Error("The shared browser CDP endpoint did not respond cleanly. Please retry.");
-			}
-			const endpoint = await startSharedHostProcess({
-				hostSession,
-				profileDir,
-				config: options.config,
-				cwd,
-				env,
-				...(profileSource === "named" ? { profileFlag: profileLabel } : {}),
-				...timing,
-			});
-			signal?.throwIfAborted();
-			return { ...endpoint, profileDir, hostSession, profileLabel };
-		},
-		signal,
-		env,
-	);
-	await reapDeadSessionsForEnsure({ profileDir, cwd, env, force: true, ...timing });
-	signal?.throwIfAborted();
-	reapedOnEnsure.add(info);
-	return info;
 }
 
 async function stopReleasedHosts(
@@ -507,7 +296,7 @@ function decodeAttachmentAttempt(
 	if (approval !== undefined) {
 		return { approval, proc: result };
 	}
-	const targetId = existingTarget ?? data?.targetId;
+	const targetId = existingTarget ?? data?.["targetId"];
 	if (typeof targetId !== "string" || targetId.length === 0) {
 		throw new Error(`Shared tab attachment for "${sessionName}" returned no target ID.`);
 	}
@@ -548,7 +337,7 @@ async function attachSessionTab(options: {
 		cwd,
 		env: {
 			...withBackgroundEnv(env, background),
-			AGENT_BROWSER_NO_VERSION_CHECK: env.AGENT_BROWSER_NO_VERSION_CHECK ?? "1",
+			AGENT_BROWSER_NO_VERSION_CHECK: env["AGENT_BROWSER_NO_VERSION_CHECK"] ?? "1",
 		},
 		timeoutMs: 15_000,
 		...(signal !== undefined ? { signal } : {}),
@@ -730,7 +519,7 @@ async function attachLocked(
 		signal,
 		env,
 	);
-	const alreadyReaped = reapedOnEnsure.delete(host);
+	const alreadyReaped = takeEnsuredReap(host);
 	await reapDeadSessionsForEnsure({
 		profileDir: host.profileDir,
 		cwd,
@@ -941,115 +730,4 @@ export async function closeSharedAttachedSession(
 		}
 	}
 	return result;
-}
-
-/**
- * Open the shared persistent browser in clean sign-in mode (no `--remote-debugging-port`, no
- * automation flags, real OS keychain) so Google, passkeys/Touch ID, Cloudflare, and Okta accept
- * the sign-in once for all agents. Passing `headless: true` closes the sign-in window and starts
- * the persistent headless CDP host on the exact same profile so every agent reuses the saved logins.
- */
-export async function openSharedAuthWindow(options: {
-	readonly config: BrowserConfig;
-	readonly profileOverride?: string;
-	readonly url?: string;
-	readonly headless?: boolean;
-	readonly cwd: string;
-	readonly env?: NodeJS.ProcessEnv;
-	readonly authSurface?: AuthSurface;
-}): Promise<OpenSharedAuthResult> {
-	const env = options.env ?? process.env;
-	const headed = options.headless !== true;
-	const trimmedUrl = options.url?.trim();
-	const requestedUrl = hasText(trimmedUrl) ? trimmedUrl : undefined;
-	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
-		options.config,
-		options.profileOverride,
-		env,
-	);
-	return withProfileLock(
-		`${profileDir}.lock`,
-		() => {
-			mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-			return runSharedAuthWindowLocked({
-				config: options.config,
-				hostSession,
-				profileDir,
-				headed,
-				requestedUrl,
-				cwd: options.cwd,
-				env,
-				authRetryHint: `${quitBrowserHint()} first, then run ${authFollowUpCommand(options.authSurface ?? "slash", profileSource === "named" ? profileLabel : undefined)} again.`,
-			});
-		},
-		undefined,
-		env,
-	);
-}
-
-function markerStatus(
-	marker: Awaited<ReturnType<typeof readLiveProcessMarker>>,
-	verified: "authWindowPid" | "hostPid",
-	unverified: "unverifiedAuthWindowPid" | "unverifiedHostPid",
-): Partial<Record<typeof verified | typeof unverified, number>> {
-	return marker === undefined
-		? {}
-		: {
-				[marker.identity === "match" ? verified : unverified]: marker.pid,
-			};
-}
-
-export async function inspectSharedHostStatus(
-	config: BrowserConfig,
-	profileOverride?: string,
-	env: NodeJS.ProcessEnv = process.env,
-): Promise<{
-	readonly running: boolean;
-	readonly port?: number;
-	readonly authWindowPid?: number;
-	readonly unverifiedAuthWindowPid?: number;
-	readonly hostPid?: number;
-	readonly unverifiedHostPid?: number;
-	readonly headedHoldMarkerPath?: string;
-	readonly headedHoldPid?: number;
-	readonly profileDir: string;
-	readonly hostSession: string;
-	readonly profileLabel: string;
-	readonly profileSource: "default" | "named" | "custom-dir";
-	readonly executablePath?: string;
-}> {
-	const { profileDir, hostSession, profileLabel, profileSource } = resolveSharedProfileDir(
-		config,
-		profileOverride,
-		env,
-	);
-	const executablePath = resolveDirectBrowserExecutable(config, env);
-	// Read-only status skips the profile lock and leaves stale marker cleanup to mutating paths.
-	const [liveAuth, liveHost, endpoint] = await Promise.all([
-		readLiveProcessMarker(authMarkerPath(profileDir), { pruneStale: false, env }).catch(
-			() => undefined,
-		),
-		readLiveProcessMarker(hostMarkerPath(profileDir), { pruneStale: false, env }).catch(
-			() => undefined,
-		),
-		verifiedProfileEndpoint(profileDir, undefined, env),
-	]);
-	const headedHold = readGenerationHold(profileDir, () => endpoint) ?? undefined;
-	return {
-		running: endpoint !== undefined || liveHost?.identity === "match",
-		...(endpoint !== undefined ? { port: endpoint.port } : {}),
-		...markerStatus(liveHost, "hostPid", "unverifiedHostPid"),
-		...markerStatus(liveAuth, "authWindowPid", "unverifiedAuthWindowPid"),
-		...(headedHold !== undefined
-			? {
-					headedHoldMarkerPath: headedHold.markerPath,
-					...(headedHold.pid !== undefined ? { headedHoldPid: headedHold.pid } : {}),
-				}
-			: {}),
-		profileDir,
-		hostSession,
-		profileLabel,
-		profileSource,
-		...(hasText(executablePath) ? { executablePath } : {}),
-	};
 }

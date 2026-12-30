@@ -109,19 +109,21 @@ function confirmationSubject(details: unknown): JsonObject | undefined {
 	if (!isRecord(details)) {
 		return undefined;
 	}
-	const required = details.confirmationRequired === true;
+	const required = details["confirmationRequired"] === true;
 	const action =
-		typeof details.confirmationAction === "string"
-			? nonEmptyString(details.confirmationAction)
+		typeof details["confirmationAction"] === "string"
+			? nonEmptyString(details["confirmationAction"])
 			: undefined;
 	const id =
-		typeof details.confirmationId === "string" ? nonEmptyString(details.confirmationId) : undefined;
+		typeof details["confirmationId"] === "string"
+			? nonEmptyString(details["confirmationId"])
+			: undefined;
 	if (!required && action === undefined && id === undefined) {
 		return undefined;
 	}
 	const message =
-		typeof details.confirmationMessage === "string"
-			? nonEmptyString(details.confirmationMessage)
+		typeof details["confirmationMessage"] === "string"
+			? nonEmptyString(details["confirmationMessage"])
 			: undefined;
 	return {
 		...(required ? { confirmationRequired: true } : {}),
@@ -154,11 +156,11 @@ export function browserSubject(
 export function searchSubject(args: unknown, outcome?: DurableToolOutcome): JsonObject {
 	const { query, provider } = parseWebSearchToolArgs(args);
 	const details = isRecord(outcome?.details) ? outcome.details : undefined;
-	const outputPath = nonEmptyString(details?.outputPath);
+	const outputPath = nonEmptyString(details?.["outputPath"]);
 	const base = {
 		query: "",
 		...(provider !== undefined ? { provider } : {}),
-		...(details?.truncated === true ? { truncated: true } : {}),
+		...(details?.["truncated"] === true ? { truncated: true } : {}),
 	};
 	const subjectLimit = 950;
 	let subject = outputPath === undefined ? base : { ...base, outputPath };

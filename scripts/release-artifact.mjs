@@ -53,7 +53,7 @@ function isRecord(value) {
 
 /** @param {unknown} value */
 function hasForkRef(value) {
-	return isRecord(value) && typeof value.ref === "string";
+	return isRecord(value) && typeof value["ref"] === "string";
 }
 
 /** @param {unknown} value
@@ -66,13 +66,13 @@ function isReleaseCandidate(value) {
 	if (!CANDIDATE_STRING_FIELDS.every((key) => typeof value[key] === "string")) {
 		return false;
 	}
-	if (!isRecord(value.hosts)) {
+	const hosts = value["hosts"];
+	if (!isRecord(hosts)) {
 		return false;
 	}
+	const forkHost = hosts["fork"];
 	return (
-		isPreparedHost(value.hosts.official) &&
-		isPreparedHost(value.hosts.fork) &&
-		hasForkRef(value.hosts.fork.provenance)
+		isPreparedHost(hosts["official"]) && isPreparedHost(forkHost) && hasForkRef(forkHost.provenance)
 	);
 }
 
@@ -98,7 +98,7 @@ export async function inspectCandidate(values) {
 		isReleaseCandidate(candidate),
 		"Candidate receipt is missing release or host identity fields.",
 	);
-	assert.equal(candidate.repository, values.repository);
+	assert.equal(candidate.repository, values["repository"]);
 	assert.equal(candidate.name, "pi-agent-browser-native");
 	assert.equal(candidate.source, values["source-ref"]);
 	assert.equal(candidate.releaseSource, values["release-source"]);

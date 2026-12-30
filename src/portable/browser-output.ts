@@ -52,10 +52,10 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 function sanitizeBatchStep(step: unknown): unknown {
-	if (!isRecord(step) || !Array.isArray(step.command)) {
+	if (!isRecord(step) || !Array.isArray(step["command"])) {
 		return step;
 	}
-	return { ...step, command: redactArgvItems(step.command) };
+	return { ...step, command: redactArgvItems(step["command"]) };
 }
 
 const DEFAULT_BATCH_ERROR = "One or more batch steps failed.";
@@ -72,10 +72,10 @@ function parseBatchEnvelope(
 		if (!isRecord(step)) {
 			continue;
 		}
-		const stepFailed = step.success === false || nonEmptyString(step.error) !== undefined;
+		const stepFailed = step["success"] === false || nonEmptyString(step["error"]) !== undefined;
 		if (stepFailed) {
 			failed = true;
-			const code = nonEmptyString(step.code);
+			const code = nonEmptyString(step["code"]);
 			if (code === "outcome_unknown") {
 				outcomeUnknown = true;
 			}
@@ -93,15 +93,15 @@ function parseBatchEnvelope(
 }
 
 function parseObjectEnvelope(parsed: Record<string, unknown>): ParsedEnvelope | undefined {
-	if (typeof parsed.success !== "boolean") {
+	if (typeof parsed["success"] !== "boolean") {
 		return undefined;
 	}
 	return {
-		ok: parsed.success,
-		data: parsed.data,
-		error: nonEmptyString(parsed.error),
-		code: nonEmptyString(parsed.code),
-		warning: nonEmptyString(parsed.warning),
+		ok: parsed["success"],
+		data: parsed["data"],
+		error: nonEmptyString(parsed["error"]),
+		code: nonEmptyString(parsed["code"]),
+		warning: nonEmptyString(parsed["warning"]),
 		isBatch: false,
 	};
 }
@@ -115,10 +115,10 @@ function parseUpstreamJson(
 	if (steps) {
 		const batch = parseBatchEnvelope(
 			steps,
-			isRecord(parsed) ? nonEmptyString(parsed.warning) : undefined,
+			isRecord(parsed) ? nonEmptyString(parsed["warning"]) : undefined,
 		);
-		if (isRecord(parsed) && parsed.success === false) {
-			return { ...batch, ok: false, error: nonEmptyString(parsed.error) ?? batch.error };
+		if (isRecord(parsed) && parsed["success"] === false) {
+			return { ...batch, ok: false, error: nonEmptyString(parsed["error"]) ?? batch.error };
 		}
 		return batch;
 	}
@@ -162,19 +162,19 @@ function matchesTreeRef(ref: unknown, line: RegExpMatchArray | undefined): boole
 		line !== undefined &&
 		isRecord(ref) &&
 		Object.keys(ref).length === 2 &&
-		ref.role === line[1] &&
-		typeof ref.name === "string" &&
-		(ref.name === "" ? line[2] === undefined : JSON.stringify(ref.name) === line[2])
+		ref["role"] === line[1] &&
+		typeof ref["name"] === "string" &&
+		(ref["name"] === "" ? line[2] === undefined : JSON.stringify(ref["name"]) === line[2])
 	);
 }
 
 function inlineSnapshot(data: unknown): unknown {
-	if (!isRecord(data) || typeof data.snapshot !== "string" || !isRecord(data.refs)) {
+	if (!isRecord(data) || typeof data["snapshot"] !== "string" || !isRecord(data["refs"])) {
 		return data;
 	}
 	const { refs, ...rest } = data;
 	const lines = new Map<string, RegExpMatchArray | undefined>();
-	for (const line of data.snapshot.matchAll(SNAPSHOT_REF)) {
+	for (const line of data["snapshot"].matchAll(SNAPSHOT_REF)) {
 		const id = line[3];
 		if (id !== undefined) {
 			lines.set(id, lines.has(id) ? undefined : line);
@@ -191,21 +191,21 @@ function inlineSnapshot(data: unknown): unknown {
 function inlineBatchStep(step: unknown): unknown {
 	if (
 		!isRecord(step) ||
-		!Array.isArray(step.command) ||
-		step.command[0] !== "snapshot" ||
-		step.command.includes("--json") ||
-		step.command.includes("--json=true") ||
-		nonEmptyString(step.warning) !== undefined
+		!Array.isArray(step["command"]) ||
+		step["command"][0] !== "snapshot" ||
+		step["command"].includes("--json") ||
+		step["command"].includes("--json=true") ||
+		nonEmptyString(step["warning"]) !== undefined
 	) {
 		return step;
 	}
-	if (isRecord(step.result)) {
-		const compact = inlineSnapshot(step.result);
-		return compact === step.result ? step : { ...step, result: compact };
+	if (isRecord(step["result"])) {
+		const compact = inlineSnapshot(step["result"]);
+		return compact === step["result"] ? step : { ...step, result: compact };
 	}
-	if (isRecord(step.data)) {
-		const compact = inlineSnapshot(step.data);
-		return compact === step.data ? step : { ...step, data: compact };
+	if (isRecord(step["data"])) {
+		const compact = inlineSnapshot(step["data"]);
+		return compact === step["data"] ? step : { ...step, data: compact };
 	}
 	return step;
 }
@@ -224,9 +224,9 @@ function omitDirectLifecycle(value: unknown): unknown {
 
 function omitStepResultLifecycle(result: Record<string, unknown>): unknown {
 	let next: unknown = omitDirectLifecycle(result);
-	if (isRecord(result.data)) {
-		const cleanedData = omitDirectLifecycle(result.data);
-		if (cleanedData !== result.data) {
+	if (isRecord(result["data"])) {
+		const cleanedData = omitDirectLifecycle(result["data"]);
+		if (cleanedData !== result["data"]) {
 			const base = isRecord(next) ? next : result;
 			next = { ...base, data: cleanedData };
 		}
@@ -239,16 +239,18 @@ function omitBatchStepLifecycle(step: unknown): unknown {
 		return step;
 	}
 	const next = omitDirectLifecycle(step);
-	const result = isRecord(step.result) ? omitStepResultLifecycle(step.result) : step.result;
-	const data = omitDirectLifecycle(step.data);
-	if (next === step && result === step.result && data === step.data) {
+	const result = isRecord(step["result"])
+		? omitStepResultLifecycle(step["result"])
+		: step["result"];
+	const data = omitDirectLifecycle(step["data"]);
+	if (next === step && result === step["result"] && data === step["data"]) {
 		return step;
 	}
 	const base = next === step ? step : next;
 	return {
 		...(isRecord(base) ? base : step),
-		...(result !== step.result ? { result } : {}),
-		...(data !== step.data ? { data } : {}),
+		...(result !== step["result"] ? { result } : {}),
+		...(data !== step["data"] ? { data } : {}),
 	};
 }
 
@@ -276,7 +278,7 @@ function stripBoundaryLifecycle(data: unknown, batch: boolean): unknown {
 		return data;
 	}
 	const withoutLifecycle = omitDirectLifecycle(data);
-	const results = data.results;
+	const results = data["results"];
 	if (!Array.isArray(results)) {
 		return withoutLifecycle;
 	}
@@ -291,11 +293,11 @@ function stripBoundaryLifecycle(data: unknown, batch: boolean): unknown {
 function stripWrappedBatchLifecycle(packet: Record<string, unknown>): Record<string, unknown> {
 	const cleanedPacket = omitDirectLifecycle(packet);
 	const base = isRecord(cleanedPacket) ? cleanedPacket : packet;
-	if (!isRecord(packet.data)) {
+	if (!isRecord(packet["data"])) {
 		return base;
 	}
-	const cleanedData = stripBoundaryLifecycle(packet.data, true);
-	return cleanedData === packet.data ? base : { ...base, data: cleanedData };
+	const cleanedData = stripBoundaryLifecycle(packet["data"], true);
+	return cleanedData === packet["data"] ? base : { ...base, data: cleanedData };
 }
 
 export function inlineSnapshotText(
@@ -345,11 +347,11 @@ function formatExplicitJsonText(
 }
 
 function formatBatchFailureStepLine(step: Record<string, unknown>, stepNumber: number): string {
-	const redactedCmd = Array.isArray(step.command)
-		? redactArgvItems(step.command).map((item) => (typeof item === "string" ? item : "…"))
+	const redactedCmd = Array.isArray(step["command"])
+		? redactArgvItems(step["command"]).map((item) => (typeof item === "string" ? item : "…"))
 		: [];
 	const cmdLabel = redactedCmd.length > 0 ? ` (${redactedCmd.join(" ")})` : "";
-	const errText = nonEmptyString(step.error) ?? "Step failed";
+	const errText = nonEmptyString(step["error"]) ?? "Step failed";
 	return `- Step ${stepNumber}${cmdLabel}: ${errText}`;
 }
 
@@ -360,7 +362,7 @@ function formatFailedBatchText(steps: readonly unknown[], data: unknown, error?:
 		if (!isRecord(step)) {
 			continue;
 		}
-		if (step.success === false || nonEmptyString(step.error) !== undefined) {
+		if (step["success"] === false || nonEmptyString(step["error"]) !== undefined) {
 			summaryLines.push(formatBatchFailureStepLine(step, i + 1));
 		}
 	}
@@ -645,10 +647,10 @@ function redactWrappedBatchEnvelope(
 	stripLifecycle: boolean,
 ): Record<string, unknown> | undefined {
 	const wrapped = parseProcessJson(proc);
-	if (!isRecord(wrapped) || !isRecord(wrapped.data)) {
+	if (!isRecord(wrapped) || !isRecord(wrapped["data"])) {
 		return undefined;
 	}
-	const data = { ...wrapped.data, results: envelope.data };
+	const data = { ...wrapped["data"], results: envelope.data };
 	const packet = { ...wrapped, data };
 	const safe = redactValue(stripLifecycle ? stripWrappedBatchLifecycle(packet) : packet);
 	return isRecord(safe) ? safe : undefined;
@@ -686,7 +688,7 @@ export function renderEnvelope(
 		envelope?.isBatch === true
 			? redactWrappedBatchEnvelope(proc, envelope, stripLifecycle)
 			: undefined;
-	const data = wrapped?.data ?? redactEnvelopeData(envelope, stripLifecycle);
+	const data = wrapped?.["data"] ?? redactEnvelopeData(envelope, stripLifecycle);
 	if (error !== undefined) {
 		return { envelope, data, ok, full: redactText(error), approval: undefined };
 	}
@@ -712,18 +714,18 @@ export function renderBrowser(
 		ok && canCompactSnapshots(parsed, envelope) ? inlineSnapshotText(envelope, data, full) : full;
 	const structured: JsonObject = { ok, exitCode: proc.exitCode ?? 1 };
 	if (parsed.command !== undefined) {
-		structured.command = redactText(parsed.command);
+		structured["command"] = redactText(parsed.command);
 	}
 	if (session !== undefined) {
-		structured.session = session;
+		structured["session"] = session;
 	}
 	if (!ok) {
-		structured.error = full;
+		structured["error"] = full;
 	}
 	if ((ok || approval !== undefined) && isJson(data)) {
-		structured.data = data;
+		structured["data"] = data;
 	} else if (ok) {
-		structured.text = full;
+		structured["text"] = full;
 	}
 	return {
 		approval,
@@ -731,6 +733,6 @@ export function renderBrowser(
 		inline,
 		ok,
 		structured,
-		attachmentData: parsed.command === "batch" ? batchResults(data) : structured.data,
+		attachmentData: parsed.command === "batch" ? batchResults(data) : structured["data"],
 	};
 }

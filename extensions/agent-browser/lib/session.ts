@@ -31,9 +31,9 @@ export {
 
 function daemonHome(env: NodeJS.ProcessEnv): string {
 	if (process.platform === "win32") {
-		return env.USERPROFILE ?? os.homedir();
+		return env["USERPROFILE"] ?? os.homedir();
 	}
-	const home = env.HOME ?? "";
+	const home = env["HOME"] ?? "";
 	if (home.length > 0) {
 		return home;
 	}
@@ -56,8 +56,8 @@ export function daemonInventory(
 	namespace?: string,
 ): DaemonInventory {
 	const home = daemonHome(env);
-	const override = env.AGENT_BROWSER_SOCKET_DIR ?? "";
-	const runtime = env.XDG_RUNTIME_DIR ?? "";
+	const override = env["AGENT_BROWSER_SOCKET_DIR"] ?? "";
+	const runtime = env["XDG_RUNTIME_DIR"] ?? "";
 	let base = override;
 	if (base.length === 0) {
 		base = runtime.length > 0 ? `${runtime}${sep}agent-browser` : `${home}${sep}.agent-browser`;

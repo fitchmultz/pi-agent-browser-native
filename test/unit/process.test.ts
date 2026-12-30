@@ -38,13 +38,13 @@ for (const { scenario, cancel, spill } of [
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-abort-"));
 			const env = { ...process.env, PI_AGENT_BROWSER_BIN: process.execPath };
 			if (spill) {
-				const original = process.env.TMPDIR;
-				process.env.TMPDIR = join(dir.path, "missing");
+				const original = process.env["TMPDIR"];
+				process.env["TMPDIR"] = join(dir.path, "missing");
 				t.after(() => {
 					if (original === undefined) {
-						delete process.env.TMPDIR;
+						delete process.env["TMPDIR"];
 					} else {
-						process.env.TMPDIR = original;
+						process.env["TMPDIR"] = original;
 					}
 				});
 			}

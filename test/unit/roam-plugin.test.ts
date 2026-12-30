@@ -82,23 +82,23 @@ await test("Roam plugin declares an independent package and seeded browser contr
 	const pkg: unknown = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 	const parentPkg: unknown = JSON.parse(await readFile(join(root, "../package.json"), "utf8"));
 	assert.ok(durable.isRecord(manifest) && durable.isRecord(pkg) && durable.isRecord(parentPkg));
-	assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
-	assert.equal(manifest.name, name);
-	assert.equal(manifest.version, pkg.version);
-	assert.equal(manifest.version, parentPkg.version);
-	assert.deepEqual(manifest.requires, ["pi.harness", "pi.environments"]);
-	assert.equal(pkg.name, "pi-agent-browser-native-roam");
-	assert.equal(pkg.private, true);
-	assert.equal(pkg.type, "module");
-	assert.deepEqual(pkg.exports, { "./contract": "./contract.ts" });
+	assert.equal(manifest["$schema"], "https://pi.dev/schemas/pi-roam-plugin.schema.json");
+	assert.equal(manifest["name"], name);
+	assert.equal(manifest["version"], pkg["version"]);
+	assert.equal(manifest["version"], parentPkg["version"]);
+	assert.deepEqual(manifest["requires"], ["pi.harness", "pi.environments"]);
+	assert.equal(pkg["name"], "pi-agent-browser-native-roam");
+	assert.equal(pkg["private"], true);
+	assert.equal(pkg["type"], "module");
+	assert.deepEqual(pkg["exports"], { "./contract": "./contract.ts" });
 	const peerDependencies = {
 		"@earendil-works/pi-roam": "^1.12.0",
 		react: "^19.0.0",
 		"@earendil-works/elanor-react": "*",
 	};
-	assert.deepEqual(pkg.peerDependencies, peerDependencies);
+	assert.deepEqual(pkg["peerDependencies"], peerDependencies);
 	assert.deepEqual(
-		pkg.peerDependenciesMeta,
+		pkg["peerDependenciesMeta"],
 		Object.fromEntries(Object.keys(peerDependencies).map((key) => [key, { optional: true }])),
 	);
 	assert.equal(Kind.name, name + ".browser");
@@ -637,11 +637,11 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 	const bounded = forTranscript(boundedResult);
 	assert.deepEqual(bounded.details, boundedResult.details);
 	assert.ok(durable.isRecord(bounded.details));
-	assert.equal(bounded.details.confirmationRequired, true);
-	assert.equal(bounded.details.confirmationAction, "click");
-	assert.equal(bounded.details.confirmationId, "approval-3");
-	assert.ok(typeof bounded.details.confirmationMessage === "string");
-	assert.match(bounded.details.confirmationMessage, /confirm approval-3.*deny approval-3/u);
+	assert.equal(bounded.details["confirmationRequired"], true);
+	assert.equal(bounded.details["confirmationAction"], "click");
+	assert.equal(bounded.details["confirmationId"], "approval-3");
+	assert.ok(typeof bounded.details["confirmationMessage"] === "string");
+	assert.match(bounded.details["confirmationMessage"], /confirm approval-3.*deny approval-3/u);
 	const approval = render(
 		h(browserCard.callDetail, { call: { ...call, details: bounded.details } }),
 	);
@@ -686,11 +686,12 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 		),
 	);
 	assert.ok(durable.isRecord(largeSearch.details));
-	assert.equal(largeSearch.details.truncated, true);
+	assert.equal(largeSearch.details["truncated"], true);
 	assert.ok(
-		typeof largeSearch.details.outputPath === "string" && largeSearch.details.outputPath.length > 0,
+		typeof largeSearch.details["outputPath"] === "string" &&
+			largeSearch.details["outputPath"].length > 0,
 	);
-	await rm(largeSearch.details.outputPath, { force: true });
+	await rm(largeSearch.details["outputPath"], { force: true });
 	const smallSearch = forTranscript(
 		await durable.executeEnvWebSearch(
 			{ query: "compact" },
@@ -706,7 +707,7 @@ await test("search cards use only HTTP links, escape snippets, and keep approval
 		),
 	);
 	assert.ok(durable.isRecord(smallSearch.details));
-	assert.equal(smallSearch.details.truncated, undefined);
+	assert.equal(smallSearch.details["truncated"], undefined);
 	const unsafe = card({ kind: "object", value: { args: ["read", "javascript:alert(1)"] } });
 	assert.doesNotMatch(render(h(browserCard.callDetail, { call: unsafe })), /javascript:|href=/u);
 });

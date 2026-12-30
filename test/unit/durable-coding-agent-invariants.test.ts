@@ -19,18 +19,18 @@ import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import { getLocalMachineId } from "../../extensions/agent-browser/lib/machine-id.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import { closeSharedAttachedSession } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
-	closeSharedAttachedSession,
 	ensureSharedHost,
 	openSharedAuthWindow,
 	stopSharedHost,
-} from "../../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import {
 	collectSharedRecordPids,
 	isLiveOwnerPid,
 	liveLeases,
-	sessionPath,
-} from "../../extensions/agent-browser/lib/shared-session.js";
+} from "../../extensions/agent-browser/lib/shared-ownership.js";
+import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
 import {
 	readSessionMarker,
 	writeSessionMarker,
@@ -190,7 +190,7 @@ async function worker(
 				ctx,
 			),
 		);
-		assert.equal(result.isError, false);
+		assert.equal(result["isError"], false);
 	};
 	const fresh = async (args = ["get", "title"]) => {
 		const result = expectRecord(
@@ -203,8 +203,8 @@ async function worker(
 				ctx,
 			),
 		);
-		assert.equal(result.isError, false);
-		return expectRecord(result.details).session;
+		assert.equal(result["isError"], false);
+		return expectRecord(result["details"])["session"];
 	};
 	const latest = () => {
 		const value = entries.at(-1);
@@ -259,12 +259,12 @@ for (const mode of ["shared", "fresh"]) {
 	await it(`round-trips a published ${mode} approval using the extension's supplied machine ID`, async () => {
 		const f = await setup();
 		const machineId = `${getLocalMachineId()}:extension`;
-		f.env.PI_AGENT_BROWSER_MACHINE_ID = machineId;
+		f.env["PI_AGENT_BROWSER_MACHINE_ID"] = machineId;
 		const first = await worker(f);
 		const args = ["--confirm-actions", "read", "read", "https://example.org"];
 		const fresh = mode === "fresh" ? await first.fresh(args) : undefined;
 		if (mode === "shared") {
-			assert.equal((await first.run(args)).isError, false);
+			assert.equal((await first.run(args))["isError"], false);
 		}
 		const published = first.latest();
 		assert.equal(published.lastMachineId, machineId);
@@ -333,7 +333,7 @@ await it("does not await readiness at startup, or adopt a predecessor on failed 
 	await delay(20);
 	assert.equal(readFileSync(f.marker, "utf8"), before);
 	gate.resolve(false);
-	assert.equal((await result).isError, true);
+	assert.equal((await result)["isError"], true);
 	await next.emit("session_shutdown", { reason: "quit", disposition: "provisional" });
 	assert.equal(readFileSync(f.marker, "utf8"), before);
 });
@@ -342,7 +342,7 @@ for (const mode of ["ephemeral", "shared"]) {
 	for (const path of ["adopt", "release", "unready"]) {
 		await it(`transfers ${mode} ownership across launcher PIDs on ${path}`, async () => {
 			const f = await setup();
-			f.env.PI_AGENT_BROWSER_MODE = mode;
+			f.env["PI_AGENT_BROWSER_MODE"] = mode;
 			const previous = await worker(f, {
 				ownerPid: path === "unready" ? process.pid : process.ppid,
 			});
@@ -354,7 +354,7 @@ for (const mode of ["ephemeral", "shared"]) {
 			});
 			await next.emit("session_start", { reason: "resume", restoredFromWorkingSession: true });
 			if (path === "adopt") {
-				assert.equal((await next.run(["get", "title"])).isError, false);
+				assert.equal((await next.run(["get", "title"]))["isError"], false);
 				assert.deepEqual(readSessionMarker(f.marker)?.owners, [process.pid]);
 			}
 			await next.emit("session_shutdown", { reason: "quit", disposition: "release" });
@@ -367,7 +367,7 @@ for (const mode of ["ephemeral", "shared"]) {
 
 await it("retains managed handoffs across a rejected worker and repeated session starts", async () => {
 	const f = await setup();
-	f.env.PI_AGENT_BROWSER_MODE = "ephemeral";
+	f.env["PI_AGENT_BROWSER_MODE"] = "ephemeral";
 	const first = await worker(f);
 	await first.run(["get", "title"]);
 	await first.emit("session_shutdown", { reason: "reload" });
@@ -376,7 +376,7 @@ await it("retains managed handoffs across a rejected worker and repeated session
 	assert.equal(readFileSync(f.marker, "utf8"), before);
 	const failed = await worker(f, { ready: Promise.resolve(false) });
 	await failed.emit("session_start", { reason: "reload" });
-	assert.equal((await failed.run(["get", "title"])).isError, true);
+	assert.equal((await failed.run(["get", "title"]))["isError"], true);
 	await failed.emit("session_shutdown", { reason: "quit", disposition: "provisional" });
 	assert.equal(readFileSync(f.marker, "utf8"), before);
 	const next = await worker(f, { ready: Promise.resolve(true), branch: first.branch });
@@ -478,7 +478,7 @@ await it("never closes a delegated host by name alone from another profile root"
 	const host = await ensureSharedHost({ ...f, config });
 	const path = join(f.profileDir, ".pi-delegated.json");
 	const delegated = parseJsonRecord(readFileSync(path, "utf8"));
-	writeFileSync(join(f.cwd, host.hostSession + ".pid"), String(f.env.FAKE_DAEMON_PID));
+	writeFileSync(join(f.cwd, host.hostSession + ".pid"), String(f.env["FAKE_DAEMON_PID"]));
 	const other = tempDir();
 	const env = { ...f.env, PI_AGENT_BROWSER_PROFILE_ROOT: other };
 	const before = readFileSync(f.log, "utf8");
@@ -488,7 +488,7 @@ await it("never closes a delegated host by name alone from another profile root"
 	writeFileSync(join(target, ".pi-delegated.json"), JSON.stringify(delegated));
 	await stopSharedHost({ config, cwd: f.cwd, env });
 	assert.equal(readFileSync(f.log, "utf8"), before);
-	assert.equal(delegated.profileDir, f.profileDir);
+	assert.equal(delegated["profileDir"], f.profileDir);
 });
 
 function injectReply(bin: string, source: string) {
@@ -540,7 +540,7 @@ for (const scenario of ["read", "mutation", "partial", "unknown", "spill", "abor
 		}
 		const res = await result;
 		const retry = scenario === "read" || scenario === "spill";
-		assert.equal(res.isError, !retry);
+		assert.equal(res["isError"], !retry);
 		assert.equal(readFileSync(f.log, "utf8").split("probe").length - 1, retry ? 2 : 1);
 		const record = readSessionMarker(f.marker);
 		assert.ok(record?.port !== undefined);
@@ -568,12 +568,12 @@ await it("a partial batch invalidates only the old tab when a later step opens a
  }`,
 	);
 	const result = await a.run(["batch", "get title", "tab new"]);
-	assert.equal(result.isError, true);
+	assert.equal(result["isError"], true);
 	const record = readSessionMarker(f.marker);
 	assert.ok(record?.port !== undefined);
 	assert.equal(record.targetId, "T3");
 	assert.deepEqual(record.ownedTargetIds, ["T3"]);
-	assert.equal(parseJsonRecord(readFileSync(binding, "utf8")).targetId, "T3");
+	assert.equal(parseJsonRecord(readFileSync(binding, "utf8"))["targetId"], "T3");
 	assert.equal(readFileSync(f.log, "utf8").split('"batch"').length - 1, 1);
 });
 
@@ -600,7 +600,7 @@ for (const spilled of [false, true]) {
   }`,
 			);
 			const result = await a.run(["batch", "tab switch T3", "get title"]);
-			assert.equal(result.isError, true);
+			assert.equal(result["isError"], true);
 			const record = readSessionMarker(f.marker);
 			assert.ok(record?.port !== undefined);
 			assert.equal(record.targetId, undefined);
@@ -639,7 +639,7 @@ await it("updates tab ownership on approved replay including spills, but never o
 			machineId: state.lastMachineId,
 			tabAction: "new",
 		});
-		f.env.REPLAY = kind;
+		f.env["REPLAY"] = kind;
 		await a.run([kind === "deny" ? "deny" : "confirm", "p"]);
 		const record = readSessionMarker(f.marker);
 		assert.ok(record?.port !== undefined);
@@ -651,8 +651,8 @@ await it("updates tab ownership on approved replay including spills, but never o
 	assert.equal(chained.approval.id, "p");
 	assert.equal(chained.approval.tabAction, "new");
 	assert.equal(chained.expiredApprovalId, undefined);
-	f.env.REPLAY = "spill";
-	assert.equal((await a.run(["confirm", "p"])).isError, false);
+	f.env["REPLAY"] = "spill";
+	assert.equal((await a.run(["confirm", "p"]))["isError"], false);
 	const settled = readSessionMarker(f.marker);
 	assert.ok(settled?.port !== undefined);
 	assert.deepEqual(settled.ownedTargetIds, ["T2", "T3"]);
@@ -670,11 +670,11 @@ await it("keeps the selected shared profile and active fresh session across temp
 	assert.equal(a.latest().profile, "work");
 	const b = await worker(f, { branch: a.branch });
 	await b.emit("session_start", { reason: "resume" });
-	assert.equal((await b.run(["--headed", "get", "title"])).isError, false);
+	assert.equal((await b.run(["--headed", "get", "title"]))["isError"], false);
 	await b.emit("working_session_save", { appendEntry: b.appendEntry });
-	const latest = expectRecord(expectRecord(a.branch.at(-1)).data);
-	assert.equal(latest.activeFreshSession, fresh);
-	assert.equal(latest.profile, "work");
+	const latest = expectRecord(expectRecord(a.branch.at(-1))["data"]);
+	assert.equal(latest["activeFreshSession"], fresh);
+	assert.equal(latest["profile"], "work");
 	assert.equal(await b.fresh(), fresh);
 });
 
@@ -696,9 +696,9 @@ await it("restores a named shared profile ahead of the destination default until
 	const state = a.latest();
 	assert.equal(state.profile, "work");
 	const dest = await setup();
-	dest.env.PI_AGENT_BROWSER_GLOBAL_CONFIG = join(dest.cwd, "config.json");
+	dest.env["PI_AGENT_BROWSER_GLOBAL_CONFIG"] = join(dest.cwd, "config.json");
 	writeFileSync(
-		dest.env.PI_AGENT_BROWSER_GLOBAL_CONFIG,
+		dest.env["PI_AGENT_BROWSER_GLOBAL_CONFIG"],
 		JSON.stringify({ browser: { sharedProfile: "destination" } }),
 	);
 	const b = await worker(dest, {
@@ -711,7 +711,7 @@ await it("restores a named shared profile ahead of the destination default until
 		],
 	});
 	await b.emit("session_start", { reason: "resume" });
-	assert.equal((await b.run(["get", "title"])).isError, false);
+	assert.equal((await b.run(["get", "title"]))["isError"], false);
 	assert.equal(b.latest().profile, "work");
 	const workMarker = sessionPath(buildRootSessionName(root, "work"), dest.cwd, dest.env);
 	const record = readSessionMarker(workMarker);
@@ -746,13 +746,13 @@ await it("rejects a same-machine restored ID whose action changed, even after re
 	await resumed.emit("session_start", { reason: "resume" });
 	const before = readFileSync(f.log, "utf8");
 	const blocked = await resumed.run(["confirm", pending.id]);
-	assert.equal(blocked.isError, true);
-	assert.match(JSON.stringify(blocked.content), /approval expired/iu);
+	assert.equal(blocked["isError"], true);
+	assert.match(JSON.stringify(blocked["content"]), /approval expired/iu);
 	await resumed.run(["get", "title"]);
-	assert.equal((await resumed.run(["confirm", pending.id])).isError, true);
+	assert.equal((await resumed.run(["confirm", pending.id]))["isError"], true);
 	assert.equal(readFileSync(f.log, "utf8"), before);
 	assert.equal(resumed.latest().expiredApprovalId, pending.id);
-	assert.equal((await resumed.run(["deny", pending.id])).isError, false);
+	assert.equal((await resumed.run(["deny", pending.id]))["isError"], false);
 	assert.equal(resumed.latest().expiredApprovalId, undefined);
 });
 
@@ -774,39 +774,39 @@ await it("will not confirm a roamed approval even when an unrelated live local d
 	await b.emit("session_start", { reason: "resume" });
 	const before = readFileSync(f.log, "utf8");
 	// Redisplaying an already parked local slot does not make the roamed ID valid.
-	assert.equal((await b.run(["get", "title"])).isError, false);
+	assert.equal((await b.run(["get", "title"]))["isError"], false);
 	for (let attempt = 0; attempt < 3; attempt++) {
 		const result = await b.run(["confirm", approval.id]);
-		assert.equal(result.isError, true);
-		assert.match(JSON.stringify(result.content), /approval expired/iu);
+		assert.equal(result["isError"], true);
+		assert.match(JSON.stringify(result["content"]), /approval expired/iu);
 	}
 	assert.equal(b.latest().approval, undefined);
 	const resumed = await worker(f, { branch: [...branch] });
 	await resumed.emit("session_start", { reason: "resume" });
-	assert.equal((await resumed.run(["confirm", approval.id])).isError, true);
+	assert.equal((await resumed.run(["confirm", approval.id]))["isError"], true);
 	await resumed.emit("session_tree");
-	assert.equal((await resumed.run(["confirm", approval.id])).isError, true);
+	assert.equal((await resumed.run(["confirm", approval.id]))["isError"], true);
 	assert.equal(b.latest().expiredApprovalId, approval.id);
 	assert.equal(parseLogicalState({ ...b.latest(), expiredApprovalId: " " }), undefined);
 	assert.equal(readFileSync(f.log, "utf8"), before);
 	// The resumed worker may cancel the verified local slot, never approve it.
-	assert.equal((await resumed.run(["deny", approval.id])).isError, false);
+	assert.equal((await resumed.run(["deny", approval.id]))["isError"], false);
 	assert.equal(resumed.latest().expiredApprovalId, undefined);
 	assert.equal(resumed.latest().approval, undefined);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
 	const local = await resumed.run(["read", "https://example.org"]);
-	assert.equal(local.isError, false);
+	assert.equal(local["isError"], false);
 	const replacement = resumed.latest().approval;
 	assert.ok(replacement);
 	assert.notEqual(replacement.id, approval.id);
-	assert.equal((await resumed.run(["confirm", replacement.id])).isError, false);
+	assert.equal((await resumed.run(["confirm", replacement.id]))["isError"], false);
 	await a.run(["read", "https://example.org"]);
 	const fresh = a.latest().approval;
 	assert.ok(fresh !== undefined);
 	assert.notEqual(fresh.id, approval.id);
 	const c = await worker(f, { branch: branch.slice(0, 1) });
 	await c.emit("session_start", { reason: "resume" });
-	assert.equal((await c.run(["confirm", fresh.id])).isError, false);
+	assert.equal((await c.run(["confirm", fresh.id]))["isError"], false);
 });
 
 await it("retains a roamed expiry across unrelated commands without a new local approval", async () => {
@@ -830,15 +830,15 @@ await it("retains a roamed expiry across unrelated commands without a new local 
 	rmSync(f.marker);
 	const before = readFileSync(f.log, "utf8");
 	const denied = await next.run(["deny", approval.id]);
-	assert.equal(denied.isError, true);
-	assert.match(JSON.stringify(denied.content), /approval expired/iu);
+	assert.equal(denied["isError"], true);
+	assert.match(JSON.stringify(denied["content"]), /approval expired/iu);
 	assert.equal(readFileSync(f.log, "utf8"), before);
 	assert.equal(next.latest().expiredApprovalId, approval.id);
 	await next.run(["get", "title"]);
 	const local = readSessionMarker(f.marker);
 	assert.ok(local);
 	writeSessionMarker(f.marker, { ...local, pendingApproval: slot });
-	assert.equal((await next.run(["confirm", approval.id])).isError, true);
+	assert.equal((await next.run(["confirm", approval.id]))["isError"], true);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval?.id, approval.id);
 });
 
@@ -868,8 +868,8 @@ await it("cancels confirmation dispatch while the profile lock is still held", a
 			delay(5_000, undefined, { signal: finished.signal }),
 		]);
 		assert.ok(response, "cancellation must finish before the profile lock is released");
-		assert.equal(response.isError, true);
-		assert.equal(expectRecord(response.details).aborted, true);
+		assert.equal(response["isError"], true);
+		assert.equal(expectRecord(response["details"])["aborted"], true);
 		assert.deepEqual(readdirSync(lock), ["owner-held"]);
 		assert.equal(readFileSync(f.log, "utf8"), before);
 		assert.equal(readSessionMarker(f.marker)?.pendingApproval?.id, pending.id);
@@ -907,8 +907,8 @@ for (const decision of ["confirm", "deny"]) {
 				rmSync(lock, { recursive: true, force: true });
 			}
 			const response = await result;
-			assert.equal(response.isError, true);
-			assert.match(JSON.stringify(response.content), /approval expired/iu);
+			assert.equal(response["isError"], true);
+			assert.match(JSON.stringify(response["content"]), /approval expired/iu);
 			assert.equal(readFileSync(f.log, "utf8"), before);
 			assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
 			assert.equal(a.latest().approval, undefined);
@@ -931,8 +931,8 @@ await it("does not dispatch to a reused daemon PID with a different process crea
 	});
 	const before = readFileSync(f.log, "utf8");
 	const response = await a.run(["confirm", pending.id]);
-	assert.equal(response.isError, true);
-	assert.match(JSON.stringify(response.content), /approval expired/iu);
+	assert.equal(response["isError"], true);
+	assert.match(JSON.stringify(response["content"]), /approval expired/iu);
 	assert.equal(readFileSync(f.log, "utf8"), before);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
 });
@@ -972,8 +972,8 @@ await it("settles a successful confirmation that retired its own daemon", async 
  }`,
 	);
 	const result = await a.run(["confirm", pending.id]);
-	assert.equal(result.isError, false);
-	assert.match(JSON.stringify(result.structuredContent), /"closed":true/u);
+	assert.equal(result["isError"], false);
+	assert.match(JSON.stringify(result["structuredContent"]), /"closed":true/u);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
 });
 
@@ -987,7 +987,7 @@ await it("expires a restored approval when its local daemon has exited", async (
 	const b = await worker(f, { branch: a.branch });
 	await b.emit("session_start", { reason: "resume" });
 	const before = readFileSync(f.log, "utf8");
-	assert.equal((await b.run(["confirm", approval.id])).isError, true);
+	assert.equal((await b.run(["confirm", approval.id]))["isError"], true);
 	assert.equal(readFileSync(f.log, "utf8"), before);
 	assert.equal(b.latest().approval, undefined);
 	assert.equal(readSessionMarker(f.marker)?.pendingApproval, undefined);
@@ -1028,7 +1028,7 @@ await it("fails closed when browser-auth cwd is deleted and honors change_dir wi
 	writeFileSync(movedProjectFile, JSON.stringify({ browser: { sharedProfile: "not-trusted" } }));
 	let executionCwd = movedDir;
 	a.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
-		expectRecord(request).result = { cwd: executionCwd };
+		expectRecord(request)["result"] = { cwd: executionCwd };
 	});
 	notices.length = 0;
 	await a.invoke("browser-auth", "--headless", {
@@ -1072,7 +1072,7 @@ await it("guards session_shutdown ui.notify with ctx.hasUI for headless/RPC runs
 	writeFileSync(failBin, "#!/usr/bin/env node\nconsole.error('close failed'); process.exit(1);\n", {
 		mode: 0o755,
 	});
-	f.env.PI_AGENT_BROWSER_BIN = failBin;
+	f.env["PI_AGENT_BROWSER_BIN"] = failBin;
 	let notifyCalls = 0;
 	Object.defineProperties(a.ctx, {
 		hasUI: { value: false, configurable: true },
@@ -1186,7 +1186,7 @@ setInterval(()=>{},10000);`,
 
 await it("scopes trusted project config to canonical launch cwd, not change_dir destinations", async () => {
 	const f = await setup();
-	delete f.env.PI_AGENT_BROWSER_MODE;
+	delete f.env["PI_AGENT_BROWSER_MODE"];
 	const other = tempDir();
 	const alias = join(f.cwd, "alias");
 	symlinkSync(f.cwd, alias, "dir");
@@ -1198,9 +1198,9 @@ await it("scopes trusted project config to canonical launch cwd, not change_dir 
 	const a = await worker(f, { trusted: true });
 	let cwd = alias;
 	a.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
-		expectRecord(request).result = { cwd };
+		expectRecord(request)["result"] = { cwd };
 	});
-	const mode = async () => expectRecord((await a.run(["get", "title"])).details).mode;
+	const mode = async () => expectRecord((await a.run(["get", "title"]))["details"])["mode"];
 	assert.equal(await mode(), "ephemeral");
 	cwd = other;
 	assert.equal(await mode(), "shared");

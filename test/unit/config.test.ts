@@ -1052,15 +1052,15 @@ throw new Error("Should never load");
 				braveApiKey: "  $BRAVE_CUSTOM  ",
 			},
 		});
-		const ws = expectRecord(redacted.webSearch, "redacted.webSearch");
-		assert.equal(ws.exaApiKey, null);
-		assert.equal(ws.braveApiKey, "$BRAVE_CUSTOM");
+		const ws = expectRecord(redacted["webSearch"], "redacted.webSearch");
+		assert.equal(ws["exaApiKey"], null);
+		assert.equal(ws["braveApiKey"], "$BRAVE_CUSTOM");
 		const literalRedacted = formatRedactedConfig({
 			...base,
 			webSearch: { ...base.webSearch, exaApiKey: "raw-secret" },
 		});
 		assert.equal(
-			expectRecord(literalRedacted.webSearch, "literalRedacted.webSearch").exaApiKey,
+			expectRecord(literalRedacted["webSearch"], "literalRedacted.webSearch")["exaApiKey"],
 			"[REDACTED literal]",
 		);
 
@@ -1141,11 +1141,11 @@ throw new Error("Should never load");
 			);
 			assert.equal(statusRes.status, 0);
 			const payload = parseJsonRecord(statusRes.stdout);
-			const browser = expectRecord(payload.browser, "status.browser");
-			const sharedBrowser = expectRecord(payload.sharedBrowser, "status.sharedBrowser");
-			assert.equal(browser.executablePath, "./bin/fake-browser");
-			assert.equal(sharedBrowser.executablePath, join(projectDir, "./bin/fake-browser"));
-			assert.equal(sharedBrowser.profileLabel, "work");
+			const browser = expectRecord(payload["browser"], "status.browser");
+			const sharedBrowser = expectRecord(payload["sharedBrowser"], "status.sharedBrowser");
+			assert.equal(browser["executablePath"], "./bin/fake-browser");
+			assert.equal(sharedBrowser["executablePath"], join(projectDir, "./bin/fake-browser"));
+			assert.equal(sharedBrowser["profileLabel"], "work");
 		}
 	});
 });

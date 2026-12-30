@@ -118,14 +118,14 @@ function resolveExistingImagePath(candidate: unknown, cwd: string): string | und
 function collectBatchScreenshotPaths(steps: readonly unknown[], cwd: string): string[] {
 	const paths: string[] = [];
 	for (const step of steps) {
-		if (!isRecord(step) || Boolean(step.error) || step.success === false) {
+		if (!isRecord(step) || Boolean(step["error"]) || step["success"] === false) {
 			continue;
 		}
-		const result = step.result ?? step.data;
-		if (!isRecord(result) || result.changed === false) {
+		const result = step["result"] ?? step["data"];
+		if (!isRecord(result) || result["changed"] === false) {
 			continue;
 		}
-		const resolved = resolveExistingImagePath(result.path, cwd);
+		const resolved = resolveExistingImagePath(result["path"], cwd);
 		if (resolved !== undefined && !paths.includes(resolved)) {
 			paths.push(resolved);
 			if (paths.length >= MAX_BATCH_IMAGES) {
@@ -142,10 +142,10 @@ function collectSingleScreenshotPath(
 	cwd: string,
 ): string[] {
 	if (envelope && isRecord(envelope.data)) {
-		if (envelope.data.changed === false) {
+		if (envelope.data["changed"] === false) {
 			return [];
 		}
-		const fromEnvelope = resolveExistingImagePath(envelope.data.path, cwd);
+		const fromEnvelope = resolveExistingImagePath(envelope.data["path"], cwd);
 		if (fromEnvelope !== undefined) {
 			return [fromEnvelope];
 		}

@@ -162,14 +162,14 @@ await describe("structured payload budgets and JSON formatting", async () => {
 		const shared = { nested: true };
 		const root: Record<string, unknown> = { first: shared, second: shared };
 		Object.defineProperty(root, "__proto__", { value: { browserData: true }, enumerable: true });
-		root.self = root;
+		root["self"] = root;
 		let deep: unknown = root;
 		for (let i = 0; i < 7000; i++) {
 			deep = [deep];
 		}
 		const payload = buildInlineStructuredPayload(deep, "");
 		const result = finalizeBoundedStructured({}, payload, undefined, undefined);
-		let value: unknown = expectRecord(result.structured).data;
+		let value: unknown = expectRecord(result.structured)["data"];
 		for (let i = 0; i < 7000; i++) {
 			assert.ok(Array.isArray(value));
 			const items: readonly unknown[] = value;
@@ -178,10 +178,10 @@ await describe("structured payload budgets and JSON formatting", async () => {
 		const data = expectRecord(value);
 		assert.equal(Object.getPrototypeOf(data), Object.prototype);
 		assert.equal(Object.hasOwn(data, "__proto__"), true);
-		assert.deepEqual(data.__proto__, { browserData: true });
-		assert.deepEqual(data.first, shared);
-		assert.deepEqual(data.second, shared);
-		assert.equal(data.self, null);
+		assert.deepEqual(data["__proto__"], { browserData: true });
+		assert.deepEqual(data["first"], shared);
+		assert.deepEqual(data["second"], shared);
+		assert.equal(data["self"], null);
 	});
 
 	await it("counts UTF-8, escapes, keys, and array punctuation at the exact structured budget", () => {
@@ -249,7 +249,7 @@ await describe("agent_browser output formatting, redaction & structured contract
 				2,
 			),
 		);
-		assert.deepEqual(expectRecord(inline.structuredContent).data, steps);
+		assert.deepEqual(expectRecord(inline.structuredContent)["data"], steps);
 		assert.equal(getFirstText((await run(full, ["batch", "--json"])).content), full);
 		const wrapped = (secret: string) => ({
 			success: true,
@@ -262,9 +262,9 @@ await describe("agent_browser output formatting, redaction & structured contract
 		const explicit = await run(JSON.stringify(input), ["batch", "--json"]);
 		const expected = wrapped("[REDACTED]");
 		assert.deepEqual(parseJsonRecord(getFirstText(explicit.content)), expected);
-		assert.deepEqual(expectRecord(explicit.structuredContent).data, expected.data);
+		assert.deepEqual(expectRecord(explicit.structuredContent)["data"], expected.data);
 		const implicit = await run(JSON.stringify(input));
-		assert.deepEqual(expectRecord(implicit.structuredContent).data, expected.data);
+		assert.deepEqual(expectRecord(implicit.structuredContent)["data"], expected.data);
 		const implicitText = getFirstText(implicit.content);
 		assert.match(implicitText, /^Warning: partial\n/u);
 		assert.deepEqual(parseJsonRecord(implicitText.slice(implicitText.indexOf("\n") + 1)), {
@@ -340,9 +340,9 @@ await describe("agent_browser output formatting, redaction & structured contract
 			...data,
 			refs: { e3, e4, e5, e6, e8 },
 		});
-		assert.deepEqual(expectRecord(inline.structuredContent).data, data);
+		assert.deepEqual(expectRecord(inline.structuredContent)["data"], data);
 		const explicit = await run(["snapshot", "--json"]);
-		assert.deepEqual(parseJsonRecord(getFirstText(explicit.content)).data, data);
+		assert.deepEqual(parseJsonRecord(getFirstText(explicit.content))["data"], data);
 		const path = join(dir, "saved.json");
 		await run(["snapshot"], path);
 		assert.deepEqual(parseJsonRecord(readFileSync(path, "utf8")), data);
@@ -423,12 +423,12 @@ await describe("agent_browser output formatting, redaction & structured contract
 		);
 		assert.equal(res.isError, false);
 		assert.ok(JSON.stringify(res).length < 8192);
-		assert.equal(parseJsonRecord(getFirstText(res.content)).outputPath, path);
+		assert.equal(parseJsonRecord(getFirstText(res.content))["outputPath"], path);
 		const json = parseJsonRecord(readFileSync(path, "utf8"));
-		const data = expectRecord(json.data, "streamed data");
-		assert.equal(data.token, "[REDACTED]");
-		assert.equal(data.lifecycle, undefined);
-		assert.equal(data.text, ("x".repeat(32764) + " ").repeat(32) + "Bearer [REDACTED]");
+		const data = expectRecord(json["data"], "streamed data");
+		assert.equal(data["token"], "[REDACTED]");
+		assert.equal(data["lifecycle"], undefined);
+		assert.equal(data["text"], ("x".repeat(32764) + " ").repeat(32) + "Bearer [REDACTED]");
 		const fail = await tool.execute(
 			"bad",
 			{ args: ["streamed", "fail"] },
@@ -634,9 +634,10 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 		assert.equal(plainRes.details.session, "named");
 		assert.equal(getFirstText(plainRes.content), "Plain human text");
 		const firstCall = parseJsonRecord(readFileSync(logPath, "utf8").trim().split("\n")[0] ?? "{}");
-		assert.equal(firstCall.bg, "1", "--json false must preserve AGENT_BROWSER_BACKGROUND=1");
+		assert.equal(firstCall["bg"], "1", "--json false must preserve AGENT_BROWSER_BACKGROUND=1");
 		assert.ok(
-			Array.isArray(firstCall.args) && firstCall.args.filter((a) => a === "--json").length === 1,
+			Array.isArray(firstCall["args"]) &&
+				firstCall["args"].filter((a) => a === "--json").length === 1,
 			"--json false must not inject an extra --json flag",
 		);
 
@@ -651,7 +652,7 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 		assert.equal(smallRes.details.outputPath, undefined);
 		assert.equal(getFirstText(smallRes.content), "tiny payload");
 		const smallSc = expectRecord(smallRes.structuredContent, "smallRes.structuredContent");
-		assert.deepEqual(smallSc.data, { text: "tiny payload" });
+		assert.deepEqual(smallSc["data"], { text: "tiny payload" });
 
 		const smallErrRes = await tool.execute(
 			"j2b",
@@ -754,7 +755,7 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			assert.equal(objRes.isError, false);
 			assert.equal(objRes.details.outputPath, undefined);
 			const objSc = expectRecord(objRes.structuredContent, "objRes.structuredContent");
-			assert.deepEqual(objSc.data, {
+			assert.deepEqual(objSc["data"], {
 				title: "Spilled But Compact",
 				items: [1, 2, 3],
 				cookies: [{ name: "sid", value: "[REDACTED]" }],
@@ -771,8 +772,8 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			assert.equal(batchRes.isError, false);
 			assert.equal(batchRes.details.outputPath, undefined);
 			const batchSc = expectRecord(batchRes.structuredContent, "batchRes.structuredContent");
-			assert.ok(Array.isArray(batchSc.data) && batchSc.data.length === 2);
-			assert.equal(JSON.stringify(batchSc.data).includes("BATCH_SECRET"), false);
+			assert.ok(Array.isArray(batchSc["data"]) && batchSc["data"].length === 2);
+			assert.equal(JSON.stringify(batchSc["data"]).includes("BATCH_SECRET"), false);
 
 			// 3. Quote/newline-heavy inline JSON, plain text, and >256 KiB spilled strings never push structuredContent past 50 KiB.
 			for (const [id, callArgs] of [
@@ -791,14 +792,14 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 					`Expected structuredContent <= ${DEFAULT_MAX_BYTES} bytes for ${id}, got ${serializedBytes}`,
 				);
 				const heavySc = expectRecord(heavyRes.structuredContent, `${id}.structuredContent`);
-				assert.equal(heavySc.data, undefined);
-				assert.equal(heavySc.text, undefined);
+				assert.equal(heavySc["data"], undefined);
+				assert.equal(heavySc["text"], undefined);
 				assert.ok(
-					typeof heavySc.outputPath === "string" && existsSync(heavySc.outputPath),
+					typeof heavySc["outputPath"] === "string" && existsSync(heavySc["outputPath"]),
 					`Expected spill outputPath for ${id}`,
 				);
-				assert.equal(heavyRes.details.outputPath, heavySc.outputPath);
-				createdSpills.push(heavySc.outputPath);
+				assert.equal(heavyRes.details.outputPath, heavySc["outputPath"]);
+				createdSpills.push(heavySc["outputPath"]);
 			}
 
 			// 4. Deleted selected cwd fails explicitly instead of writing artifacts to the launch cwd.
@@ -946,15 +947,18 @@ console.log(JSON.stringify({ success: true, data: { cwdOk: process.cwd().length 
 			if (testCase.name === "small-data-pretty-envelope") {
 				assert.ok(rendered.startsWith("Warning: keep warning\n"), rendered.slice(0, 80));
 				assert.equal(spill.hasStructuredData, true);
-				assert.deepEqual(expectRecord(spill.structuredData, "structuredData").token, "[REDACTED]");
+				assert.deepEqual(
+					expectRecord(spill.structuredData, "structuredData")["token"],
+					"[REDACTED]",
+				);
 			} else if (testCase.name === "explicit-json-envelope") {
 				const parsed = parseJsonRecord(rendered);
-				assert.equal(parsed.success, true);
+				assert.equal(parsed["success"], true);
 			} else {
 				assert.equal(spill.hasStructuredData, undefined);
 				const parsed = parseJsonRecord(rendered);
-				assert.equal(parsed.password, "[REDACTED]");
-				assert.equal(parsed.extra, 42);
+				assert.equal(parsed["password"], "[REDACTED]");
+				assert.equal(parsed["extra"], 42);
 			}
 		}
 	});

@@ -13,20 +13,20 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { it } from "node:test";
-import {
-	readLiveProcessMarker,
-	runSharedAuthWindowLocked,
-} from "../../extensions/agent-browser/lib/direct-browser.js";
+import { readLiveProcessMarker } from "../../extensions/agent-browser/lib/browser-profile-markers.js";
+import { runSharedAuthWindowLocked } from "../../extensions/agent-browser/lib/direct-browser.js";
 import {
 	inspectDaemonProcess,
 	inspectProfileBrowserProcess,
 	isHostWatcher,
 	matchesProfileBrowserArgv,
 	matchesWindowsDaemonExecutable,
+} from "../../extensions/agent-browser/lib/process-identity.js";
+import {
 	readProcessCreationTimeSync,
 	runWithProcessIdentityPass,
 	runWithProcessIdentityPassAsync,
-} from "../../extensions/agent-browser/lib/process-identity.js";
+} from "../../extensions/agent-browser/lib/process-observation.js";
 import { readPsCreationTimesAsync } from "../../extensions/agent-browser/lib/process-identity-ps.js";
 import { withProfileLock } from "../../extensions/agent-browser/lib/profile-lock.js";
 import {
@@ -34,7 +34,7 @@ import {
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
 	stopSharedHost,
-} from "../../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import { createIsolatedTestEnv } from "../helpers.js";
 
 await it(
@@ -68,7 +68,7 @@ printf '%s\\n' 'ps diagnostic leak' >&2
 				child.kill("SIGTERM");
 			}
 		});
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 		const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
 
 		assert.equal(readProcessCreationTimeSync(childPid, env, "darwin"), startOne);
@@ -85,7 +85,7 @@ printf '%s\\n' 'ps diagnostic leak' >&2
 		assert.equal(psCalls(), 3, "one pass must reuse its cached identity lookup");
 
 		const moduleUrl = new URL(
-			"../../extensions/agent-browser/lib/process-identity.ts",
+			"../../extensions/agent-browser/lib/process-observation.ts",
 			import.meta.url,
 		).href;
 		const script = `import { readProcessCreationTimeSync } from ${JSON.stringify(moduleUrl)};
@@ -141,7 +141,7 @@ cat ${JSON.stringify(startFile)}
 		const firstPid = first?.pid;
 		const secondPid = second?.pid;
 		assert.ok(firstPid !== undefined && secondPid !== undefined);
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 		const psLines = () =>
 			existsSync(logFile)
 				? readFileSync(logFile, "utf8")
@@ -225,7 +225,7 @@ cat ${JSON.stringify(startFile)}
 			}
 			return realKill(candidate, signal);
 		});
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 
 		const values = await runWithProcessIdentityPassAsync(
 			fakePids,
@@ -286,7 +286,7 @@ cat ${JSON.stringify(startFile)}
 		const firstPid = children[0]?.pid;
 		const secondPid = children[1]?.pid;
 		assert.ok(firstPid !== undefined && secondPid !== undefined);
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 		const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
 
 		const values = await runWithProcessIdentityPassAsync(
@@ -681,7 +681,7 @@ await it(
 		const env = createIsolatedTestEnv({
 			HOME: dir,
 			USERPROFILE: dir,
-			PATH: [dir, process.env.PATH].filter(Boolean).join(delimiter),
+			PATH: [dir, process.env["PATH"]].filter(Boolean).join(delimiter),
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 			PI_AGENT_BROWSER_BIN: browser,
 			LAUNCH_LOG: launchLog,
@@ -1073,7 +1073,7 @@ printf '%s\\n' '{"ExecutablePath":"C:\\\\chrome.exe","CreationDate":"2030-01-01"
 			}
 			return realKill(candidate, signal);
 		});
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 		const values = await runWithProcessIdentityPassAsync(
 			[deadPid, ...livePids],
 			() => [
@@ -1134,7 +1134,7 @@ exit 1
 `,
 			{ mode: 0o755 },
 		);
-		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env.PATH ?? ""}` });
+		const env = createIsolatedTestEnv({ PATH: `${dir}:${process.env["PATH"] ?? ""}` });
 
 		const empty = await readPsCreationTimesAsync([], env);
 		assert.equal(empty.size, 0);

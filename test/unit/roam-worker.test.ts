@@ -534,11 +534,11 @@ await test("real worker facet follows live switches, routes Durable calls to the
 			await initial.ready?.(ctx);
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
 			initial = give();
-			delete process.env.EXA_API_KEY;
+			delete process.env["EXA_API_KEY"];
 			await initial.ready?.(ctx);
 			const disconnected = give();
 			assert.deepEqual(kit.toolNames(disconnected), ["agent_browser"]);
-			process.env.EXA_API_KEY = "fixture";
+			process.env["EXA_API_KEY"] = "fixture";
 			await disconnected.ready?.(ctx);
 			assert.deepEqual(kit.toolNames(give()), ["agent_browser", "agent_browser_web_search"]);
 			assert.deepEqual(kit.toolNames(part([], objects)), []);
@@ -638,7 +638,7 @@ await test("real worker facet follows live switches, routes Durable calls to the
 				config,
 				JSON.stringify({ webSearch: { exaApiKey: "!test -f page.png && printf fixture" } }),
 			);
-			delete process.env.EXA_API_KEY;
+			delete process.env["EXA_API_KEY"];
 			assert.ok(machine.calls.some((argv) => argv.includes("--session") && argv.includes("eval")));
 			const query = { query: "fixture", searchType: "auto" };
 			const search = await invoke(initial, dir, "agent_browser_web_search", query, project);
@@ -875,7 +875,7 @@ await test("search rechecks settings after machine configuration and only reads 
 			(provider) => provider === "auto",
 			kit.within("search restored", ctx),
 		);
-		delete process.env.EXA_API_KEY;
+		delete process.env["EXA_API_KEY"];
 		await give().ready?.(ctx);
 		for (const outcome of ["timeout", "aborted", "empty", "stdout"] as const) {
 			const command = t.mock.method(
@@ -954,21 +954,21 @@ await test("settled nested browser approval keeps its pending approval card", as
 			code: 'return await tools.agent_browser({ args: ["click", "@e3"] });',
 		});
 		assert.ok(durable.isRecord(result.details));
-		const listed = result.details.calls;
+		const listed = result.details["calls"];
 		assert.ok(Array.isArray(listed) && listed.length === 1);
 		const call: unknown = listed[0];
 		assert.ok(durable.isRecord(call));
-		assert.equal(call.name, "agent_browser");
-		assert.equal(call.status, "ok");
-		assert.equal(call.args, '{"args":["click","@e3"]}');
+		assert.equal(call["name"], "agent_browser");
+		assert.equal(call["status"], "ok");
+		assert.equal(call["args"], '{"args":["click","@e3"]}');
 		assert.match(result.output, /Confirmation required/u);
-		const subject = call.subject;
+		const subject = call["subject"];
 		assert.ok(durable.isRecord(subject));
-		assert.equal(subject.confirmationRequired, true);
-		assert.equal(subject.confirmationAction, "click");
-		assert.equal(subject.confirmationId, "approval-3");
-		assert.ok(typeof subject.confirmationMessage === "string");
-		assert.match(subject.confirmationMessage, /confirm approval-3.*deny approval-3/u);
+		assert.equal(subject["confirmationRequired"], true);
+		assert.equal(subject["confirmationAction"], "click");
+		assert.equal(subject["confirmationId"], "approval-3");
+		assert.ok(typeof subject["confirmationMessage"] === "string");
+		assert.match(subject["confirmationMessage"], /confirm approval-3.*deny approval-3/u);
 		// A settled card fixture with only subject verifies the confirmation fallback.
 		const nested: NestedCall = {
 			...card({ kind: "object", value: { args: ["click", "@e3"] } }),
@@ -979,7 +979,7 @@ await test("settled nested browser approval keeps its pending approval card", as
 				confirmationRequired: true,
 				confirmationAction: "click",
 				confirmationId: "approval-3",
-				confirmationMessage: subject.confirmationMessage,
+				confirmationMessage: subject["confirmationMessage"],
 			},
 		};
 		const toolCall: ToolCall = { ...nested, output: "", images: [], diagnostics: [] };

@@ -35,19 +35,19 @@ function clipText(value: string): string {
 function batchPaths(data: unknown[], call: BrowserCall): string[] {
 	const candidates = new Set<string>();
 	for (const item of data) {
-		if (!isRecord(item) || item.success !== true) {
+		if (!isRecord(item) || item["success"] !== true) {
 			continue;
 		}
-		const payload = isRecord(item.result) ? item.result : item.data;
-		if (!isRecord(payload) || payload.changed === false) {
+		const payload = isRecord(item["result"]) ? item["result"] : item["data"];
+		if (!isRecord(payload) || payload["changed"] === false) {
 			continue;
 		}
 		if (
-			typeof payload.path === "string" &&
-			payload.path.length > 0 &&
+			typeof payload["path"] === "string" &&
+			payload["path"].length > 0 &&
 			resolveBatchCommand(item, call.parsed.batchCommands)?.command === "screenshot"
 		) {
-			candidates.add(payload.path);
+			candidates.add(payload["path"]);
 			if (candidates.size === MAX_BATCH_IMAGES) {
 				break;
 			}
@@ -145,10 +145,14 @@ async function screenshots(
 		const images = await Promise.all(batchPaths(data, call).map(load));
 		return images.filter((image) => image !== undefined);
 	}
-	if (call.parsed.command !== "screenshot" || !ok || (isRecord(data) && data.changed === false)) {
+	if (
+		call.parsed.command !== "screenshot" ||
+		!ok ||
+		(isRecord(data) && data["changed"] === false)
+	) {
 		return [];
 	}
-	const path = isRecord(data) ? data.path : undefined;
+	const path = isRecord(data) ? data["path"] : undefined;
 	const fallback = call.parsed.screenshotPath;
 	const candidates = new Set([path, fallback]);
 	for (const candidate of candidates) {
@@ -169,7 +173,7 @@ function bound(structured: JsonObject): JsonObject {
 	if (Buffer.byteLength(stringify(base)) <= DEFAULT_MAX_BYTES) {
 		return base;
 	}
-	return { ok: structured.ok ?? false, exitCode: structured.exitCode ?? 1 };
+	return { ok: structured["ok"] ?? false, exitCode: structured["exitCode"] ?? 1 };
 }
 interface DisplayFailure {
 	readonly prefix: string;
@@ -185,8 +189,8 @@ function fallbackStructured(
 		return candidate;
 	}
 	if (
-		structured.text === undefined &&
-		(structured.data !== undefined || structured.error !== undefined)
+		structured["text"] === undefined &&
+		(structured["data"] !== undefined || structured["error"] !== undefined)
 	) {
 		const withNotice = { ...structured, text: notice };
 		if (fits(withNotice)) {
@@ -284,7 +288,7 @@ export async function browserResult(
 	const images = await screenshots(call, rendered);
 	const first = images[0];
 	if (first !== undefined) {
-		structured.screenshotPath = first.path;
+		structured["screenshotPath"] = first.path;
 	}
 	const displayed = await display(call, rendered);
 	const baseText =

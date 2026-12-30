@@ -24,25 +24,27 @@ import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing
 import { darwinAuthWindowProbe } from "../../extensions/agent-browser/lib/darwin-auth-window.js";
 import {
 	buildDirectBrowserFlags,
-	readLiveProcessMarker,
 	resolveDirectBrowserExecutable,
 	startDirectHeadlessHost,
 	stopSharedHostLocked,
 	tryReleaseWindowlessDarwinAuthBrowser,
 } from "../../extensions/agent-browser/lib/direct-browser.js";
+import { readLiveProcessMarker } from "../../extensions/agent-browser/lib/browser-profile-markers.js";
 import { watcherPid } from "../../extensions/agent-browser/lib/host-watch.js";
 import {
 	probeProcess,
 	readProcessCreationTime,
-} from "../../extensions/agent-browser/lib/process-identity.js";
+} from "../../extensions/agent-browser/lib/process-observation.js";
 import {
 	ensureSharedHost,
-	formatBrowserAuthMessage,
 	inspectSharedHostStatus,
 	openSharedAuthWindow,
-	quitBrowserHint,
 	stopSharedHost,
-} from "../../extensions/agent-browser/lib/shared-browser.js";
+} from "../../extensions/agent-browser/lib/shared-profile-host.js";
+import {
+	formatBrowserAuthMessage,
+	quitBrowserHint,
+} from "../../extensions/agent-browser/lib/auth-messages.js";
 import { resolveUpstreamLaunchFlags } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
 import { closeServer, createIsolatedTestEnv, expectRecord, listenOnLoopback } from "../helpers.js";
 
@@ -90,9 +92,9 @@ function parseLaunchEntries(logPath: string): LaunchEntry[] {
 			continue;
 		}
 		const rec = expectRecord(JSON.parse(line), "launch log entry");
-		const pid = typeof rec.pid === "number" ? rec.pid : 0;
-		const args = Array.isArray(rec.args)
-			? rec.args.filter((item): item is string => typeof item === "string")
+		const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+		const args = Array.isArray(rec["args"])
+			? rec["args"].filter((item): item is string => typeof item === "string")
 			: [];
 		out.push({ pid, args });
 	}
@@ -501,7 +503,7 @@ await describe("direct clean auth & real-keychain shared host", async () => {
 				assert.ok(pid !== undefined);
 				const birth = await readProcessCreationTime(pid);
 				assert.ok(birth !== undefined);
-				assert.equal(expectRecord(JSON.parse(record), "host marker").creationTime, birth);
+				assert.equal(expectRecord(JSON.parse(record), "host marker")["creationTime"], birth);
 				assert.equal(
 					(await inspectSharedHostStatus(config, undefined, env)).executablePath,
 					chrome,
@@ -591,11 +593,11 @@ await describe("direct clean auth & real-keychain shared host", async () => {
 					0,
 				);
 				const data = expectRecord(
-					expectRecord(JSON.parse(jsonLines.join("\n")), "status").sharedBrowser,
+					expectRecord(JSON.parse(jsonLines.join("\n")), "status")["sharedBrowser"],
 					"host",
 				);
-				assert.equal(data.executablePath, bin);
-				assert.equal(data.unverifiedHostPid, browser.pid);
+				assert.equal(data["executablePath"], bin);
+				assert.equal(data["unverifiedHostPid"], browser.pid);
 				assert.ok(existsSync(marker));
 			} finally {
 				browser.kill();
@@ -1021,7 +1023,7 @@ setInterval(() => {}, 60_000);
 				assert.ok(typeof authPid === "number" && authPid > 0);
 				const markerFile = join(auth.profileDir, ".pi-auth.json");
 				const firstMarker = expectRecord(JSON.parse(readFileSync(markerFile, "utf8")));
-				const firstLaunchedAt = Number(firstMarker.launchedAt);
+				const firstLaunchedAt = Number(firstMarker["launchedAt"]);
 				assert.ok(Number.isFinite(firstLaunchedAt) && firstLaunchedAt > 0);
 
 				// Running /browser-auth a second time while active atomically refreshes the marker (no EEXIST).
@@ -1034,7 +1036,7 @@ setInterval(() => {}, 60_000);
 				});
 				assert.equal(secondAuth.pid, authPid);
 				const refreshedMarker = expectRecord(JSON.parse(readFileSync(markerFile, "utf8")));
-				assert.ok(Number(refreshedMarker.launchedAt) >= firstLaunchedAt);
+				assert.ok(Number(refreshedMarker["launchedAt"]) >= firstLaunchedAt);
 
 				// Within startup grace window, even a "none" probe must NOT terminate the browser.
 				windowState = "none";
@@ -1252,7 +1254,7 @@ printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(
 				{ mode: 0o755 },
 			);
 			const customEnv = makeIsolatedTestEnv(dir, {
-				PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+				PATH: `${fakeBinDir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			});
 			t.mock.property(process, "platform", "darwin");
@@ -1297,7 +1299,7 @@ fi
 				{ mode: 0o755 },
 			);
 			const mismatchEnv = makeIsolatedTestEnv(dir, {
-				PATH: `${mismatchPs}:${process.env.PATH ?? ""}`,
+				PATH: `${mismatchPs}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			});
 			const mismatchStart = Date.now();
@@ -1339,7 +1341,7 @@ printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(
 				{ mode: 0o755 },
 			);
 			const hangEnv = makeIsolatedTestEnv(dir, {
-				PATH: `${hangPs}:${process.env.PATH ?? ""}`,
+				PATH: `${hangPs}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			});
 			t.mock.property(browserTiming, "cdpProbeMs", 10_000);
@@ -1398,7 +1400,7 @@ printf '%s /opt/chromium/chromium --user-data-dir=%s\\n' '${start}' ${JSON.strin
 				{ mode: 0o755 },
 			);
 			const releaseEnv = makeIsolatedTestEnv(dir, {
-				PATH: `${releasePs}:${process.env.PATH ?? ""}`,
+				PATH: `${releasePs}:${process.env["PATH"] ?? ""}`,
 			});
 			t.mock.method(darwinAuthWindowProbe, "platform", () => "darwin");
 			t.mock.method(darwinAuthWindowProbe, "probe", async () => "none" as const);
@@ -1466,7 +1468,7 @@ printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(
 				{ mode: 0o755 },
 			);
 			const finalAbortEnv = makeIsolatedTestEnv(dir, {
-				PATH: `${finalAbortBin}:${process.env.PATH ?? ""}`,
+				PATH: `${finalAbortBin}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 			});
 			const finalAbortAc = new AbortController();
@@ -1526,7 +1528,7 @@ printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(
 		process.chdir(dir);
 		try {
 			const emptyHomeFlags = buildDirectBrowserFlags(makeIsolatedTestEnv(dir, { HOME: "" }), dir);
-			const realHasKeychains = existsSync(join(process.env.HOME ?? "", "Library", "Keychains"));
+			const realHasKeychains = existsSync(join(process.env["HOME"] ?? "", "Library", "Keychains"));
 			assert.equal(emptyHomeFlags.includes("--use-mock-keychain"), !realHasKeychains);
 		} finally {
 			process.chdir(savedCwd);

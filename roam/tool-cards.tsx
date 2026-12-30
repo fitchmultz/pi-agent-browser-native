@@ -41,7 +41,9 @@ function stringList(value: unknown): readonly string[] {
 }
 
 function argument(raw: unknown, key: string): unknown {
-	return record(raw) && raw.kind === "object" && record(raw.value) ? raw.value[key] : undefined;
+	return record(raw) && raw["kind"] === "object" && record(raw["value"])
+		? raw["value"][key]
+		: undefined;
 }
 
 function safeUrl(value: unknown): URL | undefined {
@@ -137,7 +139,7 @@ function browserArgs(call: CardCall) {
 	if (parsed.command !== undefined) {
 		return parsed;
 	}
-	const command = nonEmptyString(detailRecord(call.subject)?.command);
+	const command = nonEmptyString(detailRecord(call.subject)?.["command"]);
 	return command === undefined ? parsed : { ...parsed, command };
 }
 
@@ -246,7 +248,7 @@ function browserLabel(call: CardCall, running: boolean): Label {
 function searchQuery(call: CardCall): string {
 	const query =
 		nonEmptyString(argument(call.args, "query")) ??
-		nonEmptyString(detailRecord(call.subject)?.query);
+		nonEmptyString(detailRecord(call.subject)?.["query"]);
 	return query?.replace(/\s+/gu, " ") ?? "";
 }
 
@@ -277,18 +279,18 @@ function confirmationOf(call: CardWithDetails): { action?: string; prompt?: stri
 	const requested = records.some(
 		(entry) =>
 			entry !== undefined &&
-			(entry.confirmationRequired === true ||
-				nonEmptyString(entry.confirmationAction) !== undefined ||
-				nonEmptyString(entry.confirmationId) !== undefined),
+			(entry["confirmationRequired"] === true ||
+				nonEmptyString(entry["confirmationAction"]) !== undefined ||
+				nonEmptyString(entry["confirmationId"]) !== undefined),
 	);
 	if (!requested) {
 		return undefined;
 	}
 	const action = records
-		.map((entry) => nonEmptyString(entry?.confirmationAction))
+		.map((entry) => nonEmptyString(entry?.["confirmationAction"]))
 		.find((value): value is string => value !== undefined);
 	const prompt = records
-		.map((entry) => nonEmptyString(entry?.confirmationMessage))
+		.map((entry) => nonEmptyString(entry?.["confirmationMessage"]))
 		.find((value): value is string => value !== undefined);
 	return {
 		...(action !== undefined ? { action } : {}),
@@ -331,7 +333,7 @@ function Approval({ call }: { call: CardWithDetails }) {
 					<Notice.Trigger>{t("approval")}</Notice.Trigger>
 					<Notice.Detail>
 						{action === undefined ? null : <span>{t("approvalAction", action)}</span>}
-						{prompt === undefined ? null : <span className={styles.prompt}>{prompt}</span>}
+						{prompt === undefined ? null : <span className={styles["prompt"]}>{prompt}</span>}
 					</Notice.Detail>
 				</>
 			) : (
@@ -352,11 +354,11 @@ function BrowserResult({ call }: { call: Call }) {
 		return null;
 	}
 	return (
-		<Stack className={styles.detail} gap="xxSmall" align="start">
+		<Stack className={styles["detail"]} gap="xxSmall" align="start">
 			{url ? (
 				<Chip.Root
 					variant="soft"
-					className={styles.chip}
+					className={styles["chip"]}
 					render={
 						<a
 							aria-label={urlChipLabel(url)}
@@ -388,14 +390,16 @@ function Output({ call }: { call: Call }) {
 	const rawOutput = call.output ?? "";
 	const trimmedOutput = rawOutput.trim();
 	const output =
-		trimmedOutput !== "" ? <CodeSnippet className={styles.output}>{rawOutput}</CodeSnippet> : null;
+		trimmedOutput !== "" ? (
+			<CodeSnippet className={styles["output"]}>{rawOutput}</CodeSnippet>
+		) : null;
 	const error = callErrorText(call);
 	if (error !== "" || failed(call)) {
 		return (
 			<>
 				<Notice.Root semantic="negative" live={false}>
 					<Notice.Icon />
-					<Notice.Title className={styles.noticeTitle}>
+					<Notice.Title className={styles["noticeTitle"]}>
 						{error !== "" ? error : t(call.status === "interrupted" ? "interrupted" : "failed")}
 					</Notice.Title>
 				</Notice.Root>
@@ -420,8 +424,8 @@ function settledNested(call: Call): boolean {
 function SettledBrowser() {
 	const { t } = useMessages(messages);
 	return (
-		<Stack className={styles.detail} align="stretch" gap="xxSmall">
-			<Text className={styles.notice}>{t("browserOutputNotKept")}</Text>
+		<Stack className={styles["detail"]} align="stretch" gap="xxSmall">
+			<Text className={styles["notice"]}>{t("browserOutputNotKept")}</Text>
 		</Stack>
 	);
 }
@@ -444,12 +448,14 @@ function result(item: unknown) {
 	if (!record(item)) {
 		return;
 	}
-	const url = safeUrl(item.url);
+	const url = safeUrl(item["url"]);
 	if (!url) {
 		return;
 	}
-	const title = typeof item.title === "string" ? item.title.trim() : "";
-	const snippet = typeof item.snippet === "string" ? item.snippet.trim() : "";
+	const rawTitle = item["title"];
+	const rawSnippet = item["snippet"];
+	const title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+	const snippet = typeof rawSnippet === "string" ? rawSnippet.trim() : "";
 	return { url, title: title === "" ? url.host : title, snippet };
 }
 
@@ -468,9 +474,9 @@ function SettledSearch({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
 	const query = searchQuery(call);
 	return (
-		<Stack className={styles.detail} align="stretch" gap="xxSmall">
-			{query === "" ? null : <Text className={styles.notice}>{t("searchQuery", query)}</Text>}
-			<Text className={styles.notice}>{t("searchResultsNotKept")}</Text>
+		<Stack className={styles["detail"]} align="stretch" gap="xxSmall">
+			{query === "" ? null : <Text className={styles["notice"]}>{t("searchQuery", query)}</Text>}
+			<Text className={styles["notice"]}>{t("searchResultsNotKept")}</Text>
 			<SearchNotes call={call} />
 		</Stack>
 	);
@@ -480,31 +486,33 @@ function SearchNotes({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
 	const details = detailRecord(call.details);
 	const subject = detailRecord(call.subject);
-	const notices = stringList(details?.notices);
-	const outputPath = nonEmptyString(details?.outputPath) ?? nonEmptyString(subject?.outputPath);
+	const notices = stringList(details?.["notices"]);
+	const outputPath =
+		nonEmptyString(details?.["outputPath"]) ?? nonEmptyString(subject?.["outputPath"]);
 	const lines = [
 		...notices,
-		...((details?.truncated ?? subject?.truncated) === true ? [t("searchTruncated")] : []),
+		...((details?.["truncated"] ?? subject?.["truncated"]) === true ? [t("searchTruncated")] : []),
 		...(outputPath === undefined ? [] : [t("searchSaved", outputPath)]),
 	];
-	return lines.length === 0 ? null : <Text className={styles.notice}>{lines.join("\n")}</Text>;
+	return lines.length === 0 ? null : <Text className={styles["notice"]}>{lines.join("\n")}</Text>;
 }
 
 function SearchResults({ results }: { results: ReturnType<typeof ranked> }) {
 	return (
-		<ol className={styles.results} role="list">
+		// oxlint-disable-next-line jsx-a11y/no-redundant-roles -- Safari/VoiceOver drops list semantics on <ol> with list-style: none.
+		<ol className={styles["results"]} role="list">
 			{Array.from(results, ([href, { url, title, snippet }]) => (
-				<li className={styles.result} key={href}>
-					<Link className={styles.target} href={href} rel="noopener noreferrer" target="_blank">
+				<li className={styles["result"]} key={href}>
+					<Link className={styles["target"]} href={href} rel="noopener noreferrer" target="_blank">
 						{title}
 					</Link>
-					<Chip.Root className={styles.host} variant="soft">
+					<Chip.Root className={styles["host"]} variant="soft">
 						<Chip.Icon>
 							<PublicIcon />
 						</Chip.Icon>
 						<Chip.Label>{url.host}</Chip.Label>
 					</Chip.Root>
-					{snippet === "" ? null : <span className={styles.snippet}>{snippet}</span>}
+					{snippet === "" ? null : <span className={styles["snippet"]}>{snippet}</span>}
 				</li>
 			))}
 		</ol>
@@ -513,9 +521,11 @@ function SearchResults({ results }: { results: ReturnType<typeof ranked> }) {
 
 function SearchDetail({ call }: { call: Call }) {
 	const details = record(call.details) ? call.details : undefined;
-	const results = ranked(details?.results);
-	const synthesis = typeof details?.synthesis === "string" ? details.synthesis.trim() : "";
-	const summary = synthesis === "" ? null : <Text className={styles.synthesis}>{synthesis}</Text>;
+	const results = ranked(details?.["results"]);
+	const rawSynthesis = details?.["synthesis"];
+	const synthesis = typeof rawSynthesis === "string" ? rawSynthesis.trim() : "";
+	const summary =
+		synthesis === "" ? null : <Text className={styles["synthesis"]}>{synthesis}</Text>;
 	const isFailed = failed(call) || callErrorText(call) !== "";
 	if (results.size === 0 || isFailed) {
 		if (!isFailed && call.details === undefined && settledNested(call)) {
@@ -530,7 +540,7 @@ function SearchDetail({ call }: { call: Call }) {
 		);
 	}
 	return (
-		<Stack className={styles.detail} align="stretch" gap="small">
+		<Stack className={styles["detail"]} align="stretch" gap="small">
 			{summary}
 			<SearchNotes call={call} />
 			<SearchResults results={results} />

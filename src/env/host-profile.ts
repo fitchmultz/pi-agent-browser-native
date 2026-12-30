@@ -15,7 +15,7 @@ import { isNotFoundError } from "./locks.js";
 import { hash } from "./markers.js";
 
 const DEVTOOLS_PORT = "DevToolsActivePort";
-const CDP_CLOSE_STATUSS = new Set([404, 410]);
+const CDP_CLOSE_STATUSES = new Set([404, 410]);
 export interface Host {
 	readonly profileDir: string;
 	readonly session: string;
@@ -181,7 +181,7 @@ export async function closeTarget(
 		...(signal ? { signal } : {}),
 	});
 	await result.body?.cancel();
-	if (!result.ok && !CDP_CLOSE_STATUSS.has(result.status)) {
+	if (!result.ok && !CDP_CLOSE_STATUSES.has(result.status)) {
 		throw new Error("CDP close failed.");
 	}
 }
@@ -198,7 +198,7 @@ export async function verify(
 			await request(machine.fetcher, endpoint, "version", machine.context.abortSignal)
 		).json();
 		machine.context.abortSignal?.throwIfAborted();
-		const url = isRecord(info) ? endpointUrl(info.webSocketDebuggerUrl) : undefined;
+		const url = isRecord(info) ? endpointUrl(info["webSocketDebuggerUrl"]) : undefined;
 		if (url === undefined) {
 			return "inconclusive";
 		}
@@ -207,8 +207,8 @@ export async function verify(
 		machine.context.abortSignal?.throwIfAborted();
 		const cause = error instanceof Error ? error.cause : undefined;
 		const refused =
-			(isRecord(cause) && cause.code === "ECONNREFUSED") ||
-			(isRecord(error) && error.code === "ECONNREFUSED");
+			(isRecord(cause) && cause["code"] === "ECONNREFUSED") ||
+			(isRecord(error) && error["code"] === "ECONNREFUSED");
 		return refused ? "dead" : "inconclusive";
 	}
 }
@@ -238,15 +238,15 @@ export function cliFailureDetail(
 		parts.push(proc.spawnError);
 	}
 	if (isRecord(envelope)) {
-		pushText(envelope.error);
-		pushText(envelope.message);
-		pushText(envelope.code);
+		pushText(envelope["error"]);
+		pushText(envelope["message"]);
+		pushText(envelope["code"]);
 	}
 	const data = readResponseData(envelope);
 	if (isRecord(data)) {
-		pushText(data.error);
-		pushText(data.message);
-		pushText(data.code);
+		pushText(data["error"]);
+		pushText(data["message"]);
+		pushText(data["code"]);
 	}
 	if (parts.length === 0) {
 		const stderr = proc.stderr.trim();
@@ -275,7 +275,7 @@ export function launchFailed(
 		proc.spawnError !== undefined ||
 		proc.exitCode !== 0 ||
 		(isRecord(envelope) &&
-			(envelope.success === false || envelope.confirmation_required === true)) ||
-		readResponseData(envelope)?.confirmation_required === true
+			(envelope["success"] === false || envelope["confirmation_required"] === true)) ||
+		readResponseData(envelope)?.["confirmation_required"] === true
 	);
 }

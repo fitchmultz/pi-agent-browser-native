@@ -55,7 +55,7 @@ jobs:
       - name: Install locked dependencies
         run: |
           set -euo pipefail
-          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
       - name: Lint GitHub Actions workflows and shell steps
         run: |
@@ -78,14 +78,28 @@ jobs:
           tar -xzf "$actionlint_archive" -C "$tmp" actionlint
           tar -xJf "$shellcheck_archive" -C "$tmp" shellcheck-v0.12.0/shellcheck
           "$shellcheck_bin" --version >/dev/null
+          "$shellcheck_bin" scripts/check-size.sh
+          shopt -s nullglob
+          unfiltered_workflows=()
+          for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
+            if [[ "$workflow" != ".github/workflows/npm-version.yml" ]]; then
+              unfiltered_workflows+=("$workflow")
+            fi
+          done
+          if ((${#unfiltered_workflows[@]} > 0)); then
+            "$tmp/actionlint" -shellcheck "$shellcheck_bin" "${unfiltered_workflows[@]}"
+          fi
           # actionlint 1.7.12 rejects GitHub's concurrency.queue key (rhysd/actionlint#657).
-          "$tmp/actionlint" \
-            -shellcheck "$shellcheck_bin" \
-            -ignore 'unexpected key "queue" for "concurrency" section' \
-            .github/workflows/*.yml
+          if [[ -f .github/workflows/npm-version.yml ]]; then
+            "$tmp/actionlint" \
+              -shellcheck "$shellcheck_bin" \
+              -ignore 'unexpected key "queue" for "concurrency" section' \
+              .github/workflows/npm-version.yml
+          fi
+          node scripts/check-workflows.mjs
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
-        run: npm run format:check
+        run: npm run format:check && npm run check:size && npm run check:waivers
       - name: Run static checks, host-agnostic unit tests, and package smoke
         if: needs.scope.outputs.docs-only != 'true'
         run: npm run check:static
@@ -117,9 +131,10 @@ jobs:
         timeout-minutes: 6
         run: |
           set -euo pipefail
-          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
           UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.TARGET_AGENT_BROWSER_VERSION))')"
+          # agent-browser requires its postinstall script to stage its native CLI binary.
           npm install --global "agent-browser@${UPSTREAM_VERSION}"
           # Hosted Ubuntu already supplies Chrome's system libraries.
           with_deps=false

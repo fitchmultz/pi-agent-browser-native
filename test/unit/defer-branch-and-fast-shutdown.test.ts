@@ -56,12 +56,14 @@ import {
 	buildRootSessionName,
 	planSessionRoute,
 	resolveOwnerPid,
+	daemonInventory,
 } from "../../extensions/agent-browser/lib/session.js";
 import {
 	claimSharedOwner,
-	daemonInventory,
-	ensurePinnedTargetBinding,
 	handoffSharedOwner,
+} from "../../extensions/agent-browser/lib/shared-ownership.js";
+import {
+	ensurePinnedTargetBinding,
 	readLiveAttachmentRecord,
 	runSharedConfirmation,
 	scopedMarkerPath,
@@ -570,7 +572,7 @@ await describe("extension session bookkeeping", async () => {
 			pinned: true,
 		});
 		ensurePinnedTargetBinding(f.sessionName, "new-target", f.cwd, f.env);
-		assert.equal(parseJsonRecord(readFileSync(path, "utf8")).targetId, "old-target");
+		assert.equal(parseJsonRecord(readFileSync(path, "utf8"))["targetId"], "old-target");
 		assert.ok(readdirSync(f.cwd).every((name) => !name.endsWith(".tmp")));
 	});
 
@@ -867,7 +869,7 @@ console.log(JSON.stringify({ elapsedMs, loaded }));
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing-config.json"),
-				PATH: `${binDir}:${process.env.PATH ?? ""}`,
+				PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
 			});
 			const { stdout } = await execFileAsync(
 				process.execPath,
@@ -876,8 +878,8 @@ console.log(JSON.stringify({ elapsedMs, loaded }));
 			);
 			const result = parseJsonRecord(stdout.trim());
 			assert.equal(existsSync(psLog), false, "unused shutdown must never spawn ps");
-			assert.ok(Array.isArray(result.loaded));
-			const loadedUrls = result.loaded.filter((u): u is string => typeof u === "string");
+			assert.ok(Array.isArray(result["loaded"]));
+			const loadedUrls = result["loaded"].filter((u): u is string => typeof u === "string");
 			for (const heavyModule of [
 				"managed-sessions",
 				"shared-browser",
@@ -1032,7 +1034,7 @@ console.log(JSON.stringify({ tabsReads }));
 			{ env, timeout: 10_000 },
 		);
 		const parsed = parseJsonRecord(stdout.trim());
-		assert.equal(parsed.tabsReads, 1, "shutdown must scan .pi-tabs in a single pass");
+		assert.equal(parsed["tabsReads"], 1, "shutdown must scan .pi-tabs in a single pass");
 		assert.deepEqual(readSessionMarker(marker)?.owners, [process.ppid]);
 	});
 });

@@ -57,7 +57,7 @@ jobs:
         working-directory: extension
         run: |
           set -euo pipefail
-          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -77,11 +77,26 @@ jobs:
           HOST: ${{ matrix.host }}
         run: |
           set -euo pipefail
-          out="$(mktemp -d /tmp/piab-release.XXXXXX)"
+          out=""
           child_pid=""
-          trap 'rc=$?; if [[ -n "$child_pid" ]]; then kill "$child_pid" 2>/dev/null || true; wait "$child_pid" 2>/dev/null || true; fi; rm -rf "$out"; exit "$rc"' EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
+          cleanup() {
+            local rc="${1:-$?}"
+            trap - EXIT INT TERM
+            if [[ -n "$child_pid" ]]; then
+              kill "$child_pid" 2>/dev/null || true
+              wait "$child_pid" 2>/dev/null || true
+              child_pid=""
+            fi
+            if [[ -n "$out" ]]; then
+              rm -rf -- "$out"
+              out=""
+            fi
+            exit "$rc"
+          }
+          trap 'cleanup "$?"' EXIT
+          trap 'cleanup 130' INT
+          trap 'cleanup 143' TERM
+          out="$(mktemp -d /tmp/piab-release.XXXXXX)"
           node extension/scripts/release-host.mjs \
             --artifact "$RUNNER_TEMP/npm-candidate" --fork-artifact "$RUNNER_TEMP/fork-package" \
             --automation "$GITHUB_WORKSPACE/automation" --repository "$GITHUB_REPOSITORY" \
@@ -92,4 +107,4 @@ jobs:
           status=0
           wait "$child_pid" || status=$?
           child_pid=""
-          exit "$status"
+          cleanup "$status"

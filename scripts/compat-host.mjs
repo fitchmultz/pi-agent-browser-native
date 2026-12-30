@@ -31,13 +31,11 @@ for (const [name, actual] of Object.entries({
 		);
 	}
 }
-if (
-	process.env.PI_COMPAT_EXPECTED_VERSION !== undefined &&
-	process.env.PI_COMPAT_EXPECTED_VERSION.length > 0
-) {
+const expectedVersion = process.env["PI_COMPAT_EXPECTED_VERSION"];
+if (expectedVersion !== undefined && expectedVersion.length > 0) {
 	assert.ok(
-		manifest.version === process.env.PI_COMPAT_EXPECTED_VERSION,
-		`Expected Pi ${process.env.PI_COMPAT_EXPECTED_VERSION}, found ${manifest.version}`,
+		manifest.version === expectedVersion,
+		`Expected Pi ${expectedVersion}, found ${manifest.version}`,
 	);
 }
 assert.ok(
@@ -49,7 +47,7 @@ assert.ok(
 const hash = (filePath) => cryptoHash("sha256", readFileSync(filePath), "hex");
 console.log(
 	JSON.stringify({
-		host: process.env.PI_COMPAT_HOST ?? "local",
+		host: process.env["PI_COMPAT_HOST"] ?? "local",
 		version: manifest.version,
 		node: process.version,
 		hostRoot,

@@ -2,12 +2,8 @@ import { readFileSync, rmSync } from "node:fs";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText } from "../../../src/portable/text.js";
 import { writeStringAtomically } from "./atomic-write.js";
-import {
-	inventoryEnv,
-	scopedMarkerPath,
-	setSharedProfileSelection,
-	type DaemonInventory,
-} from "./shared-session.js";
+import { inventoryEnv, type DaemonInventory } from "./session.js";
+import { scopedMarkerPath, setSharedProfileSelection } from "./shared-session.js";
 import { readLocalSessionMarker } from "./tab-sync.js";
 
 export function rootProfileSelectionPath(
@@ -33,7 +29,7 @@ export function readRootProfileSelection(
 		).trim();
 		return raw.length > 0 ? raw : undefined;
 	} catch (error) {
-		if (isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+		if (isRecord(error) && (error["code"] === "ENOENT" || error["code"] === "ENOTDIR")) {
 			return undefined;
 		}
 		throw error;

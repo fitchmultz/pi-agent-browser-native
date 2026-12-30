@@ -32,21 +32,25 @@ import {
 } from "../../extensions/agent-browser/lib/shared-reap.js";
 import {
 	claimSharedOwner,
-	daemonInventory,
 	isLiveOwnerPid,
 	liveLeases,
 	liveSharedOwners,
-	recordAttachmentAttempt,
 	releaseSharedOwner,
+} from "../../extensions/agent-browser/lib/shared-ownership.js";
+import {
+	daemonInventory,
+	buildRootSessionName,
+} from "../../extensions/agent-browser/lib/session.js";
+import {
+	recordAttachmentAttempt,
 	sessionPath,
 } from "../../extensions/agent-browser/lib/shared-session.js";
-import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-identity.js";
-import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
+import { readProcessCreationTimeSync } from "../../extensions/agent-browser/lib/process-observation.js";
 import {
 	closeSharedAttachedSession,
-	stopSharedHost,
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
+import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-profile-host.js";
 import { createIsolatedTestEnv, parseJsonRecord } from "../helpers.js";
 import { createSharedFixtureTracker, FAKE_DAEMON } from "../shared-fixtures.js";
 
@@ -226,8 +230,8 @@ await describe("shared persistent browser lifecycle", async () => {
 				async ({ path }) => path,
 			);
 		assert.deepEqual(await Promise.all([first("a"), first("b")]), [a, b]);
-		assert.equal(parseJsonRecord(readFileSync(a, "utf8")).socketDir, join(cwd, "a"));
-		assert.equal(parseJsonRecord(readFileSync(b, "utf8")).socketDir, join(cwd, "b"));
+		assert.equal(parseJsonRecord(readFileSync(a, "utf8"))["socketDir"], join(cwd, "a"));
+		assert.equal(parseJsonRecord(readFileSync(b, "utf8"))["socketDir"], join(cwd, "b"));
 	});
 	await it(
 		"disconnects dead URL readers and attached sessions in the recorded inventory from another cwd",
@@ -347,7 +351,7 @@ ${FAKE_DAEMON}
 			writeFileSync(join(dir, "pi-shared-browser.pid"), String(pid));
 			await assert.rejects(stopSharedHost({ cwd: dir, env, config }), /confirmation_required/u);
 			assert.ok(existsSync(hold));
-			delete env.CONFIRM;
+			delete env["CONFIRM"];
 			assert.equal((await closeSharedAttachedSession(options)).closed, true);
 			assert.equal(existsSync(marker), false);
 			await stopSharedHost({ cwd: dir, env, config });
@@ -520,8 +524,8 @@ cat ${JSON.stringify(startFile)}
 			};
 			const psCalls = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0);
 
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			try {
 				const claimed = claimSharedOwner(record, child.pid, "root");
 				assert.deepEqual(claimed.sharedOwners, [child.pid]);
@@ -532,9 +536,9 @@ cat ${JSON.stringify(startFile)}
 				assert.equal(psCalls(), 2, "later passes must refresh process identity");
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 		},
@@ -566,7 +570,7 @@ cat ${JSON.stringify(startFile)}
 			const secondPid = children[1]?.pid;
 			assert.ok(firstPid !== undefined && secondPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
 			});
@@ -589,8 +593,8 @@ cat ${JSON.stringify(startFile)}
 					[String(secondPid)]: startOne,
 				},
 			});
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			try {
 				const claimed = await withSharedSessionOwner(
 					{
@@ -615,9 +619,9 @@ cat ${JSON.stringify(startFile)}
 				assert.match(ownerCalls[0] ?? "", new RegExp(`${firstPid},${secondPid}`, "u"));
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 		},
@@ -647,7 +651,7 @@ cat ${JSON.stringify(startFile)}
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
 			});
@@ -692,7 +696,7 @@ cat ${JSON.stringify(startFile)}
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
 			});
@@ -743,8 +747,8 @@ cat ${JSON.stringify(startFile)}
 			const pid = child.pid;
 			assert.ok(pid !== undefined);
 			writeFileSync(startFile, startTwo);
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			try {
 				const record = {
 					daemonOnly: true as const,
@@ -770,9 +774,9 @@ cat ${JSON.stringify(startFile)}
 				]);
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 		},
@@ -799,8 +803,8 @@ cat ${JSON.stringify(startFile)}
 			});
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			try {
 				const record = {
 					daemonOnly: true as const,
@@ -817,14 +821,14 @@ cat ${JSON.stringify(startFile)}
 				assert.deepEqual(liveSharedOwners({ ...recordBase, ...claimed }), [ownerPid]);
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
 				AGENT_BROWSER_SOCKET_DIR: dir,
@@ -921,8 +925,8 @@ cat ${JSON.stringify(startFile)}
 				sharedOwners: [pid],
 				sharedClaims: [{ pid, sessionId: "sibling" }],
 			};
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			try {
 				const learned = claimSharedOwner(base, pid, "root");
 				assert.equal(learned.ownerCreationTimes?.[String(pid)], startOne);
@@ -965,9 +969,9 @@ cat ${JSON.stringify(startFile)}
 				assert.equal(reused.ownerCreationTimes?.[String(pid)], startTwo);
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 		},
@@ -995,7 +999,7 @@ cat ${JSON.stringify(startFile)}
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
@@ -1059,7 +1063,7 @@ cat ${JSON.stringify(startFile)}
 			const thirdPid = children[1]?.pid;
 			assert.ok(ownerPid !== undefined && thirdPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: `${dir}:${process.env.PATH ?? ""}`,
+				PATH: `${dir}:${process.env["PATH"] ?? ""}`,
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),
@@ -1168,8 +1172,8 @@ cat ${JSON.stringify(startFile)}
 			});
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
-			const previousPath = process.env.PATH;
-			process.env.PATH = `${dir}:${previousPath ?? ""}`;
+			const previousPath = process.env["PATH"];
+			process.env["PATH"] = `${dir}:${previousPath ?? ""}`;
 			const env = createIsolatedTestEnv({
 				PATH: `${dir}:${previousPath ?? ""}`,
 				HOME: dir,
@@ -1349,9 +1353,9 @@ cat ${JSON.stringify(startFile)}
 				assert.equal(hasLiveSessionOwner(mixed), true);
 			} finally {
 				if (previousPath === undefined) {
-					delete process.env.PATH;
+					delete process.env["PATH"];
 				} else {
-					process.env.PATH = previousPath;
+					process.env["PATH"] = previousPath;
 				}
 			}
 		},
@@ -1501,7 +1505,7 @@ cat ${JSON.stringify(startFile)}
 			const ownerPid = child.pid;
 			assert.ok(ownerPid !== undefined);
 			const env = createIsolatedTestEnv({
-				PATH: process.env.PATH ?? "",
+				PATH: process.env["PATH"] ?? "",
 				HOME: dir,
 				PI_AGENT_BROWSER_PROFILE_ROOT: join(dir, "profiles"),
 				AGENT_BROWSER_SOCKET_DIR: join(dir, "sockets"),

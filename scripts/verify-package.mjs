@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { mock } from "node:test";
+import { MINIMUM_AGENT_BROWSER_VERSION } from "./agent-browser-target.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const smokePi = process.argv.includes("--smoke-pi");
@@ -56,20 +57,32 @@ const REQUIRED_PACKED_FILES = [
 const FORBIDDEN_PREFIXES = [
 	"test/",
 	".github/",
+	".fitchhub/",
 	"extensions/",
 	"roam/test/",
 	"docs/",
 	"AGENTS.md",
+	"scripts/automation-common.mjs",
+	"scripts/automation-hosts.mjs",
 	"scripts/build.mjs",
+	"scripts/oxlint-directives-plugin.mjs",
+	"scripts/check-size.sh",
+	"scripts/check-waivers.mjs",
+	"scripts/check-workflows.mjs",
+	"scripts/ci-host-compat.mjs",
+	"scripts/compat-host.mjs",
 	"scripts/prepare.mjs",
+	"scripts/release-artifact.mjs",
+	"scripts/release-host.mjs",
 	"scripts/verify-6cell-matrix.mjs",
+	"scripts/verify-6cell-worker.mjs",
 ];
 
 /** @param {string} cwd
  * @param {readonly string[]} args
  */
 function runNpm(cwd, args) {
-	const npmExecPath = process.env.npm_execpath;
+	const npmExecPath = process.env["npm_execpath"];
 	const hasNpmExecPath = npmExecPath !== undefined && npmExecPath.length > 0;
 	if (!hasNpmExecPath && process.platform === "win32") {
 		throw new Error("On Windows, run npm run verify:package so npm_execpath is set.");
@@ -87,7 +100,7 @@ function runNpm(cwd, args) {
 
 /** @param {string} tempDir */
 function getTarballPath(tempDir) {
-	const override = process.env.PI_AGENT_BROWSER_RELEASE_TARBALL?.trim();
+	const override = process.env["PI_AGENT_BROWSER_RELEASE_TARBALL"]?.trim();
 	if (override !== undefined && override.length > 0) {
 		assert.ok(existsSync(override), `Retained tarball not found: ${override}`);
 		return resolve(override);
@@ -148,8 +161,8 @@ void extension;
 		JSON.stringify(
 			{
 				compilerOptions: {
-					target: "ES2024",
-					lib: ["ES2024", "ES2025.Promise", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+					target: "ES2025",
+					lib: ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
 					module: "NodeNext",
 					moduleResolution: "NodeNext",
 					strict: true,
@@ -286,8 +299,8 @@ try {
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
-			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+			PATH: joinPathEntries([dirname(process.execPath), process.env["PATH"]]),
+			...(process.platform === "win32" ? { SystemRoot: process.env["SystemRoot"] } : {}),
 		},
 	});
 	console.log(
@@ -381,8 +394,8 @@ console.log("✓ Packaged Roam contract loaded and server, worker, and web facet
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
-			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+			PATH: joinPathEntries([dirname(process.execPath), process.env["PATH"]]),
+			...(process.platform === "win32" ? { SystemRoot: process.env["SystemRoot"] } : {}),
 		},
 	});
 }
@@ -394,7 +407,9 @@ function runPackagedPiSmoke(workDir, tarball) {
 	const fakeBinDir = join(workDir, "fake-bin");
 	mkdirSync(fakeBinDir);
 	const versionOutput =
-		process.platform === "win32" ? process.version : "agent-browser 0.45.0-packaged-smoke";
+		process.platform === "win32"
+			? process.version
+			: `agent-browser ${MINIMUM_AGENT_BROWSER_VERSION}-packaged-smoke`;
 	if (process.platform !== "win32") {
 		writeFileSync(
 			join(fakeBinDir, "agent-browser"),
@@ -439,12 +454,12 @@ function runPackagedPiSmoke(workDir, tarball) {
 					TMPDIR: home,
 					TEMP: home,
 					TMP: home,
-					PATH: joinPathEntries([fakeBinDir, dirname(process.execPath), process.env.PATH]),
+					PATH: joinPathEntries([fakeBinDir, dirname(process.execPath), process.env["PATH"]]),
 					PI_OFFLINE: "1",
 					EXA_API_KEY: "packaged-smoke",
 					// Windows does not run shebangs. Use Node for the --version round trip.
 					...(process.platform === "win32"
-						? { SystemRoot: process.env.SystemRoot, PI_AGENT_BROWSER_BIN: process.execPath }
+						? { SystemRoot: process.env["SystemRoot"], PI_AGENT_BROWSER_BIN: process.execPath }
 						: {}),
 				},
 			},

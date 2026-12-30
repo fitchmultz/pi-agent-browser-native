@@ -14,30 +14,34 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
-import {
-	accessSync,
-	constants as fsConstants,
-	existsSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleepRef } from "node:timers/promises";
 import { isWindowsExecutable } from "../../../scripts/windows-paths.mjs";
 import {
 	type BrowserEndpoint,
 	closeHostViaCdp,
-	parseBrowserEndpoint,
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
 } from "./browser-cdp.js";
-import { isRecord } from "../../../src/portable/schemas.js";
+import {
+	authMarkerPath,
+	clearDelegatedHost,
+	headedHoldMarkerPath,
+	hostMarkerPath,
+	readDelegatedEnv,
+	readLiveProcessMarker,
+	readMarkerMtimeMs,
+	readProcessMarker,
+	readVerifiedProcessMarker,
+	recordDelegatedHost,
+	unverifiedMarkerError,
+	type VerifiedMarker,
+	writeHeadedHold,
+	writeProcessMarker,
+} from "./browser-profile-markers.js";
 import { hasText } from "../../../src/portable/text.js";
 import {
 	browserTiming,
@@ -53,15 +57,10 @@ import {
 	resolveWorkingDirectory,
 } from "./config.js";
 import { startHostWatch, stopHostWatch } from "./host-watch.js";
-import {
-	closeSucceeded,
-	inspectActiveDaemonPid,
-	readActiveDaemonPid,
-	daemonInventory,
-	inventoryEnv,
-} from "./shared-session.js";
+import { closeSucceeded, inspectActiveDaemonPid, readActiveDaemonPid } from "./shared-session.js";
 import { DEFAULT_TIMEOUT_MS, runAgentBrowser } from "./process.js";
-import { inspectProfileBrowserProcess, probeProcess } from "./process-identity.js";
+import { inspectProfileBrowserProcess } from "./process-identity.js";
+import { probeProcess } from "./process-observation.js";
 import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
@@ -80,20 +79,6 @@ export interface OpenSharedAuthResult {
 	readonly url?: string;
 }
 
-interface ProcessMarkerRecord {
-	readonly pid: number;
-	readonly creationTime?: string;
-	readonly executablePath?: string;
-	readonly endpoint?: BrowserEndpoint;
-	readonly launchedAt?: number;
-}
-
-export type VerifiedMarker = ProcessMarkerRecord & {
-	readonly identity: "match";
-	readonly creationTime: string;
-};
-type LiveMarker = VerifiedMarker | (ProcessMarkerRecord & { readonly identity: "unknown" });
-
 const POLL_MS = 100;
 /** Match `ensureSharedHost`'s 30s upstream launch budget for cold browser startup on slower CI VMs. */
 const DIRECT_HOST_READY_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
@@ -101,7 +86,7 @@ const DIRECT_HOST_READY_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 const PROCESS_EXIT_TIMEOUT_MS = 5_000;
 
 function resolveDarwinHome(env: NodeJS.ProcessEnv): string {
-	for (const candidate of [env.HOME, homedir()]) {
+	for (const candidate of [env["HOME"], homedir()]) {
 		const trimmed = candidate?.trim();
 		if (hasText(trimmed)) {
 			return trimmed;
@@ -169,7 +154,7 @@ export function resolveDirectBrowserExecutable(
 		}
 		return candidate;
 	}
-	const envPath = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	const envPath = env["AGENT_BROWSER_EXECUTABLE_PATH"]?.trim();
 	if (hasText(envPath)) {
 		const candidate = resolveNativePath(expandHome(envPath), cwd);
 		return isExecutableFile(candidate) ? candidate : undefined;
@@ -178,118 +163,6 @@ export function resolveDirectBrowserExecutable(
 	return upstreamExecutablePath(env, cwd) === undefined
 		? detectPreferredBrowserExecutable(env)
 		: undefined;
-}
-
-export const authMarkerPath = (profileDir: string): string => join(profileDir, ".pi-auth.json");
-export const hostMarkerPath = (profileDir: string): string => join(profileDir, ".pi-host.json");
-export const headedHoldMarkerPath = (profileDir: string): string =>
-	join(profileDir, ".pi-headed-hold.json");
-
-function parseProcessMarkerRecord(raw: unknown): ProcessMarkerRecord | undefined {
-	if (
-		!isRecord(raw) ||
-		typeof raw.pid !== "number" ||
-		!Number.isSafeInteger(raw.pid) ||
-		raw.pid <= 0
-	) {
-		return undefined;
-	}
-	const endpoint = parseBrowserEndpoint(raw.port, raw.browserId);
-	const { creationTime, executablePath, launchedAt } = raw;
-	return {
-		pid: raw.pid,
-		...(typeof creationTime === "string" && creationTime.length > 0 ? { creationTime } : {}),
-		...(endpoint !== undefined ? { endpoint } : {}),
-		...(typeof executablePath === "string" ? { executablePath } : {}),
-		...(typeof launchedAt === "number" && Number.isFinite(launchedAt) && launchedAt > 0
-			? { launchedAt }
-			: {}),
-	};
-}
-
-const isEnoent = (error: unknown): boolean =>
-	error instanceof Error && "code" in error && error.code === "ENOENT";
-
-export function readProcessMarker(path: string): ProcessMarkerRecord | undefined {
-	try {
-		const record = parseProcessMarkerRecord(JSON.parse(readFileSync(path, "utf8")));
-		if (record !== undefined) {
-			return record;
-		}
-		throw new Error("Invalid process marker");
-	} catch (error) {
-		if (isEnoent(error)) {
-			return undefined;
-		}
-		throw new Error(`Cannot verify shared browser process marker ${path}.`, { cause: error });
-	}
-}
-
-export function readRecordedHostEndpoint(profileDir: string): BrowserEndpoint | null | undefined {
-	const marker = readProcessMarker(hostMarkerPath(profileDir));
-	return marker === undefined ? undefined : (marker.endpoint ?? null);
-}
-
-export async function readLiveProcessMarker(
-	path: string,
-	options?: { readonly pruneStale?: boolean; readonly env?: NodeJS.ProcessEnv },
-): Promise<LiveMarker | undefined> {
-	const record = readProcessMarker(path);
-	if (record === undefined) {
-		return undefined;
-	}
-	const ownership = await inspectProfileBrowserProcess(record, dirname(path), options?.env);
-	switch (ownership.kind) {
-		case "match":
-			return { ...record, identity: "match", creationTime: ownership.creationTime };
-		case "unknown":
-			return { ...record, identity: "unknown" };
-		case "dead":
-		case "mismatch":
-			if (options?.pruneStale !== false) {
-				rmSync(path, { force: true });
-			}
-			return undefined;
-	}
-}
-
-function unverifiedMarkerError(path: string, pid: number): Error {
-	return new Error(
-		`Cannot use shared browser profile ${dirname(path)}: ${basename(path)} points to PID ${pid}, but its process identity could not be verified. Quit the browser using this profile, then retry.`,
-	);
-}
-
-export async function readVerifiedProcessMarker(
-	path: string,
-	env?: NodeJS.ProcessEnv,
-): Promise<VerifiedMarker | undefined> {
-	const marker = await readLiveProcessMarker(path, env !== undefined ? { env } : undefined);
-	if (marker?.identity === "unknown") {
-		throw unverifiedMarkerError(path, marker.pid);
-	}
-	return marker;
-}
-
-function writeJsonFileAtomic(path: string, data: unknown): void {
-	const temp = `${path}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
-		renameSync(temp, path);
-	} catch (error) {
-		rmSync(temp, { force: true });
-		throw error;
-	}
-}
-
-function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
-	const { pid, creationTime, executablePath, launchedAt, endpoint } = record;
-	writeJsonFileAtomic(path, {
-		pid,
-		creationTime,
-		executablePath,
-		...(launchedAt !== undefined ? { launchedAt } : {}),
-		...endpoint,
-	});
 }
 
 async function waitForProcessExit(
@@ -672,45 +545,10 @@ interface SharedHostTarget {
 	readonly env: NodeJS.ProcessEnv;
 }
 
-const delegatedPath = (profileDir: string): string => join(profileDir, ".pi-delegated.json");
-
-function recordDelegatedHost(profileDir: string, cwd: string, env: NodeJS.ProcessEnv): void {
-	writeJsonFileAtomic(delegatedPath(profileDir), { ...daemonInventory(cwd, env), profileDir });
-}
-
-function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
-	const path = delegatedPath(profileDir);
-	let raw: string;
-	try {
-		raw = readFileSync(path, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) {
-			// A legacy delegated sign-in window only recorded the headed hold.
-			return existsSync(join(profileDir, "DevToolsActivePort")) ||
-				existsSync(headedHoldMarkerPath(profileDir))
-				? env
-				: undefined;
-		}
-		throw new Error(`Cannot read delegated browser metadata ${path}.`, { cause: error });
-	}
-	let data: unknown;
-	try {
-		data = JSON.parse(raw);
-	} catch (error) {
-		throw new Error(`Malformed delegated browser metadata ${path}.`, { cause: error });
-	}
-	if (!isRecord(data) || (data.profileDir !== undefined && data.profileDir !== profileDir)) {
-		return undefined;
-	}
-	return typeof data.socketDir === "string" && typeof data.namespace === "string"
-		? inventoryEnv({ socketDir: data.socketDir, namespace: data.namespace }, env)
-		: undefined;
-}
-
 async function closeDelegatedDaemon(options: DaemonCloseTiming & SharedHostTarget): Promise<void> {
 	const { profileDir, hostSession, cwd, signal, shutdown } = options;
 	signal?.throwIfAborted();
-	const env = delegatedEnv(profileDir, options.env);
+	const env = readDelegatedEnv(profileDir, options.env);
 	if (env === undefined) {
 		return;
 	}
@@ -733,7 +571,7 @@ async function closeDelegatedDaemon(options: DaemonCloseTiming & SharedHostTarge
 			);
 		}
 	}
-	rmSync(delegatedPath(profileDir), { force: true });
+	clearDelegatedHost(profileDir);
 }
 
 export async function stopSharedHostLocked(
@@ -798,7 +636,7 @@ async function openDirectCleanAuthWindow(
 	options: SharedHostTarget & {
 		readonly directBin: string;
 		readonly requestedUrl: string | undefined;
-		readonly existingAuth: ProcessMarkerRecord | undefined;
+		readonly existingAuth: VerifiedMarker | undefined;
 	},
 ): Promise<OpenSharedAuthResult> {
 	const { directBin, profileDir, requestedUrl, cwd, env, existingAuth } = options;
@@ -952,7 +790,7 @@ async function launchFallbackAuthWindow(
 	});
 	if (headed) {
 		const pid = await readActiveDaemonPid(hostSession, cwd, authEnv);
-		writeJsonFileAtomic(headedHoldMarkerPath(profileDir), { ...endpoint, pid });
+		writeHeadedHold(profileDir, endpoint, pid);
 	} else {
 		rmSync(headedHoldMarkerPath(profileDir), { force: true });
 	}
@@ -1023,14 +861,6 @@ export async function runSharedAuthWindowLocked(
 		});
 	}
 	return launchFallbackAuthWindow({ ...options, url: requestedUrl ?? "about:blank" });
-}
-
-function readMarkerMtimeMs(path: string): number | undefined {
-	try {
-		return statSync(path).mtimeMs;
-	} catch {
-		return undefined;
-	}
 }
 
 /**

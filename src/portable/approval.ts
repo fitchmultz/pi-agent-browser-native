@@ -112,10 +112,10 @@ interface Slot {
 
 function confirmedApprovalRecord(value: unknown): Record<string, unknown> | undefined {
 	const payload = readResponseData(value) ?? value;
-	if (!isRecord(payload) || payload.confirmed !== true) {
+	if (!isRecord(payload) || payload["confirmed"] !== true) {
 		return undefined;
 	}
-	return readResponseData(payload.result);
+	return readResponseData(payload["result"]);
 }
 
 /** Inspect only native response boundaries, never arbitrary eval or page data. */
@@ -126,7 +126,7 @@ function approvalSlots(
 ): Slot[] {
 	const slots: Slot[] = [];
 	function add(record: unknown, step?: Record<string, unknown>): void {
-		if (isRecord(record) && record.confirmation_required === true) {
+		if (isRecord(record) && record["confirmation_required"] === true) {
 			slots.push({ record, ...(step === undefined ? {} : { step }) });
 		}
 	}
@@ -136,16 +136,16 @@ function approvalSlots(
 	}
 	if (command === "batch") {
 		for (const step of batchResults(data) ?? []) {
-			if (!isRecord(step) || step.success !== true) {
+			if (!isRecord(step) || step["success"] !== true) {
 				continue;
 			}
 			const stepCommand = resolveBatchCommand(step, batchCommands)?.command;
 			add(step, step);
-			add(step.result, step);
-			add(step.data, step);
+			add(step["result"], step);
+			add(step["data"], step);
 			if (stepCommand !== "eval") {
-				add(readResponseData(step.result), step);
-				add(confirmedApprovalRecord(step.result), step);
+				add(readResponseData(step["result"]), step);
+				add(confirmedApprovalRecord(step["result"]), step);
 			}
 		}
 	}
@@ -160,7 +160,7 @@ export function approvalFromResult(
 ): Approval | undefined {
 	const command = parsed?.command ?? (Array.isArray(response) ? "batch" : undefined);
 	const data =
-		command === "batch" && isRecord(response) ? response.data : readResponseData(response);
+		command === "batch" && isRecord(response) ? response["data"] : readResponseData(response);
 	const slot = approvalSlots(
 		Array.isArray(response) ? response : data,
 		command,
@@ -187,8 +187,9 @@ function resolveGuidanceOptions(
 	const configArg = options?.configArg ?? parsed.configPath;
 	const namespaceArg = options?.namespaceArg ?? parsed.namespace;
 	const sessionArg = options?.sessionArg ?? parsed.explicitSession;
-	const previousCommandSummary = options?.previousCommandSummary ?? active.previousCommandSummary;
-	delete active.previousCommandSummary;
+	const previousCommandSummary =
+		options?.previousCommandSummary ?? active["previousCommandSummary"];
+	delete active["previousCommandSummary"];
 	return {
 		...(configArg !== undefined ? { configArg } : {}),
 		...(namespaceArg !== undefined ? { namespaceArg } : {}),
@@ -210,11 +211,11 @@ export function presentApprovals(
 		return undefined;
 	}
 	for (const { record } of slots) {
-		delete record.confirm;
-		delete record.deny;
-		delete record.previousCommandSummary;
-		record.superseded = true;
-		record.message = "Superseded by a later batch approval; this command did not run.";
+		delete record["confirm"];
+		delete record["deny"];
+		delete record["previousCommandSummary"];
+		record["superseded"] = true;
+		record["message"] = "Superseded by a later batch approval; this command did not run.";
 	}
 	const guidance = approvalGuidanceFields(
 		approval,

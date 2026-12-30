@@ -12,5 +12,5 @@
 	"sortPackageJson": true,
 	"sortTailwindcss": false,
 	"jsdoc": false,
-	"ignorePatterns": ["package-lock.json", "dist/**"]
+	"ignorePatterns": ["dist/**", "node_modules/**", "package-lock.json"]
 }

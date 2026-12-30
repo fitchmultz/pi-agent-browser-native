@@ -52,7 +52,7 @@ function isPidConfirmedDead(pid: number): boolean {
 		process.kill(pid, 0);
 		return false;
 	} catch (error) {
-		return isRecord(error) && error.code === "ESRCH";
+		return isRecord(error) && error["code"] === "ESRCH";
 	}
 }
 
@@ -65,24 +65,24 @@ function parseRetiredHandoff(raw: string): RetiredHandoffRecord | undefined {
 	}
 	if (
 		!isRecord(parsed) ||
-		typeof parsed.instanceId !== "string" ||
-		parsed.instanceId.length === 0 ||
-		typeof parsed.markerPath !== "string" ||
-		parsed.markerPath.length === 0 ||
-		typeof parsed.sessionId !== "string" ||
-		typeof parsed.ownerPid !== "number" ||
-		typeof parsed.machineId !== "string" ||
-		typeof parsed.createdAt !== "number"
+		typeof parsed["instanceId"] !== "string" ||
+		parsed["instanceId"].length === 0 ||
+		typeof parsed["markerPath"] !== "string" ||
+		parsed["markerPath"].length === 0 ||
+		typeof parsed["sessionId"] !== "string" ||
+		typeof parsed["ownerPid"] !== "number" ||
+		typeof parsed["machineId"] !== "string" ||
+		typeof parsed["createdAt"] !== "number"
 	) {
 		return undefined;
 	}
 	return {
-		instanceId: parsed.instanceId,
-		markerPath: parsed.markerPath,
-		sessionId: parsed.sessionId,
-		ownerPid: parsed.ownerPid,
-		machineId: parsed.machineId,
-		createdAt: parsed.createdAt,
+		instanceId: parsed["instanceId"],
+		markerPath: parsed["markerPath"],
+		sessionId: parsed["sessionId"],
+		ownerPid: parsed["ownerPid"],
+		machineId: parsed["machineId"],
+		createdAt: parsed["createdAt"],
 	};
 }
 
