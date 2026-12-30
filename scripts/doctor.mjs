@@ -82,6 +82,9 @@ function parseLabeledVersion(raw, pattern) {
 			candidates.set(match[0].trim().toLowerCase(), tuple);
 		}
 	}
+	if (candidates.size === 0) {
+		return parseSemver(raw);
+	}
 	if (candidates.size !== 1) {
 		return;
 	}
@@ -90,12 +93,12 @@ function parseLabeledVersion(raw, pattern) {
 
 /** @param {string} raw */
 function parseAgentBrowserVersion(raw) {
-	return parseLabeledVersion(raw, AGENT_BROWSER_VERSION_TOKEN) ?? parseSemver(raw);
+	return parseLabeledVersion(raw, AGENT_BROWSER_VERSION_TOKEN);
 }
 
 /** @param {string} raw */
 function parsePiVersion(raw) {
-	return parseLabeledVersion(raw, PI_VERSION_TOKEN) ?? parseSemver(raw);
+	return parseLabeledVersion(raw, PI_VERSION_TOKEN);
 }
 
 /** @param {readonly number[]} a

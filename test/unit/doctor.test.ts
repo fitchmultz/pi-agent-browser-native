@@ -394,6 +394,15 @@ nodeDescribe("doctor version probes", () => {
 			assert.equal(ambiguousAbResult.ok, false, ambiguousAbResult.lines);
 			assert.match(ambiguousAbResult.lines, /unparseable version output/u);
 
+			const conflictingLabelsAb = makeScript(
+				dir.path,
+				"conflicting-labels-ab",
+				"#!/bin/sh\nprintf 'agent-browser 0.44.0\\nagent-browser 0.43.0\\n24.22.3\\n'\n",
+			);
+			const conflictingAbResult = check({ PI_AGENT_BROWSER_BIN: conflictingLabelsAb });
+			assert.equal(conflictingAbResult.ok, false, conflictingAbResult.lines);
+			assert.match(conflictingAbResult.lines, /unparseable version output/u);
+
 			const relBinDir = join(dir.path, "rel-ab");
 			mkdirSync(relBinDir);
 			makeScript(
@@ -456,6 +465,11 @@ nodeDescribe("doctor version probes", () => {
 		const ambiguousPi = check();
 		assert.equal(ambiguousPi.ok, false, ambiguousPi.lines);
 		assert.match(ambiguousPi.lines, /could not be parsed/u);
+
+		writePi("printf 'pi 1.8.0\\npi 1.7.0\\n24.22.3\\n'");
+		const conflictingPi = check();
+		assert.equal(conflictingPi.ok, false, conflictingPi.lines);
+		assert.match(conflictingPi.lines, /could not be parsed/u);
 
 		writePi("echo 'pi 1.9.0.1'");
 		const piBadBoundary = check();
