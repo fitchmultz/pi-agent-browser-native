@@ -8,7 +8,11 @@ import type {
 	ToolCall,
 	ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { BOOLEAN_OPTIONS, VALUE_TAKING_OPTIONS } from "../src/portable/argv-tables.ts";
+import {
+	BOOLEAN_OPTIONS,
+	TOP_LEVEL_COMMANDS,
+	VALUE_TAKING_OPTIONS,
+} from "../src/portable/argv-tables.ts";
 import { messages } from "./messages.ts";
 import styles from "./tool-cards.module.css";
 
@@ -51,28 +55,66 @@ function safeUrl(value: unknown): URL | undefined {
 	return url.protocol === "https:" || url.protocol === "http:" ? url : undefined;
 }
 
-function commandIndex(args: readonly string[]) {
-	let index = 0;
-	for (;;) {
-		const token = args[index];
-		if (token === undefined || !token.startsWith("-")) {
-			return index;
-		}
-		if (token === "--") {
-			return index + 1;
-		}
-		index++;
-		if (token.includes("=")) {
-			continue;
-		}
-		if (VALUE_TAKING_OPTIONS.has(token)) {
-			index++;
-			continue;
-		}
-		if (BOOLEAN_OPTIONS.has(token) && (args[index] === "true" || args[index] === "false")) {
-			index++;
-		}
+function skipOption(
+	args: readonly string[],
+	index: number,
+	token: string,
+	beforeCommand: boolean,
+): number {
+	const nextIndex = index + 1;
+	if (token.includes("=")) {
+		return nextIndex;
 	}
+	if (token === "--restore") {
+		const next = args[nextIndex];
+		if (
+			beforeCommand &&
+			next !== undefined &&
+			!next.startsWith("-") &&
+			!TOP_LEVEL_COMMANDS.has(next)
+		) {
+			return nextIndex + 1;
+		}
+		return nextIndex;
+	}
+	if (VALUE_TAKING_OPTIONS.has(token)) {
+		return nextIndex + 1;
+	}
+	if (BOOLEAN_OPTIONS.has(token) && (args[nextIndex] === "true" || args[nextIndex] === "false")) {
+		return nextIndex + 1;
+	}
+	return nextIndex;
+}
+
+function positionalPair(args: readonly string[]): {
+	readonly command: string | undefined;
+	readonly operand: string | undefined;
+} {
+	let command: string | undefined;
+	let positionalOnly = false;
+	let index = 0;
+	while (index < args.length) {
+		const token = args[index];
+		if (token === undefined) {
+			break;
+		}
+		if (!positionalOnly && token === "--") {
+			positionalOnly = true;
+			index++;
+			continue;
+		}
+		if (!positionalOnly && token.startsWith("-")) {
+			index = skipOption(args, index, token, command === undefined);
+			continue;
+		}
+		if (command === undefined) {
+			command = token;
+			index++;
+			continue;
+		}
+		return { command, operand: token };
+	}
+	return { command, operand: undefined };
 }
 
 const URL_COMMANDS = new Set(["open", "goto", "navigate", "read"]);
@@ -82,11 +124,7 @@ function parseBrowserArgs(raw: unknown) {
 	if (!Array.isArray(args) || !args.every((arg: unknown) => typeof arg === "string")) {
 		return {};
 	}
-	const index = commandIndex(args);
-	const command = args[index];
-	const candidate = args[index + 1];
-	const operand =
-		typeof candidate === "string" && !candidate.startsWith("-") ? candidate : undefined;
+	const { command, operand } = positionalPair(args);
 	return {
 		command,
 		subcommand: command === "cookies" || command === "network" ? operand : undefined,
@@ -95,7 +133,12 @@ function parseBrowserArgs(raw: unknown) {
 }
 
 function browserArgs(call: CardCall) {
-	return parseBrowserArgs(call.args);
+	const parsed = parseBrowserArgs(call.args);
+	if (parsed.command !== undefined) {
+		return parsed;
+	}
+	const command = nonEmptyString(detailRecord(call.subject)?.command);
+	return command === undefined ? parsed : { ...parsed, command };
 }
 
 const verbs = {
@@ -122,6 +165,8 @@ const verbs = {
 	frame: ["switchingFrames", "switchedFrames"],
 	dialog: ["handlingDialog", "handledDialog"],
 	close: ["closing", "closed"],
+	quit: ["closing", "closed"],
+	exit: ["closing", "closed"],
 	confirm: ["confirming", "confirmed"],
 	deny: ["denying", "denied"],
 	fill: ["filling", "filled"],
@@ -281,15 +326,23 @@ function Approval({ call }: { call: CardWithDetails }) {
 	return (
 		<Notice.Root semantic="warning" live={false} {...(hasDetail ? { defaultOpen: true } : {})}>
 			<Notice.Icon />
-			<Notice.Title>{t("approval")}</Notice.Title>
 			{hasDetail ? (
-				<Notice.Detail>
-					{action === undefined ? null : <span>{t("approvalAction", action)}</span>}
-					{prompt === undefined ? null : <span className={styles.prompt}>{prompt}</span>}
-				</Notice.Detail>
-			) : null}
+				<>
+					<Notice.Trigger>{t("approval")}</Notice.Trigger>
+					<Notice.Detail>
+						{action === undefined ? null : <span>{t("approvalAction", action)}</span>}
+						{prompt === undefined ? null : <span className={styles.prompt}>{prompt}</span>}
+					</Notice.Detail>
+				</>
+			) : (
+				<Notice.Title>{t("approval")}</Notice.Title>
+			)}
 		</Notice.Root>
 	);
+}
+
+function urlChipLabel(url: URL): string {
+	return url.pathname === "/" ? url.host : `${url.host}${url.pathname}`;
 }
 
 function BrowserResult({ call }: { call: Call }) {
@@ -305,7 +358,12 @@ function BrowserResult({ call }: { call: Call }) {
 					variant="soft"
 					className={styles.chip}
 					render={
-						<a aria-label={url.host} href={url.href} rel="noopener noreferrer" target="_blank" />
+						<a
+							aria-label={urlChipLabel(url)}
+							href={url.href}
+							rel="noopener noreferrer"
+							target="_blank"
+						/>
 					}
 				>
 					<Chip.Icon>
@@ -327,31 +385,53 @@ function BrowserResult({ call }: { call: Call }) {
 
 function Output({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
+	const rawOutput = call.output ?? "";
+	const trimmedOutput = rawOutput.trim();
 	const output =
-		call.output !== undefined && call.output !== "" ? (
-			<CodeSnippet className={styles.output}>{call.output}</CodeSnippet>
-		) : null;
+		trimmedOutput !== "" ? <CodeSnippet className={styles.output}>{rawOutput}</CodeSnippet> : null;
 	const error = callErrorText(call);
 	if (error !== "" || failed(call)) {
 		return (
 			<>
 				<Notice.Root semantic="negative" live={false}>
 					<Notice.Icon />
-					<Notice.Title>
+					<Notice.Title className={styles.noticeTitle}>
 						{error !== "" ? error : t(call.status === "interrupted" ? "interrupted" : "failed")}
 					</Notice.Title>
 				</Notice.Root>
-				{output}
+				{error !== "" && error === trimmedOutput ? null : output}
 			</>
 		);
 	}
-	if (pending(call)) {
+	if (confirmationOf(call)?.prompt !== undefined) {
 		return null;
 	}
 	return output;
 }
 
+function settledNested(call: Call): boolean {
+	return (
+		"depth" in call &&
+		(call.status === "done" || call.status === "cancelled") &&
+		(call.output ?? "").trim() === ""
+	);
+}
+
+function SettledBrowser() {
+	const { t } = useMessages(messages);
+	return (
+		<Stack className={styles.detail} align="stretch" gap="xxSmall">
+			<Text className={styles.notice}>{t("browserOutputNotKept")}</Text>
+		</Stack>
+	);
+}
+
 function BrowserDetail({ call }: { call: Call }) {
+	const isPending = pending(call);
+	const isFailed = failed(call) || callErrorText(call) !== "";
+	if (settledNested(call) && !isPending && !isFailed && browserArgs(call).url === undefined) {
+		return <SettledBrowser />;
+	}
 	return (
 		<>
 			<BrowserResult call={call} />
@@ -388,7 +468,7 @@ function SettledSearch({ call }: { call: Call }) {
 	const { t } = useMessages(messages);
 	const query = searchQuery(call);
 	return (
-		<Stack align="stretch" gap="xxSmall">
+		<Stack className={styles.detail} align="stretch" gap="xxSmall">
 			{query === "" ? null : <Text className={styles.notice}>{t("searchQuery", query)}</Text>}
 			<Text className={styles.notice}>{t("searchResultsNotKept")}</Text>
 			<SearchNotes call={call} />
@@ -438,13 +518,7 @@ function SearchDetail({ call }: { call: Call }) {
 	const summary = synthesis === "" ? null : <Text className={styles.synthesis}>{synthesis}</Text>;
 	const isFailed = failed(call) || callErrorText(call) !== "";
 	if (results.size === 0 || isFailed) {
-		if (
-			!isFailed &&
-			call.status === "done" &&
-			"depth" in call &&
-			call.details === undefined &&
-			(call.output ?? "") === ""
-		) {
+		if (!isFailed && call.details === undefined && settledNested(call)) {
 			return <SettledSearch call={call} />;
 		}
 		return (
@@ -456,7 +530,7 @@ function SearchDetail({ call }: { call: Call }) {
 		);
 	}
 	return (
-		<Stack align="stretch" gap="small">
+		<Stack className={styles.detail} align="stretch" gap="small">
 			{summary}
 			<SearchNotes call={call} />
 			<SearchResults results={results} />
@@ -491,7 +565,11 @@ export const browserCard = {
 	},
 	input: () => null,
 	// A custom detail would replace Roam's built-in screenshot gallery and diagnostics.
-	hasResult: (call) => pending(call) || browserArgs(call).url !== undefined || failed(call),
+	hasResult: (call) =>
+		pending(call) ||
+		browserArgs(call).url !== undefined ||
+		failed(call) ||
+		callErrorText(call) !== "",
 	result: ({ call }: { call: Call }) =>
 		failed(call) || callErrorText(call) !== "" ? (
 			<BrowserDetail call={call} />
