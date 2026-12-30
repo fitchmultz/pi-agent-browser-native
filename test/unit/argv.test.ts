@@ -3,6 +3,7 @@ import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { parseArgv } from "../../src/portable/argv.js";
 import {
 	BOOLEAN_OPTIONS,
+	GLOBAL_VALUE_OPTIONS,
 	TOP_LEVEL_COMMANDS,
 	VALUE_TAKING_OPTIONS,
 	batchPositionalCommands,
@@ -12,7 +13,18 @@ import {
 	buildRootSessionName,
 	planSessionRoute,
 } from "../../extensions/agent-browser/lib/session.js";
+import {
+	EXA_MAX_RESULTS,
+	VALID_SEARCH_PROVIDERS,
+	VALID_SEARCH_TYPES,
+} from "../../src/portable/config-keys.js";
 import { redactArgv, redactText, redactUrl, redactValue } from "../../src/portable/redact.js";
+import {
+	BROWSER_TOOL_PARAMETERS_SCHEMA,
+	WEB_SEARCH_TOOL_PARAMETERS_SCHEMA,
+	parseBrowserToolArgs,
+	parseWebSearchToolArgs,
+} from "../../src/portable/schemas.js";
 import { expectRecord } from "../helpers.js";
 
 nodeDescribe("parseArgv", () => {
@@ -56,6 +68,121 @@ nodeDescribe("parseArgv", () => {
 		}
 	});
 
+	nodeIt("distinguishes plugin installation capabilities from global capabilities", () => {
+		for (const command of ["plugin", "plugins"]) {
+			for (const subcommand of ["add", "install"]) {
+				for (const flags of [
+					["--capabilities", "credential.read"],
+					["--capabilities=credential.read"],
+				]) {
+					const parsed = parseArgv([command, subcommand, "my-plugin", ...flags]);
+					assert.equal(parsed.bypassesSharedHost, false);
+					assert.equal(parsed.bypassSignature, undefined);
+				}
+			}
+		}
+		assert.equal(
+			parseArgv(["--capabilities={}", "plugin", "add", "my-plugin"]).bypassSignature,
+			"capabilities={}",
+		);
+		assert.equal(
+			parseArgv(["plugins", "run", "my-plugin", "--capabilities", "{}"]).bypassSignature,
+			"capabilities={}",
+		);
+	});
+
+	nodeIt("does not add bypass entries for string flags without an operand", () => {
+		for (const flag of [
+			"--cdp",
+			"--namespace",
+			"--config",
+			"--engine",
+			"--session",
+			"--enable",
+			"-p",
+		]) {
+			const parsed = parseArgv(["get", "title", flag]);
+			assert.equal(parsed.bypassesSharedHost, false, flag);
+			assert.equal(parsed.bypassSignature, undefined, flag);
+		}
+		assert.equal(parseArgv(["--cdp", "9222", "get", "title", "--cdp"]).bypassSignature, "cdp=9222");
+	});
+
+	nodeIt("uses the last scalar bypass value and retains additive values in code-unit order", () => {
+		const parsed = parseArgv([
+			"--engine",
+			"firefox",
+			"--engine",
+			"WebKit",
+			"--namespace",
+			"old",
+			"--namespace",
+			"new",
+			"--config",
+			"old.json",
+			"--config",
+			"new.json",
+			"--cdp-headers",
+			"old",
+			"--cdp-headers=new",
+			"--extension",
+			"é",
+			"--extension",
+			"Z",
+			"--extension",
+			"a",
+			"--extension",
+			"a",
+			"--enable",
+			"webmcp",
+			"--enable",
+			"poppy",
+			"--init-script",
+			"old.js",
+			"--init-script",
+			"new.js",
+			"get",
+			"title",
+		]);
+		assert.equal(parsed.configPath, "new.json");
+		assert.equal(parsed.namespace, "new");
+		assert.deepEqual(parsed.bypassSignature?.split("\0"), [
+			"cdp-headers=new",
+			"config=new.json",
+			"enable=poppy",
+			"enable=webmcp",
+			"engine=webkit",
+			"extension=Z",
+			"extension=a",
+			"extension=a",
+			"extension=é",
+			"init-script=new.js",
+			"init-script=old.js",
+			"namespace=new",
+		]);
+	});
+
+	nodeIt("removes earlier bypasses when engines and routing switches are overridden", () => {
+		for (const engine of ["chrome", "chromium", "Chromium"]) {
+			const parsed = parseArgv(["--engine", "firefox", "--engine", engine, "get", "title"]);
+			assert.equal(parsed.bypassesSharedHost, false, engine);
+			assert.equal(parsed.bypassSignature, undefined, engine);
+		}
+		for (const [flags, signature] of [
+			[["--no-auto-connect", "--auto-connect"], "auto-connect=true"],
+			[["--auto-connect", "false", "--auto-connect"], "auto-connect=true"],
+			[["--auto-connect", "--no-auto-connect"], "no-auto-connect=true"],
+			[["--no-auto-connect", "--auto-connect", "false"], "auto-connect=false"],
+			[["--auto-connect", "--no-auto-connect", "false"], "auto-connect=true"],
+			[["--restore=old", "--restore=new"], "restore=new"],
+			[["--relaunch", "--relaunch", "false"], undefined],
+		] as const) {
+			const parsed = parseArgv([...flags, "get", "title"]);
+			assert.equal(parsed.bypassesSharedHost, signature !== undefined, flags.join(" "));
+			assert.equal(parsed.bypassSignature, signature, flags.join(" "));
+		}
+	});
+
 	nodeIt("treats wait --state as a wait predicate rather than launch storage state", () => {
 		const parsed = parseArgv(["wait", "#btn", "--state", "visible"]);
 		assert.equal(parsed.command, "wait");
@@ -84,10 +211,9 @@ nodeDescribe("parseArgv", () => {
 			parseArgv(["--headed", "false", "open", "https://example.com"]).explicitHeaded,
 			false,
 		);
-		assert.equal(
-			parseArgv(["--headed=false", "open", "https://example.com"]).explicitHeaded,
-			false,
-		);
+		const inline = parseArgv(["--headed", "--headed=false", "open", "https://example.com"]);
+		assert.equal(inline.command, "--headed=false");
+		assert.equal(inline.explicitHeaded, true);
 	});
 
 	nodeIt("handles optional boolean values on --background without bypassing shared host", () => {
@@ -136,6 +262,7 @@ nodeDescribe("parseArgv", () => {
 			["upgrade"],
 			["doctor"],
 			["dashboard", "stop"],
+			["pip", "stop"],
 			["profiles"],
 			["plugin", "list"],
 			["plugins"],
@@ -146,8 +273,57 @@ nodeDescribe("parseArgv", () => {
 		for (const args of [["session"], ["session", "info"]]) {
 			assert.equal(parseArgv(args).isStatelessLocal, false, args.join(" "));
 		}
-		assert.equal(parseArgv(["close"]).isClose, true);
-		assert.equal(parseArgv(["close", "--all"]).isCloseAll, true);
+		for (const command of ["close", "quit", "exit"]) {
+			assert.equal(parseArgv([command]).isClose, true, command);
+			assert.equal(parseArgv([command, "--all"]).isCloseAll, true, command);
+			assert.equal(parseArgv(["--all", command]).isCloseAll, false, command);
+			assert.equal(parseArgv([command, "--", "--all"]).isCloseAll, false, command);
+		}
+		for (const command of ["bringtofront", "pip"]) {
+			assert.equal(parseArgv(["--restore", command]).command, command);
+		}
+	});
+
+	nodeIt("distinguishes read-only commands from stateless commands and mutations", () => {
+		for (const [command, subcommand, readOnly, stateless] of [
+			["tab", "list", true, false],
+			["tab", "new", false, false],
+			["cookies", "get", true, false],
+			["cookies", "set", false, false],
+			["cookies", "clear", false, false],
+			["state", "list", true, true],
+			["state", "show", true, true],
+			["state", "load", false, false],
+			["state", "clean", false, true],
+			["state", "clear", false, true],
+			["state", "rename", false, true],
+			["auth", "list", true, true],
+			["auth", "show", true, true],
+			["auth", "save", false, true],
+			["auth", "delete", false, true],
+			["auth", "login", false, false],
+			["session", "list", true, true],
+			["session", "info", true, false],
+			["session", "id", true, true],
+			["session", "clear", false, false],
+		] as const) {
+			const parsed = parseArgv([command, subcommand]);
+			assert.equal(parsed.isReadOnly, readOnly, `${command} ${subcommand}`);
+			assert.equal(parsed.isStatelessLocal, stateless, `${command} ${subcommand}`);
+		}
+		assert.equal(parseArgv(["cookies"]).isReadOnly, true);
+	});
+
+	nodeIt("only reads an explicit URL when the operand is nonempty", () => {
+		for (const args of [
+			["read"],
+			["read", ""],
+			["read", " \t"],
+			["read", "--filter", "Overview"],
+		]) {
+			assert.equal(parseArgv(args).readsExplicitUrl, false, JSON.stringify(args));
+		}
+		assert.equal(parseArgv(["read", "example.com"]).readsExplicitUrl, true);
 	});
 
 	nodeIt("reads explicit URLs without a shared browser and keeps active-tab reads attached", () => {
@@ -207,13 +383,63 @@ nodeDescribe("parseArgv", () => {
 			"shots/out.png",
 			"out.webp",
 			"C:\\shots\\out.png",
+			"shots\\out.png",
+			"\\\\server\\share\\shot.png",
 		]) {
 			assert.equal(parseArgv(["screenshot", path]).screenshotPath, path, path);
 		}
-		for (const selector of ["#main", ".card", "[data-x]", "@e3", ".card/part", "#main/part"]) {
+		for (const selector of [
+			"#main",
+			".card",
+			"[data-x]",
+			"@e3",
+			".card/part",
+			"#main/part",
+			"\\\\onlyhost",
+			"div\\:hover",
+		]) {
 			assert.equal(parseArgv(["screenshot", selector]).screenshotPath, undefined, selector);
 		}
 		assert.equal(parseArgv(["screenshot", "--full"]).screenshotPath, undefined);
+	});
+
+	nodeIt("only consumes local option operands after their owning command", () => {
+		for (const flag of ["--filter", "--llms", "--selector", "-s", "--threshold", "--timeout"]) {
+			assert.equal(GLOBAL_VALUE_OPTIONS.has(flag), false, flag);
+			assert.equal(VALUE_TAKING_OPTIONS.has(flag), true, flag);
+			const leading = parseArgv([flag, "get", "title"]);
+			assert.equal(leading.command, "get", flag);
+			const foreign = parseArgv(["get", flag, "title"]);
+			assert.equal(foreign.subcommand, "title", flag);
+		}
+		assert.equal(GLOBAL_VALUE_OPTIONS.has("--state"), true);
+		assert.equal(GLOBAL_VALUE_OPTIONS.has("-p"), true);
+		assert.equal(
+			parseArgv(["read", "--llms", "index", "--filter", "Overview"]).subcommand,
+			undefined,
+		);
+		assert.equal(parseArgv(["screenshot", "-s", "#main", "out.png"]).screenshotPath, "out.png");
+		assert.equal(parseArgv(["snapshot", "-s", "#main", "--delta"]).snapshotUpdatesDelta, true);
+	});
+
+	nodeIt("leaves unsupported inline timeout and snapshot flags as raw operands", () => {
+		const leading = parseArgv(["--timeout=9000", "read", "example.com"]);
+		assert.equal(leading.command, "--timeout=9000");
+		assert.equal(leading.evalTimeoutMs, undefined);
+		for (const command of ["eval", "flow", "webmcp"]) {
+			const parsed = parseArgv([command, "--timeout=9000", "arg"]);
+			assert.equal(parsed.subcommand, "--timeout=9000", command);
+			assert.equal(parsed.evalTimeoutMs, undefined, command);
+		}
+		for (const flag of ["--delta", "--full"]) {
+			const inline = parseArgv(["snapshot", `${flag}=true`]);
+			assert.equal(inline.subcommand, `${flag}=true`);
+			assert.equal(inline.snapshotUpdatesDelta, false, flag);
+			assert.equal(inline.isReadOnly, true, flag);
+			const bare = parseArgv(["snapshot", flag]);
+			assert.equal(bare.snapshotUpdatesDelta, true, flag);
+			assert.equal(bare.isReadOnly, false, flag);
+		}
 	});
 
 	nodeIt("does not treat upstream eval --timeout as a wrapper timeout", () => {
@@ -248,6 +474,53 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parseArgv(["wait", "#btn", "--state", "visible"]).evalTimeoutMs, undefined);
 		assert.equal(parseArgv(["wait", "0"]).evalTimeoutMs, undefined);
 		assert.equal(parseArgv(["wait", "--json", "90000"]).evalTimeoutMs, 90_000);
+	});
+
+	nodeIt("keeps wait flags visible after a missing --state operand", () => {
+		const fn = parseArgv(["wait", "--state", "--fn", "mutate()"]);
+		assert.equal(fn.waitHasFn, true);
+		assert.equal(fn.isReadOnly, false);
+		const unsupported = parseArgv(["wait", "--state", "--timeout=90000"]);
+		assert.equal(unsupported.unsupportedWaitTimeout, "--timeout=90000");
+		assert.equal(
+			parseArgv(["wait", "--state", "visible", "--timeout", "90000"]).evalTimeoutMs,
+			90_000,
+		);
+	});
+
+	nodeIt("ignores wait flags consumed by global options, but not after --", () => {
+		for (const flags of [
+			["--restore"],
+			["--restore=--timeout=90000"],
+			["--capabilities=--timeout=90000"],
+			["--cdp-headers=--timeout=90000"],
+			["--observe=--timeout=90000"],
+			["--background=false"],
+			["--background", "false"],
+			["--headers", "--timeout=90000"],
+			["--config", "--fn"],
+		]) {
+			const parsed = parseArgv(["wait", ...flags, "12"]);
+			const label = flags.join(" ");
+			assert.equal(parsed.waitHasFn, false, label);
+			assert.equal(parsed.unsupportedWaitTimeout, undefined, label);
+			assert.equal(parsed.evalTimeoutMs, 12, label);
+		}
+		const literal = parseArgv(["wait", "--", "--headers", "--timeout=90000"]);
+		assert.equal(literal.unsupportedWaitTimeout, "--timeout=90000");
+	});
+
+	nodeIt("rejects individual wait overflows and caps cumulative batch waits", () => {
+		const max = String(Number.MAX_SAFE_INTEGER);
+		const overflow = String(Number.MAX_SAFE_INTEGER + 1);
+		assert.equal(parseArgv(["wait", `+${max}`]).evalTimeoutMs, Number.MAX_SAFE_INTEGER);
+		assert.equal(parseArgv(["wait", overflow]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["wait", "--timeout", overflow]).evalTimeoutMs, undefined);
+		assert.equal(parseArgv(["wait", "15", "--timeout", overflow]).evalTimeoutMs, 15);
+		assert.equal(
+			parseArgv(["batch", `wait ${max}`, "wait 30"]).evalTimeoutMs,
+			Number.MAX_SAFE_INTEGER,
+		);
 	});
 
 	nodeIt("uses inline command timeouts for read, flow, and webmcp", () => {
@@ -548,6 +821,57 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(parseArgv(args).unsupportedWaitTimeout, undefined);
 	});
 
+	nodeIt("keeps unknown flags and the terminator in batch command indices", () => {
+		const args = [
+			"batch",
+			"--bail",
+			"--omit-command",
+			"--restore",
+			"--background=false",
+			"--observe=true",
+			"--capabilities={}",
+			"--cdp-headers={}",
+			"--restore=key",
+			"-p",
+			"default",
+			"-q",
+			"true",
+			"get title",
+			"-x",
+			"--unknown",
+			"--timeout",
+			"snapshot",
+			"--",
+			"--json",
+			"wait 2",
+		];
+		assert.deepEqual(batchPositionalCommands(args, 0), [
+			"get title",
+			"-x",
+			"--unknown",
+			"--timeout",
+			"snapshot",
+			"--",
+			"--json",
+			"wait 2",
+		]);
+		const parsed = parseArgv(args);
+		assert.equal(parsed.batchCommands?.length, 8);
+		assert.equal(parsed.batchCommands[4]?.command, "snapshot");
+		assert.equal(parsed.batchCommands[7]?.command, "wait");
+		assert.equal(parsed.isReadOnly, false);
+	});
+
+	nodeIt("splits escaped Unicode and preserves only nonempty shell words", () => {
+		assert.deepEqual(splitBatchCommand(`  get "a'🚀" 'b"🚀' \\🚀 "" '' end\\`), [
+			"get",
+			"a'🚀",
+			'b"🚀',
+			"🚀",
+			"end",
+		]);
+	});
+
 	nodeIt("does not treat a consumed wait operand as another flag", () => {
 		const parsed = parseArgv(["wait", "--text", "--text", "--timeout=5000"]);
 		assert.equal(parsed.unsupportedWaitTimeout, "--timeout=5000");
@@ -561,6 +885,153 @@ nodeDescribe("parseArgv", () => {
 		assert.equal(urlWins.unsupportedWaitTimeout, "--timeout=5000");
 		const textConsumes = parseArgv(["wait", "--text", "--text", "--timeout=5000"]);
 		assert.equal(textConsumes.unsupportedWaitTimeout, "--timeout=5000");
+	});
+});
+
+nodeDescribe("tool argument schemas", () => {
+	nodeIt("accepts complete browser inputs and rejects invalid parameters", () => {
+		const valid = {
+			args: ["screenshot", ""],
+			stdin: "",
+			profile: "Work Account",
+			outputPath: "out.txt",
+			sessionMode: "fresh",
+			timeoutMs: 1000.5,
+		};
+		assert.equal(parseBrowserToolArgs(valid), valid);
+		assert.equal(parseBrowserToolArgs({ args: ["get"], sessionMode: "auto" }).sessionMode, "auto");
+		for (const value of [null, [], "get"]) {
+			assert.throws(() => parseBrowserToolArgs(value), /Expected a browser arguments object/u);
+		}
+		assert.throws(() => parseBrowserToolArgs({}), /Missing required parameter: args/u);
+		for (const invalid of [
+			{ args: [] },
+			{ args: "get" },
+			{ args: ["get", 1] },
+			{ sessionMode: "shared" },
+			{ timeoutMs: 999 },
+			{ timeoutMs: 600_001 },
+			{ timeoutMs: Infinity },
+			{ profile: 1 },
+			{ outputPath: null },
+			{ stdin: undefined },
+		]) {
+			assert.throws(
+				() => parseBrowserToolArgs({ args: ["get"], ...invalid }),
+				/Invalid parameter/u,
+			);
+		}
+	});
+
+	nodeIt("rejects sparse arrays, inherited indices, and shadowed array methods", () => {
+		const sparse = ["get"];
+		sparse.length = 2;
+		const inherited = sparse.slice();
+		Object.setPrototypeOf(inherited, { 1: "title" });
+		const shadowed = Object.assign(["get", 1], { every: () => true });
+		const shadowedDense = Object.assign(["get", "title"], { every: () => true });
+		for (const args of [sparse, inherited, shadowed, shadowedDense]) {
+			assert.throws(() => parseBrowserToolArgs({ args }), /Invalid parameter: args/u);
+			assert.throws(
+				() => parseWebSearchToolArgs({ query: "browser", additionalQueries: args }),
+				/Invalid parameter: additionalQueries/u,
+			);
+		}
+	});
+
+	nodeIt(
+		"rejects unknown and prototype parameters before looking up inherited schema values",
+		() => {
+			const properties = BROWSER_TOOL_PARAMETERS_SCHEMA.properties;
+			const original = Reflect.getPrototypeOf(properties);
+			const poison = {
+				get unknown(): never {
+					throw new Error("Inherited schema value was read");
+				},
+			};
+			Object.setPrototypeOf(properties, poison);
+			try {
+				for (const key of ["unknown", "__proto__", "constructor", "toString"]) {
+					const error = { message: `Invalid parameter: ${key}. Check the tool schema.` };
+					assert.throws(() => parseBrowserToolArgs({ args: ["get"], [key]: "bad" }), error);
+					assert.throws(() => parseWebSearchToolArgs({ query: "browser", [key]: "bad" }), error);
+				}
+			} finally {
+				Object.setPrototypeOf(properties, original);
+			}
+		},
+	);
+
+	nodeIt("accepts config enums, string arrays, and all search parameters", () => {
+		const query = "browser testing";
+		const valid = {
+			query,
+			searchType: "deep-lite",
+			provider: "auto",
+			objective: "",
+			synthesize: false,
+			count: EXA_MAX_RESULTS,
+			additionalQueries: ["CLI"],
+			includeDomains: ["example.com"],
+			excludeDomains: ["example.org"],
+			freshness: "pd",
+			country: "Us",
+			safesearch: "strict",
+			offset: 9,
+			searchLang: "en",
+		};
+		assert.equal(parseWebSearchToolArgs(valid), valid);
+		const { searchType, provider } = WEB_SEARCH_TOOL_PARAMETERS_SCHEMA.properties;
+		assert.deepEqual(searchType.enum, VALID_SEARCH_TYPES);
+		assert.deepEqual(provider.enum, ["auto", ...VALID_SEARCH_PROVIDERS]);
+		for (const value of searchType.enum) {
+			assert.equal(parseWebSearchToolArgs({ query, searchType: value }).searchType, value);
+		}
+		for (const value of provider.enum) {
+			assert.equal(parseWebSearchToolArgs({ query, provider: value }).provider, value);
+		}
+		assert.throws(() => parseWebSearchToolArgs([]), /Expected a web search arguments object/u);
+		assert.throws(() => parseWebSearchToolArgs({}), /Missing required parameter: query/u);
+	});
+
+	nodeIt("rejects invalid search parameters without affecting subsequent pattern matches", () => {
+		for (const invalid of [
+			{ query: "" },
+			{ country: "USA" },
+			{ country: "1S" },
+			{ searchType: "fast" },
+			{ provider: "other" },
+			{ freshness: "forever" },
+			{ safesearch: true },
+			{ synthesize: "true" },
+			{ count: 1.5 },
+			{ count: 0 },
+			{ count: EXA_MAX_RESULTS + 1 },
+			{ offset: -1 },
+			{ offset: 10 },
+			{ additionalQueries: Array.from({ length: 11 }, () => "q") },
+			{ includeDomains: [] },
+			{ excludeDomains: [7] },
+		]) {
+			assert.throws(
+				() => parseWebSearchToolArgs({ query: "browser", ...invalid }),
+				/Invalid parameter/u,
+			);
+			assert.equal(parseWebSearchToolArgs({ query: "browser", country: "US" }).country, "US");
+		}
+	});
+
+	nodeIt("reuses the compiled country pattern across validations", (t) => {
+		const testPattern = t.mock.method(RegExp.prototype, "test");
+		for (const country of ["US", "Gb", "DE"]) {
+			assert.equal(parseWebSearchToolArgs({ query: "browser", country }).country, country);
+		}
+		const source = WEB_SEARCH_TOOL_PARAMETERS_SCHEMA.properties.country.pattern;
+		const calls = testPattern.mock.calls
+			.map((call) => call.this)
+			.filter((pattern) => pattern instanceof RegExp && pattern.source === source);
+		assert.equal(calls.length, 3);
+		assert.equal(new Set(calls).size, 1);
 	});
 });
 
@@ -833,7 +1304,8 @@ nodeDescribe("parseArgv real agent-browser CLI syntax parity", () => {
 			}
 			assert.equal(BOOLEAN_OPTIONS.has("--relaunch"), true);
 			assert.equal(BOOLEAN_OPTIONS.has("--json"), true);
-			assert.equal(TOP_LEVEL_COMMANDS.has("bringtofront"), false);
+			assert.equal(TOP_LEVEL_COMMANDS.has("bringtofront"), true);
+			assert.equal(TOP_LEVEL_COMMANDS.has("pip"), true);
 		},
 	);
 });
