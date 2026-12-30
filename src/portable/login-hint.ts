@@ -1,6 +1,7 @@
-import { PARSE_OPTIONS } from "./argv-tables.js";
+import { parseArgv, type ParsedArgv } from "./argv.js";
+import { VALUE_TAKING_OPTIONS, batchPositionalCommands, splitBatchCommand } from "./argv-tables.js";
 import { isRecord } from "./schemas.js";
-import { batchResults } from "./tab-sync.js";
+import { batchResults, classifyTabAction } from "./tab-sync.js";
 import { hasText } from "./text.js";
 
 export type LoginHintSurface = "coding-agent" | "host-neutral";
@@ -16,6 +17,7 @@ const INSPECTED_COMMANDS: ReadonlySet<string> = new Set([
 	"reload",
 	"back",
 	"forward",
+	"tab",
 	"snapshot",
 	"eval",
 	"get",
@@ -44,17 +46,17 @@ const IDP_HOST_SUFFIXES: readonly string[] = [
 	".authkit.app",
 ];
 
-const DOC_PATH_PREFIXES: readonly string[] = [
-	"/docs/",
-	"/doc/",
-	"/blog/",
-	"/help/",
-	"/guide/",
-	"/guides/",
-	"/reference/",
-	"/wiki/",
-	"/articles/",
-	"/tutorials/",
+const DOC_PATH_SEGMENTS: readonly string[] = [
+	"/docs",
+	"/doc",
+	"/blog",
+	"/help",
+	"/guide",
+	"/guides",
+	"/reference",
+	"/wiki",
+	"/articles",
+	"/tutorials",
 ];
 
 const SIGNED_IN_IDP_PATH_PATTERN =
@@ -107,18 +109,13 @@ const SNAPSHOT_PASSWORDLESS_CONTROL_PATTERN =
 const ACCOUNT_SETTINGS_PATH_PATTERN =
 	/(?:^|\/)(?:settings|preferences|account\/security|myaccount|security-settings)(?:\/|$)/iu;
 
-const VALUE_TAKING_NAV_FLAGS: ReadonlySet<string> = (() => {
-	const flags = new Set<string>(["--wait-until", "--referer"]);
-	for (const [name, config] of Object.entries(PARSE_OPTIONS)) {
-		if (config.type === "string") {
-			flags.add(`--${name}`);
-			if (config.short !== undefined) {
-				flags.add(`-${config.short}`);
-			}
-		}
-	}
-	return flags;
-})();
+const VALUE_TAKING_NAV_FLAGS: ReadonlySet<string> = new Set([
+	...VALUE_TAKING_OPTIONS,
+	"--wait-until",
+	"--referer",
+]);
+
+const BARE_LOCALHOST_PATTERN = /^localhost(?:[:/?#].*)?$/iu;
 
 const BARE_HOST_PATTERN =
 	/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:[:/?#].*)?$/iu;
@@ -145,7 +142,6 @@ const BATCH_NAVIGATION_COMMANDS: ReadonlySet<string> = new Set([
 	"back",
 	"forward",
 	"reload",
-	"tab",
 ]);
 
 const AUTH_ERROR_PATTERN =
@@ -163,14 +159,19 @@ function parseHttpUrl(raw: string | undefined): URL | undefined {
 	}
 }
 
+function normalizeHostname(hostname: string): string {
+	const lower = hostname.toLowerCase();
+	return lower.endsWith(".") ? lower.slice(0, -1) : lower;
+}
+
 function isKnownIdpHost(hostname: string): boolean {
-	const host = hostname.toLowerCase();
+	const host = normalizeHostname(hostname);
 	return EXACT_IDP_HOSTS.has(host) || IDP_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
 }
 
 function isDocumentationPath(pathname: string): boolean {
 	const lower = pathname.toLowerCase();
-	return DOC_PATH_PREFIXES.some((prefix) => lower.startsWith(prefix));
+	return DOC_PATH_SEGMENTS.some((segment) => lower === segment || lower.startsWith(`${segment}/`));
 }
 
 function hasAuthRedirectQuery(url: URL): boolean {
@@ -216,12 +217,12 @@ function isLoginWallUrl(
 	if (isSignedInChooserOrConsent(url, title, snapshot)) {
 		return false;
 	}
-	const host = url.hostname.toLowerCase();
-	if (isKnownIdpHost(host)) {
-		return true;
-	}
 	if (isDocumentationPath(url.pathname)) {
 		return false;
+	}
+	const host = normalizeHostname(url.hostname);
+	if (isKnownIdpHost(host)) {
+		return true;
 	}
 	if (LOGIN_PATH_PATTERN.test(url.pathname)) {
 		return true;
@@ -234,7 +235,7 @@ function isLoginWallUrl(
 		return true;
 	}
 	const redirectedCrossHost =
-		requestedUrl !== undefined && requestedUrl.hostname.toLowerCase() !== host;
+		requestedUrl !== undefined && normalizeHostname(requestedUrl.hostname) !== host;
 	if (!redirectedCrossHost) {
 		return false;
 	}
@@ -275,36 +276,47 @@ function parseRequestedHttpUrl(arg: string): URL | undefined {
 	if (direct !== undefined) {
 		return direct;
 	}
-	if (!arg.includes("://") && BARE_HOST_PATTERN.test(arg)) {
+	if (arg.includes("://")) {
+		return undefined;
+	}
+	if (BARE_LOCALHOST_PATTERN.test(arg)) {
+		return parseHttpUrl(`http://${arg}`);
+	}
+	if (BARE_HOST_PATTERN.test(arg)) {
 		return parseHttpUrl(`https://${arg}`);
 	}
 	return undefined;
 }
 
-function extractNavArgUrl(
-	command: string | undefined,
-	args: readonly string[] | undefined,
+function scanNavUrlAfterCommand(
+	args: readonly string[],
+	startIndex: number,
+	skipSubcommand: boolean,
 ): URL | undefined {
-	if (command === undefined || !URL_NAV_COMMANDS.has(command) || args === undefined) {
-		return undefined;
-	}
-	let sawCommand = false;
 	let skipNext = false;
-	for (const arg of args) {
-		if (!sawCommand) {
-			if (arg === command) {
-				sawCommand = true;
-			}
+	let positionalOnly = false;
+	let sawSubcommand = !skipSubcommand;
+	for (let i = startIndex; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === undefined) {
 			continue;
 		}
 		if (skipNext) {
 			skipNext = false;
 			continue;
 		}
-		if (arg.startsWith("-")) {
+		if (!positionalOnly && arg === "--") {
+			positionalOnly = true;
+			continue;
+		}
+		if (!positionalOnly && arg.startsWith("-")) {
 			if (!arg.includes("=") && VALUE_TAKING_NAV_FLAGS.has(arg)) {
 				skipNext = true;
 			}
+			continue;
+		}
+		if (!sawSubcommand) {
+			sawSubcommand = true;
 			continue;
 		}
 		const parsed = parseRequestedHttpUrl(arg);
@@ -315,35 +327,108 @@ function extractNavArgUrl(
 	return undefined;
 }
 
+function extractNavArgUrl(
+	command: string | undefined,
+	args: readonly string[] | undefined,
+	batchItem = false,
+): URL | undefined {
+	if (command === undefined || args === undefined) {
+		return undefined;
+	}
+	const isTab = command === "tab";
+	if (!isTab && !URL_NAV_COMMANDS.has(command)) {
+		return undefined;
+	}
+	const parsed = parseArgv(args, batchItem ? { batchItem: true } : {});
+	if (parsed.command !== command || parsed.commandIndex < 0) {
+		return undefined;
+	}
+	if (isTab && parsed.subcommand !== "new") {
+		return undefined;
+	}
+	return scanNavUrlAfterCommand(args, parsed.commandIndex + 1, isTab);
+}
+
+function extractBatchRawStepArgs(
+	rawArgs: readonly string[] | undefined,
+): readonly (readonly string[])[] | undefined {
+	if (rawArgs === undefined) {
+		return undefined;
+	}
+	const parsed = parseArgv(rawArgs);
+	if (parsed.command !== "batch" || parsed.commandIndex < 0) {
+		return undefined;
+	}
+	return batchPositionalCommands(rawArgs, parsed.commandIndex).map(splitBatchCommand);
+}
+
+function resolveBatchStepArgs(
+	step: Record<string, unknown>,
+	fallbackStepArgs: readonly (readonly string[])[] | undefined,
+): readonly string[] | undefined {
+	if (Array.isArray(step.command)) {
+		return step.command.filter((item): item is string => typeof item === "string");
+	}
+	if (typeof step.index === "number" && Number.isInteger(step.index) && step.index >= 0) {
+		return fallbackStepArgs?.[step.index];
+	}
+	return undefined;
+}
+
+function isNavigatingStep(parsed: ParsedArgv | undefined): boolean {
+	if (parsed?.command === undefined) {
+		return false;
+	}
+	if (parsed.command === "tab") {
+		return classifyTabAction(parsed.command, parsed.subcommand) !== undefined;
+	}
+	return BATCH_NAVIGATION_COMMANDS.has(parsed.command);
+}
+
+function isUrlNavStep(parsed: ParsedArgv | undefined): boolean {
+	if (parsed?.command === undefined) {
+		return false;
+	}
+	return (
+		URL_NAV_COMMANDS.has(parsed.command) ||
+		(parsed.command === "tab" && parsed.subcommand === "new")
+	);
+}
+
 function extractRequestedUrl(
 	command: string | undefined,
 	rawArgs: readonly string[] | undefined,
 	data: unknown,
 ): URL | undefined {
-	if (command === "batch") {
-		const steps = batchResults(data);
-		if (steps === undefined) {
-			return undefined;
-		}
-		let requested: URL | undefined;
-		for (const step of steps) {
-			if (!isRecord(step) || !Array.isArray(step.command)) {
-				continue;
-			}
-			const stepArgs = step.command.filter((item): item is string => typeof item === "string");
-			const stepCmd = stepArgs[0];
-			if (stepCmd === undefined) {
-				continue;
-			}
-			if (URL_NAV_COMMANDS.has(stepCmd)) {
-				requested = extractNavArgUrl(stepCmd, stepArgs);
-			} else if (BATCH_NAVIGATION_COMMANDS.has(stepCmd)) {
-				requested = undefined;
-			}
-		}
-		return requested;
+	if (command !== "batch") {
+		return extractNavArgUrl(command, rawArgs);
 	}
-	return extractNavArgUrl(command, rawArgs);
+	const steps = batchResults(data);
+	if (steps === undefined) {
+		return undefined;
+	}
+	const fallbackStepArgs = extractBatchRawStepArgs(rawArgs);
+	let requested: URL | undefined;
+	for (const step of steps) {
+		if (!isRecord(step)) {
+			continue;
+		}
+		const stepArgs = resolveBatchStepArgs(step, fallbackStepArgs);
+		const parsedStep =
+			stepArgs !== undefined ? parseArgv(stepArgs, { batchItem: true }) : undefined;
+		if (step.success === false) {
+			if (requested === undefined && isUrlNavStep(parsedStep)) {
+				requested = extractNavArgUrl(parsedStep?.command, stepArgs, true);
+			}
+			continue;
+		}
+		if (isUrlNavStep(parsedStep)) {
+			requested = extractNavArgUrl(parsedStep?.command, stepArgs, true);
+		} else if (isNavigatingStep(parsedStep)) {
+			requested = undefined;
+		}
+	}
+	return requested;
 }
 
 interface PageCandidate {
@@ -387,12 +472,23 @@ interface SettledPageStep {
 	readonly urlCarriedOver?: boolean;
 }
 
-function stepCommandName(step: Record<string, unknown>): string | undefined {
-	if (!Array.isArray(step.command)) {
-		return undefined;
+function readNonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function readBatchStepCandidate(
+	step: Record<string, unknown>,
+	parsedStep: ParsedArgv | undefined,
+): PageCandidate | undefined {
+	const candidate = candidateFromObject(step.result) ?? candidateFromObject(step.data);
+	if (candidate !== undefined) {
+		return candidate;
 	}
-	const first: unknown = step.command[0];
-	return typeof first === "string" ? first : undefined;
+	if (parsedStep?.command === "get" && parsedStep.subcommand === "url") {
+		const url = readNonEmptyString(step.result) ?? readNonEmptyString(step.data);
+		return url !== undefined ? { url } : undefined;
+	}
+	return undefined;
 }
 
 function mergeBatchStep(
@@ -411,32 +507,51 @@ function mergeBatchStep(
 	};
 }
 
-function applyBatchStep(current: SettledPageStep, step: Record<string, unknown>): SettledPageStep {
-	const candidate = candidateFromObject(step.result) ?? candidateFromObject(step.data);
-	const cmd = stepCommandName(step);
-	const isNavigation = cmd !== undefined && BATCH_NAVIGATION_COMMANDS.has(cmd);
+function mergeSameUrlStep(
+	current: SettledPageStep,
+	candidate: PageCandidate & { readonly url: string },
+): SettledPageStep {
+	const title = candidate.title ?? current.title;
+	const snapshot = candidate.snapshot ?? current.snapshot;
+	return {
+		url: candidate.url,
+		...(title !== undefined ? { title } : {}),
+		...(snapshot !== undefined ? { snapshot } : {}),
+		...(current.urlCarriedOver === true ? { urlCarriedOver: true } : {}),
+	};
+}
+
+function applyBatchStep(
+	current: SettledPageStep,
+	step: Record<string, unknown>,
+	fallbackStepArgs: readonly (readonly string[])[] | undefined,
+): SettledPageStep {
+	const stepArgs = resolveBatchStepArgs(step, fallbackStepArgs);
+	const parsedStep = stepArgs !== undefined ? parseArgv(stepArgs, { batchItem: true }) : undefined;
+	const candidate = readBatchStepCandidate(step, parsedStep);
+	const isNavigation = isNavigatingStep(parsedStep);
 	if (candidate?.url !== undefined) {
 		if (!isNavigation && candidate.url === current.url) {
-			const title = candidate.title ?? current.title;
-			const snapshot = candidate.snapshot ?? current.snapshot;
-			return {
-				url: candidate.url,
-				...(title !== undefined ? { title } : {}),
-				...(snapshot !== undefined ? { snapshot } : {}),
-				...(current.urlCarriedOver === true ? { urlCarriedOver: true } : {}),
-			};
+			return mergeSameUrlStep(current, { ...candidate, url: candidate.url });
 		}
 		return candidate;
+	}
+	if (isNavigation && step.success === false) {
+		return current;
 	}
 	const base = isNavigation ? {} : current;
 	return mergeBatchStep(base, candidate);
 }
 
-function collectSettledBatchStep(steps: readonly unknown[]): SettledPageStep | undefined {
+function collectSettledBatchStep(
+	steps: readonly unknown[],
+	rawArgs: readonly string[] | undefined,
+): SettledPageStep | undefined {
+	const fallbackStepArgs = extractBatchRawStepArgs(rawArgs);
 	let state: SettledPageStep = {};
 	for (const step of steps) {
 		if (isRecord(step)) {
-			state = applyBatchStep(state, step);
+			state = applyBatchStep(state, step, fallbackStepArgs);
 		}
 	}
 	return state.url === undefined && state.snapshot === undefined ? undefined : state;
@@ -446,10 +561,11 @@ function collectSettledPageStep(
 	command: string | undefined,
 	subcommand: string | undefined,
 	data: unknown,
+	rawArgs: readonly string[] | undefined,
 ): SettledPageStep | undefined {
 	if (command === "batch") {
 		const steps = batchResults(data);
-		return steps === undefined ? undefined : collectSettledBatchStep(steps);
+		return steps === undefined ? undefined : collectSettledBatchStep(steps, rawArgs);
 	}
 	const single = candidateFromObject(data);
 	if (single !== undefined) {
@@ -471,7 +587,14 @@ function shouldInspectCommand(
 	if (command === undefined || !INSPECTED_COMMANDS.has(command)) {
 		return false;
 	}
-	return command !== "get" || subcommand === "url" || subcommand === "title";
+	if (command === "get") {
+		return subcommand === "url" || subcommand === "title";
+	}
+	if (command === "tab") {
+		const action = classifyTabAction(command, subcommand);
+		return action === "new" || action === "switch";
+	}
+	return true;
 }
 
 function makeSignal(url: string | URL | undefined): LoginWallSignal {
@@ -504,7 +627,12 @@ export function detectLoginWall(options: {
 		return undefined;
 	}
 	const requestedUrl = extractRequestedUrl(options.command, options.rawArgs, options.data);
-	const settled = collectSettledPageStep(options.command, options.subcommand, options.data);
+	const settled = collectSettledPageStep(
+		options.command,
+		options.subcommand,
+		options.data,
+		options.rawArgs,
+	);
 	if (settled !== undefined) {
 		const staleCarriedUrlCleared =
 			settled.urlCarriedOver === true &&
@@ -520,10 +648,9 @@ export function detectLoginWall(options: {
 		if (matchesSnapshotLoginWall(settled)) {
 			return makeSignal(requestedUrl ?? settled.url);
 		}
-		return undefined;
 	}
 	return !options.ok && AUTH_ERROR_PATTERN.test(options.text)
-		? makeSignal(requestedUrl)
+		? makeSignal(requestedUrl ?? settled?.url)
 		: undefined;
 }
 
@@ -534,7 +661,20 @@ function quoteSlashProfileArg(profile: string): string {
 	return `"${profile.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
-export function formatLoginWallHint(options: {
+function formatInlineCodeSpan(code: string): string {
+	let maxRun = 0;
+	for (const match of code.matchAll(/`+/gu)) {
+		if (match[0].length > maxRun) {
+			maxRun = match[0].length;
+		}
+	}
+	const fence = "`".repeat(maxRun + 1);
+	const needsPadding =
+		code.startsWith("`") || code.endsWith("`") || (code.startsWith(" ") && code.endsWith(" "));
+	return needsPadding ? `${fence} ${code} ${fence}` : `${fence}${code}${fence}`;
+}
+
+function formatLoginWallHint(options: {
 	readonly surface: LoginHintSurface;
 	readonly url?: string;
 	readonly profile?: string;
@@ -551,7 +691,8 @@ export function formatLoginWallHint(options: {
 		const quoted = quoteSlashProfileArg(trimmedProfile);
 		parts.push(trimmedProfile.startsWith("-") ? `--profile=${quoted}` : `--profile ${quoted}`);
 	}
-	return `[Auth hint: Login wall or auth redirect detected. Use desktop Brave via \`macuse\` if already signed in there, or ask the user to sign in once with \`${parts.join(" ")}\` for the persistent shared profile.]`;
+	const slashCommand = formatInlineCodeSpan(parts.join(" "));
+	return `[Auth hint: Login wall or auth redirect detected. Use desktop Brave via \`macuse\` if already signed in there, or ask the user to sign in once with ${slashCommand} for the persistent shared profile.]`;
 }
 
 export function appendLoginWallHint(

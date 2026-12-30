@@ -8,12 +8,22 @@ import type {
 export type { TabSyncAction, Approval };
 export type TabSyncEvent = TabSyncUpdate | { readonly action: "gone" };
 
-export interface TabSyncUpdate {
+interface TabSyncUpdate {
 	readonly action: TabSyncAction;
 	readonly targetId: string;
 }
 function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+const CONTROL_OR_LINE_BREAK = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
+
+function readApprovalField(value: unknown): string | undefined {
+	if (typeof value !== "string" || CONTROL_OR_LINE_BREAK.test(value)) {
+		return undefined;
+	}
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function readResponseData(response: unknown): Record<string, unknown> | undefined {
@@ -26,8 +36,8 @@ export function readApproval(data: unknown): Approval | undefined {
 	if (!isRecord(data) || data.confirmation_required !== true) {
 		return undefined;
 	}
-	const id = nonEmptyString(data.confirmation_id);
-	const action = nonEmptyString(data.action);
+	const id = readApprovalField(data.confirmation_id);
+	const action = readApprovalField(data.action);
 	if (id === undefined || action === undefined) {
 		throw new Error("Browser returned a confirmation without an ID or action.");
 	}
@@ -46,7 +56,7 @@ export function parseJsonSafe(stdout: string): unknown {
 	}
 }
 
-export interface JsonProcessOutput {
+interface JsonProcessOutput {
 	readonly stdout: string;
 	readonly stdoutSpilled?: boolean;
 }
@@ -206,14 +216,14 @@ function isUnexpectedLocalBrowserData(data: unknown): boolean {
 
 /** Detect stale CDP disconnection errors after a shared browser host restarts. */
 export function isStaleCdpError(output: string): boolean {
-	return /ECONNREFUSED|WebSocket.*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
+	return /ECONNREFUSED|WebSocket[\s\S]*closed|target closed|browser has been closed|Failed to connect to CDP|cannot connect to/iu.test(
 		output,
 	);
 }
 
-export function reportsUnexpectedLaunch(parsed: unknown): boolean {
-	const steps = batchSteps(parsed);
-	if (steps) {
+export function reportsUnexpectedLaunch(parsed: unknown, command?: string): boolean {
+	const steps = command === undefined || command === "batch" ? batchSteps(parsed) : undefined;
+	if (steps !== undefined) {
 		return steps.some(
 			(step) => isRecord(step) && isUnexpectedLocalBrowserData(step.result ?? step.data),
 		);
@@ -230,17 +240,22 @@ export function applyTabSyncUpdates(
 	let targetId = current.targetId;
 	const owned = new Set<string>(current.ownedTargetIds ?? []);
 	for (const update of updates) {
+		if (update.action === "gone") {
+			if (targetId !== undefined && targetId.length > 0) {
+				onGone?.(targetId);
+				owned.delete(targetId);
+				targetId = undefined;
+			}
+			continue;
+		}
+		if (update.targetId.length === 0) {
+			continue;
+		}
 		if (update.action === "new") {
 			targetId = update.targetId;
 			owned.add(update.targetId);
 		} else if (update.action === "switch") {
 			targetId = update.targetId;
-		} else if (update.action === "gone") {
-			if (targetId !== undefined) {
-				onGone?.(targetId);
-				owned.delete(targetId);
-				targetId = undefined;
-			}
 		} else {
 			owned.delete(update.targetId);
 			if (targetId === update.targetId) {
@@ -261,6 +276,7 @@ export function hasTabGoneText(text: string): boolean {
 function tabGoneFailure(result: unknown): boolean {
 	return (
 		isRecord(result) &&
+		result.success !== true &&
 		(result.code === "tab_gone" ||
 			(typeof result.error === "string" && hasTabGoneText(result.error)))
 	);
@@ -308,42 +324,55 @@ function matchesPreDispatchError(text: string): boolean {
 	return PRE_DISPATCH_CDP_ERROR.test(text.trimStart());
 }
 
-function hasOutcomeUnknown(proc: ReplayResult): boolean {
+function hasOutcomeUnknownRecord(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		(value.code === "outcome_unknown" ||
+			(typeof value.error === "string" && /\boutcome_unknown\b/u.test(value.error)))
+	);
+}
+
+function hasOutcomeUnknown(proc: ReplayResult, command?: string): boolean {
 	if (proc.spill?.errorCode === "outcome_unknown") {
 		return true;
 	}
 	const parsed = parseProcessJson(proc);
-	const steps = batchSteps(parsed);
+	const steps = command === undefined || command === "batch" ? batchSteps(parsed) : undefined;
 	if (steps !== undefined) {
-		return steps.some(
-			(step) =>
-				isRecord(step) &&
-				(step.code === "outcome_unknown" ||
-					(typeof step.error === "string" && /\boutcome_unknown\b/u.test(step.error))),
-		);
+		return steps.some(hasOutcomeUnknownRecord);
 	}
-	if (isRecord(parsed) && parsed.code === "outcome_unknown") {
+	if (hasOutcomeUnknownRecord(parsed)) {
 		return true;
 	}
 	return proc.exitCode !== 0 && /\boutcome_unknown\b/u.test(`${proc.stderr}\n${proc.stdout}`);
 }
 
-function isPreDispatchFailure(proc: ReplayResult): boolean {
-	if (proc.exitCode === 0 || proc.spill !== undefined) {
+function matchesPreDispatchRecord(record: unknown): boolean {
+	return (
+		isRecord(record) &&
+		record.success !== true &&
+		typeof record.error === "string" &&
+		matchesPreDispatchError(record.error)
+	);
+}
+
+function isPreDispatchFailure(proc: ReplayResult, command?: string): boolean {
+	if (proc.exitCode === 0 || proc.spill !== undefined || proc.stdoutSpilled === true) {
 		return false;
 	}
 	const parsed = parseProcessJson(proc);
 	if (Array.isArray(parsed)) {
-		const first: unknown = parsed[0];
-		if (!isRecord(first) || first.success === true) {
-			return false;
-		}
-		const error = typeof first.error === "string" ? first.error : "";
-		return matchesPreDispatchError(error);
+		return (
+			command === "batch" &&
+			!unsafeBatchReplay(parsed, parsed) &&
+			matchesPreDispatchRecord(parsed[0])
+		);
 	}
 	if (isRecord(parsed)) {
-		const error = typeof parsed.error === "string" ? parsed.error : "";
-		return matchesPreDispatchError(error);
+		const steps = command === "batch" ? batchSteps(parsed) : undefined;
+		return (
+			!(steps !== undefined && unsafeBatchReplay(steps, parsed)) && matchesPreDispatchRecord(parsed)
+		);
 	}
 	return matchesPreDispatchError(`${proc.stderr}\n${proc.stdout}`);
 }
@@ -365,7 +394,7 @@ function unsafeBatchReplay(raw: unknown, envelope: unknown): boolean {
 }
 
 function canReplayLocal(parsed: ParsedArgv, proc: ReplayResult): boolean {
-	if (hasOutcomeUnknown(proc)) {
+	if (hasOutcomeUnknown(proc, parsed.command)) {
 		return false;
 	}
 	if (reportsTabGone(proc, parsed.command)) {
@@ -373,35 +402,63 @@ function canReplayLocal(parsed: ParsedArgv, proc: ReplayResult): boolean {
 	}
 	if (
 		proc.spill?.unexpectedLocalBrowser === true ||
-		reportsUnexpectedLaunch(parseProcessJson(proc))
+		reportsUnexpectedLaunch(parseProcessJson(proc), parsed.command)
 	) {
 		return parsed.isReadOnly;
 	}
-	if (isPreDispatchFailure(proc)) {
+	if (isPreDispatchFailure(proc, parsed.command)) {
 		return parsed.command !== "batch" || parsed.isReadOnly;
 	}
 	const output = `${proc.stderr}\n${proc.stdout}`;
 	return (
-		parsed.isReadOnly && proc.exitCode !== 0 && (hasTabGoneText(output) || isStaleCdpError(output))
+		parsed.isReadOnly &&
+		!isPartialBatch(proc) &&
+		proc.exitCode !== 0 &&
+		(hasTabGoneText(output) || isStaleCdpError(output))
 	);
 }
 
+function hasBlockedSpillBatch(parsed: ParsedArgv, proc: ReplayResult): boolean {
+	return (
+		proc.spill?.partialBatch === true ||
+		(proc.stdoutSpilled === true && parsed.command === "batch" && proc.spill === undefined)
+	);
+}
+
+function hasSpilledTabGone(proc: ReplayResult): boolean {
+	return proc.spill?.tabGone === true || proc.spill?.errorCode === "tab_gone";
+}
+
+function replayFallbackText(envelope: unknown, proc: ReplayResult): string {
+	return envelope === undefined && proc.stdoutSpilled !== true
+		? [proc.stdout, proc.stderr].filter(Boolean).join("\n")
+		: proc.stderr;
+}
+
 function canReplayRead(parsed: ParsedArgv, proc: ReplayResult): boolean {
+	if (hasOutcomeUnknown(proc, parsed.command)) {
+		return false;
+	}
 	const envelope = parseProcessJson(proc);
 	const steps = parsed.command === "batch" ? batchSteps(envelope) : undefined;
 	const raw = steps ?? envelope;
-	const output = [proc.stdout, proc.stderr].filter(Boolean).join("\n");
-	if (/\boutcome_unknown\b/u.test(output)) {
-		return false;
-	}
-	if (reportsUnexpectedLaunch(raw)) {
+	if (
+		proc.spill?.unexpectedLocalBrowser === true ||
+		reportsUnexpectedLaunch(envelope, parsed.command)
+	) {
 		return true;
 	}
-	if (unsafeBatchReplay(raw, envelope) || (proc.exitCode === 0 && !failedEnvelope(envelope, raw))) {
+	if (hasBlockedSpillBatch(parsed, proc) || unsafeBatchReplay(raw, envelope)) {
+		return false;
+	}
+	if (hasSpilledTabGone(proc)) {
+		return true;
+	}
+	if (proc.exitCode === 0 && !failedEnvelope(envelope, raw)) {
 		return false;
 	}
 	return (
-		stale(envelope, envelope === undefined ? output : proc.stderr) ||
+		stale(envelope, replayFallbackText(envelope, proc)) ||
 		(raw !== envelope && stale(raw, proc.stderr))
 	);
 }

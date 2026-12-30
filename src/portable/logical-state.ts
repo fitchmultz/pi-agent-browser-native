@@ -1,4 +1,5 @@
 import { VALID_BROWSER_MODES } from "./config-keys.js";
+import { isRecord } from "./schemas.js";
 
 export const LOGICAL_STATE_VERSION = 1;
 export const LOGICAL_STATE_CUSTOM_TYPE = "pi-agent-browser:state";
@@ -108,6 +109,13 @@ const FORBIDDEN_EPHEMERAL_KEYS = new Set<string>([
 	"targetId",
 	"ownedTargetIds",
 	"credentials",
+	"endpoint",
+	"configPath",
+	"rootTargetId",
+	"daemonStamp",
+	"ownerInstanceId",
+	"profileKey",
+	"hostSession",
 ]);
 
 function readOptionalNonEmptyString(value: unknown): string | undefined {
@@ -136,10 +144,10 @@ function hasForbiddenKey(raw: object): boolean {
 }
 
 function asPlainObject(raw: unknown): Record<string, unknown> | undefined {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw) || hasForbiddenKey(raw)) {
+	if (!isRecord(raw) || hasForbiddenKey(raw)) {
 		return undefined;
 	}
-	return { ...raw };
+	return raw;
 }
 
 function parseOptionalStringField(
@@ -309,6 +317,10 @@ function parseOptionalScalars(
 			fields[key] = parsed.value;
 		}
 	}
+	if (fields.profileOverride === undefined) {
+		delete fields.profileOverrideNamespace;
+		delete fields.profileOverrideInventory;
+	}
 	if (record.pendingCleanup === true) {
 		fields.pendingCleanup = true;
 	}
@@ -408,6 +420,58 @@ function resolveProfileOverrideFields(
 	};
 }
 
+function canonicalizeTabMarker(marker: LogicalTabMarkerState): LogicalTabMarkerState | undefined {
+	const sessionName = readOptionalNonEmptyString(marker.sessionName);
+	if (sessionName === undefined || !Number.isSafeInteger(marker.tabCount) || marker.tabCount < 0) {
+		return undefined;
+	}
+	if (marker.tabAction !== undefined && !VALID_TAB_ACTIONS.has(marker.tabAction)) {
+		return undefined;
+	}
+	return {
+		sessionName,
+		hasAttachedTab: marker.hasAttachedTab,
+		tabCount: marker.tabCount,
+		...(marker.tabAction !== undefined ? { tabAction: marker.tabAction } : {}),
+	};
+}
+
+function canonicalizeApproval(approval: LogicalApprovalState): LogicalApprovalState | undefined {
+	const id = readOptionalNonEmptyString(approval.id);
+	const action = readOptionalNonEmptyString(approval.action);
+	if (id === undefined || action === undefined) {
+		return undefined;
+	}
+	if (approval.tabAction !== undefined && !VALID_TAB_ACTIONS.has(approval.tabAction)) {
+		return undefined;
+	}
+	const machineId = readOptionalNonEmptyString(approval.machineId);
+	const sessionName = readOptionalNonEmptyString(approval.sessionName);
+	return {
+		id,
+		action,
+		...(approval.tabAction !== undefined ? { tabAction: approval.tabAction } : {}),
+		...(machineId !== undefined ? { machineId } : {}),
+		...(sessionName !== undefined ? { sessionName } : {}),
+	};
+}
+
+function resolveUpdatedTabMarker(
+	updateValue: LogicalTabMarkerState | null | undefined,
+	currentValue: LogicalTabMarkerState | undefined,
+): LogicalTabMarkerState | undefined {
+	const value = resolveUpdatedOptional(updateValue, currentValue);
+	return value === undefined ? undefined : canonicalizeTabMarker(value);
+}
+
+function resolveUpdatedApproval(
+	updateValue: LogicalApprovalState | null | undefined,
+	currentValue: LogicalApprovalState | undefined,
+): LogicalApprovalState | undefined {
+	const value = resolveUpdatedOptional(updateValue, currentValue);
+	return value === undefined ? undefined : canonicalizeApproval(value);
+}
+
 export function reduceLogicalState(
 	current: AgentBrowserLogicalState,
 	update: LogicalStateUpdate,
@@ -421,8 +485,8 @@ export function reduceLogicalState(
 		update.expiredApprovalId,
 		current.expiredApprovalId,
 	);
-	const nextTabMarker = resolveUpdatedOptional(update.tabMarker, current.tabMarker);
-	const nextApproval = resolveUpdatedOptional(update.approval, current.approval);
+	const nextTabMarker = resolveUpdatedTabMarker(update.tabMarker, current.tabMarker);
+	const nextApproval = resolveUpdatedApproval(update.approval, current.approval);
 	const nextSurfaceGating = resolveUpdatedOptional(update.surfaceGating, current.surfaceGating);
 	const nextPendingCleanup = resolveUpdatedOptional(update.pendingCleanup, current.pendingCleanup);
 	const nextMachineId = resolveUpdatedOptionalString(update.lastMachineId, current.lastMachineId);
@@ -543,7 +607,7 @@ export function isCrossMachineMove(
 ): boolean {
 	const previous = state?.lastMachineId;
 	const current = readOptionalNonEmptyString(currentMachineId);
-	return previous !== undefined && current !== undefined && previous !== current;
+	return previous !== undefined && (current === undefined || previous !== current);
 }
 
 /**
@@ -558,29 +622,24 @@ export function isLogicalApprovalEligibleForMachine(
 		return false;
 	}
 	const current = readOptionalNonEmptyString(currentMachineId);
-	if (approval.machineId === undefined || current === undefined) {
-		return true;
+	if (current === undefined) {
+		return approval.machineId === undefined;
 	}
-	return approval.machineId === current;
+	return approval.machineId === undefined || approval.machineId === current;
 }
 
 export function extractLatestLogicalStateFromEntries(
 	entries: readonly unknown[],
 ): AgentBrowserLogicalState | undefined {
-	let latest: AgentBrowserLogicalState | undefined;
-	for (const entry of entries) {
-		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (!isRecord(entry)) {
 			continue;
 		}
-		const type: unknown = Reflect.get(entry, "type");
-		const customType: unknown = Reflect.get(entry, "customType");
-		if (type !== "custom" || customType !== LOGICAL_STATE_CUSTOM_TYPE) {
+		if (entry.type !== "custom" || entry.customType !== LOGICAL_STATE_CUSTOM_TYPE) {
 			continue;
 		}
-		const parsed = parseLogicalState(Reflect.get(entry, "data"));
-		if (parsed !== undefined) {
-			latest = parsed;
-		}
+		return parseLogicalState(entry.data);
 	}
-	return latest;
+	return undefined;
 }
