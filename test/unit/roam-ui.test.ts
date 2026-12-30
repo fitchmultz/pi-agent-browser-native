@@ -627,6 +627,7 @@ await test("profile drafts preserve raw typing, clear stale owners/trimmed match
 		owner,
 		value: "Work",
 		base: "Work",
+		fromPending: true,
 	});
 	assert.equal(ui.visibleProfileValue(undefined, owner, "Work"), "Work");
 
@@ -642,6 +643,14 @@ await test("profile drafts preserve raw typing, clear stale owners/trimmed match
 	const trailingDraft = ui.editProfileDraft(owner, "Work ", "Work", false);
 	assert.equal(ui.staleProfileDraft(trailingDraft, owner, "Home", false), true);
 	assert.equal(ui.staleProfileDraft(paddedDraft, owner, "Home", false), false);
+
+	// Work -> save Home -> type Work while pending -> Home settles and reaches held.data:
+	// preserve the user's newer edit back to Work instead of discarding it as a stale base draft.
+	const revertedWhileSaving = ui.editProfileDraft(owner, "Work", "Work", true);
+	const afterHomeSaved = ui.settleProfileDraft(revertedWhileSaving, owner, true, "Home", "Home");
+	assert.equal(afterHomeSaved, revertedWhileSaving);
+	assert.equal(ui.staleProfileDraft(afterHomeSaved, owner, "Home", false), false);
+	assert.equal(ui.visibleProfileValue(afterHomeSaved, owner, "Home"), "Work");
 
 	const legacy = { ...DEFAULTS, disabled: [], searchProvider: "off" as const };
 	assert.equal(webSearchEnabled(legacy), false);

@@ -61,7 +61,12 @@ type ProfileEditor = {
 };
 
 type ProfileDraft =
-	| { readonly owner: object; readonly value: string; readonly base: string }
+	| {
+			readonly owner: object;
+			readonly value: string;
+			readonly base: string;
+			readonly fromPending?: true;
+	  }
 	| undefined;
 
 export function visibleProfileValue(
@@ -78,9 +83,15 @@ export function editProfileDraft(
 	sharedProfile: string,
 	pending: boolean,
 ): ProfileDraft {
-	return !pending && next === sharedProfile
-		? undefined
-		: { owner, value: next, base: sharedProfile };
+	if (!pending && next === sharedProfile) {
+		return undefined;
+	}
+	return {
+		owner,
+		value: next,
+		base: sharedProfile,
+		...(pending ? { fromPending: true } : {}),
+	};
 }
 
 export function settleProfileDraft(
@@ -113,11 +124,11 @@ export function staleProfileDraft(
 	if (draft.owner !== owner) {
 		return true;
 	}
-	return (
-		!pending &&
-		draft.base !== sharedProfile &&
-		(profileName(draft.value) === sharedProfile || profileName(draft.value) === draft.base)
-	);
+	if (pending || draft.base === sharedProfile) {
+		return false;
+	}
+	const trimmed = profileName(draft.value);
+	return trimmed === sharedProfile || (draft.fromPending !== true && trimmed === draft.base);
 }
 
 export function BrowserMake({ overrides, ...props }: Make): ReactNode {
