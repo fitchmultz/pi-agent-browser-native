@@ -375,7 +375,9 @@ function classifyOwnedRootMarker(options: {
 	}
 	if (
 		record.owners.length === 0 ||
-		record.sharedClaims?.some((entry) => isSharedHandoff(entry, options.sessionId)) === true
+		record.sharedClaims?.some((entry) =>
+			isSharedHandoff(entry, options.sessionId, options.env, options.location),
+		) === true
 	) {
 		return { kind: "match", session: recordSession };
 	}

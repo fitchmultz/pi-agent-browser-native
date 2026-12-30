@@ -11,6 +11,11 @@ import {
 	runWithProcessIdentityPassAsync,
 } from "./process-identity.js";
 import { withSessionLock } from "./profile-lock.js";
+import {
+	clearRetiredHandoffsForIds,
+	isRetiredHandoff,
+	recordRetiredHandoff,
+} from "./retired-handoffs.js";
 import { listTabMarkerFiles, removeClosedSession } from "./shared-reap.js";
 import {
 	closeSucceeded,
@@ -135,6 +140,7 @@ interface LeaseOwner {
 	readonly runtime: Runtime;
 	readonly ownerPid: number;
 	readonly sessionId: string;
+	readonly env: NodeJS.ProcessEnv;
 }
 
 interface TrackingRequest extends LeaseOwner {
@@ -171,21 +177,9 @@ function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
 	);
 }
 
-const retiredHandoffInstances = new Set<string>();
-
-function markRetiredHandoff(instanceId: string): void {
-	if (retiredHandoffInstances.size >= 1024) {
-		const oldest = retiredHandoffInstances.values().next().value;
-		if (oldest !== undefined) {
-			retiredHandoffInstances.delete(oldest);
-		}
-	}
-	retiredHandoffInstances.add(instanceId);
-}
-
-function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {
+function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner, path: string): boolean {
 	return (
-		(lease.handoff === true || retiredHandoffInstances.has(lease.id)) &&
+		(lease.handoff === true || isRetiredHandoff(lease.id, path, owner.sessionId, owner.env)) &&
 		isLocalMachine(lease) &&
 		lease.sessionId === owner.sessionId
 	);
@@ -195,18 +189,22 @@ function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {
 function leaseOwner(
 	leases: readonly ManagedLease[],
 	owner: LeaseOwner,
+	path: string,
 ): (lease: ManagedLease) => boolean {
 	const own = (lease: ManagedLease) =>
 		lease.id === owner.runtime.instance && sameSession(lease, owner);
-	return leases.some(own) ? own : (lease) => isSessionHandoff(lease, owner);
+	return leases.some(own) ? own : (lease) => isSessionHandoff(lease, owner, path);
 }
 
 function registerLease(request: TrackingRequest, path: string): void {
 	const { runtime, ownerPid, sessionName, inventory, root } = request;
 	const current = readSessionMarker(path);
 	const leases = liveLeases(current);
-	const own = leaseOwner(leases, request);
+	const own = leaseOwner(leases, request, path);
 	const others = leases.filter((lease) => !own(lease));
+	const replacedIds = leases
+		.filter((lease) => own(lease) && lease.id !== runtime.instance)
+		.map((lease) => lease.id);
 	const creationTime = readProcessCreationTimeSync(ownerPid);
 	const { ownerCreationTimes, ...currentBase } = current ?? {
 		daemonOnly: true as const,
@@ -242,6 +240,7 @@ function registerLease(request: TrackingRequest, path: string): void {
 			ownerPid,
 		),
 	);
+	clearRetiredHandoffsForIds(replacedIds, path, request.env);
 }
 
 function finishClose(request: TrackingRequest, path: string, session: ManagedSession): void {
@@ -379,43 +378,60 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 	// The retiring worker no longer has authority over its published handoff.
 	if (
 		record.leases?.some(
-			(lease) => lease.id === runtime.instance && isSessionHandoff(lease, options),
+			(lease) => lease.id === runtime.instance && isSessionHandoff(lease, options, path),
 		) === true
 	) {
 		forget(runtime, path);
 		return;
 	}
 	type ReleasePlan =
-		| { readonly kind: "keep"; readonly record: SharedSessionRecord }
-		| { readonly kind: "others"; readonly record: SharedSessionRecord }
-		| { readonly kind: "close"; readonly handoffRecord: SharedSessionRecord };
+		| {
+				readonly kind: "keep";
+				readonly record: SharedSessionRecord;
+				readonly retiredIds: readonly string[];
+		  }
+		| {
+				readonly kind: "others";
+				readonly record: SharedSessionRecord;
+				readonly retiredIds: readonly string[];
+		  }
+		| {
+				readonly kind: "close";
+				readonly handoffRecord: SharedSessionRecord;
+				readonly retiredIds: readonly string[];
+		  };
 	const plan = await runWithProcessIdentityPassAsync(
 		collectSharedRecordPids(record, [options.ownerPid]),
 		(): ReleasePlan => {
 			const leases = liveLeases(record);
-			const own = leaseOwner(leases, options);
+			const own = leaseOwner(leases, options, path);
+			const retiredIds = leases
+				.filter((entry) => own(entry) && entry.id !== runtime.instance)
+				.map((entry) => entry.id);
 			const handoffRecord = withLeases(
 				record,
 				leases.map((entry) => (own(entry) ? { ...entry, handoff: true } : entry)),
 				options.ownerPid,
 			);
 			if (keepSession(record, event)) {
-				return { kind: "keep", record: handoffRecord };
+				return { kind: "keep", record: handoffRecord, retiredIds };
 			}
 			const others = leases.filter((entry) => !own(entry));
 			if (others.length > 0 || (record.fresh === undefined && hasSharedState(record))) {
-				return { kind: "others", record: withLeases(record, others, options.ownerPid) };
+				return { kind: "others", record: withLeases(record, others, options.ownerPid), retiredIds };
 			}
-			return { kind: "close", handoffRecord };
+			return { kind: "close", handoffRecord, retiredIds };
 		},
 		env,
 	);
 	if (plan.kind === "keep") {
 		writeSessionMarker(path, plan.record);
+		clearRetiredHandoffsForIds(plan.retiredIds, path, env);
 		return;
 	}
 	if (plan.kind === "others") {
 		writeSessionMarker(path, plan.record);
+		clearRetiredHandoffsForIds(plan.retiredIds, path, env);
 		forget(runtime, path);
 		return;
 	}
@@ -428,6 +444,7 @@ async function releaseLocked(path: string, options: Shutdown): Promise<void> {
 		throw error;
 	}
 	removeClosedSession(path, record);
+	clearRetiredHandoffsForIds(plan.retiredIds, path, env);
 	forget(runtime, path);
 }
 
@@ -439,21 +456,30 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 		const record = readSessionMarker(path);
 		if (
 			record?.managedRoot === managedRoot &&
-			record.leases?.some((entry) => isSessionHandoff(entry, options)) === true
+			record.leases?.some((entry) => isSessionHandoff(entry, options, path)) === true
 		) {
 			paths.add(path);
 		}
 	}
+	const pathList = [...paths];
 	const results = await Promise.allSettled(
-		[...paths].map((path) =>
+		pathList.map((path) =>
 			withSessionLock(`${path}.lock`, () => releaseLocked(path, options), options.signal),
 		),
 	);
-	if (
-		keepsRootAttachment(options.event) &&
-		results.some((result) => result.status === "rejected")
-	) {
-		markRetiredHandoff(runtime.instance);
+	if (keepsRootAttachment(options.event)) {
+		for (const [index, result] of results.entries()) {
+			const failedPath = pathList[index];
+			if (result.status === "rejected" && failedPath !== undefined) {
+				recordRetiredHandoff({
+					instanceId: runtime.instance,
+					markerPath: failedPath,
+					sessionId: options.sessionId,
+					ownerPid: options.ownerPid,
+					env,
+				});
+			}
+		}
 	}
 	return results.flatMap((result) =>
 		result.status === "rejected"

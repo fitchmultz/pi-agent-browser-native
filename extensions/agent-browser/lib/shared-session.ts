@@ -6,6 +6,14 @@ import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import { withSessionLock, withTabProfileLock } from "./profile-lock.js";
+import {
+	clearRetiredHandoffsForIds,
+	isClaimHandoff,
+	isSharedHandoff,
+	retiredClaimScope,
+	type RetiredClaimScope,
+} from "./retired-handoffs.js";
+export { isSharedHandoff };
 import type { RunProcessResult } from "./process.js";
 import {
 	getLocalMachineId,
@@ -293,34 +301,18 @@ export function ownership(
 	};
 }
 
-const retiredSharedHandoffs = new Set<string>();
-
-export function markRetiredSharedHandoff(instanceId: string): void {
-	if (retiredSharedHandoffs.size >= 1024) {
-		const oldest = retiredSharedHandoffs.values().next().value;
-		if (oldest !== undefined) {
-			retiredSharedHandoffs.delete(oldest);
-		}
-	}
-	retiredSharedHandoffs.add(instanceId);
-}
-
-function isClaimHandoff(claim: SharedClaim): boolean {
-	return (
-		claim.handoff === true ||
-		(claim.instanceId !== undefined && retiredSharedHandoffs.has(claim.instanceId))
-	);
-}
-
 /** Drop a retiring PID only once its last claim has transferred. Unstamped
  * legacy owners still release through the ordinary PID-based path. */
 function remainingSharedOwners(
 	record: SharedSessionRecord | undefined,
 	claims: readonly SharedClaim[] | undefined,
 	releasing?: number,
+	scope: RetiredClaimScope = { env: process.env },
 ): number[] {
 	const retiring = new Set(
-		record?.sharedClaims?.filter((c) => isClaimHandoff(c) && isLocalMachine(c)).map((c) => c.pid),
+		record?.sharedClaims
+			?.filter((c) => isClaimHandoff(c, scope) && isLocalMachine(c))
+			.map((c) => c.pid),
 	);
 	if (releasing !== undefined) {
 		retiring.add(releasing);
@@ -335,8 +327,11 @@ export function claimSharedOwner(
 	pid: number,
 	sessionId?: string,
 	instanceId?: string,
+	env: NodeJS.ProcessEnv = process.env,
+	location?: string,
 ): Ownership {
 	return runWithProcessIdentityPass(() => {
+		const scope = retiredClaimScope(env, location);
 		const creationTime = readProcessCreationTimeSync(pid);
 		const sourceRecord = withoutOwnerPidCreationTimesWhenUnreadable(
 			isLocalMachine(record) ? record : undefined,
@@ -347,20 +342,22 @@ export function claimSharedOwner(
 			creationTime === undefined || sourceRecord === undefined
 				? sourceRecord
 				: withOwnerPidCreationTime(sourceRecord, pid, creationTime);
-		const claims = verifiedRecord?.sharedClaims ?? [];
 		const active = updatedClaims(
-			claims,
+			verifiedRecord?.sharedClaims ?? [],
 			pid,
 			sessionId,
 			creationTime,
 			verifiedRecord?.ownerCreationTimes,
 			instanceId,
+			scope,
 		);
 		const creationTimes =
 			creationTime === undefined
 				? verifiedRecord?.ownerCreationTimes
 				: { ...verifiedRecord?.ownerCreationTimes, [String(pid)]: creationTime };
-		const sharedOwners = [...new Set([...remainingSharedOwners(verifiedRecord, active), pid])];
+		const sharedOwners = [
+			...new Set([...remainingSharedOwners(verifiedRecord, active, undefined, scope), pid]),
+		];
 		const result = ownership(
 			sharedOwners,
 			liveLeases(verifiedRecord),
@@ -378,16 +375,13 @@ export async function claimSharedOwnerWithPrefetch(
 	sessionId: string | undefined,
 	env: NodeJS.ProcessEnv,
 	instanceId?: string,
+	location?: string,
 ): Promise<Ownership> {
 	return runWithProcessIdentityPassAsync(
 		collectSharedRecordPids(record, [pid]),
-		() => claimSharedOwner(record, pid, sessionId, instanceId),
+		() => claimSharedOwner(record, pid, sessionId, instanceId, env, location),
 		env,
 	);
-}
-
-export function isSharedHandoff(claim: SharedClaim, sessionId: string | undefined): boolean {
-	return isClaimHandoff(claim) && claim.sessionId === sessionId && isLocalMachine(claim);
 }
 
 function selectedClaim(
@@ -395,14 +389,16 @@ function selectedClaim(
 	pid: number,
 	sessionId: string | undefined,
 	instanceId: string | undefined,
+	scope: RetiredClaimScope,
 ) {
 	const matches = (claim: SharedClaim) =>
 		claim.pid === pid && (sessionId === undefined || claim.sessionId === sessionId);
-	const active = (c: SharedClaim) => matches(c) && c.instanceId !== undefined && !isClaimHandoff(c);
+	const active = (c: SharedClaim) =>
+		matches(c) && c.instanceId !== undefined && !isClaimHandoff(c, scope);
 	const own = claims.some((c) => active(c) && c.instanceId === instanceId);
 	const sibling = claims.some((c) => active(c) && c.instanceId !== instanceId);
 	return (claim: SharedClaim) =>
-		(!own && isSharedHandoff(claim, sessionId)) ||
+		(!own && isSharedHandoff(claim, sessionId, scope.env, scope.location)) ||
 		(matches(claim) &&
 			(instanceId === undefined ||
 				claim.instanceId === instanceId ||
@@ -416,6 +412,7 @@ function updatedClaims(
 	creationTime: string | undefined,
 	ownerCreationTimes: Readonly<Record<string, string>> | undefined,
 	instanceId: string | undefined,
+	scope: RetiredClaimScope,
 ): readonly SharedClaim[] {
 	const valid =
 		filterClaimsByOwnerCreationTimes(claims, ownerCreationTimes, readProcessCreationTimeSync) ?? [];
@@ -435,7 +432,7 @@ function updatedClaims(
 	) {
 		return compatible;
 	}
-	const own = selectedClaim(compatible, pid, sessionId, instanceId);
+	const own = selectedClaim(compatible, pid, sessionId, instanceId, scope);
 	return [
 		...compatible.filter((c) => !own(c)),
 		{
@@ -480,6 +477,7 @@ export function releaseSharedOwner(
 	ownerPid: number,
 	sessionId: string | undefined,
 	instanceId?: string,
+	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
 	// A managed-only daemon can share the root name but has no shared claim to release.
 	if (
@@ -500,13 +498,16 @@ export function releaseSharedOwner(
 			sourceRecord.ownerCreationTimes,
 			readProcessCreationTimeSync,
 		);
-		const own = selectedClaim(valid ?? [], ownerPid, sessionId, instanceId);
+		const scope = retiredClaimScope(env, location);
+		const own = selectedClaim(valid ?? [], ownerPid, sessionId, instanceId, scope);
 		const claims = valid?.filter(
 			(entry) =>
 				!own(entry) ||
-				(isClaimHandoff(entry) && instanceId !== undefined && entry.instanceId === instanceId),
+				(isClaimHandoff(entry, scope) &&
+					instanceId !== undefined &&
+					entry.instanceId === instanceId),
 		);
-		const sharedOwners = remainingSharedOwners(sourceRecord, claims, ownerPid);
+		const sharedOwners = remainingSharedOwners(sourceRecord, claims, ownerPid, scope);
 		const next = ownership(
 			sharedOwners,
 			liveLeases(sourceRecord),
@@ -515,6 +516,11 @@ export function releaseSharedOwner(
 			sourceRecord.ownerCreationTimes,
 		);
 		writeSessionMarker(location, { ...omitOwnerCreationTimesRecord(sourceRecord), ...next });
+		clearRetiredHandoffsForIds(
+			(valid ?? []).flatMap((e) => (own(e) && e.instanceId !== instanceId ? [e.instanceId] : [])),
+			location,
+			env,
+		);
 		return next.owners.length === 0;
 	});
 }
@@ -529,7 +535,7 @@ export async function releaseSharedOwnerWithPrefetch(
 ): Promise<boolean> {
 	return runWithProcessIdentityPassAsync(
 		collectSharedRecordPids(record, [ownerPid]),
-		() => releaseSharedOwner(location, record, ownerPid, sessionId, instanceId),
+		() => releaseSharedOwner(location, record, ownerPid, sessionId, instanceId, env),
 		env,
 	);
 }

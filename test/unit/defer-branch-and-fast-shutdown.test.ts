@@ -33,6 +33,7 @@ import {
 	runManaged,
 	shutdownManaged,
 } from "../../extensions/agent-browser/lib/managed-sessions.js";
+import { closeSharedAttachedSession } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import {
 	daemonInventory,
@@ -1062,6 +1063,157 @@ setTimeout(() => process.exit(0), 10_000);
 				existsSync(sharedMarker),
 				false,
 				"healthy shared marker must still be released even after managed phase timeout",
+			);
+		},
+	);
+
+	nodeIt(
+		"recovers contended reload/handoff managed and shared markers in a fresh replacement Node process sharing the live owner PID",
+		async (t) => {
+			const dir = createTempDir("piab-cross-process-handoff-");
+			const tracker = createSharedFixtureTracker();
+			t.after(tracker.cleanup);
+			const cdp = await tracker.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing-config.json"),
+			});
+			const sessionId = "cross-process-handoff-session";
+			const rootName = buildRootSessionName(sessionId);
+			const inv = daemonInventory(dir, env);
+			const freshName = "pi-fresh-feedface-11223344";
+			const managedMarker = scopedMarkerPath(freshName, inv, env);
+			const sharedMarker = sessionPath(rootName, dir, env);
+			const retiredDir = join(dir, ".pi-retired-handoffs");
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+
+			// 1. Worker 1 acquires a managed fresh lease and a shared root claim under the live launcher PID.
+			const worker1 = initRuntime({});
+			await runManaged(
+				{
+					runtime: worker1,
+					ownerPid: process.pid,
+					sessionId,
+					inventory: inv,
+					sessionName: freshName,
+					freshKey: "fresh-cross-proc",
+					isClose: false,
+					root: sessionId,
+					env,
+				},
+				async () => ({
+					proc: { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false },
+				}),
+			);
+			writeSessionMarker(sharedMarker, {
+				sessionName: rootName,
+				port: cdp.port,
+				browserId: "/devtools/browser/fixture",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				sharedClaims: [{ pid: process.pid, sessionId, instanceId: worker1.instance }],
+				targetId: "T2",
+				ownedTargetIds: ["T2"],
+			});
+
+			// 2. Both locks are held when Worker 1 attempts handoff shutdown, so neither marker gets handoff:true.
+			const managedLock = `${managedMarker}.lock`;
+			const sharedLock = `${sharedMarker}.lock`;
+			mkdirSync(managedLock, { recursive: true });
+			writeFileSync(join(managedLock, "owner-held"), `${process.pid}\n`);
+			mkdirSync(sharedLock, { recursive: true });
+			writeFileSync(join(sharedLock, "owner-held"), `${process.pid}\n`);
+
+			const managedFailures = await shutdownManaged({
+				runtime: worker1,
+				cwd: dir,
+				env,
+				ownerPid: process.pid,
+				sessionId,
+				root: sessionId,
+				event: { type: "session_shutdown", reason: "quit", disposition: "handoff" },
+				signal: AbortSignal.timeout(50),
+			});
+			assert.equal(managedFailures.length, 1);
+			await assert.rejects(
+				closeSharedAttachedSession({
+					instanceId: worker1.instance,
+					handoff: true,
+					sessionId,
+					sessionName: rootName,
+					ownerPid: process.pid,
+					cwd: dir,
+					env,
+					signal: AbortSignal.timeout(50),
+				}),
+			);
+
+			// Neither marker on disk has handoff:true, but lock-free retirement files were published.
+			assert.equal(readSessionMarker(managedMarker)?.leases?.[0]?.handoff, undefined);
+			assert.equal(readSessionMarker(sharedMarker)?.sharedClaims?.[0]?.handoff, undefined);
+			assert.equal(existsSync(retiredDir), true);
+			assert.equal(readdirSync(retiredDir).length, 2);
+
+			// Release locks before spawning the replacement worker in a fresh Node process.
+			rmSync(managedLock, { recursive: true, force: true });
+			rmSync(sharedLock, { recursive: true, force: true });
+
+			// 3. Fresh Node process (empty module-local state) sharing the SAME live owner PID quits.
+			const replacementScript = `
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "./extensions/agent-browser/index.ts";
+const shutdownHandlers = [];
+const pi = {
+	registerTool() {},
+	registerCommand() {},
+	events: createEventBus(),
+	on(event, handler) {
+		if (event === "session_shutdown") shutdownHandlers.push(handler);
+		return () => {};
+	},
+};
+agentBrowserExtension(pi, { env: process.env });
+await shutdownHandlers[0](
+	{ type: "session_shutdown", reason: "quit", disposition: "release" },
+	{
+		cwd: ${JSON.stringify(dir)},
+		hasUI: false,
+		isProjectTrusted: () => false,
+		ui: { notify() {} },
+		sessionManager: {
+			getSessionId: () => ${JSON.stringify(sessionId)},
+			getBranch: () => [],
+		},
+		managedHost: {
+			owner: { pid: ${process.pid} },
+			ready: Promise.resolve(true),
+		},
+	},
+);
+`;
+			await execFileAsync(
+				process.execPath,
+				["--import", "tsx", "--input-type=module", "-e", replacementScript],
+				{ env, timeout: 10_000 },
+			);
+
+			assert.equal(
+				existsSync(managedMarker),
+				false,
+				"fresh replacement process must release managed marker via disk retirement record",
+			);
+			assert.equal(
+				existsSync(sharedMarker),
+				false,
+				"fresh replacement process must release shared marker via disk retirement record",
+			);
+			assert.deepEqual(cdp.closedTargets, ["T2"]);
+			assert.equal(
+				existsSync(retiredDir),
+				false,
+				"retirement markers and empty directory must be cleaned up after release",
 			);
 		},
 	);

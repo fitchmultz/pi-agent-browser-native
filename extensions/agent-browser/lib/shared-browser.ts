@@ -32,6 +32,7 @@ import {
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
 import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
+import { clearRetiredHandoffsForIds, recordRetiredHandoff } from "./retired-handoffs.js";
 import {
 	CLOSED,
 	type CloseResult,
@@ -51,7 +52,6 @@ import {
 import {
 	type AttachmentAttempt,
 	handoffSharedOwner,
-	markRetiredSharedHandoff,
 	claimSharedOwnerWithPrefetch,
 	daemonInventory,
 	sessionPath,
@@ -329,6 +329,7 @@ export async function withSharedSessionOwner<T>(
 				options.sessionId,
 				env,
 				options.instanceId,
+				path,
 			);
 			const provenance = {
 				...daemonInventory(cwd, env),
@@ -348,6 +349,13 @@ export async function withSharedSessionOwner<T>(
 				? { ...baseRecord, attachingProfileDir: targetProfileDir }
 				: baseRecord;
 			refreshOwnersMarkerIfNeeded(path, prev, record);
+			if (prev?.sharedClaims !== undefined) {
+				const retained = new Set(record.sharedClaims?.map((claim) => claim.instanceId));
+				const adoptedIds = prev.sharedClaims
+					.map((claim) => claim.instanceId)
+					.filter((id) => id !== undefined && !retained.has(id));
+				clearRetiredHandoffsForIds(adoptedIds, path, env);
+			}
 			try {
 				const state = { path, record, expired };
 				if (options.reserveProfileHost === true && attached) {
@@ -574,7 +582,14 @@ async function attachLocked(
 	options.signal?.throwIfAborted();
 	const record = readSessionMarker(path);
 	const ownerPid = options.ownerPid ?? process.pid;
-	const ownerState = await claimSharedOwnerWithPrefetch(record, ownerPid, undefined, env);
+	const ownerState = await claimSharedOwnerWithPrefetch(
+		record,
+		ownerPid,
+		undefined,
+		env,
+		undefined,
+		path,
+	);
 	const prev = record?.port !== undefined ? record : undefined;
 	const sameHost = isSameHost(prev, host);
 	const forceReattach = options.forceReattach === true;
@@ -812,8 +827,18 @@ export async function closeSharedAttachedSession(options: {
 				signal: options.signal,
 			});
 		} catch (error) {
-			if (options.handoff === true && options.instanceId !== undefined) {
-				markRetiredSharedHandoff(options.instanceId);
+			if (
+				options.handoff === true &&
+				options.instanceId !== undefined &&
+				options.sessionId !== undefined
+			) {
+				recordRetiredHandoff({
+					instanceId: options.instanceId,
+					markerPath: location,
+					sessionId: options.sessionId,
+					ownerPid: ownerPid ?? process.pid,
+					env,
+				});
 			}
 			throw error;
 		}

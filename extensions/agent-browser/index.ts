@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -23,6 +23,7 @@ import {
 	type WebSearchConfig,
 } from "./lib/config-layers.js";
 import type { BrowserToolRuntime } from "./lib/managed-sessions.js";
+import { retiredMarkerPathsForSession } from "./lib/retired-handoffs.js";
 import {
 	buildRootSessionName,
 	managedHostReady,
@@ -230,8 +231,22 @@ function markerReferencesRoot(filePath: string, rootSessionName: string): boolea
 	}
 }
 
+function isCandidateTabMarker(
+	entry: string,
+	filePath: string,
+	rootSessionName: string,
+	retiredPaths: ReadonlySet<string> | undefined,
+): boolean {
+	return (
+		matchesRootEntryName(entry, rootSessionName, ".json") ||
+		retiredPaths?.has(resolve(filePath)) === true ||
+		markerReferencesRoot(filePath, rootSessionName)
+	);
+}
+
 function scanShutdownTabs(
 	rootSessionName: string,
+	sessionId: string,
 	env: NodeJS.ProcessEnv,
 	checkOwnership: boolean,
 ): ShutdownTabScan {
@@ -246,17 +261,14 @@ function scanShutdownTabs(
 		}
 		return { hasCandidates: true };
 	}
+	const retiredPaths = checkOwnership ? retiredMarkerPathsForSession(sessionId, env) : undefined;
 	const markerFiles: string[] = [];
 	let hasCandidates = !checkOwnership;
 	for (const entry of entries) {
 		if (entry.endsWith(".json")) {
 			const filePath = join(tabsDir, entry);
 			markerFiles.push(filePath);
-			if (
-				!hasCandidates &&
-				(matchesRootEntryName(entry, rootSessionName, ".json") ||
-					markerReferencesRoot(filePath, rootSessionName))
-			) {
+			if (!hasCandidates && isCandidateTabMarker(entry, filePath, rootSessionName, retiredPaths)) {
 				hasCandidates = true;
 			}
 		} else if (
@@ -516,7 +528,7 @@ export default function agentBrowserExtension(
 		const sessionId = ctx.sessionManager.getSessionId();
 		const root = resolveRootSessionId(sessionId, env, ownerPid);
 		const rootSessionName = buildRootSessionName(root);
-		const scan = scanShutdownTabs(rootSessionName, env, runtime.instance === undefined);
+		const scan = scanShutdownTabs(rootSessionName, sessionId, env, runtime.instance === undefined);
 		if (runtime.instance === undefined && !scan.hasCandidates) {
 			return;
 		}
