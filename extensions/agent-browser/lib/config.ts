@@ -188,7 +188,7 @@ function runShellSecretCommand(
 			finish(new Error(`Secret command timed out after ${SECRET_COMMAND_TIMEOUT_MS}ms.`));
 		}, SECRET_COMMAND_TIMEOUT_MS);
 		timer.unref();
-		child.stdout.on("error", () => undefined);
+		child.stdout.on("error", onError);
 		child.stdout.on("data", onData);
 		child.on("error", onError);
 		child.on("close", onClose);
