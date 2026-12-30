@@ -425,6 +425,7 @@ await describe("standards gate scripts", async () => {
 				"bash <<'EOF' </dev/null\nnpm ci\nEOF",
 				"bash <<'EOF' <<< 'printf data'\nnpm ci\nEOF",
 				"cat <<'DATA'; bash <<'SCRIPT'\nnpm ci\nDATA\nnpm ci --ignore-scripts\nSCRIPT",
+				'bash <<EOF\necho "\\\\\\$(npm ci)"\nEOF',
 			];
 			const unsafe = [
 				"bash -s <<'EOF'\nnpm ci\nEOF",
@@ -434,7 +435,14 @@ await describe("standards gate scripts", async () => {
 				"0<<-'EOF' bash -es -- arg\n\tnpm ci\n\tEOF",
 				"cat <<'DATA'; bash 0<<< 'npm ci'\ntext\nDATA",
 				"(bash <<'EOF')\nnpm ci\nEOF",
+				"bash <<EOF\necho $(npm ci)\nEOF",
 				"bash <<EOF\necho \\$(npm ci)\nEOF",
+				"bash <<EOF\necho `npm ci`\nEOF",
+				"bash <<EOF\necho \\`npm ci\\`\nEOF",
+				"bash <<< echo\\ $(npm ci)",
+				'bash <<< "echo $(npm ci)"',
+				'bash <<< "echo \\$(npm ci)"',
+				"bash <<< 'echo $(npm ci)'",
 				">install.log npm ci",
 				"> install.log npm ci",
 				"2>/dev/null npm ci",
@@ -466,7 +474,9 @@ await describe("standards gate scripts", async () => {
 					const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path, relPath], dir.path);
 					assert.equal(result.status, status, `${script}\n${result.stderr}`);
 					if (status === 1) {
-						assert.match(result.stderr, /"npm ci" in workflow run block/u, script);
+						const findings = result.stderr.trim().split("\n");
+						assert.equal(findings.length, 1, `${script}\n${result.stderr}`);
+						assert.match(findings[0] ?? "", /"npm ci" in workflow run block/u, script);
 					} else {
 						assert.equal(result.stderr, "", script);
 					}

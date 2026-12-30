@@ -322,8 +322,15 @@ function readShellExpansion(script, i, scan, inDoubleQuote = false) {
 	return;
 }
 
-/** @param {string} script @param {number} start @param {ShellScan | undefined} scan */
-function readDoubleQuoted(script, start, scan) {
+/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {boolean} maskExpansions @param {boolean} [inDoubleQuote] */
+function readExpandedPiece(script, i, scan, maskExpansions, inDoubleQuote = false) {
+	const expansionEnd = readShellExpansion(script, i, scan, inDoubleQuote);
+	const end = expansionEnd ?? i + 1;
+	return { text: maskExpansions && expansionEnd !== undefined ? "x" : script.slice(i, end), end };
+}
+
+/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @param {boolean} maskExpansions */
+function readDoubleQuoted(script, start, scan, maskExpansions) {
 	let text = "";
 	let i = start + 1;
 	while (i < script.length) {
@@ -336,16 +343,16 @@ function readDoubleQuoted(script, start, scan) {
 			text += esc.chunk;
 			i += esc.step;
 		} else {
-			const end = readShellExpansion(script, i, scan, true) ?? i + 1;
-			text += script.slice(i, end);
-			i = end;
+			const piece = readExpandedPiece(script, i, scan, maskExpansions, true);
+			text += piece.text;
+			i = piece.end;
 		}
 	}
 	return { text, end: script.length };
 }
 
-/** @param {string} script @param {number} start @param {ShellScan | undefined} scan */
-function readShellWord(script, start, scan) {
+/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @param {boolean} maskExpansions */
+function readShellWord(script, start, scan, maskExpansions) {
 	let text = "";
 	let quoted = false;
 	let i = start;
@@ -369,20 +376,20 @@ function readShellWord(script, start, scan) {
 			i = end + 1;
 		} else if (ch === '"') {
 			quoted = true;
-			const dq = readDoubleQuoted(script, i, scan);
+			const dq = readDoubleQuoted(script, i, scan, maskExpansions);
 			text += dq.text;
 			i = dq.end;
 		} else {
-			const end = readShellExpansion(script, i, scan) ?? i + 1;
-			text += script.slice(i, end);
-			i = end;
+			const piece = readExpandedPiece(script, i, scan, maskExpansions);
+			text += piece.text;
+			i = piece.end;
 		}
 	}
 	return { text, quoted, end: i };
 }
 
-/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {HereDoc[]} docs @returns {ShellToken} */
-function readShellToken(script, i, scan, docs) {
+/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {HereDoc[]} docs @param {boolean} maskExpansions @returns {ShellToken} */
+function readShellToken(script, i, scan, docs, maskExpansions) {
 	const ch = script.charAt(i);
 	const operator = "<>&".includes(ch) ? SHELL_REDIRECT_RE.exec(script.slice(i))?.[0] : undefined;
 	if (operator !== undefined) {
@@ -402,7 +409,7 @@ function readShellToken(script, i, scan, docs) {
 		const step = DOUBLE_SHELL_OPS.has(script.slice(i, i + 2)) ? 2 : 1;
 		return { kind: "separator", ch, end: i + step };
 	}
-	const word = readShellWord(script, i, scan);
+	const word = readShellWord(script, i, scan, maskExpansions);
 	return word.text === "" && !word.quoted
 		? { kind: "ignored", end: word.end }
 		: { kind: "word", ...word };
@@ -410,9 +417,19 @@ function readShellToken(script, i, scan, docs) {
 
 /** @param {string} script @param {ShellScan} scan */
 function scanExpansions(script, scan) {
+	let text = "";
 	for (let i = 0; i < script.length;) {
-		i = script[i] === "\\" ? i + 2 : (readShellExpansion(script, i, scan) ?? i + 1);
+		const next = script[i + 1];
+		if (script[i] === "\\" && next !== undefined && "\\$`".includes(next)) {
+			text += next;
+			i += 2;
+		} else {
+			const piece = readExpandedPiece(script, i, scan, true);
+			text += piece.text;
+			i = piece.end;
+		}
 	}
+	return text;
 }
 
 /** @param {string} script @param {number} start @param {HereDoc[]} docs @param {ShellScan | undefined} scan */
@@ -443,11 +460,10 @@ function skipHereDocs(script, start, docs, scan) {
 			}
 			line = "";
 		}
-		if (expandable !== undefined) {
-			scanExpansions(body, expandable);
-		}
+		// The inner shell sees expansion results, not the outer substitution syntax.
+		const expanded = expandable === undefined ? body : scanExpansions(body, expandable);
 		if (stdin !== undefined) {
-			stdin.script = quoted ? body : body.replace(/\\([\\$`])/gu, "$1");
+			stdin.script = expanded;
 		}
 	}
 	return Math.min(i, script.length);
@@ -494,7 +510,7 @@ function parseShellScript(script, start, scan) {
 	let i = start;
 	while (i < script.length) {
 		const isHereDoc = redirect === "<<" || redirect === "<<-";
-		const token = readShellToken(script, i, isHereDoc ? undefined : scan, docs);
+		const token = readShellToken(script, i, isHereDoc ? undefined : scan, docs, redirect === "<<<");
 		i = token.end;
 		switch (token.kind) {
 			case "redirect":
