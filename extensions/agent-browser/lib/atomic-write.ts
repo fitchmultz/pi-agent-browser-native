@@ -40,7 +40,11 @@ export function closeFdQuietly(fd: number): void {
 
 export function writeAllSync(fd: number, chunk: Buffer): void {
 	for (let n = 0; n < chunk.length;) {
-		n += writeSync(fd, chunk, n, chunk.length - n);
+		const written = writeSync(fd, chunk, n, chunk.length - n);
+		if (written <= 0) {
+			throw new Error("Output write made no progress");
+		}
+		n += written;
 	}
 }
 

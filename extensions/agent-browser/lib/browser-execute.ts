@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { removeFileQuietly } from "./atomic-write.js";
 import type {
 	AgentToolResult,
 	ExtensionAPI,
@@ -6,7 +6,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { withTabProfileLock } from "./profile-lock.js";
-import { publishBrowserState, restoredSharedProfile } from "./browser-state.js";
+import {
+	publishBrowserState,
+	resolveCallSharedProfile,
+	restoredSharedProfile,
+} from "./browser-state.js";
 import { isTrustedDirectory } from "./config-layers.js";
 import type { AgentBrowserParams } from "./browser-tool.js";
 import { parseArgv, type ParsedArgv } from "../../../src/portable/argv.js";
@@ -68,12 +72,7 @@ import {
 	runSharedConfirmation,
 	scopedMarkerPath,
 } from "./shared-session.js";
-import {
-	readPersistedRootProfile,
-	reconcileClosedProfileSelection,
-	resolveRootProfileSelection,
-	syncRootProfileSelection,
-} from "./root-profile.js";
+import { reconcileClosedProfileSelection, syncRootProfileSelection } from "./root-profile.js";
 import {
 	coalesceFreshVerification,
 	isApprovalResolutionCommand,
@@ -138,8 +137,8 @@ function formatSharedCloseRawText(
 	closed: Awaited<ReturnType<typeof closeSharedAttachedSession>>,
 ): string {
 	if (!closed.closed) {
-		const failureRaw = pickNonEmpty(closed.stderr, closed.stdout);
-		return redactText((failureRaw.length > 0 ? failureRaw : "Failed to close session.").trim());
+		const failureRaw = pickNonEmpty(closed.stderr.trim(), closed.stdout.trim());
+		return redactText(pickNonEmpty(failureRaw, "Failed to close session."));
 	}
 	if (closed.hostStopped === true) {
 		return `Closed session tab, disconnected ${sessionName}, and stopped idle shared browser.`;
@@ -224,7 +223,7 @@ function createOverflowRenderer(
 							)[0],
 					}
 				: {}),
-			...(hasText(ctx.params.outputPath) ? { outputPath: ctx.params.outputPath } : {}),
+			...(ctx.outputPath === undefined ? {} : { outputPath: ctx.outputPath }),
 		});
 }
 
@@ -334,8 +333,8 @@ async function runWithSharedTab(
 	) {
 		return result;
 	}
-	if (hasText(result.proc.spill?.path) && !hasText(ctx.params.outputPath)) {
-		rmSync(result.proc.spill.path, { force: true });
+	if (ctx.outputPath === undefined) {
+		removeFileQuietly(result.proc.spill?.path);
 	}
 	const reattachApproval = await attach(true);
 	return reattachApproval === undefined ? run() : approvalResult(reattachApproval);
@@ -509,28 +508,16 @@ function buildCallContext(options: {
 					parsed.namespace,
 				);
 	const freshKey = sessionKey(rootSessionId, inventory);
-	const baseRootSession = buildRootSessionName(rootSessionId);
-	const readMarker = (profile?: string) =>
-		inventory.socketDir === ""
-			? undefined
-			: readLocalSessionMarker(
-					scopedMarkerPath(buildRootSessionName(rootSessionId, profile), inventory, env),
-				);
-	const baseRootMarker = readMarker();
-	const { profileOverride, profileExplicit, profileCleared } = resolveRootProfileSelection({
-		profileParam: params.profile,
-		restoredProfile: restoredSharedProfile(runtime, sessionId, rootSessionId, inventory),
-		persistedProfile: readPersistedRootProfile(
-			baseRootSession,
+	const { profileOverride, profileExplicit, profileCleared, effectiveSharedProfile, rootMarker } =
+		resolveCallSharedProfile({
+			profile: params.profile,
+			defaultProfile: config.browser.sharedProfile,
 			inventory,
+			runtime,
+			sessionId,
+			rootSessionId,
 			env,
-			baseRootMarker?.sharedProfile,
-		),
-	});
-	const effectiveSharedProfile = (profileOverride ?? config.browser.sharedProfile)?.trim();
-	const rootMarker = hasText(effectiveSharedProfile)
-		? readMarker(effectiveSharedProfile)
-		: baseRootMarker;
+		});
 	const fresh = resolveFreshCallState({
 		params,
 		parsed,
@@ -552,6 +539,7 @@ function buildCallContext(options: {
 			: {}),
 		...(hasText(profileOverride) ? { profileOverride } : {}),
 	});
+	const outputPath = params.outputPath?.trim();
 	return {
 		runtime,
 		projectTrusted,
@@ -580,7 +568,7 @@ function buildCallContext(options: {
 			: {}),
 		redactedArgs: redactArgv(params.args),
 		timeoutMs: resolveWatchdogTimeoutMs(params.timeoutMs, parsed.evalTimeoutMs),
-		...(hasText(params.outputPath) ? { outputPath: params.outputPath } : {}),
+		...(hasText(outputPath) ? { outputPath } : {}),
 		...(signal ? { signal } : {}),
 	};
 }
@@ -642,7 +630,7 @@ function finalizeProcessResult(
 		};
 	}
 	if (proc.aborted || proc.timedOut) {
-		return buildAbortedOrTimedOutResult(proc, callCtx);
+		return attachWarning(buildAbortedOrTimedOutResult(proc, callCtx));
 	}
 	if (proc.spill) {
 		return attachWarning(buildSpillResult(proc, proc.spill, callCtx));
@@ -909,7 +897,7 @@ function freshApprovalOutcome(
 	if (!callCtx.route.isFresh || !isApprovalResolutionCommand(command)) {
 		return { recorded, denied: false };
 	}
-	const data = readResponseData(parseProcessJson(routed.proc));
+	const data = routed.proc.spill?.confirmation ?? readResponseData(parseProcessJson(routed.proc));
 	return { recorded, denied: isRecord(data) && data.denied === true };
 }
 

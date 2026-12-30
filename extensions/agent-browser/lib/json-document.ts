@@ -1,8 +1,10 @@
 import { readSync } from "node:fs";
 import type { FileOutput } from "./process.js";
+import { parseArgv } from "../../../src/portable/argv.js";
 import {
 	ArgvRedactor,
 	SENSITIVE_KEY_PATTERN,
+	redactArgv,
 	redactChunks,
 	redactText,
 } from "../../../src/portable/redact.js";
@@ -129,18 +131,49 @@ export function readRedactedStringPrefix(doc: JsonDocument, span: Span, maxChars
 	for (const chunk of redactChunks(doc.chunks(span, true))) {
 		out += chunk;
 		if (out.length > maxChars) {
-			let cut = maxChars;
-			if (
-				cut > 0 &&
-				/[\uD800-\uDBFF]/u.test(out.charAt(cut - 1)) &&
-				/[\uDC00-\uDFFF]/u.test(out.charAt(cut))
-			) {
-				cut -= 1;
-			}
-			return `${out.slice(0, cut)}…`;
+			return `${sliceStringPrefix(out, maxChars)}…`;
 		}
 	}
 	return out;
+}
+
+function sliceStringPrefix(text: string, maxChars: number): string {
+	const splitsPair = maxChars > 0 && (text.codePointAt(maxChars - 1) ?? 0) > 0xffff;
+	return text.slice(0, splitsPair ? maxChars - 1 : maxChars);
+}
+
+function nestedBatchCommandIndex(
+	doc: JsonDocument,
+	span: Span,
+	maxTokens = Number.POSITIVE_INFINITY,
+): number {
+	const args: string[] = [];
+	for (const { value } of doc.members(span)) {
+		if (args.length >= maxTokens || doc.byte(value.start) !== 34) {
+			break;
+		}
+		const token = doc.readStringPrefix(value, MAX_COMMAND_TOKEN_CHARS).prefix;
+		if (args.length === 0 && !token.startsWith("-")) {
+			return token === "batch" ? 0 : -1;
+		}
+		args.push(token);
+		if (token === "batch" || args.length === MAX_LEADING_COMMAND_TOKENS) {
+			const parsed = parseArgv(args, { batchItem: true });
+			if (parsed.command !== undefined) {
+				return parsed.command === "batch" ? parsed.commandIndex : -1;
+			}
+		}
+	}
+	return -1;
+}
+
+function redactNestedBatchArg(doc: JsonDocument, span: Span): string {
+	if (span.end - span.start > SPILL_BLOCK_BYTES) {
+		return "[REDACTED]";
+	}
+	const arg = doc.readString(span);
+	// The portable redactor uses splitBatchCommand and preserves unchanged shell quoting.
+	return redactArgv(["batch", arg])[1] ?? arg;
 }
 
 function formatCommandSummaryToken(
@@ -148,6 +181,7 @@ function formatCommandSummaryToken(
 	redactor: ArgvRedactor,
 	value: Span,
 	maxTokenChars: number,
+	nestedBatchArg: boolean,
 ): string {
 	if (doc.byte(value.start) !== 34) {
 		const decision = redactor.stepNonString();
@@ -157,6 +191,10 @@ function formatCommandSummaryToken(
 	const decision = redactor.stepString(decoded.prefix, decoded.isComplete);
 	if (decision.kind === "replace") {
 		return decision.value;
+	}
+	if (nestedBatchArg) {
+		const text = redactNestedBatchArg(doc, value);
+		return text.length <= maxTokenChars ? text : `${sliceStringPrefix(text, maxTokenChars)}…`;
 	}
 	return readRedactedStringPrefix(doc, value, maxTokenChars);
 }
@@ -172,6 +210,7 @@ export function readRedactedCommandSummary(
 		return undefined;
 	}
 	const redactor = new ArgvRedactor();
+	const batchIndex = nestedBatchCommandIndex(doc, span, maxTokens);
 	const parts: string[] = [];
 	let truncated = false;
 	for (const { value } of doc.members(span)) {
@@ -179,7 +218,8 @@ export function readRedactedCommandSummary(
 			truncated = true;
 			break;
 		}
-		parts.push(formatCommandSummaryToken(doc, redactor, value, maxTokenChars));
+		const nestedBatchArg = batchIndex >= 0 && parts.length > batchIndex;
+		parts.push(formatCommandSummaryToken(doc, redactor, value, maxTokenChars, nestedBatchArg));
 	}
 	if (parts.length === 0) {
 		return undefined;
@@ -215,6 +255,9 @@ export class JsonDocument {
 		this.file = file;
 	}
 	private load(start: number, minBytes = 1): void {
+		if (minBytes > SPILL_BLOCK_BYTES) {
+			throw new RangeError("JSON span exceeds the spill block size");
+		}
 		this.offset = start;
 		this.loadedBytes = 0;
 		while (this.loadedBytes < minBytes) {
@@ -247,6 +290,9 @@ export class JsonDocument {
 		return start - this.offset;
 	}
 	readBlock(span: Span): string {
+		if (span.end - span.start > SPILL_BLOCK_BYTES) {
+			throw new RangeError("JSON span exceeds the spill block size");
+		}
 		const start = this.residentStart(span);
 		const text = this.block.toString("utf8", start, span.end - this.offset);
 		return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -312,7 +358,7 @@ export class JsonDocument {
 	}
 	private skipQuotedOrThrow(start: number): number {
 		const quoted = this.skipQuoted(start);
-		if (!quoted.closed) {
+		if (!quoted.closed || quoted.end > this.file.bytes) {
 			throw new SyntaxError("Incomplete JSON output");
 		}
 		return quoted.end;
@@ -326,7 +372,7 @@ export class JsonDocument {
 	}
 	span(start: number): Span {
 		let i = start;
-		let nesting = 0;
+		const delimiters: number[] = [];
 		do {
 			const b = this.byte(i++);
 			switch (b) {
@@ -336,23 +382,27 @@ export class JsonDocument {
 					i = this.skipQuotedOrThrow(i);
 					break;
 				case 123:
+					delimiters.push(125);
+					break;
 				case 91:
-					nesting++;
+					delimiters.push(93);
 					break;
 				case 125:
 				case 93:
-					nesting--;
+					if (delimiters.pop() !== b) {
+						throw new SyntaxError("Mismatched JSON delimiter");
+					}
 					break;
 				default:
-					if (nesting === 0) {
+					if (delimiters.length === 0) {
+						if (b === 44 || b <= 32) {
+							throw new SyntaxError("Expected JSON value");
+						}
 						return { start, end: this.skipPrimitive(i) };
 					}
 					break;
 			}
-		} while (nesting > 0);
-		if (nesting !== 0 || i > this.file.bytes) {
-			throw new SyntaxError("Incomplete JSON output");
-		}
+		} while (delimiters.length > 0);
 		return { start, end: i };
 	}
 	*chunks(span: Span, stringValue = false): Generator<string> {
@@ -384,12 +434,70 @@ export class JsonDocument {
 			}
 		}
 	}
+	private isSensitiveFallbackMember(key: Span, valueStart: number): boolean {
+		if (key.end - key.start > 256) {
+			return false;
+		}
+		try {
+			const name = this.readString(key);
+			return (
+				SENSITIVE_KEY_PATTERN.test(name) || (name === "command" && this.byte(valueStart) === 91)
+			);
+		} catch (error) {
+			if (!(error instanceof SyntaxError)) {
+				throw error;
+			}
+			return false;
+		}
+	}
+	private fallbackValueEnd(start: number): number {
+		try {
+			return this.span(start).end;
+		} catch (error) {
+			if (!(error instanceof SyntaxError)) {
+				throw error;
+			}
+			return this.file.bytes;
+		}
+	}
+	/** Keep JSON field secrets redacted when malformed output has to be displayed as text. */
+	*malformedJsonChunks(): Generator<string> {
+		let kept = 0;
+		for (let i = 0; i < this.file.bytes;) {
+			if (this.byte(i) !== 34) {
+				i++;
+				continue;
+			}
+			const start = i;
+			const quoted = this.skipQuoted(i + 1);
+			if (!quoted.closed || quoted.end > this.file.bytes) {
+				break;
+			}
+			i = quoted.end;
+			const colon = this.space(i);
+			const valueStart = this.space(colon + 1);
+			if (
+				this.byte(colon) !== 58 ||
+				!this.isSensitiveFallbackMember({ start, end: i }, valueStart)
+			) {
+				continue;
+			}
+			yield* this.chunks({ start: kept, end: valueStart });
+			yield '"[REDACTED]"';
+			kept = this.fallbackValueEnd(valueStart);
+			i = kept;
+		}
+		yield* this.chunks({ start: kept, end: this.file.bytes });
+	}
 	private readMemberHeader(
 		object: boolean,
 		start: number,
 	): { readonly key?: string; readonly keySpan?: Span; readonly valueStart: number } {
 		if (!object) {
 			return { valueStart: start };
+		}
+		if (this.byte(start) !== 34) {
+			throw new SyntaxError("Expected JSON field name");
 		}
 		const keySpan = this.span(start);
 		const colonIndex = this.space(keySpan.end);
@@ -422,6 +530,9 @@ export class JsonDocument {
 				throw new SyntaxError("Expected JSON separator");
 			}
 			i = this.space(i + 1);
+			if (i >= value.end - 1) {
+				throw new SyntaxError("Trailing comma in JSON output");
+			}
 		}
 	}
 	private indexFields(span: Span, name: string): Map<string, Span> | null {
@@ -474,44 +585,48 @@ export class JsonDocument {
 	): { readonly prefix: string; readonly isComplete: boolean } {
 		if (span.end - span.start <= SMALL_STRING_BYTES) {
 			const text = this.readString(span);
-			return { prefix: text.slice(0, maxChars), isComplete: text.length <= maxChars };
+			return { prefix: sliceStringPrefix(text, maxChars), isComplete: text.length <= maxChars };
 		}
 		let buf = "";
 		for (const chunk of this.chunks(span, true)) {
 			buf += chunk;
 			if (buf.length > maxChars) {
-				return { prefix: buf.slice(0, maxChars), isComplete: false };
+				return { prefix: sliceStringPrefix(buf, maxChars), isComplete: false };
 			}
 		}
 		return { prefix: buf, isComplete: true };
 	}
 	private *jsonCommandArray(span: Span): Generator<string> {
 		const redactor = new ArgvRedactor();
+		const batchIndex = nestedBatchCommandIndex(this, span);
 		yield "[";
-		let first = true;
+		let index = 0;
 		for (const { value: item } of this.members(span)) {
-			if (!first) {
+			if (index > 0) {
 				yield ",";
 			}
-			first = false;
-			if (this.byte(item.start) === 34) {
-				const decoded = this.readStringPrefix(item, 64);
-				const decision = redactor.stepString(decoded.prefix, decoded.isComplete);
-				if (decision.kind === "replace") {
-					yield JSON.stringify(decision.value);
-				} else {
-					yield* this.json(item);
-				}
-			} else {
-				const decision = redactor.stepNonString();
-				if (decision.kind === "replace") {
-					yield JSON.stringify(decision.value);
-				} else {
-					yield* this.json(item);
-				}
-			}
+			yield* this.jsonCommandToken(item, redactor, batchIndex >= 0 && index > batchIndex);
+			index += 1;
 		}
 		yield "]";
+	}
+	private *jsonCommandToken(
+		item: Span,
+		redactor: ArgvRedactor,
+		nestedBatchArg: boolean,
+	): Generator<string> {
+		const decoded = this.byte(item.start) === 34 ? this.readStringPrefix(item, 64) : undefined;
+		const decision =
+			decoded === undefined
+				? redactor.stepNonString()
+				: redactor.stepString(decoded.prefix, decoded.isComplete);
+		if (decision.kind === "replace") {
+			yield JSON.stringify(decision.value);
+		} else if (nestedBatchArg && decoded !== undefined) {
+			yield JSON.stringify(redactNestedBatchArg(this, item));
+		} else {
+			yield* this.json(item);
+		}
 	}
 	private *jsonMemberValue(
 		key: string | undefined,
