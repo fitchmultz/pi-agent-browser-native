@@ -538,7 +538,7 @@ await describe("standards gate scripts", async () => {
 			}
 		});
 
-		await it("uses step and job shell overrides before workflow defaults, including wrapped Bash", () => {
+		await it("uses step and job shell overrides before workflow defaults and resolves wrapped interpreters", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-shell-"));
 			const workflowPath = ".github/workflows/ci.yml";
 			const workflow = [
@@ -559,6 +559,11 @@ await describe("standards gate scripts", async () => {
 				'        run: print("$(npm ci)")',
 				"      - shell: /usr/bin/env bash {0}",
 				"        run: npm ci",
+				"      - shell: /usr/bin/env node {0}",
+				"        run: |",
+				"          /*",
+				"          npm ci",
+				"          */",
 				"",
 			].join("\n");
 			writeRepoFile(dir.path, workflowPath, workflow);

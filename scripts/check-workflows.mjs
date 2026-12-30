@@ -26,7 +26,8 @@ const AGENT_BROWSER_SPEC_RE = /^agent-browser@.+$/u;
 
 const wordSet = (/** @type {string} */ s) => new Set(s.split(" "));
 const INLINE_SHELLS = wordSet("sh bash dash zsh ash ksh");
-const NON_BASH_SHELLS = wordSet("cmd powershell pwsh python");
+const WORKFLOW_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/gu;
+const EXPRESSION_PLACEHOLDER = "__gha_expr__";
 const NPM_INSTALL_SUBCOMMANDS = wordSet(
 	"ci clean-install ic install-clean cit clean-install-test install-ci-test install i in ins inst insta instal isnt isnta isntal isntall add",
 );
@@ -252,6 +253,16 @@ function staticShellWord(word) {
 }
 
 /** @param {Command} command */
+function shellArgv(command) {
+	return command.name === undefined
+		? []
+		: [
+				staticShellWord(command.name),
+				...command.args.map((arg) => (arg.type === "Word" ? staticShellWord(arg) : arg.text)),
+			];
+}
+
+/** @param {Command} command */
 function shellStdin(command) {
 	const input = command.redirects.findLast(({ descriptor, operator }) =>
 		descriptor === undefined
@@ -326,6 +337,25 @@ function skipShellPrefixes(args, nested) {
 		}
 	}
 	return idx;
+}
+
+/** @param {string | undefined} shell */
+function isBashRun(shell) {
+	if (shell === undefined) {
+		return true; // Unspecified shells use Bash or sh on the supported CI hosts.
+	}
+	const templates = [shell.replaceAll(WORKFLOW_EXPRESSION_RE, EXPRESSION_PLACEHOLDER)];
+	for (const template of templates) {
+		const command = parseShell(template).commands[0]?.command;
+		if (command?.type === "Command") {
+			const args = shellArgv(command);
+			const interpreter = path.posix.basename(args[skipShellPrefixes(args, templates)] ?? "");
+			if (INLINE_SHELLS.has(interpreter) || interpreter.includes(EXPRESSION_PLACEHOLDER)) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /** @param {readonly string[]} args @param {number} start @param {string | undefined} stdin */
@@ -450,11 +480,8 @@ function scanShellScript(ctx, line, script) {
 	const scripts = [script];
 	/** @param {SyntaxNode} node */
 	function visit(node) {
-		if (node.type === "Command" && node.name !== undefined) {
-			const args = [
-				staticShellWord(node.name),
-				...node.args.map((arg) => (arg.type === "Word" ? staticShellWord(arg) : arg.text)),
-			];
+		if (node.type === "Command") {
+			const args = shellArgv(node);
 			const start = skipShellPrefixes(args, scripts);
 			const cmd = args[start] ?? "";
 			const base = cmd.slice(cmd.lastIndexOf("/") + 1);
@@ -471,7 +498,7 @@ function scanShellScript(ctx, line, script) {
 	}
 	for (const source of scripts) {
 		// GitHub substitutes expressions before the shell parses the script.
-		visit(parseShell(source.replaceAll(/\$\{\{[\s\S]*?\}\}/gu, "__gha_expr__")));
+		visit(parseShell(source.replaceAll(WORKFLOW_EXPRESSION_RE, EXPRESSION_PLACEHOLDER)));
 	}
 }
 
@@ -535,9 +562,7 @@ function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	const run = fields.get("run");
 	const runVal = run === undefined ? undefined : readScalarString(ctx.doc, run.rawValue);
 	const shell = readScalarString(ctx.doc, fields.get("shell")?.rawValue) ?? defaultShell;
-	const interpreter = path.posix.basename(shell?.trim().split(/\s+/u, 1)[0] ?? "");
-	// Custom shell templates can wrap a Bash interpreter, so keep scanning unknown shells.
-	if (run !== undefined && runVal !== undefined && !NON_BASH_SHELLS.has(interpreter)) {
+	if (run !== undefined && runVal !== undefined && isBashRun(shell)) {
 		scanShellScript(ctx, nodeLine(run.lineNode, ctx.lineCounter, stepLine), runVal);
 	}
 }
