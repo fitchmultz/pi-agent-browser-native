@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
 	IMAGE_MIME_BY_EXT,
 	MAX_BATCH_IMAGES,
@@ -5,6 +6,7 @@ import {
 	renderBrowser,
 	stringify,
 } from "../portable/browser-output.js";
+import { nonEmptyString } from "../portable/config-sources.js";
 import { appendLoginWallHint } from "../portable/login-hint.js";
 import { redactArgv, redactText } from "../portable/redact.js";
 import { isRecord } from "../portable/schemas.js";
@@ -12,56 +14,123 @@ import { resolveBatchCommand } from "../portable/tab-sync.js";
 import { DEFAULT_MAX_BYTES, formatSize, sliceUtf8Head, truncateHead } from "../portable/text.js";
 import type {
 	BrowserProcessResult,
+	DurableContext,
 	DurableToolResult,
 	ImageBlock,
 	JsonObject,
 } from "../portable/env-types.js";
-import type { BrowserCall, Machine } from "./browser-process.js";
+import {
+	isAbortFailure,
+	withContextSignal,
+	type BrowserCall,
+	type Machine,
+} from "./browser-process.js";
 import { resolveMachinePath, spill, unwrap } from "./files.js";
-export { MAX_BATCH_IMAGES };
+import { LOCK_LEASE_LOST } from "./locks.js";
+
 const NOTICE_TEXT_LIMIT = 400;
 function clipText(value: string): string {
 	const safe = redactText(value).replace(/\s+/gu, " ").trim();
 	return safe.length > NOTICE_TEXT_LIMIT ? safe.slice(0, NOTICE_TEXT_LIMIT - 1) + "…" : safe;
 }
-function paths(data: unknown, call: BrowserCall): string[] {
-	const candidates: unknown[] = [];
-	if (call.parsed.command === "batch" && Array.isArray(data)) {
-		for (const item of data) {
-			if (!isRecord(item) || item.success !== true) {
-				continue;
-			}
-			const payload = isRecord(item.result) ? item.result : item.data;
-			if (!isRecord(payload) || payload.changed === false) {
-				continue;
-			}
-			if (resolveBatchCommand(item, call.parsed.batchCommands)?.command === "screenshot") {
-				candidates.push(payload.path);
+function batchPaths(data: unknown[], call: BrowserCall): string[] {
+	const candidates = new Set<string>();
+	for (const item of data) {
+		if (!isRecord(item) || item.success !== true) {
+			continue;
+		}
+		const payload = isRecord(item.result) ? item.result : item.data;
+		if (!isRecord(payload) || payload.changed === false) {
+			continue;
+		}
+		if (
+			typeof payload.path === "string" &&
+			payload.path.length > 0 &&
+			resolveBatchCommand(item, call.parsed.batchCommands)?.command === "screenshot"
+		) {
+			candidates.add(payload.path);
+			if (candidates.size === MAX_BATCH_IMAGES) {
+				break;
 			}
 		}
-	} else if (call.parsed.command === "screenshot" && isRecord(data) && data.changed !== false) {
-		candidates.push(data.path ?? call.parsed.screenshotPath);
 	}
-	return [
-		...new Set(candidates.filter((p): p is string => typeof p === "string" && p.length > 0)),
-	].slice(0, MAX_BATCH_IMAGES);
+	return [...candidates];
 }
-async function loadImage(machine: Machine, path: string): Promise<ImageBlock | undefined> {
+interface Screenshot {
+	readonly path: string;
+	readonly image: ImageBlock;
+}
+function rethrowInterruption(error: unknown, context: DurableContext): undefined {
+	context.abortSignal?.throwIfAborted();
+	if (isAbortFailure(error) || (error instanceof Error && error.message === LOCK_LEASE_LOST)) {
+		throw error instanceof Error
+			? error
+			: new Error("The browser operation was aborted.", { cause: error });
+	}
+}
+async function canReadScreenshot(machine: Machine, path: string): Promise<boolean> {
+	const { env, context } = machine;
+	const info = await env.fileInfo(path, context);
+	context.abortSignal?.throwIfAborted();
+	if (!info.ok) {
+		if (isAbortFailure(info.error)) {
+			unwrap(info);
+		}
+		return info.error.code !== "not_found" && info.error.code !== "permission_denied";
+	}
+	const { kind, size } = info.value;
+	return kind === "symlink" || (kind === "file" && size > 0 && size <= MAX_IMAGE_BYTES);
+}
+async function readScreenshot(machine: Machine, path: string): Promise<Screenshot | undefined> {
 	const mimeType = IMAGE_MIME_BY_EXT.get(path.slice(path.lastIndexOf(".")).toLowerCase());
 	if (mimeType === undefined) {
 		return undefined;
 	}
 	const { env, context } = machine;
 	const absolute = await resolveMachinePath(machine, path);
-	const info = await env.fileInfo(absolute, context);
-	if (info.ok && (info.value.kind !== "file" || info.value.size > MAX_IMAGE_BYTES)) {
+	context.abortSignal?.throwIfAborted();
+	if (!(await canReadScreenshot(machine, absolute))) {
 		return undefined;
 	}
 	const file = await env.readBinaryFile(absolute, context);
-	if (!file.ok || file.value.length === 0 || file.value.length > MAX_IMAGE_BYTES) {
+	context.abortSignal?.throwIfAborted();
+	if (!file.ok && !isAbortFailure(file.error)) {
 		return undefined;
 	}
-	return { type: "image", data: Buffer.from(file.value).toString("base64"), mimeType };
+	const bytes = unwrap(file);
+	if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+		return undefined;
+	}
+	const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+	return { path: absolute, image: { type: "image", data, mimeType } };
+}
+async function screenshots(
+	call: BrowserCall,
+	{ attachmentData: data, ok }: ReturnType<typeof renderBrowser>,
+): Promise<Screenshot[]> {
+	const load = (path: string) =>
+		readScreenshot(call.machine, path).catch((error: unknown) =>
+			rethrowInterruption(error, call.machine.context),
+		);
+	if (call.parsed.command === "batch" && Array.isArray(data)) {
+		const images = await Promise.all(batchPaths(data, call).map(load));
+		return images.filter((image) => image !== undefined);
+	}
+	if (call.parsed.command !== "screenshot" || !ok || (isRecord(data) && data.changed === false)) {
+		return [];
+	}
+	const path = isRecord(data) ? data.path : undefined;
+	const fallback = call.parsed.screenshotPath;
+	const candidates = new Set([path, fallback]);
+	for (const candidate of candidates) {
+		if (typeof candidate === "string" && candidate.length > 0) {
+			const image = await load(candidate);
+			if (image !== undefined) {
+				return [image];
+			}
+		}
+	}
+	return [];
 }
 function bound(structured: JsonObject): JsonObject {
 	if (Buffer.byteLength(stringify(structured)) <= DEFAULT_MAX_BYTES) {
@@ -117,11 +186,21 @@ function fallbackStructured(
 }
 async function save(machine: Machine, full: string, path?: string): Promise<string> {
 	const { env, context } = machine;
-	if (path === undefined || path.length === 0) {
+	if (path === undefined) {
 		return spill(env, context, full, "piab-browser-");
 	}
 	const absolute = await resolveMachinePath(machine, path);
-	unwrap(await env.writeFile(absolute, full, context));
+	const temp = absolute + "." + randomUUID() + ".tmp";
+	try {
+		context.abortSignal?.throwIfAborted();
+		unwrap(await env.writeFile(temp, full, context));
+		context.abortSignal?.throwIfAborted();
+		unwrap(await env.renameFile(temp, absolute, context));
+	} catch (error) {
+		const cleanup = withContextSignal(context, undefined);
+		await env.remove(temp, { force: true }, cleanup).catch(() => undefined);
+		throw error;
+	}
 	return absolute;
 }
 async function display(
@@ -130,35 +209,37 @@ async function display(
 ): Promise<{
 	readonly text: string;
 	readonly spilled: boolean;
-	readonly failure?: DisplayFailure;
+	readonly structured: JsonObject;
 }> {
 	const { full, inline, structured } = rendered;
 	const truncated = truncateHead(inline);
-	const explicit = call.params.outputPath;
-	if ((explicit ?? "").length === 0 && !truncated.truncated && bound(structured) === structured) {
-		return { text: inline, spilled: false };
+	const explicit = nonEmptyString(call.params.outputPath);
+	if (explicit === undefined && !truncated.truncated && bound(structured) === structured) {
+		return { text: inline, spilled: false, structured };
 	}
+	const preview = truncated.firstLineExceedsLimit
+		? sliceUtf8Head(inline, DEFAULT_MAX_BYTES)
+		: truncated.content;
 	const bytes = formatSize(Buffer.byteLength(full));
 	try {
 		const path = await save(call.machine, full, explicit);
-		structured.outputPath = path;
+		const saved = bound({ ...structured, outputPath: path });
 		const summary = `Full output saved to ${path} (${bytes}).`;
-		if (explicit !== undefined && explicit.length > 0 && rendered.ok) {
-			return { text: summary, spilled: true };
+		if (explicit !== undefined && rendered.ok) {
+			return { text: summary, spilled: true, structured: saved };
 		}
-		return { text: truncated.content + "\n\n[" + summary + "]", spilled: true };
+		return { text: preview + "\n\n[" + summary + "]", spilled: true, structured: saved };
 	} catch (error) {
-		const target = explicit !== undefined && explicit.length > 0 ? ` to ${clipText(explicit)}` : "";
+		rethrowInterruption(error, call.machine.context);
+		const target = explicit !== undefined ? ` to ${clipText(explicit)}` : "";
 		const cause = clipText(error instanceof Error ? error.message : String(error));
 		const notice = `\n\n[Could not save the full browser output${target}${cause.length > 0 ? `: ${cause}` : ""}]`;
 		const budget = Math.max(0, DEFAULT_MAX_BYTES - Buffer.byteLength(notice));
-		const prefix = Buffer.alloc(budget);
-		const written = prefix.write(truncated.content.length > 0 ? truncated.content : inline);
-		const text = prefix.toString("utf8", 0, written);
+		const prefix = sliceUtf8Head(preview.length > 0 ? preview : inline, budget);
 		return {
-			text: text + notice,
+			text: prefix + notice,
 			spilled: true,
-			failure: { prefix: text, notice },
+			structured: fallbackStructured(structured, { prefix, notice }),
 		};
 	}
 }
@@ -169,13 +250,10 @@ export async function browserResult(
 ): Promise<DurableToolResult> {
 	const rendered = renderBrowser(proc, call.parsed, session);
 	const { structured, approval } = rendered;
-	const images: ImageBlock[] = [];
-	for (const path of paths(rendered.attachmentData, call)) {
-		const image = await loadImage(call.machine, path).catch(() => undefined);
-		if (image) {
-			images.push(image);
-			structured.screenshotPath ??= path;
-		}
+	const images = await screenshots(call, rendered);
+	const first = images[0];
+	if (first !== undefined) {
+		structured.screenshotPath = first.path;
 	}
 	const displayed = await display(call, rendered);
 	const baseText =
@@ -198,11 +276,8 @@ export async function browserResult(
 	});
 	return {
 		isError: !rendered.ok,
-		output: [{ type: "text", text }, ...images],
-		structuredOutput:
-			displayed.failure === undefined
-				? bound(structured)
-				: fallbackStructured(structured, displayed.failure),
+		output: [{ type: "text", text }, ...images.map(({ image }) => image)],
+		structuredOutput: displayed.structured,
 		details: {
 			args: redactArgv(call.params.args),
 			timedOut: proc.timedOut,

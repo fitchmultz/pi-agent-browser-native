@@ -40,7 +40,7 @@ import {
 	type EnvWebSearchDispatch,
 	type EnvWebSearchOptions,
 } from "./search-engine.js";
-import { join, resolveMachinePath, targetHome, unwrap } from "./files.js";
+import { accountId, join, promotePrivateDir, resolveMachinePath, targetHome } from "./files.js";
 import {
 	DURABLE_TABS_DIR,
 	hash,
@@ -51,11 +51,13 @@ import {
 	type MarkerAddress,
 } from "./markers.js";
 import {
+	abortReason,
 	cleanupMachine,
-	exec,
+	closeAllSucceeded,
 	invoke,
 	requireStdin,
 	synthetic,
+	tracksFreshSession,
 	type BrowserCall,
 	type Machine,
 } from "./browser-process.js";
@@ -217,6 +219,7 @@ export async function hasEnvWebSearchProvider(
 	capabilities: BrowserMachineCapabilities = {},
 	context: DurableContext = {},
 ): Promise<boolean> {
+	context.abortSignal?.throwIfAborted();
 	if (options.webSearch === false) {
 		return false;
 	}
@@ -227,6 +230,7 @@ export async function hasEnvWebSearchProvider(
 		cwd,
 	});
 	const { webSearch } = await loadEnvConfig(configured(machine, options));
+	context.abortSignal?.throwIfAborted();
 	return hasConfiguredEnvSearchProvider(webSearch, machine.envVars);
 }
 function logicalProfile(value: string | undefined): string | undefined {
@@ -245,7 +249,11 @@ function createRoots(options: EnvBrowserOptions) {
 	const dirtyRoots = new Set<string>();
 	let latest: AgentBrowserLogicalState | undefined;
 	function rootFor(id: number): Root {
-		const key = JSON.stringify([namespace, options.rootSessionId?.trim() ?? null, String(id)]);
+		const key = JSON.stringify([
+			namespace,
+			nonEmptyString(options.rootSessionId) ?? null,
+			String(id),
+		]);
 		return { owner: id, id: "pi-root-" + hash(key) };
 	}
 	async function resolve(
@@ -261,18 +269,23 @@ function createRoots(options: EnvBrowserOptions) {
 		if (cached && !token) {
 			return cached;
 		}
-		const root = await api.commit(async (tx) => {
+		const { root, loaded } = await api.commit(async (tx) => {
 			const next = cached ?? rootFor(await ancestor(tx, id));
-			if (token && tx.doc) {
-				const state = parseLogicalState((await tx.doc(token, next.owner)).state);
-				if (state?.sessionNamespace === namespace && state.rootId === next.id) {
-					states.set(next.id, state);
-				} else {
-					states.delete(next.id);
-				}
+			if (!token || !tx.doc) {
+				return { root: next };
 			}
-			return next;
+			const state = parseLogicalState((await tx.doc(token, next.owner)).state);
+			const valid = state?.sessionNamespace === namespace && state.rootId === next.id;
+			return { root: next, loaded: valid ? state : null };
 		}, context);
+		if (loaded === null) {
+			states.delete(root.id);
+		} else if (loaded !== undefined) {
+			states.set(root.id, loaded);
+			if (latest === undefined || latest.rootId === root.id) {
+				latest = loaded;
+			}
+		}
 		roots.set(id, root);
 		return root;
 	}
@@ -281,8 +294,8 @@ function createRoots(options: EnvBrowserOptions) {
 		state: AgentBrowserLogicalState,
 		{ api, context }: BrowserExecutionContext,
 	): Promise<void> {
-		latest = state;
 		if (!dirtyRoots.has(root.id) && logicalStateEqual(states.get(root.id), state)) {
+			latest = state;
 			return;
 		}
 		const doc = options.stateDoc;
@@ -300,18 +313,22 @@ function createRoots(options: EnvBrowserOptions) {
 			dirtyRoots.delete(root.id);
 		}
 		states.set(root.id, state);
+		latest = state;
 	}
 	function stateFor(root: Root): AgentBrowserLogicalState {
+		const existing = states.get(root.id);
+		if (existing !== undefined) {
+			return existing;
+		}
 		const profile = logicalProfile(options.profile);
-		return (
-			states.get(root.id) ??
-			createInitialLogicalState({
-				sessionNamespace: namespace,
-				rootId: root.id,
-				mode: options.mode ?? "shared",
-				...(profile !== undefined ? { profile } : {}),
-			})
-		);
+		const initial = createInitialLogicalState({
+			sessionNamespace: namespace,
+			rootId: root.id,
+			mode: options.mode ?? "shared",
+			...(profile !== undefined ? { profile } : {}),
+		});
+		states.set(root.id, initial);
+		return initial;
 	}
 	function noteCleanup(rootId: string, pendingCleanup: boolean): void {
 		const state = states.get(rootId);
@@ -321,16 +338,11 @@ function createRoots(options: EnvBrowserOptions) {
 		const next = reduceLogicalState(state, { pendingCleanup });
 		dirtyRoots.add(rootId);
 		states.set(rootId, next);
-		if (latest?.rootId === rootId) {
+		if (latest === undefined || latest.rootId === rootId) {
 			latest = next;
 		}
 	}
 	return { resolve, save, stateFor, noteCleanup, getLogicalState: () => latest };
-}
-function abortReason(signal: AbortSignal): Error {
-	return signal.reason instanceof Error
-		? signal.reason
-		: new Error("The browser operation was aborted.", { cause: signal.reason });
 }
 function serialQueue() {
 	let tail = Promise.resolve();
@@ -390,84 +402,21 @@ function serialQueue() {
 		});
 	};
 }
-async function accountId(machine: Machine): Promise<string> {
-	const { envVars = {} } = machine;
-	const uid = nonEmptyString(envVars.UID);
-	if (uid !== undefined && /^\d+$/u.test(uid)) {
-		return uid;
-	}
-	if (machine.env.exec) {
-		const info = await exec(machine, { argv: ["id", "-u"], cwd: machine.cwd, timeoutMs: 5000 });
-		if (info.exitCode === 0 && /^\d+$/u.test(info.stdout.trim())) {
-			return info.stdout.trim();
-		}
-	}
-	return hash(envVars.USER ?? envVars.LOGNAME ?? envVars.USERNAME ?? "anon");
-}
-async function writableRoot(machine: Machine, root: string): Promise<boolean> {
-	const { env, context } = machine;
-	const found = await env.exists(root, context);
-	if (!found.ok && found.error.code === "permission_denied") {
-		return false;
-	}
-	if (!unwrap(found)) {
-		// XDG_RUNTIME_DIR and the target's temp space may be on different filesystems.
-		if (!env.exec) {
-			return false;
-		}
-		const created = await exec(machine, {
-			argv: ["mkdir", "-m", "700", root],
-			cwd: machine.cwd,
-			timeoutMs: 5000,
-		});
-		if (created.exitCode !== 0 && !unwrap(await env.exists(root, context))) {
-			return false;
-		}
-	}
-	const probe = await join(env, context, root, DURABLE_TABS_DIR, ".probe-" + randomUUID());
-	const result = await env.writeFile(probe, "", context);
-	if (!result.ok && result.error.code === "permission_denied") {
-		return false;
-	}
-	unwrap(result);
-	unwrap(await env.remove(probe, { force: true }, cleanupMachine(machine).context));
-	return true;
-}
 async function tempProfileRoot(machine: Machine): Promise<string> {
 	const { env, context, envVars = {} } = machine;
+	context.abortSignal?.throwIfAborted();
 	if (!env.createTempDir) {
 		throw new Error("Supply homeDir or profileRoot on this machine.");
 	}
 	const runtime = nonEmptyString(envVars.XDG_RUNTIME_DIR);
-	const suffix =
-		runtime !== undefined ? hash(env.id) : (await accountId(machine)) + "-" + hash(env.id);
-	// ExecutionEnv.createDir has no mode argument. Promote a private mkdtemp directory instead.
-	const stage = unwrap(await env.createTempDir("piab-", context));
-	const cleanup = cleanupMachine(machine).context;
-	let keep = false;
-	try {
-		const base =
-			runtime ??
-			nonEmptyString(envVars.TMPDIR) ??
-			nonEmptyString(envVars.TEMP) ??
-			nonEmptyString(envVars.TMP) ??
-			(await join(env, context, stage, ".."));
-		const root = await join(env, context, base, "pi-agent-browser-state-" + suffix);
-		const promoted = await env.renameFile(stage, root, context);
-		if (promoted.ok) {
-			keep = true;
-			return root;
-		}
-		if (!(await writableRoot(machine, root))) {
-			keep = true;
-			return stage;
-		}
-		return root;
-	} finally {
-		if (!keep) {
-			unwrap(await env.remove(stage, { recursive: true, force: true }, cleanup));
-		}
-	}
+	const machineHash = hash(env.id);
+	const account =
+		runtime === undefined
+			? ((await accountId(machine)) ??
+				hash(envVars.USER ?? envVars.LOGNAME ?? envVars.USERNAME ?? "anon"))
+			: undefined;
+	const suffix = account === undefined ? machineHash : account + "-" + machineHash;
+	return promotePrivateDir(machine, "pi-agent-browser-state-" + suffix, DURABLE_TABS_DIR);
 }
 function closedMarker(
 	result: ReleaseResult,
@@ -530,8 +479,17 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		);
 	}
 	async function stopHeartbeat(key: string): Promise<void> {
-		await hearts.get(key)?.();
-		hearts.delete(key);
+		try {
+			await hearts.get(key)?.();
+		} catch {
+			// The timer is stopped even if removing its file fails.
+		} finally {
+			hearts.delete(key);
+		}
+	}
+	async function forgetBinding(key: string): Promise<void> {
+		await stopHeartbeat(key);
+		bindings.delete(key);
 	}
 	async function close(binding: Binding): Promise<boolean> {
 		const key = binding.path + "\0" + binding.machineId;
@@ -634,10 +592,24 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	): Promise<boolean> {
 		const probe = await markerAddress(machine, base, rootId, rootId, owner);
 		const peers = await pendingCleanupPeers(probe);
+		if (peers.length === 0) {
+			return false;
+		}
 		for (const peer of peers) {
 			try {
-				const intent = peer.marker.rootTargetClosed === true ? "close" : "dispose";
-				await release(peerAddress(probe, peer), intent, { retainExplicit: true });
+				const intent = peer.marker.rootTargetClosed === true ? "retry-close" : "dispose";
+				const { status, marker } = await release(peerAddress(probe, peer), intent, {
+					retainExplicit: true,
+				});
+				const key = peer.path + "\0" + machine.env.id;
+				const binding = bindings.get(key);
+				if (status === "closed" && binding !== undefined) {
+					if (marker?.leases.some((lease) => lease.id === owner) === true) {
+						bindings.set(key, { ...binding, pendingCleanup: false });
+					} else {
+						await forgetBinding(key);
+					}
+				}
 			} catch (error) {
 				if (machine.context.abortSignal?.aborted === true) {
 					throw error;
@@ -693,8 +665,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			binding.explicitCloseOnly = false;
 			keepLease(key, { ...bound, shared });
 		} else {
-			await stopHeartbeat(key);
-			bindings.delete(key);
+			await forgetBinding(key);
 		}
 		return result;
 	}
@@ -705,7 +676,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	): string | undefined {
 		const override = nonEmptyString(call.params.profile);
 		const profile = options.profile;
-		if (override !== undefined || profile === "") {
+		if (call.params.profile !== undefined || profile === "") {
 			return override;
 		}
 		return (
@@ -725,11 +696,6 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const profile = selectedProfile(call, config, previous);
 		const initial = plan(call, config, profile);
 		await addModeFlags(initial, call, config);
-		if (initial.shared && call.parsed.explicitJson === false) {
-			throw new Error(
-				"Shared browser commands require JSON to track approvals. Remove --json false.",
-			);
-		}
 		const base = await profileRoot(machine);
 		const requested = await markerAddress(
 			machine,
@@ -740,6 +706,11 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			call.parsed.namespace,
 		);
 		const { route, address } = await routeApproval(call, initial, requested);
+		if (route.shared && call.parsed.explicitJson === false) {
+			throw new Error(
+				"Shared browser commands require JSON to track approvals. Remove --json false.",
+			);
+		}
 		active();
 		const needsHost = route.shared && !call.parsed.readsExplicitUrl && !call.parsed.isClose;
 		if (needsHost && !machine.fetcher) {
@@ -755,7 +726,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 	async function managed(
 		call: BrowserCall,
 		loaded: Loaded,
-		state: AgentBrowserLogicalState,
+		{ state, persistedPending }: { state: AgentBrowserLogicalState; persistedPending: boolean },
 		prepared: PreparedManaged,
 		execution: BrowserExecutionContext,
 	): Promise<DurableToolResult> {
@@ -763,12 +734,14 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const { base, route, address, host } = prepared;
 		const bound = { ...address, machine: cleanupMachine(machine) };
 		const key = address.path + "\0" + machine.env.id;
-		const persistedPending = state.pendingCleanup === true;
 		if (call.parsed.isClose) {
 			const result = await closeRoot(key, bound, route.shared);
 			const complete = result.status === "closed";
 			const next = reduceLogicalState(state, {
-				pendingCleanup: !complete || persistedPending || hasOutstandingBindings(root.id),
+				pendingCleanup:
+					!complete ||
+					hasOutstandingBindings(root.id) ||
+					(persistedPending && (await pendingCleanupPeers(address)).length > 0),
 				...closedMarker(result, route, state, call.parsed),
 			});
 			await roots.save(root, next, execution);
@@ -781,14 +754,14 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const binding = {
 			...bound,
 			pendingCleanup: existing?.pendingCleanup === true,
-			explicitCloseOnly: existing?.explicitCloseOnly === true,
+			explicitCloseOnly: existing === undefined || existing.explicitCloseOnly === true,
 			shared: route.shared,
 		};
-		bindings.set(key, binding);
 		const session = await runSession({
 			...call,
 			onLeaseAcquired() {
 				binding.explicitCloseOnly = false;
+				bindings.set(key, binding);
 				keepLease(key, bound);
 			},
 			logicalState: state,
@@ -805,10 +778,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		const next = reduceLogicalState(state, {
 			pendingCleanup: persistedPending || hasOutstandingBindings(root.id),
 			...logicalMarker(session, state, call.parsed, route.shared),
-			...(route.fresh &&
-			session.proc.spawnError === undefined &&
-			!session.proc.aborted &&
-			!session.proc.timedOut
+			...(route.fresh && tracksFreshSession(call, session.proc)
 				? { activeFreshSession: route.session }
 				: {}),
 		});
@@ -823,25 +793,72 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 		call: BrowserCall,
 		loaded: Loaded,
 		{ route, base }: PreparedManaged,
-	): Promise<AgentBrowserLogicalState> {
+	): Promise<{ state: AgentBrowserLogicalState; persistedPending: boolean }> {
 		const { machine, root, config, previous } = loaded;
-		const persistedPending = await reconcilePersistedCleanup(machine, root.id, base);
 		const isolated = route.fresh && config.mode === "ephemeral";
 		// A one-off fresh call keeps the shared attachment. Changing the default releases it.
 		await cleanupMoved(loaded, isolated);
+		const persistedPending = await reconcilePersistedCleanup(machine, root.id, base);
 		const temporary = (route.fresh && !isolated) || call.parsed.bypassesSharedHost;
 		const state = baseState(loaded, {
 			mode: temporary ? previous.mode : config.mode,
 			...(isolated ? { profile: null } : routedProfile(route, config)),
 			pendingCleanup: persistedPending || hasOutstandingBindings(root.id),
 		});
-		if (!isolated) {
-			return state;
+		return {
+			persistedPending,
+			state: !isolated
+				? state
+				: reduceLogicalState(state, {
+						tabMarker: null,
+						...((state.approval?.sessionName ?? state.rootId) === root.id
+							? { approval: null }
+							: {}),
+					}),
+		};
+	}
+	async function forgetClosedBindings(call: BrowserCall): Promise<void> {
+		const { machine, parsed } = call;
+		const namespace = parsed.namespace ?? nonEmptyString(machine.envVars?.AGENT_BROWSER_NAMESPACE);
+		for (const [key, binding] of bindings) {
+			const boundNamespace =
+				binding.namespace ?? nonEmptyString(binding.machine.envVars?.AGENT_BROWSER_NAMESPACE);
+			if (binding.machineId === machine.env.id && boundNamespace === namespace) {
+				await forgetBinding(key);
+			}
 		}
-		return reduceLogicalState(state, {
-			tabMarker: null,
-			...((state.approval?.sessionName ?? state.rootId) === root.id ? { approval: null } : {}),
+	}
+	async function direct(
+		call: BrowserCall,
+		loaded: Loaded,
+		execution: BrowserExecutionContext,
+	): Promise<DurableToolResult> {
+		const { root } = loaded;
+		const { parsed } = call;
+		await cleanupMoved(loaded);
+		const state = baseState(loaded, {
+			mode: loaded.config.mode,
+			pendingCleanup:
+				hasOutstandingBindings(root.id) ||
+				(!loaded.moved && loaded.previous.pendingCleanup === true),
 		});
+		await roots.save(root, state, execution);
+		const proc = await invoke(call, [], false);
+		if (parsed.isCloseAll && parsed.explicitSession === undefined && closeAllSucceeded(proc)) {
+			await forgetClosedBindings(call);
+			await roots.save(
+				root,
+				reduceLogicalState(state, {
+					tabMarker: null,
+					approval: null,
+					activeFreshSession: null,
+					expiredApprovalId: null,
+					pendingCleanup: hasOutstandingBindings(root.id),
+				}),
+				execution,
+			);
+		}
+		return browserResult(call, proc, parsed.explicitSession);
 	}
 	async function executeBrowser(
 		args: unknown,
@@ -876,16 +893,7 @@ export function createEnvBrowserRuntime(options: EnvBrowserOptions): EnvBrowserR
 			parsed.isCloseAll ||
 			parsed.explicitSession !== undefined
 		) {
-			await cleanupMoved(loaded);
-			const pending =
-				hasOutstandingBindings(root.id) ||
-				(!loaded.moved && loaded.previous.pendingCleanup === true);
-			const state = baseState(loaded, {
-				mode: loaded.config.mode,
-				pendingCleanup: pending,
-			});
-			await roots.save(root, state, execution);
-			return browserResult(call, await invoke(call, [], false), parsed.explicitSession);
+			return direct(call, loaded, execution);
 		}
 		const prepared = await preflightManaged(call, loaded);
 		const state = await managedState(call, loaded, prepared);

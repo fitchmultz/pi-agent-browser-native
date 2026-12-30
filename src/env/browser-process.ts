@@ -5,7 +5,11 @@ import type {
 	DurableExecutionEnv,
 	DurableContext,
 } from "../portable/env-types.js";
-import { DEFAULT_TIMEOUT_MS, resolveWatchdogTimeoutMs } from "../portable/tab-sync.js";
+import {
+	DEFAULT_TIMEOUT_MS,
+	parseProcessJson,
+	resolveWatchdogTimeoutMs,
+} from "../portable/tab-sync.js";
 import type { ParsedArgv } from "../portable/argv.js";
 import { isRecord, type BrowserToolArgs } from "../portable/schemas.js";
 
@@ -32,26 +36,72 @@ export function combineSignals(
 	}
 	return AbortSignal.any(active);
 }
+export function abortReason(signal: AbortSignal): Error {
+	return signal.reason instanceof Error
+		? signal.reason
+		: new Error("The browser operation was aborted.", { cause: signal.reason });
+}
+function throwIfAborted(signal?: AbortSignal): void {
+	if (signal?.aborted === true) {
+		throw abortReason(signal);
+	}
+}
+export function throwIfProcessAborted(context: DurableContext, aborted: boolean): void {
+	context.abortSignal?.throwIfAborted();
+	if (aborted) {
+		throw new Error("The browser operation was aborted.");
+	}
+}
+export function isAbortFailure(error: unknown): boolean {
+	if (!isRecord(error)) {
+		return false;
+	}
+	const { code, message, name } = error;
+	return (
+		code === "aborted" ||
+		code === "AbortError" ||
+		code === "ABORT_ERR" ||
+		name === "AbortError" ||
+		(code === undefined && typeof message === "string" && /^abort(?:ed)?\b/iu.test(message))
+	);
+}
+const contextRoots = new WeakMap<DurableContext, DurableContext>();
 export function withContextSignal(
 	original: DurableContext,
 	abortSignal: AbortSignal | undefined,
 ): DurableContext {
+	const root = contextRoots.get(original) ?? original;
+	if (root.abortSignal === abortSignal) {
+		return root;
+	}
 	if (original.abortSignal === abortSignal) {
 		return original;
 	}
 	// Proxy a fresh facade so frozen contexts never violate the non-configurable Proxy get invariant,
-	// while forwarding other reads and bound methods to the original context (preserving private fields).
+	// while forwarding other reads and bound methods to the root context (preserving private fields).
 	const facade: DurableContext = { abortSignal };
-	Object.setPrototypeOf(facade, original);
-	return new Proxy(facade, {
+	Object.setPrototypeOf(facade, root);
+	const methods = new Map<PropertyKey, { source: unknown; bound: unknown }>();
+	const proxy = new Proxy(facade, {
 		get(_target, prop): unknown {
 			if (prop === "abortSignal") {
 				return abortSignal;
 			}
-			const value: unknown = Reflect.get(original, prop, original);
-			return typeof value === "function" ? value.bind(original) : value;
+			const value: unknown = Reflect.get(root, prop, root);
+			if (typeof value !== "function") {
+				return value;
+			}
+			const cached = methods.get(prop);
+			if (cached?.source === value) {
+				return cached.bound;
+			}
+			const bound: unknown = value.bind(root);
+			methods.set(prop, { source: value, bound });
+			return bound;
 		},
 	});
+	contextRoots.set(proxy, root);
+	return proxy;
 }
 export function withSignal(machine: Machine, abortSignal: AbortSignal | undefined): Machine {
 	if (machine.context.abortSignal === abortSignal) {
@@ -79,7 +129,7 @@ const NO_STDIN = "This ExecutionEnv does not support ShellExecOptions.stdin. " +
 const PROBE_TIMEOUT = "ExecutionEnv stdin probe timed out. " + RUNNER_HINT;
 const STDIN_PROBE_TOKEN = "pi-agent-browser-stdin-probe";
 const stdinSupportCache = new WeakMap<DurableExecutionEnv, boolean>();
-const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Map<number, Promise<boolean>>>();
+const stdinProbeInFlight = new WeakMap<DurableExecutionEnv, Map<string, Promise<boolean>>>();
 
 function hasDaemonInfo(
 	env: unknown,
@@ -170,37 +220,38 @@ async function probeStdin(machine: Machine, timeoutMs: number): Promise<boolean>
 async function sharedStdinProbe(machine: Machine, timeoutMs: number): Promise<boolean> {
 	const { env, context } = machine;
 	const waitSignal = context.abortSignal;
-	waitSignal?.throwIfAborted();
+	throwIfAborted(waitSignal);
 	const cached = stdinSupportCache.get(env);
 	if (cached !== undefined) {
 		return cached;
 	}
 	const probeTimeoutMs = Math.max(DEFAULT_TIMEOUT_MS, timeoutMs);
+	const key = `${probeTimeoutMs}\0${machine.cwd}`;
 	let inFlight = stdinProbeInFlight.get(env);
-	let pending = inFlight?.get(probeTimeoutMs);
+	let pending = inFlight?.get(key);
 	if (!pending) {
 		if (!inFlight) {
 			inFlight = new Map();
 			stdinProbeInFlight.set(env, inFlight);
 		}
 		const bucket = inFlight;
-		// Coalesce probes per (env, normalized budget) so callers never inherit a longer or shorter watchdog.
+		// Only share probes with the same working directory and watchdog budget.
 		pending = Promise.resolve()
 			.then(() => probeStdin(withSignal(machine, undefined), probeTimeoutMs))
 			.finally(() => {
-				bucket.delete(probeTimeoutMs);
+				bucket.delete(key);
 				if (bucket.size === 0) {
 					stdinProbeInFlight.delete(env);
 				}
 			});
 		void pending.catch(() => undefined);
-		bucket.set(probeTimeoutMs, pending);
+		bucket.set(key, pending);
 	}
 	if (!waitSignal) {
 		return pending;
 	}
 	const wait = Promise.withResolvers<never>();
-	const onAbort = () => wait.reject(waitSignal.reason ?? new Error(PROBE_TIMEOUT));
+	const onAbort = () => wait.reject(abortReason(waitSignal));
 	if (waitSignal.aborted) {
 		onAbort();
 	} else {
@@ -222,7 +273,7 @@ export async function requireStdin(
 		return;
 	}
 	const callerSignal = machine.context.abortSignal;
-	callerSignal?.throwIfAborted();
+	throwIfAborted(callerSignal);
 	const { processRunner, env } = machine;
 	if (processRunner !== undefined) {
 		if (processRunner.supportsStdin !== true) {
@@ -253,9 +304,7 @@ export async function requireStdin(
 			throw new Error(NO_STDIN);
 		}
 	} catch (error) {
-		if (callerSignal?.aborted === true) {
-			callerSignal.throwIfAborted();
-		}
+		throwIfAborted(callerSignal);
 		if (timeoutSignal.aborted) {
 			throw new Error(PROBE_TIMEOUT, { cause: error });
 		}
@@ -290,22 +339,27 @@ export async function exec(
 		context,
 	);
 	if (!response.ok) {
+		const timedOut = response.error.code === "timeout";
+		const aborted = context.abortSignal?.aborted === true || isAbortFailure(response.error);
 		return {
 			stdout,
 			stderr,
 			exitCode: null,
-			timedOut: response.error.code === "timeout",
-			aborted: response.error.code === "aborted",
-			spawnError: response.error.message,
+			timedOut,
+			aborted,
+			...(timedOut || aborted ? {} : { spawnError: response.error.message }),
 		};
 	}
 	return {
-		stdout: response.value.stdout ?? stdout,
-		stderr: response.value.stderr ?? stderr,
+		stdout: streamedOutput(response.value.stdout, stdout),
+		stderr: streamedOutput(response.value.stderr, stderr),
 		exitCode: response.value.exitCode,
 		timedOut: false,
 		aborted: false,
 	};
+}
+function streamedOutput(returned: string | undefined, streamed: string): string {
+	return returned === undefined || returned.length === 0 ? streamed : returned;
 }
 export async function run(
 	machine: Machine,
@@ -368,4 +422,35 @@ export function synthetic(data: unknown): BrowserProcessResult {
 		aborted: false,
 		timedOut: false,
 	};
+}
+export function closeAllSucceeded(proc: BrowserProcessResult): boolean {
+	if (proc.exitCode !== 0 || proc.aborted || proc.timedOut || proc.spawnError !== undefined) {
+		return false;
+	}
+	const raw = parseProcessJson(proc);
+	if (!isRecord(raw)) {
+		return (
+			!proc.stdout.trimStart().startsWith("Confirmation required:") &&
+			!proc.stdout.includes("confirmation_required")
+		);
+	}
+	return (
+		raw.success !== false &&
+		raw.confirmation_required !== true &&
+		(!isRecord(raw.data) || raw.data.confirmation_required !== true)
+	);
+}
+export function tracksFreshSession(call: BrowserCall, proc: BrowserProcessResult): boolean {
+	if (proc.spawnError !== undefined || proc.aborted || proc.timedOut) {
+		return false;
+	}
+	const { command } = call.parsed;
+	if (proc.exitCode === 1 && (command === "confirm" || command === "deny")) {
+		const raw = parseProcessJson(proc);
+		return (
+			!isRecord(raw) ||
+			raw.error !== "No pending confirmation on this machine. Retry the original command."
+		);
+	}
+	return true;
 }
