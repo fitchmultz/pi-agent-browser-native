@@ -7,27 +7,24 @@ import {
 	expandHome,
 	resolveSelectedWorkingDirectory,
 	resolveWorkingDirectory,
-	sanitizeProfileName,
 	type BrowserConfig,
 	type BrowserMode,
 } from "./config.js";
+import {
+	buildRootSessionName,
+	managedHostReady,
+	matchesRootSessionName,
+	resolveOwnerPid,
+	resolveRootSessionId,
+} from "./session-identity.js";
 
-interface ManagedContext {
-	// Official Pi needs a shared context field because it doesn't declare managedHost.
-	readonly cwd: string;
-	readonly managedHost?: {
-		readonly owner?: { readonly pid?: number };
-		readonly ready?: Promise<boolean>;
-	};
-}
-
-export async function managedHostReady(ctx: ManagedContext): Promise<boolean> {
-	return ctx.managedHost?.ready ?? true;
-}
-
-export function resolveOwnerPid(ctx: ManagedContext): number {
-	return ctx.managedHost?.owner?.pid ?? process.pid;
-}
+export {
+	buildRootSessionName,
+	managedHostReady,
+	matchesRootSessionName,
+	resolveOwnerPid,
+	resolveRootSessionId,
+};
 
 export interface SessionRoute {
 	readonly kind: "inspection" | "stateless" | "shared" | "direct";
@@ -45,46 +42,6 @@ function nonEmptyTrimmed(value: string | undefined): string | undefined {
 
 function nonEmpty(value: string | undefined): string | undefined {
 	return value !== undefined && value.length > 0 ? value : undefined;
-}
-
-/**
- * Derive a stable root Pi session identifier shared by a parent session and all of its subagents,
- * while isolating unrelated root Pi sessions.
- */
-export function resolveRootSessionId(
-	sessionId: string | undefined,
-	env: NodeJS.ProcessEnv = process.env,
-	ownerPid = process.pid,
-): string {
-	const intercomRoot = nonEmptyTrimmed(env.PI_INTERCOM_ROOT_SESSION_ID);
-	const intercomParent = nonEmptyTrimmed(env.PI_INTERCOM_PARENT_SESSION_ID);
-	if (intercomRoot !== undefined && intercomRoot === intercomParent) {
-		return intercomRoot;
-	}
-	const subagentRoot =
-		env.PI_SUBAGENT_CHILD === "1" ? nonEmptyTrimmed(env.PI_SUBAGENT_ROOT_SESSION_ID) : undefined;
-	if (subagentRoot !== undefined) {
-		return subagentRoot;
-	}
-	return nonEmptyTrimmed(sessionId) ?? nonEmptyTrimmed(env.PI_SESSION_ID) ?? `pid-${ownerPid}`;
-}
-
-export function buildRootSessionName(rootId: string, profile?: string): string {
-	const hash = createHash("sha256").update(rootId).digest("hex").slice(0, 20);
-	const normalized = nonEmptyTrimmed(profile);
-	if (normalized === undefined) {
-		return `pi-root-${hash}`;
-	}
-	const slug = sanitizeProfileName(normalized);
-	const profilePart =
-		slug.length <= 20
-			? slug
-			: `${slug.slice(0, 11)}-${createHash("sha256").update(slug).digest("hex").slice(0, 8)}`;
-	return `pi-root-${hash}-${profilePart}`;
-}
-
-export function matchesRootSessionName(baseRootSession: string, candidate: string): boolean {
-	return candidate === baseRootSession || candidate.startsWith(`${baseRootSession}-`);
 }
 
 function freshPrefix(rootId: string): string {

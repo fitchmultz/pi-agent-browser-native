@@ -5,6 +5,7 @@ export const browserTiming: {
 	readonly hostWatchEnabled: boolean;
 	readonly hostWatchIntervalMs: number;
 	readonly hostWatchGraceMs: number;
+	readonly shutdownTimeoutMs: number;
 } = {
 	cdpProbeMs: 1_000,
 	sigtermGraceMs: 3_000,
@@ -12,6 +13,7 @@ export const browserTiming: {
 	hostWatchEnabled: true,
 	hostWatchIntervalMs: 30_000,
 	hostWatchGraceMs: 60_000,
+	shutdownTimeoutMs: 5_000,
 };
 
 export const DAEMON_CLOSE_TIMEOUT_MS = 10_000;

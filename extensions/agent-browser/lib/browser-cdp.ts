@@ -65,13 +65,20 @@ function readProbedBrowserId(info: unknown, port: number): string | undefined {
 		: undefined;
 }
 
+export function cdpProbeSignal(signal?: AbortSignal): AbortSignal {
+	const timeout = AbortSignal.timeout(browserTiming.cdpProbeMs);
+	return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+}
+
 export async function verifyBrowserEndpoint(
 	endpoint: BrowserEndpoint,
+	signal?: AbortSignal,
 ): Promise<"match" | "mismatch" | "inconclusive"> {
+	signal?.throwIfAborted();
 	try {
 		const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, {
 			redirect: "error",
-			signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
+			signal: cdpProbeSignal(signal),
 		});
 		if (!response.ok) {
 			await response.body?.cancel();
@@ -83,6 +90,71 @@ export async function verifyBrowserEndpoint(
 		}
 		return browserId === endpoint.browserId ? "match" : "mismatch";
 	} catch (error) {
+		signal?.throwIfAborted();
 		return isCdpConnectionRefused(error) ? "mismatch" : "inconclusive";
 	}
+}
+
+const CDP_CLOSE_TIMEOUT_MS = 3_000;
+
+/**
+ * Gracefully shut down the recorded CDP browser so Chromium flushes profile data.
+ */
+export async function closeHostViaCdp(
+	endpoint: BrowserEndpoint,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	signal?.throwIfAborted();
+	if ((await verifyBrowserEndpoint(endpoint, signal)) !== "match") {
+		return false;
+	}
+	return new Promise<boolean>((resolvePromise, rejectPromise) => {
+		let settled = false;
+		let sent = false;
+		const cleanup = (): void => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const finish = (ok: boolean): void => {
+			if (!settled) {
+				settled = true;
+				cleanup();
+				resolvePromise(ok);
+			}
+		};
+		const onAbort = (): void => {
+			if (!settled) {
+				settled = true;
+				cleanup();
+				try {
+					ws.close();
+				} catch {
+					// WebSocket may still be connecting or already closed.
+				}
+				const reason: unknown = signal?.reason;
+				rejectPromise(reason instanceof Error ? reason : new Error(String(reason)));
+			}
+		};
+		const timer = setTimeout(() => {
+			try {
+				ws.close();
+			} catch {
+				finish(sent);
+				return;
+			}
+			finish(sent);
+		}, CDP_CLOSE_TIMEOUT_MS);
+		const ws = new WebSocket(browserWebSocketUrl(endpoint));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted === true) {
+			onAbort();
+			return;
+		}
+		ws.addEventListener("open", () => {
+			sent = true;
+			ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+		});
+		ws.addEventListener("close", () => finish(sent));
+		ws.addEventListener("error", () => finish(sent));
+	});
 }

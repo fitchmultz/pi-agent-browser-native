@@ -29,11 +29,10 @@ import {
 	quitBrowserHint,
 	type AuthSurface,
 } from "./auth-messages.js";
-import { matchesRootSessionName } from "./session.js";
-
 import { runAgentBrowser, type RunProcessResult, withBackgroundEnv } from "./process.js";
-import { probeProcess, runWithProcessIdentityPassAsync } from "./process-identity.js";
+import { probeProcess } from "./process-identity.js";
 import { withProfileLock, withSessionLock } from "./profile-lock.js";
+import { clearRetiredHandoffsForIds, recordRetiredHandoff } from "./retired-handoffs.js";
 import {
 	CLOSED,
 	type CloseResult,
@@ -42,24 +41,21 @@ import {
 	hasTarget,
 	hostReferences,
 	type HostReference,
-	listTabMarkerFiles,
-	markerPrefetchPids,
 	maybeStopUnusedSharedHost,
+	readClosingRecord,
 	reapDeadSessionsForEnsure,
 	probeProfileEndpoint,
 	closeUnsharedTargets,
+	resolveReleaseTargets,
 	verifiedProfileEndpoint,
 } from "./shared-reap.js";
 import {
 	type AttachmentAttempt,
 	handoffSharedOwner,
-	isSharedHandoff,
 	claimSharedOwnerWithPrefetch,
 	daemonInventory,
 	sessionPath,
 	releaseSharedOwnerWithPrefetch,
-	liveSharedOwners,
-	matchesLegacyInventory,
 	inventoryEnv,
 	inspectActiveDaemonPid,
 	ensurePinnedTargetBinding,
@@ -260,10 +256,12 @@ async function stopReleasedHosts(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	lockedPath?: string,
+	signal?: AbortSignal,
 ): Promise<boolean> {
 	return maybeStopUnusedSharedHost({
 		released,
 		...(lockedPath !== undefined ? { lockedPath } : {}),
+		...(signal !== undefined ? { signal } : {}),
 		cwd,
 		env,
 	});
@@ -331,6 +329,7 @@ export async function withSharedSessionOwner<T>(
 				options.sessionId,
 				env,
 				options.instanceId,
+				path,
 			);
 			const provenance = {
 				...daemonInventory(cwd, env),
@@ -350,6 +349,13 @@ export async function withSharedSessionOwner<T>(
 				? { ...baseRecord, attachingProfileDir: targetProfileDir }
 				: baseRecord;
 			refreshOwnersMarkerIfNeeded(path, prev, record);
+			if (prev?.sharedClaims !== undefined) {
+				const retained = new Set(record.sharedClaims?.map((claim) => claim.instanceId));
+				const adoptedIds = prev.sharedClaims
+					.map((claim) => claim.instanceId)
+					.filter((id) => id !== undefined && !retained.has(id));
+				clearRetiredHandoffsForIds(adoptedIds, path, env);
+			}
 			try {
 				const state = { path, record, expired };
 				if (options.reserveProfileHost === true && attached) {
@@ -576,7 +582,14 @@ async function attachLocked(
 	options.signal?.throwIfAborted();
 	const record = readSessionMarker(path);
 	const ownerPid = options.ownerPid ?? process.pid;
-	const ownerState = await claimSharedOwnerWithPrefetch(record, ownerPid, undefined, env);
+	const ownerState = await claimSharedOwnerWithPrefetch(
+		record,
+		ownerPid,
+		undefined,
+		env,
+		undefined,
+		path,
+	);
 	const prev = record?.port !== undefined ? record : undefined;
 	const sameHost = isSameHost(prev, host);
 	const forceReattach = options.forceReattach === true;
@@ -668,19 +681,6 @@ export function syncAttachedSessionTabs(options: {
 	return record?.port === undefined ? [] : applyTabUpdates(path, record, updates);
 }
 
-function readClosingRecord(
-	location: string,
-	sessionName: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
-): SharedSessionRecord | undefined {
-	const record = readSessionMarker(location);
-	if (record === undefined || location !== markerPath(getSharedProfilesRoot(env), sessionName)) {
-		return record;
-	}
-	return matchesLegacyInventory(record, cwd, env) ? record : undefined;
-}
-
 async function closeSessionRecordLocked(options: {
 	readonly sessionId: string | undefined;
 	readonly instanceId: string | undefined;
@@ -690,11 +690,12 @@ async function closeSessionRecordLocked(options: {
 	readonly ownerPid: number | undefined;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal: AbortSignal | undefined;
 }): Promise<{
 	readonly result: CloseResult;
 	readonly releasedRecord?: SharedSessionRecord;
 }> {
-	const { location, sessionName, ownerPid, cwd, env } = options;
+	const { location, sessionName, ownerPid, cwd, env, signal } = options;
 	const record = readClosingRecord(location, sessionName, cwd, env);
 	if (record === undefined) {
 		return { result: CLOSED };
@@ -718,13 +719,15 @@ async function closeSessionRecordLocked(options: {
 	}
 	const target =
 		record.port !== undefined
-			? await closeUnsharedTargets(record, location, env, closeRecordedTarget)
+			? await closeUnsharedTargets(record, location, env, closeRecordedTarget, signal)
 			: CLOSED;
 	if (!target.closed) {
 		return { result: target };
 	}
 	const daemonEnv = inventoryEnv(record, env);
+	signal?.throwIfAborted();
 	const status = await inspectActiveDaemonPid(sessionName, cwd, daemonEnv);
+	signal?.throwIfAborted();
 	if (status.status === "unknown") {
 		return {
 			result: {
@@ -735,7 +738,7 @@ async function closeSessionRecordLocked(options: {
 		};
 	}
 	const daemon =
-		status.status === "live" ? await disconnectDaemon(sessionName, cwd, daemonEnv) : CLOSED;
+		status.status === "live" ? await disconnectDaemon(sessionName, cwd, daemonEnv, signal) : CLOSED;
 	if (daemon.closed) {
 		rmSync(location, { force: true });
 	}
@@ -756,11 +759,11 @@ async function releaseSessionPath(options: {
 	readonly env: NodeJS.ProcessEnv;
 	readonly signal: AbortSignal | undefined;
 }): Promise<CloseResult> {
-	const { path, cwd, env } = options;
+	const { path, cwd, env, signal } = options;
 	const { result, releasedRecord } = await withSessionLock(
 		`${path}.lock`,
 		() => closeSessionRecordLocked({ ...options, location: path }),
-		options.signal,
+		signal,
 	);
 	if (!result.closed || releasedRecord === undefined) {
 		return result;
@@ -770,64 +773,9 @@ async function releaseSessionPath(options: {
 		cwd,
 		env,
 		markerPath(getSharedProfilesRoot(env), options.sessionName),
+		signal,
 	);
 	return hostStopped ? { ...result, hostStopped: true } : result;
-}
-
-function isOwnedRootMarker(
-	location: string,
-	record: SharedSessionRecord,
-	recordSession: string,
-	cwd: string,
-	ownerPid: number,
-	env: NodeJS.ProcessEnv,
-	sessionId: string | undefined,
-): boolean {
-	if (
-		location === markerPath(getSharedProfilesRoot(env), recordSession) &&
-		!matchesLegacyInventory(record, cwd, env)
-	) {
-		return false;
-	}
-	return (
-		record.owners.length === 0 ||
-		liveSharedOwners(record).includes(ownerPid) ||
-		record.sharedClaims?.some((entry) => isSharedHandoff(entry, sessionId)) === true
-	);
-}
-
-function releaseTargets(
-	cwd: string,
-	path: string,
-	sessionName: string,
-	ownerPid: number | undefined,
-	env: NodeJS.ProcessEnv,
-	sessionId: string | undefined,
-): Map<string, string> {
-	const targets = new Map<string, string>();
-	const legacy = markerPath(getSharedProfilesRoot(env), sessionName);
-	if (readClosingRecord(legacy, sessionName, cwd, env) !== undefined) {
-		targets.set(legacy, sessionName);
-	}
-	if (existsSync(path) || existsSync(`${path}.lock`)) {
-		targets.set(path, sessionName);
-	}
-	if (ownerPid === undefined) {
-		return targets;
-	}
-	for (const location of listTabMarkerFiles(env)) {
-		const record = readSessionMarker(location);
-		const recordSession = record?.sessionName;
-		if (
-			record !== undefined &&
-			recordSession !== undefined &&
-			matchesRootSessionName(sessionName, recordSession) &&
-			isOwnedRootMarker(location, record, recordSession, cwd, ownerPid, env, sessionId)
-		) {
-			targets.set(location, recordSession);
-		}
-	}
-	return targets;
 }
 
 /** Explicit close tears down the root tab; Pi shutdown releases just this owner's lease. */
@@ -840,31 +788,63 @@ export async function closeSharedAttachedSession(options: {
 	readonly cwd: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
+	readonly markerFiles?: readonly string[];
 }): Promise<CloseResult> {
 	const env = options.env ?? process.env;
 	const { sessionName, cwd, ownerPid } = options;
 	const path = sessionPath(sessionName, cwd, env);
-	const targets = await runWithProcessIdentityPassAsync(
-		markerPrefetchPids(env, [path], ownerPid !== undefined ? [ownerPid] : []),
-		() => releaseTargets(cwd, path, sessionName, ownerPid, env, options.sessionId),
+	const targets = await resolveReleaseTargets({
+		cwd,
+		path,
+		sessionName,
+		ownerPid,
 		env,
-	);
+		sessionId: options.sessionId,
+		...(options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {}),
+	});
 	if (targets.size === 0 && ownerPid === undefined) {
-		await stopReleasedHosts([], cwd, env, markerPath(getSharedProfilesRoot(env), sessionName));
-	}
-	let result = CLOSED;
-	for (const [location, targetSessionName] of targets) {
-		const closed = await releaseSessionPath({
-			path: location,
-			sessionId: options.sessionId,
-			instanceId: options.instanceId,
-			handoff: options.handoff === true,
+		await stopReleasedHosts(
+			[],
 			cwd,
 			env,
-			ownerPid,
-			sessionName: targetSessionName,
-			signal: options.signal,
-		});
+			markerPath(getSharedProfilesRoot(env), sessionName),
+			options.signal,
+		);
+	}
+	let result = CLOSED;
+	const targetEntries = [...targets];
+	for (const [index, [location, targetSessionName]] of targetEntries.entries()) {
+		let closed: CloseResult;
+		try {
+			closed = await releaseSessionPath({
+				path: location,
+				sessionId: options.sessionId,
+				instanceId: options.instanceId,
+				handoff: options.handoff === true,
+				cwd,
+				env,
+				ownerPid,
+				sessionName: targetSessionName,
+				signal: options.signal,
+			});
+		} catch (error) {
+			if (
+				options.handoff === true &&
+				options.instanceId !== undefined &&
+				options.sessionId !== undefined
+			) {
+				for (const [remainingLocation] of targetEntries.slice(index)) {
+					recordRetiredHandoff({
+						instanceId: options.instanceId,
+						markerPath: remainingLocation,
+						sessionId: options.sessionId,
+						ownerPid: ownerPid ?? process.pid,
+						env,
+					});
+				}
+			}
+			throw error;
+		}
 		if (!closed.closed || (closed.hostStopped === true && result.closed)) {
 			result = closed;
 		}

@@ -164,6 +164,7 @@ async function waitForWake(
 	signal: AbortSignal | undefined,
 	onTimeout: () => void = turn.resolve,
 ): Promise<void> {
+	signal?.throwIfAborted();
 	const wake = () => turn.resolve();
 	const timer = setTimeout(onTimeout, timeoutMs);
 	signal?.addEventListener("abort", wake, { once: true });

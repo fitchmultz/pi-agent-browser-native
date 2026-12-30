@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -7,11 +9,13 @@ import type {
 	SessionStartEvent,
 	SessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { browserTiming } from "./lib/browser-timing.js";
 import { LogicalLedger } from "./lib/logical-ledger.js";
 import type { AgentBrowserLogicalState } from "../../src/portable/logical-state.js";
 import { createBrowserTool } from "./lib/browser-tool.js";
 import {
 	createStartupConfigLoader,
+	getSharedProfilesRoot,
 	isExistingDirectory,
 	isTrustedDirectory,
 	loadConfig,
@@ -19,6 +23,13 @@ import {
 	type WebSearchConfig,
 } from "./lib/config-layers.js";
 import type { BrowserToolRuntime } from "./lib/managed-sessions.js";
+import { retiredMarkerPathsForSession } from "./lib/retired-handoffs.js";
+import {
+	buildRootSessionName,
+	managedHostReady,
+	resolveOwnerPid,
+	resolveRootSessionId,
+} from "./lib/session-identity.js";
 import {
 	createWebSearchTool,
 	hasConfiguredSearchProvider,
@@ -188,6 +199,191 @@ function parseAuthCommandArgs(raw: string): ParsedAuthCommand {
 	};
 }
 
+interface BranchSessionManager {
+	readonly getBranch?: (
+		fromId?: string,
+		options?: { readonly images: "defer" },
+	) => readonly unknown[];
+}
+
+function readDeferredBranch(sessionManager: BranchSessionManager | undefined): readonly unknown[] {
+	return sessionManager?.getBranch?.(undefined, { images: "defer" }) ?? [];
+}
+
+interface ShutdownTabScan {
+	readonly hasCandidates: boolean;
+	readonly markerFiles?: readonly string[];
+}
+
+function matchesRootEntryName(entry: string, rootSessionName: string, suffix: string): boolean {
+	return (
+		entry === `${rootSessionName}${suffix}` ||
+		entry.startsWith(`${rootSessionName}.`) ||
+		entry.startsWith(`${rootSessionName}-`)
+	);
+}
+
+function markerReferencesRoot(filePath: string, rootSessionName: string): boolean {
+	try {
+		return readFileSync(filePath, "utf8").includes(rootSessionName);
+	} catch (error) {
+		return !(error instanceof Error && "code" in error && error.code === "ENOENT");
+	}
+}
+
+function isCandidateTabMarker(
+	entry: string,
+	filePath: string,
+	rootSessionName: string,
+	retiredPaths: ReadonlySet<string> | undefined,
+): boolean {
+	return (
+		matchesRootEntryName(entry, rootSessionName, ".json") ||
+		retiredPaths?.has(resolve(filePath)) === true ||
+		markerReferencesRoot(filePath, rootSessionName)
+	);
+}
+
+function scanShutdownTabs(
+	rootSessionName: string,
+	sessionId: string,
+	env: NodeJS.ProcessEnv,
+	checkOwnership: boolean,
+): ShutdownTabScan {
+	const tabsDir = join(getSharedProfilesRoot(env), ".pi-tabs");
+	let entries: string[];
+	try {
+		entries = readdirSync(tabsDir);
+	} catch (error) {
+		const errCode = error instanceof Error && "code" in error ? error.code : undefined;
+		if (errCode === "ENOENT" || errCode === "ENOTDIR") {
+			return { hasCandidates: false, markerFiles: [] };
+		}
+		return { hasCandidates: true };
+	}
+	const retiredPaths = checkOwnership ? retiredMarkerPathsForSession(sessionId, env) : undefined;
+	const markerFiles: string[] = [];
+	let hasCandidates = !checkOwnership;
+	for (const entry of entries) {
+		if (entry.endsWith(".json")) {
+			const filePath = join(tabsDir, entry);
+			markerFiles.push(filePath);
+			if (!hasCandidates && isCandidateTabMarker(entry, filePath, rootSessionName, retiredPaths)) {
+				hasCandidates = true;
+			}
+		} else if (
+			!hasCandidates &&
+			entry.endsWith(".json.lock") &&
+			matchesRootEntryName(entry, rootSessionName, ".json.lock")
+		) {
+			hasCandidates = true;
+		}
+	}
+	return { hasCandidates, markerFiles };
+}
+
+function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
+	if (ctx.hasUI) {
+		ctx.ui.notify(message, "warning");
+	}
+}
+
+async function withShutdownBudget<T>(
+	budgetMs: number,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<
+	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
+> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		controller.abort(
+			new Error(`Timed out after ${budgetMs}ms waiting for browser session shutdown.`),
+		);
+	}, budgetMs);
+	timer.unref();
+	try {
+		return { ok: true, value: await run(controller.signal) };
+	} catch (error) {
+		if (!controller.signal.aborted) {
+			throw error;
+		}
+		return { ok: false, message: error instanceof Error ? error.message : String(error) };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function runSessionShutdown(options: {
+	readonly event: SessionShutdownEvent;
+	readonly ctx: ExtensionContext;
+	readonly runtime: BrowserToolRuntime;
+	readonly env: NodeJS.ProcessEnv;
+	readonly release: boolean;
+	readonly ownerPid: number;
+	readonly sessionId: string;
+	readonly root: string;
+	readonly rootSessionName: string;
+	readonly markerFiles: readonly string[] | undefined;
+}): Promise<void> {
+	const { event, ctx, runtime, env, release, ownerPid, sessionId, root, rootSessionName } = options;
+	const timeoutMs = browserTiming.shutdownTimeoutMs;
+	// An intentional exit retires rollback even when the replacement never became ready.
+	if (!release) {
+		const ready = await withShutdownBudget(timeoutMs, (signal) => managedHostReady(ctx, signal));
+		if (!ready.ok || !ready.value) {
+			return;
+		}
+	}
+	const [{ initRuntime, shutdownManaged, keepsRootAttachment }, { closeSharedAttachedSession }] =
+		await Promise.all([import("./lib/managed-sessions.js"), import("./lib/shared-browser.js")]);
+	const safeCwd = resolveWorkingDirectory(ctx.cwd);
+	const managed = initRuntime(runtime);
+	const markerOption =
+		options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {};
+
+	const managedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
+		shutdownManaged({
+			runtime: managed,
+			cwd: safeCwd,
+			env,
+			ownerPid,
+			sessionId,
+			root,
+			event,
+			signal,
+			...markerOption,
+		}),
+	);
+	if (managedOutcome.ok) {
+		for (const message of managedOutcome.value) {
+			notifyShutdownWarning(ctx, message);
+		}
+	} else {
+		notifyShutdownWarning(ctx, managedOutcome.message);
+	}
+
+	// Independent budget ensures a stalled managed lock never skips healthy shared handoffs/releases.
+	const sharedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
+		closeSharedAttachedSession({
+			instanceId: managed.instance,
+			handoff: keepsRootAttachment(event),
+			sessionName: rootSessionName,
+			sessionId,
+			cwd: safeCwd,
+			ownerPid,
+			env,
+			signal,
+			...markerOption,
+		}),
+	);
+	if (!sharedOutcome.ok) {
+		notifyShutdownWarning(ctx, sharedOutcome.message);
+	} else if (!sharedOutcome.value.closed) {
+		const { stderr, stdout } = sharedOutcome.value;
+		notifyShutdownWarning(ctx, stderr.length > 0 ? stderr : stdout);
+	}
+}
+
 export interface AgentBrowserExtensionOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly webSearch?: WebSearchToolOptions;
@@ -239,13 +435,13 @@ export default function agentBrowserExtension(
 	syncWebSearch(startupConfig().webSearch);
 	const restore = (
 		ctx: Pick<ExtensionContext, "cwd" | "isProjectTrusted"> & {
-			readonly sessionManager?: { readonly getBranch?: () => readonly unknown[] };
+			readonly sessionManager?: BranchSessionManager;
 		},
 	) => {
 		const projectTrusted = ctx.isProjectTrusted();
 		const config = startupConfig({ cwd: ctx.cwd, isProjectTrusted: projectTrusted });
 		syncWebSearch(config.webSearch);
-		return ledger.restore(ctx.sessionManager?.getBranch?.() ?? [], {
+		return ledger.restore(readDeferredBranch(ctx.sessionManager), {
 			projectTrusted,
 			searchVisible,
 		});
@@ -328,51 +524,25 @@ export default function agentBrowserExtension(
 		if (!release && !mayHaveInherited && runtime.instance === undefined) {
 			return;
 		}
-		const [
-			{ initRuntime, shutdownManaged, keepsRootAttachment },
-			{ buildRootSessionName, managedHostReady, resolveOwnerPid, resolveRootSessionId },
-			{ closeSharedAttachedSession },
-		] = await Promise.all([
-			import("./lib/managed-sessions.js"),
-			import("./lib/session.js"),
-			import("./lib/shared-browser.js"),
-		]);
-		const safeCwd = resolveWorkingDirectory(ctx.cwd);
-		// An intentional exit retires rollback even when the replacement never became ready.
-		if (!release && !(await managedHostReady(ctx))) {
-			return;
-		}
 		const ownerPid = resolveOwnerPid(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const root = resolveRootSessionId(sessionId, env, ownerPid);
-
-		const managed = initRuntime(runtime);
-		const failures = await shutdownManaged({
-			runtime: managed,
-			cwd: safeCwd,
+		const rootSessionName = buildRootSessionName(root);
+		const scan = scanShutdownTabs(rootSessionName, sessionId, env, runtime.instance === undefined);
+		if (runtime.instance === undefined && !scan.hasCandidates) {
+			return;
+		}
+		await runSessionShutdown({
+			event,
+			ctx,
+			runtime,
 			env,
+			release,
 			ownerPid,
 			sessionId,
 			root,
-			event,
+			rootSessionName,
+			markerFiles: scan.markerFiles,
 		});
-		for (const message of failures) {
-			if (ctx.hasUI) {
-				ctx.ui.notify(message, "warning");
-			}
-		}
-
-		const result = await closeSharedAttachedSession({
-			instanceId: managed.instance,
-			handoff: keepsRootAttachment(event),
-			sessionName: buildRootSessionName(root),
-			sessionId,
-			cwd: safeCwd,
-			ownerPid,
-			env,
-		});
-		if (!result.closed && ctx.hasUI) {
-			ctx.ui.notify(result.stderr.length > 0 ? result.stderr : result.stdout, "warning");
-		}
 	});
 }
