@@ -39,13 +39,19 @@ export function readOperation(mod, name) {
 
 /** @param {string} directory */
 export async function loadCommonAutomation(directory) {
-	/** @type {unknown} */
-	const mod = await import(pathToFileURL(join(resolve(directory), "scripts/common.mjs")).href);
-	const isolatedEnvironment = readOperation(mod, "isolatedEnvironment");
-	const run = readOperation(mod, "run");
-	const readJson = readOperation(mod, "readJson");
-	const sha256 = readOperation(mod, "sha256");
-	const writeJson = readOperation(mod, "writeJson");
+	const scripts = resolve(directory, "scripts");
+	/** @param {string} filename @returns {Promise<unknown>} */
+	const load = (filename) => import(pathToFileURL(join(scripts, filename)).href);
+	const [workspace, process, jsonIo] = await Promise.all([
+		load("workspace.mjs"),
+		load("process.mjs"),
+		load("json-io.mjs"),
+	]);
+	const isolatedEnvironment = readOperation(workspace, "isolatedEnvironment");
+	const run = readOperation(process, "run");
+	const readJson = readOperation(jsonIo, "readJson");
+	const sha256 = readOperation(jsonIo, "sha256");
+	const writeJson = readOperation(jsonIo, "writeJson");
 
 	return {
 		/** @param {string} root */

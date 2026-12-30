@@ -80,9 +80,10 @@ jobs:
           "$shellcheck_bin" --version >/dev/null
           "$shellcheck_bin" scripts/check-size.sh
           shopt -s nullglob
+          queued_workflow=.github/workflows/npm-version.yml
           unfiltered_workflows=()
           for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
-            if [[ "$workflow" != ".github/workflows/npm-version.yml" ]]; then
+            if [[ "$workflow" != "$queued_workflow" ]]; then
               unfiltered_workflows+=("$workflow")
             fi
           done
@@ -90,12 +91,19 @@ jobs:
             "$tmp/actionlint" -shellcheck "$shellcheck_bin" "${unfiltered_workflows[@]}"
           fi
           # actionlint 1.7.12 rejects GitHub's concurrency.queue key (rhysd/actionlint#657).
-          if [[ -f .github/workflows/npm-version.yml ]]; then
-            "$tmp/actionlint" \
-              -shellcheck "$shellcheck_bin" \
-              -ignore 'unexpected key "queue" for "concurrency" section' \
-              .github/workflows/npm-version.yml
-          fi
+          node --input-type=module - "$queued_workflow" <<'JS'
+          import { readFileSync } from "node:fs";
+          import { parse } from "yaml";
+          const file = process.argv[2];
+          if (parse(readFileSync(file, "utf8"))?.concurrency?.queue !== "max") {
+            console.error(`${file}: concurrency.queue is no longer max; remove the scoped actionlint ignore.`);
+            process.exitCode = 1;
+          }
+          JS
+          "$tmp/actionlint" \
+            -shellcheck "$shellcheck_bin" \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            "$queued_workflow"
           node scripts/check-workflows.mjs
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
