@@ -31,8 +31,8 @@ function hasNonEmptyTrimmed(value: string | undefined): value is string {
 	return value !== undefined && value.trim().length > 0;
 }
 
-function hasItems(value: readonly unknown[] | undefined): boolean {
-	return value !== undefined && value.length > 0;
+function hasItems(value: readonly string[] | undefined): boolean {
+	return value !== undefined && value.some((item) => item.trim().length > 0);
 }
 
 function getSuppliedExaOnlyParams(params: WebSearchParams): string[] {
@@ -109,6 +109,16 @@ export function parseSearchInputs(params: WebSearchParams): ParseSearchInputsRes
 			},
 		};
 	}
+	const requestedProvider = params.provider ?? "auto";
+	const providerError = validateProviderParams(
+		requestedProvider,
+		exaOnlyParams,
+		braveOnlyParams,
+		true,
+	);
+	if (providerError !== undefined) {
+		return { ok: false, error: providerError };
+	}
 	const trimmedSearchLang = params.searchLang?.trim();
 	const normalizedSearchLang = hasText(trimmedSearchLang)
 		? normalizeBraveSearchLang(trimmedSearchLang)
@@ -121,16 +131,6 @@ export function parseSearchInputs(params: WebSearchParams): ParseSearchInputsRes
 				message: `Unsupported Brave searchLang "${safeLang}". Use a Brave search_lang code such as "en", "en-gb", "de", "ja", or "zh-hans".`,
 			},
 		};
-	}
-	const requestedProvider = params.provider ?? "auto";
-	const providerError = validateProviderParams(
-		requestedProvider,
-		exaOnlyParams,
-		braveOnlyParams,
-		true,
-	);
-	if (providerError !== undefined) {
-		return { ok: false, error: providerError };
 	}
 	return {
 		ok: true,
@@ -158,7 +158,7 @@ function buildSharedSearchFilters(ctx: DispatchProviderSearchInput): SharedSearc
 		query: ctx.query,
 		count: ctx.count,
 		...(params.freshness !== undefined ? { freshness: params.freshness } : {}),
-		...(hasText(params.country) ? { country: params.country } : {}),
+		...(hasNonEmptyTrimmed(params.country) ? { country: params.country.trim() } : {}),
 		...(params.safesearch !== undefined ? { safesearch: params.safesearch } : {}),
 		...(ctx.signal ? { signal: ctx.signal } : {}),
 		...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
@@ -181,6 +181,16 @@ interface DispatchProviderSearchInput {
 	readonly braveRateLimitMs?: number;
 }
 
+function resolveBraveSearchLang(input: DispatchProviderSearchInput): string | undefined {
+	if (hasNonEmptyTrimmed(input.normalizedSearchLang)) {
+		return input.normalizedSearchLang.trim();
+	}
+	if (hasNonEmptyTrimmed(input.params.searchLang)) {
+		return normalizeBraveSearchLang(input.params.searchLang);
+	}
+	return undefined;
+}
+
 export function dispatchProviderSearch(
 	input: DispatchProviderSearchInput,
 ): Promise<WebSearchResponse> {
@@ -191,18 +201,19 @@ export function dispatchProviderSearch(
 			...shared,
 			searchType: params.searchType ?? input.defaultSearchType,
 			...(params.synthesize !== undefined ? { synthesize: params.synthesize } : {}),
-			...(hasText(params.objective) ? { objective: params.objective } : {}),
+			...(hasNonEmptyTrimmed(params.objective) ? { objective: params.objective.trim() } : {}),
 			...(params.additionalQueries ? { additionalQueries: params.additionalQueries } : {}),
 			...(params.includeDomains ? { includeDomains: params.includeDomains } : {}),
 			...(params.excludeDomains ? { excludeDomains: params.excludeDomains } : {}),
-			...(hasText(input.exaEndpoint) ? { endpoint: input.exaEndpoint } : {}),
+			...(hasNonEmptyTrimmed(input.exaEndpoint) ? { endpoint: input.exaEndpoint.trim() } : {}),
 		});
 	}
+	const searchLang = resolveBraveSearchLang(input);
 	return searchBrave({
 		...shared,
 		...(params.offset !== undefined ? { offset: params.offset } : {}),
-		...(hasText(input.normalizedSearchLang) ? { searchLang: input.normalizedSearchLang } : {}),
-		...(hasText(input.braveEndpoint) ? { endpoint: input.braveEndpoint } : {}),
+		...(hasNonEmptyTrimmed(searchLang) ? { searchLang } : {}),
+		...(hasNonEmptyTrimmed(input.braveEndpoint) ? { endpoint: input.braveEndpoint.trim() } : {}),
 		...(input.braveRateLimitMs !== undefined ? { rateLimitMs: input.braveRateLimitMs } : {}),
 	});
 }

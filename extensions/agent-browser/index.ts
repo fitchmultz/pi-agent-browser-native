@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type {
@@ -35,10 +36,6 @@ import {
 	hasConfiguredSearchProvider,
 	type WebSearchToolOptions,
 } from "./lib/web-search-tool.js";
-
-function nonEmpty(value: string | undefined): string | undefined {
-	return value !== undefined && value.length > 0 ? value : undefined;
-}
 
 const AUTH_COMMAND_USAGE = "Usage: /browser-auth [url] [--profile <name>] [--headless]";
 
@@ -188,12 +185,15 @@ function parseAuthCommandArgs(raw: string): ParsedAuthCommand {
 		if (url !== undefined) {
 			return { ok: false, error: `Unexpected argument "${token}".` };
 		}
-		url = token;
+		const trimmedUrl = token.trim();
+		if (trimmedUrl.length === 0) {
+			return { ok: false, error: "URL must not be empty." };
+		}
+		url = trimmedUrl;
 	}
-	const normalizedUrl = nonEmpty(url);
 	return {
 		ok: true,
-		...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
+		...(url !== undefined ? { url } : {}),
 		...(profile !== undefined ? { profile } : {}),
 		headless,
 	};
@@ -288,20 +288,41 @@ function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
-async function withShutdownBudget<T>(
+const SHUTDOWN_CLEANUP_GRACE_MS = 600;
+
+export async function withShutdownBudget<T>(
 	budgetMs: number,
 	run: (signal: AbortSignal) => Promise<T>,
 ): Promise<
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
 	const signal = AbortSignal.timeout(budgetMs);
+	const hardCutoff = Promise.withResolvers<never>();
+	let graceTimer: NodeJS.Timeout | undefined;
+	const graceMs = Math.min(SHUTDOWN_CLEANUP_GRACE_MS, Math.max(budgetMs * 5, 25));
+	const listener = addAbortListener(signal, () => {
+		// Give cooperative operations (e.g. SIGTERM + profile lock release) a bounded grace window
+		// before cutting off a truly hung promise that ignores `signal`.
+		graceTimer = setTimeout(() => {
+			hardCutoff.reject(signal.reason);
+		}, graceMs);
+		graceTimer.unref();
+	});
 	try {
-		return { ok: true, value: await run(signal) };
+		return {
+			ok: true,
+			value: await Promise.race([Promise.try(() => run(signal)), hardCutoff.promise]),
+		};
 	} catch (error) {
 		if (!signal.aborted) {
 			throw error;
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
+	} finally {
+		listener[Symbol.dispose]();
+		if (graceTimer !== undefined) {
+			clearTimeout(graceTimer);
+		}
 	}
 }
 
@@ -373,7 +394,12 @@ async function runSessionShutdown(options: {
 		notifyShutdownWarning(ctx, sharedOutcome.message);
 	} else if (!sharedOutcome.value.closed) {
 		const { stderr, stdout } = sharedOutcome.value;
-		notifyShutdownWarning(ctx, stderr.length > 0 ? stderr : stdout);
+		const stderrTrimmed = stderr.trim();
+		const detail = stderrTrimmed.length > 0 ? stderrTrimmed : stdout.trim();
+		notifyShutdownWarning(
+			ctx,
+			detail.length > 0 ? detail : "Failed to close shared browser session.",
+		);
 	}
 }
 
@@ -408,6 +434,7 @@ export default function agentBrowserExtension(
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
 	const searchOptions = { env, ...options.webSearch };
+	let searchTool: ReturnType<typeof createWebSearchTool> | undefined;
 	let searchVisible = false;
 	const syncWebSearch = (config: WebSearchConfig): void => {
 		const visible = hasConfiguredSearchProvider(config, searchOptions.env);
@@ -415,9 +442,10 @@ export default function agentBrowserExtension(
 			return;
 		}
 		ledger.surface = { ...ledger.surface, searchVisible: visible };
+		searchTool ??= createWebSearchTool(searchOptions);
 		// Pi withdraws a registered tool from both model and nested calls via hidden exposure.
 		pi.registerTool({
-			...createWebSearchTool(searchOptions),
+			...searchTool,
 			exposure: visible ? "direct" : "hidden",
 		});
 		searchVisible = visible;

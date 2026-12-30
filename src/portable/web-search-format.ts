@@ -1,11 +1,4 @@
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_LINES,
-	hasText,
-	sanitizeDisplayText,
-	sliceUtf8Head,
-	truncateHead,
-} from "./text.js";
+import { DEFAULT_MAX_BYTES, hasText, sanitizeDisplayText, sliceUtf8Head } from "./text.js";
 import type { JsonValue } from "./env-types.js";
 import type { WebSearchGrounding, WebSearchResponse, WebSearchResultItem } from "./exa.js";
 
@@ -161,63 +154,72 @@ function resultLines(results: readonly WebSearchResultItem[], mode: "full" | "in
 	return lines;
 }
 
+const NOTICES_WRAPPER_BYTES = Buffer.byteLength(',"notices":[]', "utf8");
+const GROUNDING_WRAPPER_BYTES = Buffer.byteLength(',"grounding":[]', "utf8");
+const SYNTHESIS_WRAPPER_BYTES = Buffer.byteLength(',"synthesis":""', "utf8");
+
 function serializedByteLength(value: JsonValue): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
+function serializeGroundingItem(item: WebSearchGrounding): JsonValue {
+	return {
+		url: item.url,
+		...(hasText(item.title) ? { title: item.title } : {}),
+	};
+}
+
+function serializeResultItem(item: WebSearchResultItem): JsonValue {
+	return {
+		title: item.title,
+		url: item.url,
+		...(hasText(item.publishedDate) ? { publishedDate: item.publishedDate } : {}),
+		...(hasText(item.author) ? { author: item.author } : {}),
+		snippet: item.snippet,
+	};
+}
+
 function fitPrefixWithinBudget<T>(
 	items: readonly T[],
-	measure: (subset: readonly T[]) => number,
+	baseBytes: number,
+	wrapperBytes: number,
+	itemBytes: (item: T) => number,
 ): T[] {
 	const kept: T[] = [];
+	let totalBytes = baseBytes;
 	for (const item of items) {
-		const next = [...kept, item];
-		if (measure(next) > DEFAULT_MAX_BYTES) {
+		const addedBytes = (kept.length === 0 ? wrapperBytes : 1) + itemBytes(item);
+		if (totalBytes + addedBytes > DEFAULT_MAX_BYTES) {
 			break;
 		}
+		totalBytes += addedBytes;
 		kept.push(item);
 	}
 	return kept;
 }
 
-function truncateSynthesisToBudget(
-	synthesis: string,
-	measureWithSynthesis: (candidate: string | undefined) => number,
-): string | undefined {
-	let candidate = clampTextHead(synthesis, DEFAULT_MAX_BYTES);
-	let currentTotalBytes = measureWithSynthesis(candidate);
-	if (currentTotalBytes <= DEFAULT_MAX_BYTES) {
-		return candidate.length > 0 ? candidate : undefined;
-	}
-	const baseBytes = measureWithSynthesis(undefined);
-	// `,"synthesis":""` adds 15 bytes around the JSON-escaped inner string content.
-	const availableJsonBytes = DEFAULT_MAX_BYTES - baseBytes - 15;
+function truncateSynthesisToBudget(synthesis: string, baseBytes: number): string | undefined {
+	const availableJsonBytes = DEFAULT_MAX_BYTES - baseBytes - SYNTHESIS_WRAPPER_BYTES;
 	if (availableJsonBytes <= 0) {
 		return undefined;
 	}
-	while (candidate.length > 0 && currentTotalBytes > DEFAULT_MAX_BYTES) {
+	let candidate = sliceUtf8Head(synthesis, availableJsonBytes);
+	while (candidate.length > 0) {
+		const encodedInnerBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") - 2;
+		if (encodedInnerBytes <= availableJsonBytes) {
+			return candidate;
+		}
 		const rawBytes = Buffer.byteLength(candidate, "utf8");
-		const encodedBytes = Math.max(1, Buffer.byteLength(JSON.stringify(candidate), "utf8") - 2);
-		const scaledBudget = Math.floor((rawBytes * availableJsonBytes) / encodedBytes);
+		const scaledBudget = Math.floor(
+			(rawBytes * availableJsonBytes) / Math.max(1, encodedInnerBytes),
+		);
 		const nextMaxBytes = Math.min(rawBytes - 1, Math.max(0, scaledBudget));
 		if (nextMaxBytes <= 0) {
 			return undefined;
 		}
-		candidate = clampTextHead(candidate, nextMaxBytes);
-		currentTotalBytes = measureWithSynthesis(candidate);
+		candidate = sliceUtf8Head(candidate, nextMaxBytes);
 	}
-	return candidate.length > 0 ? candidate : undefined;
-}
-
-function clampTextHead(text: string, maxBytes: number): string {
-	const truncated = truncateHead(text, {
-		maxBytes,
-		maxLines: DEFAULT_MAX_LINES,
-	});
-	if (truncated.content.length > 0) {
-		return truncated.content;
-	}
-	return truncated.firstLineExceedsLimit ? sliceUtf8Head(text, maxBytes) : "";
+	return undefined;
 }
 
 interface PayloadMetadata {
@@ -238,23 +240,12 @@ function buildSearchStructuredPayload(
 		...(hasText(response.searchType) ? { searchType: response.searchType } : {}),
 		...(hasText(synthesis) ? { synthesis } : {}),
 		...(meta.grounding && meta.grounding.length > 0
-			? {
-					grounding: meta.grounding.map((g) => ({
-						url: g.url,
-						...(hasText(g.title) ? { title: g.title } : {}),
-					})),
-				}
+			? { grounding: meta.grounding.map(serializeGroundingItem) }
 			: {}),
 		...(meta.notices && meta.notices.length > 0 ? { notices: [...meta.notices] } : {}),
 		...(response.costUsd !== undefined ? { costUsd: response.costUsd } : {}),
 		...(hasText(outputPath) ? { outputPath } : {}),
-		results: results.map((r) => ({
-			title: r.title,
-			url: r.url,
-			...(hasText(r.publishedDate) ? { publishedDate: r.publishedDate } : {}),
-			...(hasText(r.author) ? { author: r.author } : {}),
-			snippet: r.snippet,
-		})),
+		results: results.map(serializeResultItem),
 	};
 }
 
@@ -269,21 +260,26 @@ function boundMetadataToBudget(response: WebSearchResponse, spillPath: string): 
 	if (emptyBytes <= DEFAULT_MAX_BYTES) {
 		return initial;
 	}
+	const bareBytes = serializedByteLength(
+		buildSearchStructuredPayload(response, undefined, [], spillPath, {}),
+	);
 	const notices = response.notices
-		? fitPrefixWithinBudget(response.notices, (subset) =>
-				serializedByteLength(
-					buildSearchStructuredPayload(response, undefined, [], spillPath, { notices: subset }),
-				),
+		? fitPrefixWithinBudget(response.notices, bareBytes, NOTICES_WRAPPER_BYTES, (notice) =>
+				serializedByteLength(notice),
 			)
 		: undefined;
+	const afterNoticesBytes =
+		notices && notices.length > 0
+			? serializedByteLength(
+					buildSearchStructuredPayload(response, undefined, [], spillPath, { notices }),
+				)
+			: bareBytes;
 	const grounding = response.grounding
-		? fitPrefixWithinBudget(response.grounding, (subset) =>
-				serializedByteLength(
-					buildSearchStructuredPayload(response, undefined, [], spillPath, {
-						...(notices ? { notices } : {}),
-						grounding: subset,
-					}),
-				),
+		? fitPrefixWithinBudget(
+				response.grounding,
+				afterNoticesBytes,
+				GROUNDING_WRAPPER_BYTES,
+				(item) => serializedByteLength(serializeGroundingItem(item)),
 			)
 		: undefined;
 	return {
@@ -317,17 +313,17 @@ export function buildStructured(
 
 	const spillPath = existingSpillPath ?? "";
 	const meta = boundMetadataToBudget(response, spillPath);
+	const baseBytesWithoutSynthesis = serializedByteLength(
+		buildSearchStructuredPayload(response, undefined, [], spillPath, meta),
+	);
 	const boundedSynthesis = hasText(response.synthesis)
-		? truncateSynthesisToBudget(response.synthesis, (candidate) =>
-				serializedByteLength(
-					buildSearchStructuredPayload(response, candidate, [], spillPath, meta),
-				),
-			)
+		? truncateSynthesisToBudget(response.synthesis, baseBytesWithoutSynthesis)
 		: undefined;
-	const kept = fitPrefixWithinBudget(response.results, (subset) =>
-		serializedByteLength(
-			buildSearchStructuredPayload(response, boundedSynthesis, subset, spillPath, meta),
-		),
+	const baseBytesWithSynthesis = serializedByteLength(
+		buildSearchStructuredPayload(response, boundedSynthesis, [], spillPath, meta),
+	);
+	const kept = fitPrefixWithinBudget(response.results, baseBytesWithSynthesis, 0, (item) =>
+		serializedByteLength(serializeResultItem(item)),
 	);
 	return {
 		structured: buildSearchStructuredPayload(response, boundedSynthesis, kept, spillPath, meta),

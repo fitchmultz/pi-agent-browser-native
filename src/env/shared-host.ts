@@ -1,7 +1,9 @@
+import type { BrowserProcessResult } from "../portable/env-types.js";
 import { isRecord } from "../portable/schemas.js";
 import { parseJsonSafe, readResponseData } from "../portable/tab-sync.js";
 import { cleanupMachine, combineSignals, run, type Machine } from "./browser-process.js";
 import { join } from "./files.js";
+import { isNotFoundError } from "./locks.js";
 import {
 	type Host,
 	boundedDiagnostic,
@@ -24,6 +26,7 @@ import {
 	acquire,
 	current,
 	deleteMarker,
+	hash,
 	peerAddress,
 	profilePeers,
 	saveMarker,
@@ -33,34 +36,21 @@ import {
 	withSessionLock,
 } from "./markers.js";
 
-export interface LaunchedHost {
-	readonly session: string;
-	readonly profileDir: string;
-	readonly endpoint?: string;
-	readonly configPath?: string;
-}
 export interface HostLaunchTracker {
 	readonly onLaunched: (host: LaunchedHost) => void;
 	readonly onCleaned: () => void;
 }
-function ownsLaunchedHost(marker: Marker, session: string, endpoint: string | undefined): boolean {
-	if (endpoint !== undefined) {
-		return marker.endpoint === endpoint;
-	}
-	return (marker.profileKey ?? marker.hostSession) === session;
+interface HostToClose {
+	readonly session: string;
+	readonly profileDir?: string | undefined;
+	readonly endpoint?: string | undefined;
+	readonly configPath?: string | undefined;
 }
-function ownsLiveHost(
-	marker: Marker,
-	session: string,
-	endpoint: string | undefined,
-	profileDir: string | undefined,
-): boolean {
-	return (
-		ownsLaunchedHost(marker, session, endpoint) ||
-		marker.hostSession === session ||
-		(profileDir !== undefined && marker.profileDir === profileDir)
-	);
+export interface LaunchedHost extends HostToClose {
+	readonly profileDir: string;
 }
+const MANAGED_HOST_SESSION = /^pi-shared-browser-[a-f0-9]{20}$/u;
+const ORPHAN_CLEANUP_PREFIX = "pi-orphan-host-";
 async function removeActivePortIfMatching(
 	machine: Machine,
 	profileDir: string,
@@ -72,36 +62,73 @@ async function removeActivePortIfMatching(
 }
 async function closeUnusedHost(
 	address: MarkerAddress,
-	session: string,
+	host: HostToClose,
 	lockSignal?: AbortSignal,
-	launchedEndpoint?: string,
 	checkSelf = false,
-	launched: {
-		readonly profileDir?: string;
-		readonly configPath?: string;
-	} = {},
-): Promise<void> {
+): Promise<CloseStatus> {
 	const machine = cleanupMachine(address.machine, lockSignal);
 	const scoped = { ...address, machine };
-	const { profileDir, configPath } = launched;
+	const { session, profileDir, configPath, endpoint } = host;
+	const ownsHost = (marker: Marker): boolean => {
+		if (checkSelf && endpoint !== undefined) {
+			return marker.endpoint === endpoint;
+		}
+		return (
+			(endpoint === undefined
+				? (marker.profileKey ?? marker.hostSession) === session
+				: marker.endpoint === endpoint) ||
+			marker.hostSession === session ||
+			(profileDir !== undefined && marker.profileDir === profileDir)
+		);
+	};
 	if (checkSelf) {
-		const self = await current(scoped);
-		if (
-			self &&
-			self.leases.length > 0 &&
-			ownsLiveHost(self, session, launchedEndpoint, profileDir)
-		) {
-			return;
+		const self = await current(scoped, { preserveOwner: false });
+		if (self && self.leases.length > 0 && ownsHost(self)) {
+			return "closed";
 		}
 	}
-	const { live } = await profilePeers(scoped, session, launchedEndpoint);
-	if (live.some(({ marker }) => ownsLiveHost(marker, session, launchedEndpoint, profileDir))) {
-		return;
+	const { live, ownershipUnknown } = await profilePeers(scoped, session, endpoint);
+	if (live.some(({ marker }) => ownsHost(marker))) {
+		return "closed";
+	}
+	if (ownershipUnknown) {
+		return "inconclusive";
 	}
 	await closeDaemon(machine, session, undefined, configPath);
-	if (profileDir !== undefined && launchedEndpoint !== undefined) {
-		await removeActivePortIfMatching(machine, profileDir, launchedEndpoint);
+	if (profileDir !== undefined && endpoint !== undefined) {
+		await removeActivePortIfMatching(machine, profileDir, endpoint);
 	}
+	return "closed";
+}
+async function queueOrphanCleanup(address: MarkerAddress, launched: LaunchedHost): Promise<void> {
+	const { machine, directory, machineId, rootId } = address;
+	const { session, profileDir, endpoint, configPath } = launched;
+	// Separate the launch record from the original session, whose lock may still be
+	// held or whose marker may have been taken over by another worker.
+	const sessionName =
+		ORPHAN_CLEANUP_PREFIX +
+		hash(JSON.stringify([rootId, session, profileDir, endpoint, configPath]));
+	const { env, context } = machine;
+	const path = await join(env, context, directory, `${sessionName}.${hash(machineId)}.json`);
+	const orphan = { ...address, path, sessionName, ownerInstanceId: sessionName };
+	const marker: Marker = {
+		machineId,
+		rootId,
+		sessionName,
+		ownerInstanceId: orphan.ownerInstanceId,
+		hostSession: session,
+		profileKey: session,
+		profileDir,
+		pendingCleanup: true,
+		ownedTargetIds: [],
+		leases: [],
+		...(endpoint !== undefined ? { endpoint } : {}),
+		...(configPath !== undefined ? { configPath } : {}),
+	};
+	await withSessionLock(orphan, (sessionLock) => {
+		const scoped = withLockAddress(orphan, sessionLock.signal);
+		return withInventory(scoped, (inventory) => saveMarker(scoped, marker, inventory, sessionLock));
+	});
 }
 export async function cleanupOrphanedHost(
 	address: MarkerAddress,
@@ -109,7 +136,7 @@ export async function cleanupOrphanedHost(
 ): Promise<void> {
 	const machine = cleanupMachine(address.machine);
 	const scoped = { ...address, machine };
-	await withInventory(scoped, async (inventory) => {
+	const deferred = await withInventory(scoped, async (inventory) => {
 		const invMachine = cleanupMachine(address.machine, inventory.signal);
 		const invScoped = { ...scoped, machine: invMachine };
 		let endpoint = launched.endpoint;
@@ -121,19 +148,15 @@ export async function cleanupOrphanedHost(
 				return;
 			}
 		}
-		await closeUnusedHost(invScoped, launched.session, inventory.signal, endpoint, true, launched);
+		const orphan = { ...launched, ...(endpoint !== undefined ? { endpoint } : {}) };
+		const status = await closeUnusedHost(invScoped, orphan, inventory.signal, true);
+		return status === "inconclusive" ? orphan : undefined;
 	});
+	if (deferred !== undefined) {
+		await queueOrphanCleanup(scoped, deferred);
+	}
 }
-function launchFailureMessage(
-	proc: {
-		readonly aborted: boolean;
-		readonly timedOut: boolean;
-		readonly stderr: string;
-		readonly stdout: string;
-		readonly spawnError?: string;
-	},
-	envelope: unknown,
-): string {
+function launchFailureMessage(proc: BrowserProcessResult, envelope: unknown): string {
 	if (proc.aborted) {
 		return "Failed to start the persistent shared browser: aborted.";
 	}
@@ -165,32 +188,31 @@ function launchArgs(
 		"about:blank",
 	];
 }
-interface FailedLaunch {
+interface FailedLaunch extends HostToClose {
 	readonly address: MarkerAddress;
 	readonly marker: Marker;
-	readonly session: string;
 	readonly profileDir: string;
-	readonly configPath?: string;
 	readonly inventory: InventoryLease;
 	readonly sessionLock: SessionLease;
 	readonly tracker?: HostLaunchTracker;
 }
 async function cleanupFailedLaunch(failed: FailedLaunch): Promise<void> {
-	const { address, marker, session, profileDir, configPath, inventory, sessionLock, tracker } =
-		failed;
-	if (inventory.signal.aborted || sessionLock.signal.aborted) {
+	const { address, marker, session, profileDir, inventory, sessionLock, tracker } = failed;
+	const signal = combineSignals(inventory.signal, sessionLock.signal);
+	const lostLock = () => signal?.aborted === true;
+	if (lostLock()) {
 		return;
 	}
-	try {
-		await closeUnusedHost(address, session, inventory.signal, undefined, false, {
-			profileDir,
-			...(configPath !== undefined ? { configPath } : {}),
-		});
-		tracker?.onCleaned();
-	} catch {
-		marker.hostSession = session;
-		tracker?.onCleaned();
+	const status = await closeUnusedHost(address, failed, signal).catch((): CloseStatus => "failed");
+	if (lostLock()) {
+		return;
 	}
+	if (status !== "closed") {
+		marker.hostSession = session;
+		marker.profileDir = profileDir;
+		marker.profileKey = session;
+	}
+	tracker?.onCleaned();
 }
 async function launch(
 	address: MarkerAddress,
@@ -203,12 +225,9 @@ async function launch(
 	const { machine } = address;
 	const { config, profileDir, session } = host;
 	const configPath = marker.configPath;
-	const launched = {
-		session,
-		profileDir,
-		...(configPath !== undefined ? { configPath } : {}),
-	};
+	const launched = { session, profileDir, configPath };
 	tracker?.onLaunched(launched);
+	let endpoint: string | undefined;
 	try {
 		await removeActivePort(machine, profileDir);
 		const proc = await run(
@@ -223,19 +242,20 @@ async function launch(
 		if (launchFailed(proc, envelope)) {
 			throw new Error(launchFailureMessage(proc, envelope));
 		}
-		const endpoint = await readEndpoint(machine, profileDir);
+		endpoint = await readEndpoint(machine, profileDir);
+		if (endpoint !== undefined) {
+			tracker?.onLaunched({ ...launched, endpoint });
+		}
 		if (endpoint === undefined || (await verify(machine, endpoint)) !== "match") {
 			throw new Error("Could not verify the shared browser's CDP endpoint. Retry the call.");
 		}
-		tracker?.onLaunched({ ...launched, endpoint });
 		return endpoint;
 	} catch (error) {
 		await cleanupFailedLaunch({
+			...launched,
 			address,
 			marker,
-			session,
-			profileDir,
-			...(configPath !== undefined ? { configPath } : {}),
+			endpoint,
 			inventory,
 			sessionLock,
 			...(tracker !== undefined ? { tracker } : {}),
@@ -294,16 +314,11 @@ async function resolveExistingEndpoint(
 	if (status === "dead") {
 		await closeUnusedHost(
 			address,
-			host.session,
+			{ ...host, endpoint, configPath: marker.configPath },
 			combineSignals(sessionLock.signal, inventory.signal),
-			endpoint,
-			false,
-			{
-				profileDir: host.profileDir,
-				...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
-			},
 		).catch(() => undefined);
 	}
+	delete marker.endpoint;
 	clearTargets(marker);
 	return undefined;
 }
@@ -430,7 +445,7 @@ async function readDaemonPidEntry(
 	const path = await join(env, context, data.socketDir, session + ".pid");
 	const file = await env.readTextFile(path, context);
 	if (!file.ok) {
-		if (file.error.code === "not_found" || file.error.code === "ENOENT") {
+		if (isNotFoundError(file.error.code)) {
 			return undefined;
 		}
 		throw new Error("Browser PID check inconclusive. Retry the command.");
@@ -452,7 +467,7 @@ async function daemonPidStamp(
 	const { env, context } = machine;
 	const stamp = await env.fileInfo(entry.path, context);
 	if (!stamp.ok) {
-		if (stamp.error.code === "not_found" || stamp.error.code === "ENOENT") {
+		if (isNotFoundError(stamp.error.code)) {
 			return undefined;
 		}
 		throw new Error("Browser daemon timestamp check inconclusive. Retry the command.");
@@ -596,24 +611,25 @@ async function closeWithoutEndpoint(
 	sessionLock: SessionLease,
 ): Promise<CloseStatus> {
 	const { machine, sessionName } = address;
-	await closeDaemon(machine, sessionName, marker.namespace ?? address.namespace, marker.configPath);
-	if (marker.hostSession !== undefined) {
-		await closeUnusedHost(
+	const { hostSession: session, profileDir, configPath } = marker;
+	await closeDaemon(machine, sessionName, marker.namespace ?? address.namespace, configPath);
+	if (session !== undefined) {
+		return closeUnusedHost(
 			address,
-			marker.hostSession,
+			{ session, profileDir, configPath },
 			combineSignals(sessionLock.signal, inventory.signal),
-			undefined,
-			false,
-			{
-				...(marker.profileDir !== undefined ? { profileDir: marker.profileDir } : {}),
-				...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
-			},
 		);
 	}
 	return "closed";
 }
 function rootToClose(marker: Marker): string | undefined {
 	return marker.rootTargetClosed === true ? undefined : (marker.rootTargetId ?? marker.targetId);
+}
+function targetIdsToClose(marker: Marker, root: string | undefined, rootOnly: boolean): string[] {
+	if (rootOnly) {
+		return root === undefined ? [] : [root];
+	}
+	return [...new Set([...marker.ownedTargetIds, ...(root === undefined ? [] : [root])])];
 }
 async function closeLast(
 	address: MarkerAddress,
@@ -632,22 +648,23 @@ async function closeLast(
 	if (status === "inconclusive") {
 		return "inconclusive";
 	}
-	const { live: others } = await profilePeers(address, marker.profileKey ?? hostSession, endpoint);
+	const { live: others, ownershipUnknown } = await profilePeers(
+		address,
+		marker.profileKey ?? hostSession,
+		endpoint,
+	);
+	if (ownershipUnknown) {
+		return "inconclusive";
+	}
 	const root = rootToClose(marker);
 	const closeOnlyRoot = explicitClose && retainExplicit;
-	const ids = closeOnlyRoot
-		? [root].filter((id): id is string => id !== undefined)
-		: [...new Set([...marker.ownedTargetIds, ...(root !== undefined ? [root] : [])])];
+	const ids = targetIdsToClose(marker, root, closeOnlyRoot);
 	if (status === "match" && ids.length > 0) {
 		const sameEndpointPeers = others.filter(({ marker: peer }) => peer.endpoint === endpoint);
 		await closeTabs(address, endpoint, ids, sameEndpointPeers, inventory, sessionLock);
 	}
 	if (explicitClose) {
-		if (retainExplicit) {
-			marker.ownedTargetIds = marker.ownedTargetIds.filter((id) => id !== root);
-		} else {
-			marker.ownedTargetIds = [];
-		}
+		marker.ownedTargetIds = retainExplicit ? marker.ownedTargetIds.filter((id) => id !== root) : [];
 		delete marker.rootTargetId;
 		delete marker.targetId;
 		delete marker.pendingApproval;
@@ -675,14 +692,11 @@ async function managedEndpoint(
 		return true;
 	}
 	const { machine } = address;
-	const running = await sessionActive(machine, session, undefined, configPath);
-	if (running === false) {
-		return false;
-	}
-	if (running !== true) {
+	const owns = await runningHostOwnsEndpoint(machine, { session, endpoint, configPath });
+	if (owns === undefined) {
 		throw new Error("Shared browser ownership check was inconclusive. Retry the call.");
 	}
-	return ownsEndpoint(machine, session, endpoint, configPath);
+	return owns;
 }
 async function ownsEndpoint(
 	machine: Machine,
@@ -709,6 +723,16 @@ async function ownsEndpoint(
 	}
 	return url === endpoint;
 }
+async function runningHostOwnsEndpoint(
+	machine: Machine,
+	{ session, endpoint, configPath }: HostToClose,
+): Promise<boolean | undefined> {
+	const active = await sessionActive(machine, session, undefined, configPath);
+	if (active !== true || endpoint === undefined) {
+		return active === false ? false : undefined;
+	}
+	return ownsEndpoint(machine, session, endpoint, configPath);
+}
 async function closeHost(
 	machine: Machine,
 	marker: Marker,
@@ -717,17 +741,18 @@ async function closeHost(
 	status: "dead" | "match" | "mismatch",
 ): Promise<CloseStatus> {
 	const { profileDir, configPath } = marker;
-	if (/^pi-shared-browser-[a-f0-9]{20}$/u.test(hostSession)) {
+	if (MANAGED_HOST_SESSION.test(hostSession)) {
 		if (status !== "match") {
 			await closeDaemon(machine, hostSession, undefined, configPath);
 			return "closed";
 		}
-		const active = await sessionActive(machine, hostSession, undefined, configPath);
-		if (active === false) {
-			return "closed";
-		}
-		if (active !== true || !(await ownsEndpoint(machine, hostSession, endpoint, configPath))) {
-			return "inconclusive";
+		const owns = await runningHostOwnsEndpoint(machine, {
+			session: hostSession,
+			endpoint,
+			configPath,
+		});
+		if (owns !== true) {
+			return owns === false ? "closed" : "inconclusive";
 		}
 		await closeDaemon(machine, hostSession, undefined, configPath);
 		if (profileDir !== undefined) {
@@ -741,6 +766,23 @@ export interface ReleaseResult {
 	readonly retain?: boolean;
 	readonly marker?: Marker;
 	readonly removed?: boolean;
+}
+async function closeQueuedOrphan(
+	address: MarkerAddress,
+	marker: Marker,
+	signal: AbortSignal | undefined,
+): Promise<CloseStatus> {
+	const { hostSession: session, endpoint, profileDir, configPath } = marker;
+	if (session === undefined || !MANAGED_HOST_SESSION.test(session)) {
+		return "inconclusive";
+	}
+	const host = { session, endpoint, profileDir, configPath };
+	// A daemon name alone cannot distinguish the launch from its replacement.
+	const owns = await runningHostOwnsEndpoint(address.machine, host);
+	if (owns !== true) {
+		return owns === false ? "closed" : "inconclusive";
+	}
+	return closeUnusedHost({ ...address, ownerInstanceId: marker.sessionName }, host, signal, true);
 }
 export async function release(
 	address: MarkerAddress,
@@ -772,20 +814,6 @@ export async function release(
 		});
 	});
 }
-async function throwIfCleanupAborted(
-	address: MarkerAddress,
-	inventory: InventoryLease,
-	sessionLock: SessionLease,
-	error: unknown,
-): Promise<void> {
-	if (
-		inventory.signal.aborted ||
-		sessionLock.signal.aborted ||
-		address.machine.context.abortSignal?.aborted === true
-	) {
-		throw error instanceof Error ? error : new Error("Browser cleanup failed.", { cause: error });
-	}
-}
 async function closeExpiredPeerHost(
 	address: MarkerAddress,
 	marker: Marker,
@@ -800,17 +828,30 @@ async function closeExpiredPeerHost(
 	if (hostSession === undefined || hostSession === marker.hostSession || survivors.length > 0) {
 		return;
 	}
-	const sameSession = live.some(({ marker: owner }) => owner.hostSession === hostSession);
-	const liveOwnsProfile =
-		sameSession ||
-		(peer.profileDir !== undefined &&
-			live.some(({ marker: owner }) => owner.profileDir === peer.profileDir));
-	let closedHost = false;
-	if (!sameSession) {
-		await closeDaemon(machine, hostSession, undefined, peer.configPath);
-		closedHost = true;
+	const liveOwnsProfile = live.some(
+		({ marker: owner }) =>
+			owner.hostSession === hostSession ||
+			(peer.profileDir !== undefined && owner.profileDir === peer.profileDir),
+	);
+	if (liveOwnsProfile || !MANAGED_HOST_SESSION.test(hostSession)) {
+		return;
 	}
-	if (closedHost && !liveOwnsProfile && peer.profileDir !== undefined) {
+	const active =
+		endpoint === undefined ||
+		(await sessionActive(machine, hostSession, undefined, peer.configPath));
+	if (active === undefined) {
+		throw new Error("Shared browser ownership check was inconclusive. Retry the call.");
+	}
+	if (active) {
+		if (
+			endpoint !== undefined &&
+			!(await ownsEndpoint(machine, hostSession, endpoint, peer.configPath))
+		) {
+			return;
+		}
+		await closeDaemon(machine, hostSession, undefined, peer.configPath);
+	}
+	if (peer.profileDir !== undefined) {
 		await removeActivePortIfMatching(machine, peer.profileDir, endpoint);
 	}
 }
@@ -848,12 +889,26 @@ async function reapExpiredPeers(
 	if (key === undefined) {
 		return;
 	}
-	const { live, expired } = await profilePeers(address, key, marker.endpoint);
+	const { live, expired, ownershipUnknown } = await profilePeers(address, key, marker.endpoint);
+	if (ownershipUnknown) {
+		return;
+	}
 	for (const expiredPeer of expired) {
+		if (expiredPeer.marker.sessionName.startsWith(ORPHAN_CLEANUP_PREFIX)) {
+			continue;
+		}
 		try {
 			await reapExpiredPeer(address, marker, expiredPeer, live, inventory, sessionLock);
 		} catch (error) {
-			await throwIfCleanupAborted(address, inventory, sessionLock, error);
+			if (
+				inventory.signal.aborted ||
+				sessionLock.signal.aborted ||
+				address.machine.context.abortSignal?.aborted === true
+			) {
+				throw error instanceof Error
+					? error
+					: new Error("Browser cleanup failed.", { cause: error });
+			}
 		}
 	}
 }
@@ -869,6 +924,7 @@ async function releaseLocked(
 	if (!marker) {
 		return { status: "closed", removed: true };
 	}
+	const orphan = marker.sessionName.startsWith(ORPHAN_CLEANUP_PREFIX);
 	const mine = marker.leases.some((item) => item.id === ownerInstanceId);
 	if (!explicitClose && !mine && marker.leases.length > 0) {
 		return { status: "closed" };
@@ -880,7 +936,7 @@ async function releaseLocked(
 		await saveMarker(address, marker, inventory, sessionLock);
 		return { status: "closed", retain: false };
 	}
-	if (!explicitClose) {
+	if (!explicitClose && !orphan) {
 		await reapExpiredPeers(address, marker, inventory, sessionLock);
 	}
 	if (
@@ -915,14 +971,11 @@ async function finishRelease(
 	if (mine) {
 		marker.ownerInstanceId = ownerInstanceId;
 	}
-	const status = await closeLast(
-		address,
-		marker,
-		explicitClose,
-		retainExplicit,
-		inventory,
-		sessionLock,
-	).catch((error: unknown): CloseStatus => {
+	const orphan = marker.sessionName.startsWith(ORPHAN_CLEANUP_PREFIX);
+	const closing = orphan
+		? closeQueuedOrphan(address, marker, combineSignals(sessionLock.signal, inventory.signal))
+		: closeLast(address, marker, explicitClose, retainExplicit, inventory, sessionLock);
+	const status = await closing.catch((error: unknown): CloseStatus => {
 		if (
 			inventory.signal.aborted ||
 			sessionLock.signal.aborted ||
@@ -932,6 +985,9 @@ async function finishRelease(
 		}
 		return "failed";
 	});
+	if (orphan && status !== "closed") {
+		return { status };
+	}
 	const retain = explicitClose && retainExplicit && marker.ownedTargetIds.length > 0;
 	if (!explicitClose || (status === "closed" && !retain)) {
 		marker.leases = [];

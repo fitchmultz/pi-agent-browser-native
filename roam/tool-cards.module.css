@@ -3,9 +3,14 @@
 	min-inline-size: 0;
 	max-inline-size: 100%;
 }
+.detail {
+	align-self: stretch;
+	width: 100%;
+}
 .results {
 	container-type: inline-size;
 	display: grid;
+	inline-size: 100%;
 	padding: 0;
 	margin: 0;
 	list-style: none;
@@ -57,7 +62,8 @@
 	color: var(--semantic-color-text-secondary);
 	font: var(--semantic-typography-ui-secondary);
 }
-.prompt {
+.prompt,
+.noticeTitle {
 	min-inline-size: 0;
 	max-inline-size: 100%;
 	overflow-wrap: anywhere;
@@ -76,18 +82,20 @@
 	}
 }
 @media (width < 48rem), (pointer: coarse) {
-	.detail:has(.chip),
-	.result {
+	.detail:has(.chip) {
 		--target-inset: calc(
 			(var(--semantic-dimension-size-x-large) - var(--semantic-dimension-size-small)) / 2
 		);
 		padding-block: var(--target-inset);
 	}
-	.target,
+	.target {
+		display: inline-flex;
+		align-items: center;
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
 	.chip {
 		position: relative;
 	}
-	.target::after,
 	.chip::after {
 		content: "";
 		position: absolute;

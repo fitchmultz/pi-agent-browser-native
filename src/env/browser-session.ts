@@ -36,6 +36,7 @@ import {
 	type InventoryLease,
 	type MarkerAddress,
 	type Marker,
+	type Peer,
 	type Pending,
 	type SessionLease,
 } from "./markers.js";
@@ -102,7 +103,7 @@ export async function addModeFlags(
 			flags.push("--profile", profileTarget, "--restore", rootId);
 		}
 	}
-	if (config.executablePath !== undefined) {
+	if (config.mode !== "auto-connect" && config.executablePath !== undefined) {
 		flags.push("--executable-path", config.executablePath);
 	}
 }
@@ -140,7 +141,7 @@ function tabEvents(call: Session, proc: BrowserProcessResult): TabSyncEvent[] {
 		reportsTabGone(proc, call.parsed.command) &&
 		!events.some((event) => event.action === "gone")
 	) {
-		return [...events, { action: "gone" }];
+		return [{ action: "gone" }, ...events];
 	}
 	return events;
 }
@@ -281,11 +282,6 @@ async function finishAttachment(
 	) {
 		return proc;
 	}
-	marker.attachedBy = call.address.ownerInstanceId;
-	const stamp = await liveStamp(call, marker);
-	if (stamp !== undefined) {
-		marker.daemonStamp = stamp;
-	}
 	if (reuse === undefined) {
 		await record(call, marker, proc, "new");
 	} else if (readApproval(readResponseData(envelope))) {
@@ -293,7 +289,15 @@ async function finishAttachment(
 	} else {
 		marker.targetId = reuse;
 	}
-	return marker.pendingApproval ? proc : undefined;
+	if (marker.pendingApproval) {
+		return proc;
+	}
+	marker.attachedBy = call.address.ownerInstanceId;
+	const stamp = await liveStamp(call, marker);
+	if (stamp !== undefined) {
+		marker.daemonStamp = stamp;
+	}
+	return undefined;
 }
 function interrupted(proc: BrowserProcessResult): boolean {
 	return proc.aborted || proc.timedOut || proc.spawnError !== undefined;
@@ -303,7 +307,7 @@ function settle(marker: Marker, pending: Pending, proc: BrowserProcessResult): v
 		return;
 	}
 	const raw = parseProcessJson(proc);
-	if (isRecord(raw) && raw.error === "No pending confirmation") {
+	if (isRecord(raw) && raw.success === false && raw.error === "No pending confirmation") {
 		delete marker.pendingApproval;
 		return;
 	}
@@ -329,7 +333,8 @@ function settleReplay(
 	const next = readApproval(data);
 	const targetId = data?.targetId;
 	const { tabAction, ...slot } = pending;
-	if (tabAction !== undefined && typeof targetId === "string") {
+	const hasTarget = typeof targetId === "string" && targetId.length > 0;
+	if (tabAction !== undefined && hasTarget) {
 		if (tabAction === "new") {
 			bindApprovedRoot(marker, targetId);
 		}
@@ -337,7 +342,7 @@ function settleReplay(
 	}
 	if (next) {
 		// A second policy check can park the same tab command before it creates a target.
-		marker.pendingApproval = { ...(typeof targetId === "string" ? slot : pending), ...next };
+		marker.pendingApproval = { ...(hasTarget ? slot : pending), ...next };
 	} else {
 		delete marker.pendingApproval;
 	}
@@ -365,6 +370,33 @@ async function eligible(call: BrowserCall, marker: Marker, pending: Pending): Pr
 		pending.browserId === live.browserId
 	);
 }
+function routedApproval(
+	call: BrowserCall,
+	route: Plan,
+	address: MarkerAddress,
+	{ marker, path }: Peer,
+): { route: Plan; address: MarkerAddress } {
+	const { sessionName, namespace, configPath } = marker;
+	const flags =
+		configPath !== undefined
+			? ["--config", configPath, "--session", sessionName]
+			: ["--session", sessionName];
+	if (namespace !== undefined) {
+		flags.push("--namespace", namespace);
+	}
+	return {
+		route: {
+			...route,
+			session: sessionName,
+			flags,
+			fresh: sessionName === freshSession(call),
+			shared: false,
+			idle: true,
+			...(configPath !== undefined ? { configPath } : {}),
+		},
+		address: { ...address, path, sessionName, ...(namespace !== undefined ? { namespace } : {}) },
+	};
+}
 export async function routeApproval(
 	call: BrowserCall,
 	route: Plan,
@@ -379,83 +411,67 @@ export async function routeApproval(
 	) {
 		return { route, address };
 	}
-	// Discover the session without holding the inventory lock across dispatch.
-	// handleApproval revalidates the pending slot under the selected session's lock.
-	return withInventory(address, async (lease) => {
-		const scopedAddress = withLockAddress(address, lease.signal);
-		const scopedCall: BrowserCall = {
-			...call,
-			machine: withLockMachine(call.machine, lease.signal),
-		};
-		let inconclusive: Error | undefined;
-		async function verified(marker: Marker | undefined): Promise<boolean> {
-			const pending = marker?.pendingApproval;
-			if (!marker || marker.rootId !== call.rootId || !pending || pending.id !== id) {
-				return false;
-			}
-			try {
-				return await eligible(scopedCall, marker, pending);
-			} catch (error) {
-				throwIfLockLost(lease);
-				inconclusive ??=
-					error instanceof Error
-						? error
-						: new Error("Browser confirmation check inconclusive.", { cause: error });
-				return false;
-			}
+	let inconclusive: Error | undefined;
+	const verified = async (marker: Marker | undefined): Promise<boolean> => {
+		const pending = marker?.pendingApproval;
+		if (marker?.rootId !== call.rootId || pending?.id !== id) {
+			return false;
 		}
-		if (await verified(await current(scopedAddress))) {
-			return { route, address };
+		try {
+			return await eligible(call, marker, pending);
+		} catch (error) {
+			call.machine.context.abortSignal?.throwIfAborted();
+			inconclusive ??=
+				error instanceof Error
+					? error
+					: new Error("Browser confirmation check inconclusive.", { cause: error });
+			return false;
 		}
-		for (const { path, marker } of await otherMarkers(scopedAddress)) {
-			// A bare follow-up may target a bypass daemon, never the signed-in root in fresh mode.
-			if (route.fresh && marker.sessionName === call.rootId) {
-				continue;
-			}
-			if (!(await verified(marker))) {
-				continue;
-			}
-			const { sessionName, namespace } = marker;
-			const flags =
-				marker.configPath !== undefined
-					? ["--config", marker.configPath, "--session", sessionName]
-					: ["--session", sessionName];
-			if (namespace !== undefined) {
-				flags.push("--namespace", namespace);
-			}
-			return {
-				route: {
-					...route,
-					session: sessionName,
-					flags,
-					fresh: sessionName === freshSession(call),
-					shared: false,
-					idle: true,
-					...(marker.configPath !== undefined ? { configPath: marker.configPath } : {}),
-				},
-				address: {
-					...address,
-					path,
-					sessionName,
-					...(namespace !== undefined ? { namespace } : {}),
-				},
-			};
-		}
-		if (inconclusive) {
-			throw inconclusive;
-		}
+	};
+	// Probe outside inventory and only scan peers if the local slot cannot be used.
+	// Dispatch revalidates the selected slot.
+	const self = await withInventory(address, (lease) =>
+		current(withLockAddress(address, lease.signal)),
+	);
+	if (await verified(self)) {
 		return { route, address };
+	}
+	const peers = await withInventory(address, (lease) =>
+		otherMarkers(withLockAddress(address, lease.signal)),
+	).catch((error: unknown) => {
+		call.machine.context.abortSignal?.throwIfAborted();
+		throw (
+			inconclusive ??
+			(error instanceof Error
+				? error
+				: new Error("Browser confirmation check inconclusive.", { cause: error }))
+		);
 	});
+	for (const peer of peers) {
+		// A bare follow-up may target a bypass daemon, never the signed-in root in fresh mode.
+		if (route.fresh && peer.marker.sessionName === call.rootId) {
+			continue;
+		}
+		if (await verified(peer.marker)) {
+			return routedApproval(call, route, address, peer);
+		}
+	}
+	if (inconclusive) {
+		throw inconclusive;
+	}
+	return { route, address };
 }
 function expiredApproval(
-	{ approval, expiredApprovalId }: AgentBrowserLogicalState,
+	{ approval, expiredApprovalId, rootId }: AgentBrowserLogicalState,
 	pending: Pending,
-	machineId: string,
+	{ machineId, sessionName }: Marker,
 ): boolean {
 	return (
 		expiredApprovalId === pending.id ||
 		(approval?.id === pending.id &&
-			(approval.machineId !== machineId || approval.action !== pending.action))
+			(approval.machineId !== machineId ||
+				approval.action !== pending.action ||
+				(approval.sessionName ?? rootId) !== sessionName))
 	);
 }
 async function handleApproval(
@@ -475,10 +491,7 @@ async function handleApproval(
 		if (call.parsed.subcommand !== pending.id) {
 			throw new Error(`Resolve the outstanding browser approval using ID "${pending.id}".`);
 		}
-		if (
-			call.parsed.command === "confirm" &&
-			expiredApproval(call.logicalState, pending, marker.machineId)
-		) {
+		if (call.parsed.command === "confirm" && expiredApproval(call.logicalState, pending, marker)) {
 			throw new Error(
 				"Browser confirmation expired. Deny it before retrying the original command.",
 			);
@@ -489,6 +502,10 @@ async function handleApproval(
 	}
 	delete marker.pendingApproval;
 	if (confirming) {
+		const id = call.parsed.subcommand;
+		if (id !== undefined && call.logicalState.expiredApprovalId === id) {
+			throw new Error("Browser confirmation expired. Retry the original command.");
+		}
 		return {
 			...synthetic(null),
 			exitCode: 1,
@@ -670,7 +687,11 @@ export function logicalMarker(
 	const clearedExpiry = update.expiredApprovalId === null ? { expiredApprovalId: null } : {};
 	const { tabMarker: _tab, ...approval } = update;
 	if (marker.pendingApproval) {
-		return marker.pendingApproval === previousApproval ? {} : approval;
+		if (marker.pendingApproval !== previousApproval) {
+			return approval;
+		}
+		const { expiredApprovalId } = update;
+		return expiredApprovalId === undefined ? {} : { expiredApprovalId };
 	}
 	const approvalBelongsHere = (state.approval?.sessionName ?? state.rootId) === marker.sessionName;
 	const previousMatches =
@@ -711,7 +732,7 @@ function markerUpdate(
 	// Only a validated live confirm can replace its own slot with a different action.
 	const chained =
 		parsed.command === "confirm" && previousApproval !== undefined && previousApproval !== pending;
-	if (pending && !chained && expiredApproval(state, pending, marker.machineId)) {
+	if (pending && !chained && expiredApproval(state, pending, marker)) {
 		return { tabMarker, expiredApprovalId: pending.id };
 	}
 	return {

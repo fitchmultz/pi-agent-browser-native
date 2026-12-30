@@ -9,14 +9,14 @@ export type SecretCommand = Call<
 	Promise<string | undefined>
 >;
 export type EnvVars = Readonly<Record<string, string | undefined>>;
-interface EnvError {
+export interface EnvError {
 	readonly code?: string;
 	readonly message: string;
 }
-interface FileInfo {
+export interface FileInfo {
 	readonly name: string;
 	readonly path: string;
-	readonly kind: string;
+	readonly kind: "file" | "directory" | "symlink";
 	readonly size: number;
 	readonly mtimeMs?: number;
 }
@@ -30,7 +30,7 @@ type EnvCall<A extends unknown[], R> = Call<
 	[...A, DurableContext],
 	Promise<EnvResult<R, EnvError>>
 >;
-interface ExecOptions {
+export interface ExecOptions {
 	cwd: string;
 	env?: Record<string, string>;
 	timeout: number;
@@ -147,7 +147,7 @@ export interface DurableToolRegistration {
 	readonly description: string;
 	readonly parameters: object;
 	readonly structuredOutputSchema: object;
-	readonly replay: "unsafe";
+	readonly replay?: "safe" | "unsafe";
 	readonly executionMode: "parallel" | "sequential";
 	readonly subject: (args: unknown, outcome?: DurableToolOutcome) => JsonObject;
 	readonly execute: (

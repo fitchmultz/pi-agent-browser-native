@@ -972,4 +972,316 @@ nodeDescribe("login-wall inline guidance (PAB-218)", () => {
 			);
 		},
 	);
+
+	nodeIt(
+		"handles trailing-dot IdPs, doc roots on IdP hosts, --session open / localhost args, tab & --omit-command batches, ok:false settled fallbacks, and backtick profile names (D2)",
+		() => {
+			// D2-15: Trailing FQDN dot on IdP hosts, doc roots without trailing slash, and docs on IdP hosts.
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "https://accounts.google.com./v3/signin?client_id=123"],
+					data: {
+						url: "https://accounts.google.com./v3/signin?client_id=123",
+						title: "Sign in - Google Accounts",
+					},
+					ok: true,
+					text: "Sign in",
+				}),
+				{ url: "https://accounts.google.com." },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "https://workos.okta.com./login/default"],
+					data: {
+						url: "https://workos.okta.com./login/default",
+						title: "Sign in",
+					},
+					ok: true,
+					text: "Sign in",
+				}),
+				{ url: "https://workos.okta.com." },
+			);
+			assert.equal(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "https://developer.okta.com/docs/guides/sign-into-spa/"],
+					data: {
+						url: "https://developer.okta.com/docs/guides/sign-into-spa/",
+						title: "Sign users in to your SPA",
+					},
+					ok: true,
+					text: "Okta docs",
+				}),
+				undefined,
+			);
+			for (const docUrl of [
+				"https://developer.okta.com/docs",
+				"https://developer.okta.com/help",
+				"https://example.com/docs",
+				"https://example.com/help",
+			]) {
+				assert.equal(
+					detectLoginWall({
+						command: "snapshot",
+						data: {
+							origin: docUrl,
+							snapshot:
+								'- heading "Sign in" [level=1]\n- textbox "Password" [ref=e1]\n- button "Sign in" [ref=e2]',
+						},
+						ok: true,
+						text: "docs",
+					}),
+					undefined,
+					`Expected doc root ${docUrl} not to trigger login wall`,
+				);
+			}
+
+			// D2-16: localhost bare hosts and parseArgv commandIndex / -- handling with preceding flags.
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "localhost:3000/dashboard"],
+					data: {
+						url: "https://accounts.google.com/v3/signin",
+						title: "Sign in",
+					},
+					ok: true,
+					text: "Sign in",
+				}),
+				{ url: "http://localhost:3000/dashboard" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: [
+						"--session",
+						"open",
+						"--restore",
+						"app.prod",
+						"open",
+						"https://real.example.com/workspace",
+					],
+					data: {
+						url: "https://accounts.google.com/v3/signin",
+						title: "Sign in",
+					},
+					ok: true,
+					text: "Sign in",
+				}),
+				{ url: "https://real.example.com/workspace" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "--", "localhost:3000"],
+					data: {
+						url: "https://accounts.google.com/v3/signin",
+						title: "Sign in",
+					},
+					ok: true,
+					text: "Sign in",
+				}),
+				{ url: "http://localhost:3000" },
+			);
+
+			// D2-17: tab list/keep non-navigating, tab new extracts target URL, --omit-command fallback,
+			// failed nav does not wipe settled IdP state, and plain-string get url step results.
+			assert.deepEqual(
+				detectLoginWall({
+					command: "batch",
+					data: [
+						{
+							command: ["open", "https://linear.app/workos/issue/77"],
+							success: true,
+							result: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+						},
+						{ command: ["tab", "list"], success: true, result: { tabs: [{ id: "t1" }] } },
+						{ command: ["tab", "keep", "t1"], success: true, result: { kept: true } },
+					],
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://linear.app/workos/issue/77" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "batch",
+					data: [
+						{
+							command: ["tab", "new", "https://linear.app/workos/issue/88"],
+							success: true,
+							result: {
+								url: "https://accounts.google.com/v3/signin",
+								title: "Sign in",
+								targetId: "T3",
+							},
+						},
+					],
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://linear.app/workos/issue/88" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "batch",
+					rawArgs: [
+						"batch",
+						"--omit-command",
+						"open https://linear.app/workos/issue/99",
+						"tab list",
+						"snapshot -i",
+					],
+					data: [
+						{
+							index: 0,
+							success: true,
+							result: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+						},
+						{ index: 1, success: true, result: { tabs: [{ id: "t1" }] } },
+						{
+							index: 2,
+							success: true,
+							result: {
+								snapshot:
+									'- heading "Sign in" [level=1]\n- textbox "Email" [ref=e1]\n- button "Next" [ref=e2]',
+							},
+						},
+					],
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://linear.app/workos/issue/99" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "batch",
+					data: [
+						{
+							command: ["open", "https://linear.app/workos/issue/100"],
+							success: true,
+							result: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+						},
+						{ command: ["reload"], success: false, error: "Navigation aborted" },
+						{ command: ["tab", "switch", "missing"], success: false, error: "Tab not found" },
+					],
+					ok: true,
+					text: "partial",
+				}),
+				{ url: "https://linear.app/workos/issue/100" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "batch",
+					data: [
+						{
+							command: ["get", "url"],
+							success: true,
+							result:
+								"https://accounts.google.com/v3/signin?continue=https%3A%2F%2Fapp.example.com",
+						},
+					],
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://accounts.google.com" },
+			);
+
+			// D2-18: top-level tab new/switch inspected, tab list/keep ignored, ok:false + settled fallback.
+			assert.deepEqual(
+				detectLoginWall({
+					command: "tab",
+					subcommand: "new",
+					rawArgs: ["tab", "new", "https://linear.app/workos/issue/200"],
+					data: { url: "https://accounts.google.com/v3/signin", targetId: "T4" },
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://linear.app/workos/issue/200" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "tab",
+					subcommand: "switch",
+					rawArgs: ["tab", "switch", "t2"],
+					data: { url: "https://accounts.google.com/v3/signin", targetId: "T2" },
+					ok: true,
+					text: "ok",
+				}),
+				{ url: "https://accounts.google.com" },
+			);
+			for (const ignoredSubcommand of ["list", "keep"]) {
+				assert.equal(
+					detectLoginWall({
+						command: "tab",
+						subcommand: ignoredSubcommand,
+						data: { url: "https://accounts.google.com/v3/signin" },
+						ok: true,
+						text: "ok",
+					}),
+					undefined,
+				);
+			}
+			assert.deepEqual(
+				detectLoginWall({
+					command: "open",
+					rawArgs: ["open", "https://api.example.com/private?secret=1"],
+					data: { url: "https://api.example.com/private?secret=1", title: "Error" },
+					ok: false,
+					text: "401 Unauthorized: authentication required",
+				}),
+				{ url: "https://api.example.com/private" },
+			);
+			assert.deepEqual(
+				detectLoginWall({
+					command: "get",
+					subcommand: "title",
+					data: { url: "https://api.example.com/me", title: "Error" },
+					ok: false,
+					text: "401 Unauthorized: authentication required",
+				}),
+				{ url: "https://api.example.com/me" },
+			);
+
+			// D2-19: Multi-backtick inline code spans for profile names containing backticks.
+			const singleBacktick = appendLoginWallHint("Sign in", {
+				surface: "coding-agent",
+				command: "open",
+				rawArgs: ["open", "https://linear.app/workos"],
+				data: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+				ok: true,
+				profile: "foo`bar",
+			});
+			assert.ok(
+				singleBacktick.includes("``/browser-auth https://linear.app/workos --profile foo`bar``"),
+				`Unexpected single-backtick hint: ${singleBacktick}`,
+			);
+			const edgeBacktick = appendLoginWallHint("Sign in", {
+				surface: "coding-agent",
+				command: "open",
+				rawArgs: ["open", "https://linear.app/workos"],
+				data: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+				ok: true,
+				profile: "`work`",
+			});
+			assert.ok(
+				edgeBacktick.includes("`` /browser-auth https://linear.app/workos --profile `work` ``"),
+				`Unexpected edge-backtick hint: ${edgeBacktick}`,
+			);
+			const doubleBacktick = appendLoginWallHint("Sign in", {
+				surface: "coding-agent",
+				command: "open",
+				rawArgs: ["open", "https://linear.app/workos"],
+				data: { url: "https://accounts.google.com/v3/signin", title: "Sign in" },
+				ok: true,
+				profile: "a``b",
+			});
+			assert.ok(
+				doubleBacktick.includes("```/browser-auth https://linear.app/workos --profile a``b```"),
+				`Unexpected double-backtick hint: ${doubleBacktick}`,
+			);
+		},
+	);
 });

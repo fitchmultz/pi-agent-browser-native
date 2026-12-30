@@ -13,7 +13,7 @@ import type {
 } from "../src/durable/index.ts";
 
 function inFolder(env: ExecutionEnv, argv: readonly string[], cwd?: string): readonly string[] {
-	if (cwd === undefined || cwd === env.cwd) {
+	if (cwd === undefined || cwd === "" || cwd === env.cwd) {
 		return argv;
 	}
 	if (
@@ -76,6 +76,7 @@ function startProcess(
 			void pending
 				.then(
 					(proc) => {
+						void proc.exited.catch(() => undefined);
 						proc.close();
 						return null;
 					},
@@ -121,7 +122,9 @@ async function run(
 	const argv = inFolder(env, options.argv, options.cwd);
 	const out = stream();
 	const err = stream();
-	const timer = AbortSignal.timeout(timeoutMs);
+	const timer = AbortSignal.timeout(
+		Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 1),
+	);
 	const stop = AbortSignal.any(
 		[timer, signal, context.abortSignal].filter((source) => source !== undefined),
 	);
@@ -144,6 +147,9 @@ async function run(
 			withAbortSignal(stop, context),
 			stop,
 		);
+		const exited = proc.exited;
+		// A failed stdin write closes the process without awaiting its exit.
+		void exited.catch(() => undefined);
 		if (stop.aborted) {
 			close();
 		} else {
@@ -152,10 +158,14 @@ async function run(
 			}
 			proc.closeStdin();
 		}
-		exitCode = await proc.exited;
+		exitCode = await exited;
 	} catch (error) {
 		if (!stop.aborted) {
-			spawnError = error instanceof Error ? error.message : "The browser could not start.";
+			const fallback =
+				proc === undefined
+					? "The browser could not start."
+					: "The browser process connection was lost.";
+			spawnError = error instanceof Error ? error.message : fallback;
 			proc?.close();
 		}
 	} finally {
@@ -176,16 +186,13 @@ export async function machineCapabilities(
 	fetches: MachineFetcher,
 ): Promise<BrowserMachineCapabilities> {
 	const home = await env.absolutePath("~", context);
-	if (!home.ok) {
-		throw home.error;
-	}
 	// Cleanup runs after the call ends. Keep its machine but not the caller's cancelled signal.
 	const runner = (ctx: Context): BrowserProcessRunner => ({
 		supportsStdin: true,
 		run: (_machine, options) => run(starter, env, options, ctx),
 	});
 	return {
-		homeDir: home.value,
+		...(home.ok ? { homeDir: home.value } : {}),
 		processRunner: runner(context),
 		fetcher: fetches.fetch(env, context),
 		cleanupRunner: runner(BACKGROUND_CONTEXT),

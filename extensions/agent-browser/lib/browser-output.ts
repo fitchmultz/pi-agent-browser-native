@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -8,7 +8,9 @@ import { resolvePathWithinWorkingDirectory } from "./config.js";
 import {
 	applyOutputPathOrTruncate,
 	boundedPreviewFromText,
+	boundedPreviewText,
 	formatSaveFailureWarning,
+	formatSavedOutputPreview,
 	prependWarning,
 	writeSpillFile,
 } from "./output-save.js";
@@ -25,7 +27,6 @@ import {
 	type StructuredResolution,
 } from "./structured-output.js";
 import { isRecord } from "../../../src/portable/schemas.js";
-import { sliceUtf8Head } from "../../../src/portable/text.js";
 import {
 	IMAGE_MIME_BY_EXT,
 	MAX_BATCH_IMAGES,
@@ -103,25 +104,24 @@ function resolveExistingImagePath(candidate: unknown, cwd: string): string | und
 	if (typeof candidate !== "string" || candidate.trim().length === 0) {
 		return undefined;
 	}
-	let resolved: string;
 	try {
-		resolved = resolvePathWithinWorkingDirectory(candidate, cwd);
+		const resolved = resolvePathWithinWorkingDirectory(candidate, cwd);
+		return IMAGE_MIME_BY_EXT.has(extname(resolved).toLowerCase()) &&
+			statSync(resolved, { throwIfNoEntry: false })?.isFile() === true
+			? resolved
+			: undefined;
 	} catch {
 		return undefined;
 	}
-	if (!IMAGE_MIME_BY_EXT.has(extname(resolved).toLowerCase()) || !existsSync(resolved)) {
-		return undefined;
-	}
-	return resolved;
 }
 
 function collectBatchScreenshotPaths(steps: readonly unknown[], cwd: string): string[] {
 	const paths: string[] = [];
 	for (const step of steps) {
-		if (!isRecord(step) || Boolean(step.error)) {
+		if (!isRecord(step) || Boolean(step.error) || step.success === false) {
 			continue;
 		}
-		const result = step.result;
+		const result = step.result ?? step.data;
 		if (!isRecord(result) || result.changed === false) {
 			continue;
 		}
@@ -209,7 +209,7 @@ export function buildAbortedOrTimedOutResult(
 				? `${preview}\nFull output saved to ${spillPath}.`
 				: preview;
 	} else {
-		output = redactText(pickNonEmpty(proc.stderr, proc.stdout).trim());
+		output = boundedPreviewText(redactText(pickNonEmpty(proc.stderr.trim(), proc.stdout.trim())));
 	}
 	const warning = spill === undefined ? undefined : spillSaveWarning(spill);
 	const body = output.length > 0 ? `${reason}\n${output}` : reason;
@@ -270,12 +270,7 @@ function formatSpillText(
 		});
 	}
 	if (hasText(ctx.outputPath) && hasText(effectivePath)) {
-		const head = sliceUtf8Head(spill.head, 800);
-		const preview =
-			head.length < spill.head.length
-				? `${head}\n... (${formatSize(spill.bytes)} total)`
-				: spill.head;
-		return `Saved output (${formatSize(spill.bytes)}) to ${effectivePath}\n\n${preview}`;
+		return formatSavedOutputPreview(effectivePath, spill.head, spill.bytes);
 	}
 	return formatSpillPreviewText(spill, effectivePath);
 }
@@ -347,11 +342,11 @@ function unescapeTruncatedJsonString(raw: string): string {
 	}
 }
 
-function extractTruncatedJsonStringField(
-	head: string,
-	keys: readonly string[],
-): string | undefined {
-	const pattern = new RegExp(`"(?:${keys.join("|")})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`, "u");
+const LOGIN_URL_FIELD = /"(?:url|origin)"\s*:\s*"((?:\\.|[^"\\])*)/u;
+const LOGIN_TITLE_FIELD = /"title"\s*:\s*"((?:\\.|[^"\\])*)/u;
+const LOGIN_SNAPSHOT_FIELD = /"snapshot"\s*:\s*"((?:\\.|[^"\\])*)/u;
+
+function extractTruncatedJsonStringField(head: string, pattern: RegExp): string | undefined {
 	const match = pattern.exec(head);
 	return match?.[1] !== undefined && match[1].length > 0
 		? unescapeTruncatedJsonString(match[1])
@@ -368,9 +363,9 @@ function spillLoginData(spill: NonNullable<RunProcessResult["spill"]>): unknown 
 	if (!spill.head.trimStart().startsWith("{")) {
 		return undefined;
 	}
-	const url = extractTruncatedJsonStringField(spill.head, ["url", "origin"]);
-	const title = extractTruncatedJsonStringField(spill.head, ["title"]);
-	const snapshot = extractTruncatedJsonStringField(spill.head, ["snapshot"]);
+	const url = extractTruncatedJsonStringField(spill.head, LOGIN_URL_FIELD);
+	const title = extractTruncatedJsonStringField(spill.head, LOGIN_TITLE_FIELD);
+	const snapshot = extractTruncatedJsonStringField(spill.head, LOGIN_SNAPSHOT_FIELD);
 	if (url === undefined && title === undefined && snapshot === undefined) {
 		return undefined;
 	}
@@ -438,7 +433,7 @@ function resolvePlainTextStructured(
 	}
 	return finalizeBoundedStructured(
 		buildStructuredBase(ctx, proc.exitCode, false),
-		{ text: rawText },
+		buildInlineStructuredPayload(undefined, rawText),
 		savedPath,
 		saveWarning === undefined ? () => writeSpillFile(rawText) : undefined,
 	);
@@ -450,12 +445,9 @@ function buildPlainTextDetails(
 	effectivePath: string | undefined,
 ): AgentBrowserDetails {
 	return {
-		...(hasText(ctx.parsed.command) ? { command: ctx.parsed.command } : {}),
-		mode: ctx.route.effectiveMode,
-		exitCode: proc.exitCode,
+		...baseDetails(ctx, proc.exitCode),
 		...(ctx.parsed.isInspection ? { inspection: true } : {}),
 		...(hasText(effectivePath) ? { outputPath: effectivePath } : {}),
-		args: ctx.redactedArgs,
 	};
 }
 
@@ -463,7 +455,7 @@ export function buildPlainTextResult(
 	proc: RunProcessResult,
 	ctx: BrowserOutputContext,
 ): AgentToolResult<AgentBrowserDetails> {
-	const rawText = redactText(pickNonEmpty(proc.stdout, proc.stderr).trim());
+	const rawText = redactText(pickNonEmpty(proc.stdout.trim(), proc.stderr.trim()));
 	const isError = proc.exitCode !== 0;
 	const { visibleText, savedPath, saveWarning } = applyOutputPathOrTruncate(
 		rawText,
@@ -565,6 +557,7 @@ function resolveEnvelopeStructured(
 		buildInlineStructuredPayload(input.redactedData, input.fullText),
 		input.savedPath,
 		input.allowSpill ? () => writeSpillFile(input.fullText) : undefined,
+		input.approval === undefined ? undefined : { ...input.approval },
 	);
 }
 

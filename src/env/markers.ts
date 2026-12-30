@@ -13,6 +13,7 @@ import {
 import {
 	atomicWrite,
 	formatFence,
+	isNotFoundError,
 	lockActive,
 	withLock,
 	type InventoryLease,
@@ -130,7 +131,11 @@ function validPending(raw: unknown): raw is Pending {
 		typeof raw.machineId === "string" &&
 		optionalString(raw.commandSummary) &&
 		optionalString(raw.command) &&
-		(raw.daemonPid === undefined || typeof raw.daemonPid === "number") &&
+		optionalString(raw.sessionName) &&
+		optionalString(raw.daemonStamp) &&
+		optionalString(raw.browserId) &&
+		optionalNumber(raw.daemonPid) &&
+		optionalNumber(raw.port) &&
 		validAction(raw.tabAction)
 	);
 }
@@ -144,14 +149,20 @@ function validLeases(value: unknown): value is BrowserLease[] {
 			(item: unknown) =>
 				isRecord(item) &&
 				typeof item.id === "string" &&
-				typeof item.expiresAt === "number" &&
-				(item.ownerPid === undefined || typeof item.ownerPid === "number") &&
-				(item.ownerCreationTime === undefined || typeof item.ownerCreationTime === "string"),
+				Number.isFinite(item.expiresAt) &&
+				optionalNumber(item.ownerPid) &&
+				optionalString(item.ownerCreationTime),
 		)
 	);
 }
 function optionalString(value: unknown): boolean {
 	return value === undefined || typeof value === "string";
+}
+function optionalNumber(value: unknown): boolean {
+	return value === undefined || Number.isFinite(value);
+}
+function optionalBoolean(value: unknown): boolean {
+	return value === undefined || typeof value === "boolean";
 }
 function validHost(raw: Record<string, unknown>): boolean {
 	return [
@@ -163,6 +174,8 @@ function validHost(raw: Record<string, unknown>): boolean {
 		raw.rootTargetId,
 		raw.hostSession,
 		raw.profileKey,
+		raw.attachedBy,
+		raw.daemonStamp,
 	].every(optionalString);
 }
 function validMarker(raw: unknown): raw is Marker {
@@ -178,7 +191,12 @@ function validMarker(raw: unknown): raw is Marker {
 	if (!validLeases(raw.leases) || !strings(raw.ownedTargetIds) || !validAction(raw.tabAction)) {
 		return false;
 	}
-	return validHost(raw) && (raw.pendingApproval === undefined || validPending(raw.pendingApproval));
+	return (
+		validHost(raw) &&
+		optionalBoolean(raw.rootTargetClosed) &&
+		optionalBoolean(raw.pendingCleanup) &&
+		(raw.pendingApproval === undefined || validPending(raw.pendingApproval))
+	);
 }
 function validTombstone(raw: unknown): raw is MarkerTombstone {
 	return (
@@ -187,8 +205,8 @@ function validTombstone(raw: unknown): raw is MarkerTombstone {
 		typeof raw.machineId === "string" &&
 		typeof raw.rootId === "string" &&
 		typeof raw.sessionName === "string" &&
-		typeof raw.fence === "number" &&
-		typeof raw.seq === "number"
+		Number.isSafeInteger(raw.fence) &&
+		Number.isSafeInteger(raw.seq)
 	);
 }
 function formatSeq(seq: number): string {
@@ -248,7 +266,7 @@ async function listMarkerEntries(
 	const { env, context } = machine;
 	const listed = await env.listDir(directory, context);
 	if (!listed.ok) {
-		if (listed.error.code === "not_found" || !unwrap(await env.exists(directory, context))) {
+		if (isNotFoundError(listed.error.code) || !unwrap(await env.exists(directory, context))) {
 			return [];
 		}
 		throw new Error(listed.error.message);
@@ -266,32 +284,48 @@ async function listMarkerEntries(
 function heartbeatPath(path: string, id: string): string {
 	return path + ".hb-" + encodeURIComponent(id);
 }
+async function readHeartbeat(machine: Machine, path: string): Promise<string | undefined> {
+	const { env, context } = machine;
+	const beat = await env.readTextFile(path, context);
+	if (!beat.ok && !isNotFoundError(beat.error.code) && unwrap(await env.exists(path, context))) {
+		throw new Error(beat.error.message);
+	}
+	return beat.ok ? beat.value : undefined;
+}
 async function liveLeases(
 	{ machine, ownerInstanceId }: MarkerAddress,
 	path: string,
 	leases: BrowserLease[],
+	preserveOwner = true,
 ): Promise<BrowserLease[]> {
 	const { env, context } = machine;
 	const live: BrowserLease[] = [];
 	for (const lease of leases) {
-		if (lease.id === ownerInstanceId || lease.expiresAt > Date.now()) {
+		if ((preserveOwner && lease.id === ownerInstanceId) || lease.expiresAt > Date.now()) {
 			live.push(lease);
 			continue;
 		}
 		const file = heartbeatPath(path, lease.id);
-		const beat = await env.readTextFile(file, context);
-		if (!beat.ok && beat.error.code !== "not_found" && unwrap(await env.exists(file, context))) {
-			throw new Error(beat.error.message);
-		}
-		const expiresAt = Math.max(lease.expiresAt, beat.ok ? Number(beat.value) : 0);
-		if (expiresAt > Date.now() || (await machine.isLeaseAlive?.(lease)) === true) {
+		const beat = await readHeartbeat(machine, file);
+		const heartbeatExpiry = Number(beat);
+		const freshHeartbeat = Number.isFinite(heartbeatExpiry) && heartbeatExpiry > Date.now();
+		if (freshHeartbeat || (await machine.isLeaseAlive?.(lease)) === true) {
 			live.push(lease);
-		} else if (beat.ok) {
-			unwrap(await env.remove(file, { force: true }, context));
+		} else if (beat !== undefined) {
+			await env.remove(file, { force: true }, context).catch(() => undefined);
 		}
 	}
 	return live;
 }
+class InvalidMarkerError extends Error {
+	readonly record: unknown;
+
+	constructor(message: string, record?: unknown, options?: ErrorOptions) {
+		super(message, options);
+		this.record = record;
+	}
+}
+
 async function readEntry(
 	address: MarkerAddress,
 	entry: MarkerEntry,
@@ -302,25 +336,36 @@ async function readEntry(
 	const { env, context } = machine;
 	const path = await join(env, context, directory, entry.name);
 	const read = await env.readTextFile(path, context);
-	if (!read.ok && read.error.code === "not_found") {
+	if (!read.ok && isNotFoundError(read.error.code)) {
 		return undefined;
 	}
 	if (!read.ok && !unwrap(await env.exists(path, context))) {
 		return undefined;
 	}
-	const raw: unknown = JSON.parse(unwrap(read));
+	const content = unwrap(read);
+	let raw: unknown;
+	try {
+		raw = JSON.parse(content);
+	} catch (error) {
+		throw new InvalidMarkerError("Browser marker contains invalid JSON.", undefined, {
+			cause: error,
+		});
+	}
 	if (entry.tombstone) {
 		if (
 			!validTombstone(raw) ||
 			raw.machineId !== machineId ||
 			raw.sessionName !== entry.sessionName
 		) {
-			throw new Error("Browser marker tombstone has invalid ownership.");
+			throw new InvalidMarkerError("Browser marker tombstone has invalid ownership.");
 		}
 		return { kind: "tombstone" };
 	}
-	if (!validMarker(raw) || raw.machineId !== machineId) {
-		throw new Error("Browser marker has invalid ownership or belongs to a different machine.");
+	if (!validMarker(raw) || raw.machineId !== machineId || raw.sessionName !== entry.sessionName) {
+		throw new InvalidMarkerError(
+			"Browser marker has invalid ownership or belongs to a different machine.",
+			raw,
+		);
 	}
 	return { kind: "marker", marker: raw };
 }
@@ -341,14 +386,17 @@ async function readLatestMarker(
 	}
 	return undefined;
 }
-export async function current(address: MarkerAddress): Promise<Marker | undefined> {
+export async function current(
+	address: MarkerAddress,
+	options?: { readonly preserveOwner: boolean },
+): Promise<Marker | undefined> {
 	const entries = await listMarkerEntries(address.machine, address.directory, address.machineId);
 	const marker = await readLatestMarker(address, address.sessionName, entries);
 	if (marker && (marker.rootId !== address.rootId || marker.sessionName !== address.sessionName)) {
 		throw new Error("Browser marker belongs to another session.");
 	}
 	if (marker) {
-		marker.leases = await liveLeases(address, address.path, marker.leases);
+		marker.leases = await liveLeases(address, address.path, marker.leases, options?.preserveOwner);
 	}
 	return marker;
 }
@@ -365,6 +413,22 @@ export function peerAddress(address: MarkerAddress, peer: Peer): MarkerAddress {
 		...(peer.marker.namespace !== undefined ? { namespace: peer.marker.namespace } : {}),
 	};
 }
+async function readPeer(
+	address: MarkerAddress,
+	sessionName: string,
+	entries: readonly MarkerEntry[],
+): Promise<Marker | InvalidMarkerError | undefined> {
+	try {
+		return await readLatestMarker(address, sessionName, entries);
+	} catch (error) {
+		address.machine.context.abortSignal?.throwIfAborted();
+		if (error instanceof InvalidMarkerError) {
+			// Never use an older version when the latest ownership record is invalid.
+			return error;
+		}
+		throw error;
+	}
+}
 export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[]> {
 	const {
 		machine: { env, context },
@@ -379,9 +443,10 @@ export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[
 	const found: Peer[] = [];
 	const suffix = "." + hash(machineId) + ".json";
 	for (const sessionName of sessions) {
-		const marker = await readLatestMarker(address, sessionName, entries);
+		const marker = await readPeer(address, sessionName, entries);
 		if (
-			marker &&
+			marker !== undefined &&
+			!(marker instanceof InvalidMarkerError) &&
 			marker.rootId === address.rootId &&
 			marker.sessionName === sessionName &&
 			marker.pendingCleanup === true
@@ -392,7 +457,14 @@ export async function pendingCleanupPeers(address: MarkerAddress): Promise<Peer[
 	}
 	return found;
 }
-export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
+interface InvalidPeer {
+	readonly sessionName: string;
+	readonly path: string;
+	readonly record: unknown;
+}
+async function scanPeerMarkers(
+	address: MarkerAddress,
+): Promise<{ readonly peers: Peer[]; readonly invalid: InvalidPeer[] }> {
 	const {
 		machine: { env, context },
 		directory,
@@ -406,16 +478,25 @@ export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
 			sessions.add(entry.sessionName);
 		}
 	}
-	const found: Peer[] = [];
+	const peers: Peer[] = [];
+	const invalid: InvalidPeer[] = [];
 	const suffix = "." + hash(machineId) + ".json";
 	for (const peerSession of sessions) {
-		const peer = await readLatestMarker(address, peerSession, entries);
-		if (peer && peer.sessionName === peerSession) {
-			const path = await join(env, context, directory, peerSession + suffix);
-			found.push({ path, marker: peer });
+		const peer = await readPeer(address, peerSession, entries);
+		if (peer === undefined) {
+			continue;
+		}
+		const path = await join(env, context, directory, peerSession + suffix);
+		if (peer instanceof InvalidMarkerError) {
+			invalid.push({ sessionName: peerSession, path, record: peer.record });
+		} else {
+			peers.push({ path, marker: peer });
 		}
 	}
-	return found;
+	return { peers, invalid };
+}
+export async function otherMarkers(address: MarkerAddress): Promise<Peer[]> {
+	return (await scanPeerMarkers(address)).peers;
 }
 function sessionLockName(machineId: string, session: string): string {
 	return session + "." + hash(machineId);
@@ -429,14 +510,60 @@ function sessionBusy(address: MarkerAddress, session: string): Promise<boolean> 
 		sessionLockName(address.machineId, session),
 	);
 }
+function mayShareProfile(
+	record: Record<string, unknown>,
+	profileKey: string | undefined,
+	endpoints: ReadonlySet<string | undefined>,
+): boolean {
+	const { endpoint, profileKey: key, hostSession } = record;
+	const peerKey = key ?? hostSession;
+	return (
+		!optionalString(key) ||
+		!optionalString(hostSession) ||
+		!optionalString(endpoint) ||
+		(peerKey === undefined && endpoint === undefined) ||
+		peerKey === profileKey ||
+		(profileKey !== undefined && hostSession === profileKey) ||
+		(typeof endpoint === "string" && endpoints.has(endpoint))
+	);
+}
+async function mayHaveLiveOwner(
+	address: MarkerAddress,
+	{ sessionName, path, record }: InvalidPeer,
+	profileKey: string | undefined,
+	endpoints: ReadonlySet<string | undefined>,
+): Promise<boolean> {
+	if (
+		!isRecord(record) ||
+		record.machineId !== address.machineId ||
+		record.sessionName !== sessionName
+	) {
+		return true;
+	}
+	if (!mayShareProfile(record, profileKey, endpoints)) {
+		return false;
+	}
+	if (!validLeases(record.leases)) {
+		return true;
+	}
+	try {
+		return (
+			(await liveLeases(address, path, record.leases)).length > 0 ||
+			(await sessionBusy(address, sessionName))
+		);
+	} catch {
+		address.machine.context.abortSignal?.throwIfAborted();
+		return true;
+	}
+}
 export async function profilePeers(
 	address: MarkerAddress,
 	profileKey: string | undefined,
 	endpoint?: string,
-): Promise<{ live: Peer[]; expired: Peer[] }> {
+): Promise<{ live: Peer[]; expired: Peer[]; ownershipUnknown: boolean }> {
 	const live: Peer[] = [];
 	const expired: Peer[] = [];
-	const candidates = await otherMarkers(address);
+	const { peers: candidates, invalid } = await scanPeerMarkers(address);
 	const matches = ({ marker }: Peer) => (marker.profileKey ?? marker.hostSession) === profileKey;
 	const endpoints = new Set(candidates.filter(matches).map(({ marker }) => marker.endpoint));
 	endpoints.add(endpoint);
@@ -455,7 +582,14 @@ export async function profilePeers(
 			expired.push(peer);
 		}
 	}
-	return { live, expired };
+	for (const peer of invalid) {
+		// Readable profile and lease fields can rule a peer out, but never make
+		// an invalid marker safe to modify or close.
+		if (await mayHaveLiveOwner(address, peer, profileKey, endpoints)) {
+			return { live, expired, ownershipUnknown: true };
+		}
+	}
+	return { live, expired, ownershipUnknown: false };
 }
 async function pruneObsoleteEntries(
 	address: MarkerAddress,
@@ -563,7 +697,7 @@ async function rollbackUncommittedWrite(
 	}
 	const { env, context } = cleanupMachine(address.machine, inventory.signal);
 	const removed = await env.remove(target, { force: true }, context);
-	if (removed.ok || removed.error.code === "not_found") {
+	if (removed.ok || isNotFoundError(removed.error.code)) {
 		return;
 	}
 	if (isInventoryAborted()) {
@@ -657,14 +791,17 @@ export async function acquire(
 	await saveMarker(address, marker, inventory, session);
 	return marker;
 }
+const DEFAULT_LEASE_TTL_MS = 1_800_000;
+function leaseTtl(machine: Machine): number {
+	const ttl = machine.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+	return Number.isFinite(ttl) ? ttl : DEFAULT_LEASE_TTL_MS;
+}
 function renew(address: MarkerAddress, marker: Marker): void {
-	const {
-		machine: { leaseTtlMs = 1_800_000, ownerPid, ownerCreationTime },
-		ownerInstanceId: id,
-	} = address;
+	const { machine, ownerInstanceId: id } = address;
+	const { ownerPid, ownerCreationTime } = machine;
 	const lease: BrowserLease = {
 		id,
-		expiresAt: Date.now() + leaseTtlMs,
+		expiresAt: Date.now() + leaseTtl(machine),
 		...(ownerPid !== undefined ? { ownerPid } : {}),
 		...(ownerCreationTime !== undefined ? { ownerCreationTime } : {}),
 	};
@@ -674,7 +811,7 @@ function renew(address: MarkerAddress, marker: Marker): void {
 export function heartbeat(address: MarkerAddress): () => Promise<void> {
 	const { machine, path, ownerInstanceId } = address;
 	const file = heartbeatPath(path, ownerInstanceId);
-	const ttl = machine.leaseTtlMs ?? 1_800_000;
+	const ttl = leaseTtl(machine);
 	let pending: Promise<void> | undefined;
 	async function beat(): Promise<void> {
 		try {
@@ -696,7 +833,7 @@ export function heartbeat(address: MarkerAddress): () => Promise<void> {
 		clearInterval(timer);
 		await pending;
 		const { env, context } = cleanupMachine(machine);
-		unwrap(await env.remove(file, { force: true }, context));
+		await env.remove(file, { force: true }, context).catch(() => undefined);
 	};
 }
 // The lock is on the target machine, not the worker. It protects lease changes and

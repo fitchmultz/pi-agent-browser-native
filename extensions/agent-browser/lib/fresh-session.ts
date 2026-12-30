@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
 import { isCrossMachineMove } from "../../../src/portable/logical-state.js";
 import { hasText } from "../../../src/portable/text.js";
@@ -48,35 +49,42 @@ function resolveManagedFreshSession(
 	return { name, fromLedger: false };
 }
 
-function findFreshApprovalSession(
-	rootSessionId: string,
-	freshKey: string,
-	runtime: BrowserToolRuntime,
-	inventory: DaemonInventory,
-	env: NodeJS.ProcessEnv,
-	id: string,
-): string | undefined {
-	const seen = new Set<string>();
+function findFreshApprovalSession(options: {
+	readonly rootSessionId: string;
+	readonly freshKey: string;
+	readonly runtime: BrowserToolRuntime;
+	readonly savedFresh: string | undefined;
+	readonly inventory: DaemonInventory;
+	readonly env: NodeJS.ProcessEnv;
+	readonly id: string;
+}): string | undefined {
+	const { rootSessionId, freshKey, runtime, savedFresh, inventory, env, id } = options;
+	const checkedFiles = new Set<string>();
 	const check = (name: string | undefined): string | undefined => {
-		if (name === undefined || seen.has(name) || !isRootFreshSession(rootSessionId, name)) {
+		if (name === undefined || !isRootFreshSession(rootSessionId, name)) {
 			return undefined;
 		}
-		seen.add(name);
-		const record = readLocalSessionMarker(scopedMarkerPath(name, inventory, env));
+		const path = scopedMarkerPath(name, inventory, env);
+		if (checkedFiles.has(path)) {
+			return undefined;
+		}
+		checkedFiles.add(path);
+		const record = readLocalSessionMarker(path);
 		return record?.pendingApproval?.id === id ? name : undefined;
 	};
 	const active = check(runtime.activeFreshSessions?.get(freshKey));
 	if (active !== undefined) {
 		return active;
 	}
-	const state = runtime.ledger?.current;
-	if (state?.rootId === rootSessionId) {
-		const fromLedger = check(state.activeFreshSession);
-		if (fromLedger !== undefined) {
-			return fromLedger;
-		}
+	const fromLedger = check(savedFresh);
+	if (fromLedger !== undefined) {
+		return fromLedger;
 	}
 	for (const file of listTabMarkerFiles(env)) {
+		if (checkedFiles.has(file)) {
+			continue;
+		}
+		checkedFiles.add(file);
 		const record = readLocalSessionMarker(file);
 		if (
 			record?.sessionName !== undefined &&
@@ -105,6 +113,25 @@ interface FreshVerificationContext {
 type FreshProbe = ReturnType<typeof inspectActiveDaemonPid>;
 const freshVerifications = new WeakMap<BrowserToolRuntime, Map<string, FreshProbe>>();
 
+async function awaitWithAbortSignal<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined,
+): Promise<T> {
+	if (signal === undefined) {
+		return promise;
+	}
+	signal.throwIfAborted();
+	const abort = Promise.withResolvers<never>();
+	using _listener = addAbortListener(signal, () => {
+		try {
+			signal.throwIfAborted();
+		} catch (error) {
+			abort.reject(error);
+		}
+	});
+	return await Promise.race([promise, abort.promise]);
+}
+
 export async function coalesceFreshVerification(
 	ctx: FreshVerificationContext,
 	name: string,
@@ -113,22 +140,21 @@ export async function coalesceFreshVerification(
 	ctx.signal?.throwIfAborted();
 	const verifications = freshVerifications.get(runtime) ?? new Map<string, FreshProbe>();
 	freshVerifications.set(runtime, verifications);
-	let probe = verifications.get(freshKey);
+	const probeKey = `${freshKey}\0${name}`;
+	let probe = verifications.get(probeKey);
 	if (probe === undefined) {
 		probe = inspectActiveDaemonPid(name, cwd, inventoryEnv(inventory, env)).finally(() => {
-			verifications.delete(freshKey);
+			verifications.delete(probeKey);
 		});
-		verifications.set(freshKey, probe);
+		verifications.set(probeKey, probe);
 	}
-	const daemon = await probe;
+	const daemon = await awaitWithAbortSignal(probe, ctx.signal);
 	ctx.signal?.throwIfAborted();
-	if (ctx.parsed.isClose) {
-		if (daemon.status === "dead") {
-			return undefined;
-		}
-		if (daemon.status === "unknown") {
-			throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
-		}
+	if (daemon.status === "unknown") {
+		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}; retry the command.`);
+	}
+	if (ctx.parsed.isClose && daemon.status === "dead") {
+		return undefined;
 	}
 	const latest = runtime.activeFreshSessions?.get(freshKey);
 	if (latest !== undefined) {
@@ -210,25 +236,27 @@ export function resolveFreshCallState(options: {
 		env,
 		rootMarker,
 	} = options;
+	const savedFresh = resolveSavedFreshSession(runtime, rootSessionId, sessionId);
 	const resolution = resolveManagedFreshSession(
 		params.sessionMode,
 		parsed,
 		rootSessionId,
 		runtime,
 		freshKey,
-		resolveSavedFreshSession(runtime, rootSessionId, sessionId),
+		savedFresh,
 	);
 	let managedFreshSession = resolution.name;
 	let freshNeedsLivenessCheck = resolution.fromLedger;
 	if (shouldTargetFreshApproval(params, parsed, rootMarker) && parsed.subcommand !== undefined) {
-		const target = findFreshApprovalSession(
+		const target = findFreshApprovalSession({
 			rootSessionId,
 			freshKey,
 			runtime,
+			savedFresh,
 			inventory,
 			env,
-			parsed.subcommand,
-		);
+			id: parsed.subcommand,
+		});
 		if (target !== undefined) {
 			managedFreshSession = target;
 			freshNeedsLivenessCheck = false;

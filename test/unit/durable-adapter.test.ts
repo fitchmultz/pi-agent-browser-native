@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { mkdtemp, rm, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+	mkdtemp,
+	rm,
+	mkdir,
+	readFile,
+	readdir,
+	stat,
+	symlink,
+	truncate,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
 	BACKGROUND_CONTEXT as context,
@@ -26,13 +36,30 @@ import {
 	MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { FileError } from "@earendil-works/pi-durable/env";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { compile } from "@earendil-works/pi-schema";
 import * as adapter from "../../src/durable/index.js";
 import { redactValue } from "../../src/portable/redact.js";
-import { stringify } from "../../src/portable/browser-output.js";
-import { hash } from "../../src/env/markers.js";
-import { requireStdin } from "../../src/env/browser-process.js";
+import { isJson, MAX_IMAGE_BYTES, stringify } from "../../src/portable/browser-output.js";
+import { parseArgv } from "../../src/portable/argv.js";
+import { DEFAULT_MAX_BYTES } from "../../src/portable/text.js";
+import {
+	current,
+	DURABLE_TABS_DIR,
+	hash,
+	markerAddress,
+	type Marker,
+} from "../../src/env/markers.js";
+import {
+	exec as execTarget,
+	requireStdin,
+	withContextSignal,
+	type Machine,
+} from "../../src/env/browser-process.js";
+import * as browserOutput from "../../src/env/browser-result.js";
+import { resolveMachinePath, spill, targetHome, unwrap } from "../../src/env/files.js";
+import { LOCK_LEASE_LOST } from "../../src/env/locks.js";
 
 const fixtures = await mkdtemp(join(tmpdir(), "piab-durable-"));
 
@@ -93,6 +120,46 @@ function runtime(t: TestContext, options: Partial<adapter.EnvBrowserOptions> = {
 	const instance = adapter.createEnvBrowserRuntime({ sessionId: "store", ...options });
 	t.after(() => instance.dispose());
 	return instance;
+}
+function localMachine(env: Local, ctx: adapter.DurableContext = context): Machine {
+	return { env, cwd: env.cwd, context: ctx };
+}
+async function seedMarker(env: Local, rootId: string, overrides: Partial<Marker> = {}) {
+	const session = overrides.sessionName ?? rootId;
+	const address = await markerAddress(
+		localMachine(env),
+		env.context.capabilities.profileRoot,
+		rootId,
+		session,
+		"fixture-owner",
+	);
+	await mkdir(address.directory, { recursive: true });
+	await writeFile(
+		address.path,
+		JSON.stringify({
+			rootId,
+			sessionName: session,
+			machineId: env.id,
+			ownerInstanceId: "crashed",
+			leases: [],
+			ownedTargetIds: [],
+			...overrides,
+		}),
+	);
+	return address;
+}
+const stateDoc: adapter.DurableStateDocHandle = {
+	definition: { kind: adapter.LOGICAL_STATE_DOC_KIND, scope: "conversation" },
+};
+function stateApi(env: Local) {
+	const document: { state?: adapter.JsonValue } = {};
+	const api: adapter.DurableToolExecutionApi = {
+		...env.context.api,
+		async commit(change) {
+			return change({ conversation: async (id) => ({ id }), doc: async () => document });
+		},
+	};
+	return { document, api, execution: { ...env.context, api } };
 }
 function harnessSetup(env: NodeExecutionEnv, extension: adapter.AgentBrowserDurableExtension) {
 	const models = createModels();
@@ -985,6 +1052,7 @@ await test("live search checks only the trusted directory, validates parameters,
 		options,
 		context,
 	);
+	t.after(() => ext.dispose());
 	assert.equal(ext.tools.length, 2);
 	assert.deepEqual(commands, []);
 	assert.equal(await ext.runtime.hasWebSearchProvider(env, home, {}, context), false);
@@ -994,6 +1062,7 @@ await test("live search checks only the trusted directory, validates parameters,
 		{ ...options, trust: false },
 		context,
 	);
+	t.after(() => untrusted.dispose());
 	assert.equal(untrusted.tools.length, 1);
 	const tool = ext.tools[1];
 	assert.ok(tool);
@@ -1043,6 +1112,7 @@ await test("live search checks only the trusted directory, validates parameters,
 		},
 		context,
 	);
+	t.after(() => configured.dispose());
 	assert.equal(configured.tools.length, 2);
 	assert.equal(
 		await configured.runtime.hasWebSearchProvider(
@@ -1135,4 +1205,823 @@ await test("bounded search spills preserve successful structured results even on
 	assert.match(plain(fallback), /Could not save/u);
 	assert.match(JSON.stringify(fallback.structuredOutput), /kept/u);
 });
-await rm(fixtures, { recursive: true, force: true });
+await test("persisted cleanup retains surviving peer tabs without acquiring an untracked lease", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t, { mode: "ephemeral" });
+	const id = await r.resolveRootId(1);
+	const endpoint = "ws://127.0.0.1:9999/devtools/browser/fixture";
+	const peer = await seedMarker(env, id, {
+		sessionName: "pi-old-peer",
+		pendingCleanup: true,
+		rootTargetClosed: true,
+		ownedTargetIds: ["other-tab"],
+		endpoint,
+	});
+	const fetcher: adapter.BrowserFetcher = async () =>
+		Response.json({ webSocketDebuggerUrl: endpoint });
+	success(
+		await r.executeBrowser(
+			{ args: ["get", "title"] },
+			{ ...env.context, capabilities: { ...env.context.capabilities, fetcher } },
+		),
+	);
+	const retained = await current(peer);
+	assert.ok(retained);
+	assert.deepEqual(retained.ownedTargetIds, ["other-tab"]);
+	assert.deepEqual(retained.leases, []);
+	assert.equal(retained.pendingCleanup, false);
+});
+
+await test("managed calls only scan pending cleanup once when there are no peers", async (t) => {
+	const env = new Local(await temp(t));
+	const directory = join(env.context.capabilities.profileRoot, DURABLE_TABS_DIR);
+	const scans = t.mock.method(env, "listDir");
+	const createDir = env.createDir.bind(env);
+	const beforeLock = Promise.withResolvers<number>();
+	t.mock.method(env, "createDir", async (...args: Parameters<typeof createDir>) => {
+		beforeLock.resolve(scans.mock.calls.filter((call) => call.arguments[0] === directory).length);
+		return createDir(...args);
+	});
+	success(
+		await runtime(t, { mode: "ephemeral" }).executeBrowser({ args: ["get", "title"] }, env.context),
+	);
+	assert.equal(await beforeLock.promise, 1);
+});
+
+await test("heartbeat unlink failure cannot fail a close or keep an already released binding", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t, { mode: "ephemeral" });
+	const remove = env.remove.bind(env);
+	const removedHeartbeat = t.mock.fn();
+	t.mock.method(env, "remove", async (...args: Parameters<typeof remove>) => {
+		if (args[0].includes(".hb-")) {
+			removedHeartbeat();
+			return { ok: false, error: new FileError("unknown", "transient unlink failure") };
+		}
+		return remove(...args);
+	});
+	success(await r.executeBrowser({ args: ["get", "title"] }, env.context));
+	success(await r.executeBrowser({ args: ["close"] }, env.context));
+	assert.equal(removedHeartbeat.mock.callCount(), 1);
+	const createDir = t.mock.method(env, "createDir");
+	await r.dispose();
+	assert.equal(createDir.mock.callCount(), 0);
+});
+
+await test("an abort before acquiring a lease does not let disposal close an orphan", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const rootId = await r.resolveRootId(1);
+	const orphan = await seedMarker(env, rootId);
+	const abort = new AbortController();
+	const createDir = env.createDir.bind(env);
+	t.mock.method(env, "createDir", (...args: Parameters<typeof createDir>) => {
+		abort.abort(new Error("cancelled before ownership"));
+		return createDir(...args);
+	});
+	const reply = await r.executeBrowser(
+		{ args: ["read", "https://example.org"] },
+		{ ...env.context, context: { abortSignal: abort.signal } },
+	);
+	assert.match(plain(reply), /cancelled before ownership/u);
+	await r.dispose();
+	assert.equal(env.calls.length, 0);
+	assert.ok(await current(orphan));
+});
+
+await test("only committed logical state is visible, including a state loaded by resolveRootId", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t, { stateDoc });
+	const { document, execution, api } = stateApi(env);
+	const rootId = await r.resolveRootId(1);
+	const initial = adapter.createInitialLogicalState({
+		sessionNamespace: "store",
+		rootId,
+		mode: "shared",
+		profile: "saved",
+	});
+	assert.ok(isJson(initial));
+	document.state = initial;
+	await r.resolveRootId(1, api);
+	assert.deepEqual(r.getLogicalState(), initial);
+
+	const failing: adapter.DurableToolExecutionApi = {
+		...api,
+		async commit(change) {
+			const draft = { ...document };
+			const outcome = await change({
+				conversation: async (id) => ({ id }),
+				doc: async () => draft,
+			});
+			if (draft.state !== document.state) {
+				assert.deepEqual(r.getLogicalState(), initial);
+				throw new Error("transaction rolled back");
+			}
+			return outcome;
+		},
+	};
+	const reply = await r.executeBrowser({ args: ["--version"] }, { ...execution, api: failing });
+	assert.equal(plain(reply), "transaction rolled back");
+	assert.deepEqual(r.getLogicalState(), initial);
+	success(await r.executeBrowser({ args: ["--version"] }, execution));
+	assert.equal(r.getLogicalState()?.lastMachineId, env.id);
+	assert.deepEqual(document.state, r.getLogicalState());
+});
+
+await test("disposal can record cleanup failure even if the first call never saved state", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t, { mode: "ephemeral" });
+	let refuseClose = true;
+	env.context.capabilities.processRunner = {
+		run: async (_env, { argv }) => {
+			if (!argv.includes("close")) {
+				throw new Error("browser runner failed after acquiring");
+			}
+			return { ...ok(null), timedOut: refuseClose };
+		},
+	};
+	assert.match(
+		plain(await r.executeBrowser({ args: ["get", "title"] }, env.context)),
+		/failed after acquiring/u,
+	);
+	await r.dispose();
+	assert.equal(r.getLogicalState()?.pendingCleanup, true);
+	refuseClose = false;
+	await r.dispose();
+	assert.equal(r.getLogicalState()?.pendingCleanup, undefined);
+});
+
+await test("successful explicit close clears a persisted cleanup failure from earlier in the same call", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	await seedMarker(env, await r.resolveRootId(1), { pendingCleanup: true, rootTargetClosed: true });
+	let closes = 0;
+	env.context.capabilities.processRunner = {
+		run: async (_env, { argv }) => {
+			assert.ok(argv.includes("close"));
+			return { ...ok(null), timedOut: ++closes === 1 };
+		},
+	};
+	success(await r.executeBrowser({ args: ["close"] }, env.context));
+	assert.equal(closes, 2);
+	assert.equal(r.getLogicalState()?.pendingCleanup, undefined);
+});
+
+await test("global close clears persisted browser state and forgets closed bindings", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t, { mode: "ephemeral", stateDoc });
+	const { document, execution } = stateApi(env);
+	success(await r.executeBrowser({ args: ["get", "title"] }, execution));
+	const before = r.getLogicalState();
+	assert.ok(before?.activeFreshSession !== undefined);
+	const populated = adapter.reduceLogicalState(before, {
+		tabMarker: { sessionName: before.rootId, tabCount: 1, hasAttachedTab: true },
+		approval: { id: "current", action: "click", machineId: env.id },
+		expiredApprovalId: "expired",
+	});
+	assert.ok(isJson(populated));
+	document.state = populated;
+	success(await r.executeBrowser({ args: ["--session", "explicit", "close", "--all"] }, execution));
+	assert.equal(r.getLogicalState()?.approval?.id, "current");
+	success(await r.executeBrowser({ args: ["close", "--all"] }, execution));
+	const afterClose = r.getLogicalState();
+	assert.ok(afterClose);
+	for (const key of ["activeFreshSession", "tabMarker", "approval", "expiredApprovalId"] as const) {
+		assert.equal(afterClose[key], undefined, key);
+	}
+	assert.deepEqual(document.state, afterClose);
+	await r.dispose();
+	assert.equal(env.calls.filter(({ argv }) => argv.includes("close")).length, 2);
+});
+function homeUnavailable(env: Local, t: TestContext): void {
+	const absolute = env.absolutePath.bind(env);
+	t.mock.method(env, "absolutePath", (path: string, ctx: typeof context) =>
+		path === "~"
+			? Promise.resolve({ ok: false as const, error: new FileError("not_found", "no home") })
+			: absolute(path, ctx),
+	);
+}
+
+for (const code of ["EROFS", "not_directory", "is_directory", "unknown"]) {
+	await test(`temporary profile falls back to its private stage when the shared root reports ${code}`, async (t) => {
+		const env = new Local(await temp(t));
+		homeUnavailable(env, t);
+		const stage = await mkdtemp(join(env.cwd, "stage-"));
+		t.mock.method(env, "createTempDir", async () => ({ ok: true as const, value: stage }));
+		const rename = env.renameFile.bind(env);
+		t.mock.method(env, "renameFile", (from: string, to: string, ctx: typeof context) =>
+			from === stage
+				? Promise.resolve({ ok: false as const, error: new FileError("unknown", "cannot promote") })
+				: rename(from, to, ctx),
+		);
+		const exists = env.exists.bind(env);
+		const base = join(env.cwd, "pi-agent-browser-state-" + hash(env.id));
+		Object.assign(env, {
+			exists: async (path: string, ctx: typeof context) =>
+				path === base
+					? { ok: false, error: { code, message: "unwritable root" } }
+					: exists(path, ctx),
+		} satisfies Pick<adapter.DurableExecutionEnv, "exists">);
+		const r = runtime(t, { mode: "ephemeral", env: { XDG_RUNTIME_DIR: env.cwd } });
+		success(
+			await r.executeBrowser(
+				{ args: ["get", "title"] },
+				{ ...env.context, capabilities: { processRunner: env.runner } },
+			),
+		);
+		assert.ok((await stat(join(stage, DURABLE_TABS_DIR))).isDirectory());
+	});
+}
+
+await test("an aborted account probe or stage promotion cannot fall back to opening a browser", async (t) => {
+	const env = new Local(await temp(t));
+	homeUnavailable(env, t);
+	const query = { args: ["get", "title"] };
+	const execution = { ...env.context, capabilities: { processRunner: env.runner } };
+	const stage = await mkdtemp(join(env.cwd, "stage-"));
+	const create = t.mock.method(env, "createTempDir", async () => ({
+		ok: true as const,
+		value: stage,
+	}));
+	Object.assign(env, {
+		exec: async () => ({
+			ok: false,
+			error: { code: "aborted", message: "remote account probe aborted" },
+		}),
+	} satisfies Pick<adapter.DurableExecutionEnv, "exec">);
+	const account = await runtime(t, { mode: "ephemeral" }).executeBrowser(query, execution);
+	assert.ok(account.isError);
+	assert.match(plain(account), /aborted/u);
+	assert.equal(create.mock.callCount(), 0);
+
+	const abort = new AbortController();
+	t.mock.method(env, "renameFile", async () => {
+		abort.abort(new Error("cancelled moving private stage"));
+		return { ok: false as const, error: new FileError("aborted", "stage move aborted") };
+	});
+	const remove = t.mock.method(env, "remove", async () => {
+		throw new Error("stage unlink failed");
+	});
+	const r = runtime(t, { mode: "ephemeral", env: { XDG_RUNTIME_DIR: env.cwd } });
+	const staged = await r.executeBrowser(query, {
+		...execution,
+		context: { abortSignal: abort.signal },
+	});
+	assert.equal(plain(staged), "cancelled moving private stage");
+	await r.dispose();
+	assert.equal(remove.mock.calls[0]?.arguments[2]?.abortSignal, undefined);
+	assert.equal(remove.mock.calls[0]?.arguments[0], stage);
+	assert.deepEqual(env.calls, []);
+});
+
+await test("blank per-call profiles clear the saved override and blank root hints hash like omission", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const id = await r.resolveRootId(1);
+	const args = ["read", "https://example.org"];
+	for (const blank of ["", "  "]) {
+		assert.equal(await runtime(t, { rootSessionId: blank }).resolveRootId(1), id);
+		success(await r.executeBrowser({ args, profile: "work" }, env.context));
+		assert.equal(r.getLogicalState()?.profile, "work");
+		success(await r.executeBrowser({ args, profile: blank }, env.context));
+		assert.equal(r.getLogicalState()?.profile, undefined);
+	}
+});
+
+async function approvalExecution(env: Local, rootId: string, sessionName: string) {
+	const pidFile = join(env.cwd, sessionName + ".pid");
+	await writeFile(pidFile, "42");
+	const info = await stat(pidFile);
+	await seedMarker(env, rootId, {
+		sessionName,
+		pendingApproval: {
+			id: "choice",
+			action: "click",
+			machineId: env.id,
+			daemonPid: 42,
+			daemonStamp: `${info.mtimeMs}:${info.size}`,
+		},
+	});
+	const runner: adapter.BrowserProcessRunner = {
+		run: async (...args) => {
+			if (args[1].argv.includes("info")) {
+				return ok({ active: true, pid: 42, socketDir: env.cwd });
+			}
+			return env.runner.run(...args);
+		},
+	};
+	return {
+		...env.context,
+		capabilities: { ...env.context.capabilities, processRunner: runner },
+	};
+}
+
+await test("bare non-JSON confirmation follows its bypass daemon rather than the shared default", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const sessionName = "pi-bypass-approval";
+	const execution = await approvalExecution(env, await r.resolveRootId(1), sessionName);
+	env.response = () => ok({ action: "click", approved: true });
+	success(await r.executeBrowser({ args: ["--json", "false", "confirm", "choice"] }, execution));
+	assert.equal(argument(env.calls[0]?.argv ?? [], "--session"), sessionName);
+	const shared = await r.executeBrowser({ args: ["--json", "false", "get", "title"] }, execution);
+	assert.match(plain(shared), /require JSON/u);
+});
+
+await test("fresh confirm or deny without a pending approval does not invent an active daemon", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	for (const verb of ["confirm", "deny"]) {
+		const reply = await r.executeBrowser(
+			{ args: [verb, "missing"], sessionMode: "fresh" },
+			env.context,
+		);
+		assert.ok(reply.isError);
+		assert.match(plain(reply), /No pending confirmation/u);
+		assert.equal(r.getLogicalState()?.activeFreshSession, undefined);
+		assert.deepEqual(env.calls, []);
+	}
+});
+
+await test("a real fresh confirmation stays tracked even when its error matches the synthetic response", async (t) => {
+	const env = new Local(await temp(t));
+	const r = runtime(t);
+	const rootId = await r.resolveRootId(1);
+	const sessionName = "pi-fresh-" + rootId.replace(/^pi-root-/u, "");
+	const execution = await approvalExecution(env, rootId, sessionName);
+	env.response = () =>
+		result(
+			{
+				success: false,
+				error: "No pending confirmation on this machine. Retry the original command.",
+			},
+			1,
+		);
+	const reply = await r.executeBrowser(
+		{ args: ["confirm", "choice"], sessionMode: "fresh" },
+		execution,
+	);
+	assert.ok(reply.isError);
+	assert.equal(env.calls[0]?.argv.includes("confirm"), true);
+	assert.equal(r.getLogicalState()?.activeFreshSession, sessionName);
+});
+
+await test("provider visibility honors both pre-aborted calls and cancellation during config resolution", async (t) => {
+	const env = new Local(await temp(t));
+	const reason = new Error("provider discovery cancelled");
+	await assert.rejects(
+		adapter.hasEnvWebSearchProvider(
+			env,
+			env.cwd,
+			{ sessionId: "store", webSearch: false },
+			{},
+			{ abortSignal: AbortSignal.abort(reason) },
+		),
+		{ message: reason.message },
+	);
+	const abort = new AbortController();
+	t.mock.method(env, "readTextFile", async () => {
+		abort.abort(reason);
+		return { ok: true as const, value: '{"webSearch":{"exaApiKey":"fixture"}}' };
+	});
+	await assert.rejects(
+		adapter.hasEnvWebSearchProvider(
+			env,
+			env.cwd,
+			{ sessionId: "store" },
+			{},
+			{ abortSignal: abort.signal },
+		),
+		{ message: reason.message },
+	);
+});
+
+await test("context signal proxies flatten to their frozen Chord context and bind methods once", () => {
+	const key = createContextKey<string>("value");
+	const original = Object.freeze(withContextValue(key, "retained", context));
+	const a = withContextSignal(original, new AbortController().signal);
+	const b = withContextSignal(a, new AbortController().signal);
+	assert.equal(Object.getPrototypeOf(b), original);
+	assert.equal(withContextSignal(b, original.abortSignal), original);
+	assert.ok(isChordContext(b));
+	assert.equal(Reflect.get(b, "value"), Reflect.get(b, "value"));
+	assert.equal(b.value(key), "retained");
+});
+
+await test(
+	"stdin probes isolate missing working directories and report null abort reasons as cancellation",
+	{ timeout: 5_000 },
+	async (t) => {
+		const { env, exec: shellExec, pipe } = await pipingEnv(t);
+		const missing = join(env.cwd, "missing");
+		const entered = Promise.withResolvers<undefined>();
+		const resume = Promise.withResolvers<undefined>();
+		shellExec.mock.mockImplementation(async (...args) => {
+			if (args[1].cwd !== missing) {
+				return pipe(...args);
+			}
+			entered.resolve(undefined);
+			await resume.promise;
+			return { ok: false, error: { code: "spawn", message: "missing probe cwd" } };
+		});
+		const abort = new AbortController();
+		const failed = requireStdin(
+			{ env, cwd: missing, context: { abortSignal: abort.signal } },
+			"input",
+		);
+		await entered.promise;
+		const good = requireStdin({ env, cwd: env.cwd, context }, "input");
+		try {
+			abort.abort(null);
+			await assert.rejects(failed, { message: "The browser operation was aborted.", cause: null });
+		} finally {
+			resume.resolve(undefined);
+			await good;
+		}
+		assert.deepEqual(
+			shellExec.mock.calls.map((call) => call.arguments[1].cwd),
+			[missing, env.cwd],
+		);
+	},
+);
+
+await test("target exec retains streaming-only output and distinguishes aborts, timeouts, and spawn failures", async (t) => {
+	const env = new Local(await temp(t));
+	const run = () =>
+		execTarget(localMachine(env), { argv: ["tool"], cwd: env.cwd, timeoutMs: 1000 });
+	const streamed: NonNullable<adapter.DurableExecutionEnv["exec"]> = async (_argv, opts, ctx) => {
+		opts.onOutput("out", ctx, { stream: "stdout" });
+		opts.onOutput("err", ctx, { stream: "stderr" });
+		return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+	};
+	Object.assign(env, { exec: streamed });
+	assert.deepEqual(await run(), {
+		stdout: "out",
+		stderr: "err",
+		exitCode: 0,
+		aborted: false,
+		timedOut: false,
+	});
+	for (const [code, message, aborted, timedOut] of [
+		["AbortError", "cancelled", true, false],
+		[undefined, "Aborted by host", true, false],
+		["timeout", "deadline", false, true],
+		["spawn", "Aborted startup script", false, false],
+	] as const) {
+		const shellExec: NonNullable<adapter.DurableExecutionEnv["exec"]> = async () => ({
+			ok: false,
+			error: { ...(code === undefined ? {} : { code }), message },
+		});
+		Object.assign(env, { exec: shellExec });
+		assert.deepEqual(await run(), {
+			stdout: "",
+			stderr: "",
+			exitCode: null,
+			aborted,
+			timedOut,
+			...(aborted || timedOut ? {} : { spawnError: message }),
+		});
+	}
+});
+function render(
+	env: Local,
+	params: adapter.BrowserToolArgs,
+	proc: adapter.BrowserProcessResult,
+	ctx: adapter.DurableContext = context,
+) {
+	return browserOutput.browserResult(
+		{ machine: localMachine(env, ctx), rootId: "fixture", params, parsed: parseArgv(params.args) },
+		proc,
+	);
+}
+
+await test("single screenshots fall back to the CLI path and skip unreadable files", async (t) => {
+	const env = new Local(await temp(t));
+	const shot = join(env.cwd, "shot.png");
+	const args = ["screenshot", "shot.png"];
+	await writeFile(shot, new Uint8Array([1, 2, 3]));
+	await writeFile(join(env.cwd, "empty.png"), "");
+	const info = env.fileInfo.bind(env);
+	t.mock.method(env, "fileInfo", (path: string, ctx: typeof context) =>
+		path === join(env.cwd, "denied.png")
+			? Promise.resolve({
+					ok: false as const,
+					error: new FileError("permission_denied", "can't stat"),
+				})
+			: info(path, ctx),
+	);
+	const read = t.mock.method(env, "readBinaryFile", async () => ({
+		ok: true as const,
+		// The view, rather than its entire backing buffer, is the image.
+		value: new Uint8Array([0, 1, 2, 3, 0]).subarray(1, 4),
+	}));
+	for (const response of [
+		ok(null),
+		ok({ path: "missing.png" }),
+		ok({ path: "denied.png" }),
+		ok({ path: "empty.png" }),
+	]) {
+		const reply = await render(env, { args }, response);
+		assert.equal(success(reply).screenshotPath, shot);
+		assert.deepEqual(reply.output[1], { type: "image", mimeType: "image/png", data: "AQID" });
+	}
+	const suppressed = await render(env, { args }, ok({ changed: false, path: "missing.png" }));
+	assert.equal(suppressed.output.length, 1);
+	assert.deepEqual(
+		read.mock.calls.map((call) => call.arguments[0]),
+		Array.from({ length: 4 }, () => shot),
+	);
+});
+
+await test(
+	"symlinked screenshots check target type and size before reading",
+	posixOnly,
+	async (t) => {
+		const env = new Local(await temp(t));
+		const shot = join(env.cwd, "shot.png");
+		const oversized = join(env.cwd, "oversized.png");
+		const empty = join(env.cwd, "empty.png");
+		await writeFile(shot, new Uint8Array([1, 2, 3]));
+		await writeFile(oversized, "");
+		await truncate(oversized, MAX_IMAGE_BYTES + 1);
+		await writeFile(empty, "");
+		const read = t.mock.method(env, "readBinaryFile");
+		for (const target of [oversized, empty, env.cwd, join(env.cwd, "missing.png")]) {
+			const link = join(env.cwd, "unchecked.png");
+			await symlink(target, link);
+			const reply = await render(env, { args: ["screenshot", link] }, ok({ path: link }));
+			assert.equal(reply.output.length, 1);
+			assert.equal(read.mock.callCount(), 0);
+			await rm(link);
+		}
+		const link = join(env.cwd, "linked.png");
+		await symlink(shot, link);
+		const reply = await render(env, { args: ["screenshot", link] }, ok({ path: link }));
+		assert.equal(success(reply).screenshotPath, link);
+		assert.deepEqual(reply.output[1], { type: "image", mimeType: "image/png", data: "AQID" });
+		assert.equal(read.mock.callCount(), 1);
+
+		t.mock.method(env, "canonicalPath", async () => ({
+			ok: false as const,
+			error: new FileError("aborted", "cancelled resolving screenshot link"),
+		}));
+		await assert.rejects(render(env, { args: ["screenshot", link] }, ok({ path: link })), {
+			code: "aborted",
+			message: "cancelled resolving screenshot link",
+		});
+		assert.equal(read.mock.callCount(), 1);
+	},
+);
+
+await test(
+	"batch screenshots load concurrently in input order and propagate host aborts",
+	{ timeout: 5_000 },
+	async (t) => {
+		const env = new Local(await temp(t));
+		const first = join(env.cwd, "first.png");
+		const second = join(env.cwd, "second.png");
+		await writeFile(first, "\x01");
+		await writeFile(second, "\x02");
+		const read = env.readBinaryFile.bind(env);
+		const later = Promise.withResolvers<undefined>();
+		const mocked = t.mock.method(
+			env,
+			"readBinaryFile",
+			async (path: string, ctx: typeof context) => {
+				if (path === first) {
+					await later.promise;
+				}
+				const image = await read(path, ctx);
+				if (path === second) {
+					later.resolve(undefined);
+				}
+				return image;
+			},
+		);
+		const args = ["batch", "screenshot first.png", "screenshot second.png"];
+		const data = [first, second].map((path) => ({
+			command: ["screenshot"],
+			success: true,
+			data: { path },
+		}));
+		const reply = await render(env, { args }, ok({ results: data }));
+		assert.equal(success(reply).screenshotPath, first);
+		assert.deepEqual(
+			reply.output.slice(1).map((item) => item.type === "image" && item.data),
+			["AQ==", "Ag=="],
+		);
+		mocked.mock.mockImplementation(async () => ({
+			ok: false as const,
+			error: new FileError("aborted", "host cancelled screenshot read"),
+		}));
+		await assert.rejects(render(env, { args: ["screenshot", first] }, ok(null)), {
+			code: "aborted",
+			message: "host cancelled screenshot read",
+		});
+	},
+);
+
+await test("explicit browser output is atomic and cleans temporary siblings after aborted or fenced writes", async (t) => {
+	const env = new Local(await temp(t));
+	const outputPath = join(env.cwd, "browser.txt");
+	await writeFile(outputPath, "original");
+	const params = { args: ["get", "title"], outputPath };
+	const proc = ok({ title: "replacement" });
+	const reason = new Error("cancelled during rename");
+	const abort = new AbortController();
+	const rename = env.renameFile.bind(env);
+	const hostRename = t.mock.method(env, "renameFile", async (from: string, to: string) => {
+		assert.equal(to, outputPath);
+		assert.ok(from.startsWith(outputPath + ".") && from.endsWith(".tmp"));
+		assert.equal(await readFile(to, "utf8"), "original");
+		assert.equal(await readFile(from, "utf8"), "replacement");
+		abort.abort(reason);
+		return { ok: false as const, error: new FileError("aborted", "atomic rename aborted") };
+	});
+	const remove = t.mock.method(env, "remove");
+	await assert.rejects(render(env, params, proc, { abortSignal: abort.signal }), {
+		message: reason.message,
+	});
+	assert.equal(remove.mock.callCount(), 1);
+	assert.equal(remove.mock.calls[0]?.arguments[2].abortSignal, undefined);
+	assert.deepEqual(await readdir(env.cwd), ["browser.txt"]);
+	assert.equal(await readFile(outputPath, "utf8"), "original");
+	hostRename.mock.mockImplementation(async () => {
+		throw new Error(LOCK_LEASE_LOST);
+	});
+	await assert.rejects(render(env, params, proc), { message: LOCK_LEASE_LOST });
+	assert.deepEqual(await readdir(env.cwd), ["browser.txt"]);
+
+	hostRename.mock.mockImplementation(rename);
+	assert.equal(success(await render(env, params, proc)).outputPath, outputPath);
+	assert.equal(await readFile(outputPath, "utf8"), "replacement");
+});
+
+await test("nonblank output filenames preserve literal trailing spaces", posixOnly, async (t) => {
+	const env = new Local(await temp(t));
+	await writeFile(join(env.cwd, "report.txt"), "original");
+	env.response = () => ok({ title: "new report" });
+	const r = runtime(t, { mode: "ephemeral" });
+	const reply = await r.executeBrowser(
+		{ args: ["get", "title"], outputPath: "report.txt " },
+		env.context,
+	);
+	assert.equal(success(reply).outputPath, join(env.cwd, "report.txt "));
+	assert.equal(await readFile(join(env.cwd, "report.txt "), "utf8"), "new report");
+	assert.equal(await readFile(join(env.cwd, "report.txt"), "utf8"), "original");
+});
+
+await test("long single lines get a UTF-8-safe preview on both spill success and spill failure", async (t) => {
+	const env = new Local(await temp(t));
+	const args = ["get", "text"];
+	const value = "a" + "🌎".repeat(DEFAULT_MAX_BYTES);
+	const proc = ok({ text: value });
+	const spilled = await render(env, { args, outputPath: "  " }, proc);
+	const saved = success(spilled).outputPath;
+	assert.ok(typeof saved === "string");
+	try {
+		assert.ok(plain(spilled).startsWith("a🌎"));
+		assert.match(plain(spilled), /Full output saved/u);
+		assert.equal(await readFile(saved, "utf8"), value);
+	} finally {
+		await rm(saved);
+	}
+	await mkdir(join(env.cwd, "directory"));
+	const unwritable = await render(env, { args, outputPath: "directory" }, proc);
+	const fallback = plain(unwritable);
+	assert.ok(fallback.startsWith("a🌎"));
+	assert.match(fallback, /Could not save/u);
+	assert.doesNotMatch(fallback, /�/u);
+	assert.ok(Buffer.byteLength(fallback) <= DEFAULT_MAX_BYTES);
+});
+
+await test("inline structured output is bounded once and the obsolete batch-image export is gone", async (t) => {
+	const env = new Local(await temp(t));
+	const serialization = t.mock.method(JSON, "stringify");
+	const reply = await render(
+		env,
+		{ args: ["get", "title"], outputPath: "  " },
+		ok({ title: "Page" }),
+	);
+	assert.equal(plain(reply), "Page");
+	assert.equal(success(reply).outputPath, undefined);
+	const structures = serialization.mock.calls.filter(
+		({ arguments: [input] }) =>
+			adapter.isRecord(input) &&
+			input.command === "get" &&
+			input.ok === true &&
+			input.exitCode === 0,
+	);
+	assert.equal(structures.length, 1);
+	assert.equal(Object.hasOwn(browserOutput, "MAX_BATCH_IMAGES"), false);
+});
+
+await test("file results preserve causes and codes, and literal tilde prefixes do not look up home", async (t) => {
+	const env = new Local(await temp(t));
+	const hostError = new FileError("aborted", "home lookup interrupted");
+	const absolute = env.absolutePath.bind(env);
+	const mocked = t.mock.method(env, "absolutePath", (path: string, ctx: typeof context) =>
+		path === "~" ? Promise.resolve({ ok: false as const, error: hostError }) : absolute(path, ctx),
+	);
+	assert.throws(() => unwrap({ ok: false, error: hostError }), {
+		code: "aborted",
+		cause: hostError,
+	});
+	await assert.rejects(targetHome(env, context, undefined, {}), {
+		code: "aborted",
+		cause: hostError,
+	});
+	assert.equal(
+		await resolveMachinePath(localMachine(env), "~draft.txt"),
+		join(env.cwd, "~draft.txt"),
+	);
+	assert.deepEqual(
+		mocked.mock.calls.map((call) => call.arguments[0]),
+		["~", join(env.cwd, "~draft.txt")],
+	);
+	for (const path of ["~/draft.txt", "~\\draft.txt"]) {
+		const home = join(env.cwd, "home");
+		assert.equal(
+			await resolveMachinePath({ ...localMachine(env), homeDir: home }, path),
+			join(home, "draft.txt"),
+		);
+	}
+});
+
+await test("spill deletes partially written files on failure and clears the signal for abort cleanup", async (t) => {
+	const env = new Local(await temp(t));
+	const output = join(env.cwd, "spill.txt");
+	t.mock.method(env, "createTempFile", async () => ({ ok: true as const, value: output }));
+	const remove = t.mock.method(env, "remove");
+	const hostError = new FileError("unknown", "Aborted conversion, disk is full");
+	const abort = new AbortController();
+	const reason = new Error("stopped saving spill");
+	const written = t.mock.method(env, "writeFile", async () => {
+		await writeFile(output, "partial");
+		return { ok: false as const, error: hostError };
+	});
+	await assert.rejects(spill(env, context, "payload", "fixture-"), {
+		code: hostError.code,
+		cause: hostError,
+	});
+	assert.deepEqual(await readdir(env.cwd), []);
+	written.mock.mockImplementation(async () => {
+		await writeFile(output, "partial");
+		abort.abort(reason);
+		throw reason;
+	});
+	await assert.rejects(spill(env, { abortSignal: abort.signal }, "payload", "fixture-"), {
+		message: reason.message,
+	});
+	assert.equal(remove.mock.calls[1]?.arguments[2].abortSignal, undefined);
+	assert.deepEqual(await readdir(env.cwd), []);
+});
+
+await test("durable subjects use whole surrogate pairs at both compaction boundaries", () => {
+	for (const offset of [79, 99]) {
+		const action = "a".repeat(offset) + "😀" + "z".repeat(200);
+		const subject = adapter.browserSubject(
+			{ args: ["click"] },
+			{ details: { confirmationAction: action } },
+		);
+		assert.equal(subject.confirmationAction, "a".repeat(79));
+	}
+});
+
+await test("dispose waits for in-flight web search to settle", { timeout: 5_000 }, async (t) => {
+	const env = new Local(await temp(t));
+	const entered = Promise.withResolvers<undefined>();
+	const finish = Promise.withResolvers<undefined>();
+	const r = runtime(t, {
+		homeDir: env.cwd,
+		webSearch: { enabled: true, exaApiKey: "test-exa" },
+		fetcher: async () => {
+			entered.resolve(undefined);
+			await finish.promise;
+			return Response.json({ results: [] });
+		},
+	});
+	const search = r.executeWebSearch({ query: "question" }, env.context);
+	await Promise.race([
+		entered.promise,
+		search.then((reply) => {
+			throw new Error(`Search settled before fetch: ${plain(reply)}`);
+		}),
+	]);
+	let disposed = false;
+	const disposal = r.dispose().then(() => {
+		disposed = true;
+		return disposed;
+	});
+	try {
+		await setImmediate();
+		assert.equal(disposed, false);
+	} finally {
+		finish.resolve(undefined);
+	}
+	assert.equal(success(await search).provider, "exa");
+	await disposal;
+	assert.equal(disposed, true);
+});
+
+after(() => rm(fixtures, { recursive: true, force: true }));

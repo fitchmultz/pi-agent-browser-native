@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import {
+import fs, {
 	chmodSync,
 	closeSync,
 	existsSync,
@@ -11,10 +11,12 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
@@ -25,15 +27,26 @@ import {
 import { setTimeout as sleep } from "node:timers/promises";
 import { createSharedFixtureTracker, FAKE_DAEMON } from "../shared-fixtures.js";
 import { parseArgv } from "../../src/portable/argv.js";
-import { buildJsonEnvelopeResult } from "../../extensions/agent-browser/lib/browser-output.js";
+import {
+	buildAbortedOrTimedOutResult,
+	buildJsonEnvelopeResult,
+} from "../../extensions/agent-browser/lib/browser-output.js";
+import { resolveCallSharedProfile } from "../../extensions/agent-browser/lib/browser-state.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
+import { LogicalLedger } from "../../extensions/agent-browser/lib/logical-ledger.js";
+import { DEFAULT_MAX_BYTES } from "../../extensions/agent-browser/lib/pi-host.js";
 import {
 	resolveWatchdogTimeoutMs,
 	runAgentBrowser,
 } from "../../extensions/agent-browser/lib/process.js";
 import { buildRootSessionName } from "../../extensions/agent-browser/lib/session.js";
 import { maybeStopUnusedSharedHost } from "../../extensions/agent-browser/lib/shared-reap.js";
-import { recordCommandApproval } from "../../extensions/agent-browser/lib/shared-session.js";
+import { writeRootProfileSelection } from "../../extensions/agent-browser/lib/root-profile.js";
+import {
+	daemonInventory,
+	recordCommandApproval,
+	scopedMarkerPath,
+} from "../../extensions/agent-browser/lib/shared-session.js";
 import { writeSessionMarker } from "../../extensions/agent-browser/lib/tab-sync.js";
 import {
 	extractParsedTabSyncUpdates,
@@ -90,8 +103,7 @@ if(process.env.OVERLAP){
 if(close && process.env.DELAY_CLOSE){
  const started=process.env.DELAY_CLOSE;
  fs.writeFileSync(started,"");
- const end=Date.now()+900;
- while(!fs.existsSync(started+".release") && Date.now()<end)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+ while(!fs.existsSync(started+".release"))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
 }
 if(close && process.env.FAIL==="plain"){console.log(" Confirmation required: close");return;}
 if(close && process.env.FAIL==="exit")process.exit(1);
@@ -114,10 +126,10 @@ console.log(JSON.stringify({success:true,data:close && process.env.FAIL==="confi
 	function worker() {
 		const runtime = initRuntime({});
 		const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
-		const run = (args: string[], fresh = false, signal?: AbortSignal) =>
+		const run = (args: string[], fresh = false, signal?: AbortSignal, timeoutMs = 1000) =>
 			tool.execute(
 				"managed",
-				{ args, timeoutMs: 1000, ...(fresh ? { sessionMode: "fresh" } : {}) },
+				{ args, timeoutMs, ...(fresh ? { sessionMode: "fresh" } : {}) },
 				signal,
 				undefined,
 				ctx,
@@ -345,18 +357,30 @@ nodeDescribe("managed daemon ownership", { skip: process.platform === "win32" },
 		await run(["get", "title"], true);
 		const start = join(dir, "close-start");
 		env.DELAY_CLOSE = start;
-		const closing = run(["close"], true);
+		const closing = run(["close"], true, undefined, 6000);
+		let reopening: ReturnType<typeof run> | undefined;
 		try {
-			for (let i = 0; i < 80 && !existsSync(start); i++) {
+			const deadline = Date.now() + 3000;
+			while (!existsSync(start) && Date.now() < deadline) {
 				await sleep(10);
 			}
 			assert.ok(existsSync(start));
-			await run(["open", "about:blank"], true);
+			const generation = () => runtime.managed.values().next().value?.generation;
+			const closingGeneration = generation();
+			assert.ok(closingGeneration !== undefined);
+			reopening = run(["open", "about:blank"], true, undefined, 6000);
+			// The reopen queues behind the session lock. Release close once reopen has tracked its generation.
+			while (generation() === closingGeneration && Date.now() < deadline) {
+				await sleep(10);
+			}
+			assert.notEqual(generation(), closingGeneration);
 		} finally {
 			writeFileSync(start + ".release", "");
 			await closing;
+			await reopening;
 		}
 		assert.equal((await closing).isError, false);
+		assert.equal((await reopening).isError, false);
 		assert.equal(runtime.managed.size, 1);
 		assert.equal(runtime.activeFreshSessions.size, 1);
 		assert.ok([...runtime.managed.keys()].every((path) => existsSync(path)));
@@ -566,6 +590,13 @@ process.stdin.on("end", () => {
 		process.stdout.write(stdin);
 		return;
 	}
+	if (args.includes("deny")) {
+		console.log(JSON.stringify({
+			success: true,
+			data: { denied: true, action: "click", lifecycle: "D".repeat(270 * 1024) },
+		}));
+		return;
+	}
 	if (args.includes("read")) {
 		const data = { url: args[args.indexOf("read") + 1], source: "accept-markdown", content: "# Fixture page" };
 		console.log(args.includes("--json") ? JSON.stringify({ success: true, data, error: null }) : data.content);
@@ -655,7 +686,275 @@ afterEach(() => {
 	}
 });
 
+async function sharedOutputFixture(script: string) {
+	const cwd = mkdtempSync(join(tmpdir(), "piab-shared-output-"));
+	tempDirs.push(cwd);
+	const cdp = await fixtures.startMockCdpServer();
+	const profile = join(cwd, "profile");
+	mkdirSync(profile);
+	writeFileSync(join(profile, "DevToolsActivePort"), `${cdp.port}\n/devtools/browser/fixture\n`);
+	const native = await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), cdp.port);
+	const bin = native.PI_AGENT_BROWSER_BIN;
+	const original = readFileSync(bin, "utf8");
+	writeFileSync(bin, original.replace("const profileIdx", `${script}\nconst profileIdx`));
+	const env = createIsolatedTestEnv({
+		...native,
+		HOME: cwd,
+		PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+		PI_AGENT_BROWSER_GLOBAL_CONFIG: join(cwd, "no-config"),
+		PI_AGENT_BROWSER_MODE: "shared",
+		AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "browser-launch-not-expected"),
+	});
+	const tool = createBrowserTool(createTestEventsPi(), {}, { env });
+	const ctx = await createTestToolContext(cwd);
+	const run = (args: string[], signal?: AbortSignal) =>
+		tool.execute("shared-output", { args, timeoutMs: 6000 }, signal, undefined, ctx);
+	const first = await run(["get", "title"]);
+	assert.equal(first.isError, false, getFirstText(first.content));
+	const root = first.details.session;
+	assert.ok(root !== undefined);
+	const cleanup = async (): Promise<void> => {
+		writeFileSync(bin, original);
+		const closed = await run(["close"]);
+		assert.equal(closed.isError, false, getFirstText(closed.content));
+	};
+	return { cwd, run, cleanup, marker: scopedMarkerPath(root, daemonInventory(cwd, env), env) };
+}
+
 nodeDescribe("agent_browser tool execution", () => {
+	nodeIt(
+		"keeps a shared tab-sync warning on abort and uses stdout when close stderr is blank",
+		async (t) => {
+			const { cwd, run, marker, cleanup } = await sharedOutputFixture(`
+if (args.includes("abort-fixture")) {
+	process.stderr.write("tab_gone\\n", () => fs.writeFileSync("abort.ready", ""));
+	setInterval(() => {}, 1000);
+	return;
+}
+if (args.includes("close")) {
+	process.stdout.write("Could not close fixture tab\\n");
+	process.stderr.write(" \\n");
+	process.exitCode = 1;
+	return;
+}
+`);
+			const controller = new AbortController();
+			const pending = run(["get", "title", "abort-fixture"], controller.signal);
+			const ready = join(cwd, "abort.ready");
+			let result: Awaited<typeof pending>;
+			try {
+				const deadline = Date.now() + 5000;
+				while (!existsSync(ready) && Date.now() < deadline) {
+					await sleep(10);
+				}
+				assert.ok(existsSync(ready));
+				const rename = fs.renameSync;
+				t.mock.method(fs, "renameSync", (from: string, to: string) => {
+					if (to === marker) {
+						throw new Error("fixture marker write failed");
+					}
+					rename(from, to);
+				});
+				syncBuiltinESMExports();
+			} finally {
+				controller.abort();
+				try {
+					result = await pending;
+				} finally {
+					t.mock.restoreAll();
+					syncBuiltinESMExports();
+				}
+			}
+			try {
+				assert.equal(result.details.aborted, true);
+				assert.match(result.details.tabSyncWarning ?? "", /fixture marker write failed/u);
+				const close = await run(["close"]);
+				assert.equal(close.isError, true);
+				assert.equal(getFirstText(close.content), "Could not close fixture tab");
+			} finally {
+				await cleanup();
+			}
+		},
+	);
+
+	nodeIt("does not let failed cleanup of a pre-retry spill mask recovery", async (t) => {
+		const { cwd, run, cleanup } = await sharedOutputFixture(`
+if (args.includes("retry-fixture") && !fs.existsSync("retry.dispatched")) {
+	fs.writeFileSync("retry.dispatched", "");
+	console.log(JSON.stringify({ success: false, code: "tab_gone", error: "tab_gone " + "x".repeat(270 * 1024) }));
+	process.exitCode = 1;
+	return;
+}
+`);
+		const remove = fs.rmSync;
+		const leftovers: string[] = [];
+		t.mock.method(os, "tmpdir", () => cwd);
+		t.mock.method(fs, "rmSync", (path: Parameters<typeof remove>[0], options?: fs.RmOptions) => {
+			if (typeof path === "string" && /\/pi-agent-browser-output\/output-.*\.txt$/u.test(path)) {
+				leftovers.push(path);
+				throw new Error("fixture spill cleanup failed");
+			}
+			remove(path, options);
+		});
+		syncBuiltinESMExports();
+		try {
+			const result = await run(["get", "title", "retry-fixture"]);
+			assert.equal(result.isError, false, getFirstText(result.content));
+			assert.equal(result.details.outputPath, undefined);
+			assert.equal(leftovers.length, 1);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+			for (const path of leftovers) {
+				rmSync(path, { force: true });
+			}
+			await cleanup();
+		}
+	});
+
+	nodeIt("skips the legacy base marker when the named profile is already selected", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "piab-lazy-base-profile-"));
+		tempDirs.push(cwd);
+		const env = createIsolatedTestEnv({
+			PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			AGENT_BROWSER_SOCKET_DIR: join(cwd, "run"),
+		});
+		const inventory = daemonInventory(cwd, env);
+		const rootSessionId = "root-profile-test";
+		const base = buildRootSessionName(rootSessionId);
+		writeRootProfileSelection(base, inventory, env, "persisted");
+		const marker = scopedMarkerPath(base, inventory, env);
+		symlinkSync(marker, marker);
+		const options = {
+			defaultProfile: undefined,
+			inventory,
+			rootSessionId,
+			sessionId: rootSessionId,
+			env,
+			runtime: initRuntime({}),
+		};
+		assert.equal(
+			resolveCallSharedProfile({ ...options, profile: "explicit" }).effectiveSharedProfile,
+			"explicit",
+		);
+		assert.equal(
+			resolveCallSharedProfile({ ...options, profile: undefined }).effectiveSharedProfile,
+			"persisted",
+		);
+	});
+
+	nodeIt("bounds aborted output after picking and redacting the non-empty stream", () => {
+		const args = ["get", "title"];
+		const result = buildAbortedOrTimedOutResult(
+			{
+				stdout: `Bearer secret123 ${"x".repeat(DEFAULT_MAX_BYTES + 1)}`,
+				stderr: " \n\t",
+				exitCode: 1,
+				aborted: true,
+				timedOut: false,
+			},
+			{
+				parsed: parseArgv(args),
+				route: {
+					kind: "direct",
+					sessionName: undefined,
+					effectiveMode: "ephemeral",
+					isFresh: false,
+					injectedFlags: [],
+				},
+				cwd: tmpdir(),
+				timeoutMs: 1000,
+				redactedArgs: args,
+			},
+		);
+		const text = getFirstText(result.content);
+		assert.match(text, /^Browser command aborted\.\nBearer \[REDACTED\]/u);
+		assert.match(text, /Output truncated/u);
+		assert.ok(Buffer.byteLength(text) < DEFAULT_MAX_BYTES + 200);
+	});
+
+	nodeIt(
+		"retains approval guidance when only the inline structured payload needs a temp spill",
+		(t) => {
+			const args = ["click", "@e1"];
+			const proc = {
+				stdout: JSON.stringify({
+					success: false,
+					error: "Confirmation pending",
+					data: {
+						confirmation_required: true,
+						confirmation_id: "pending",
+						action: "click",
+						receipt: "x".repeat(DEFAULT_MAX_BYTES + 1),
+					},
+				}),
+				stderr: "",
+				exitCode: 1,
+				timedOut: false,
+				aborted: false,
+			};
+			const result = buildJsonEnvelopeResult(proc, {
+				parsed: parseArgv(args),
+				route: {
+					kind: "direct",
+					sessionName: undefined,
+					effectiveMode: "ephemeral",
+					isFresh: false,
+					injectedFlags: [],
+				},
+				cwd: tmpdir(),
+				timeoutMs: 1000,
+				redactedArgs: args,
+			});
+			const path = result.details.outputPath;
+			assert.ok(path !== undefined);
+			t.after(() => rmSync(path, { force: true }));
+			const structured = expectRecord(result.structuredContent);
+			assert.equal(structured.outputPath, path);
+			assert.equal(structured.data, undefined);
+			assert.equal(expectRecord(structured.approval).confirm, "confirm pending");
+			assert.equal(readFileSync(path, "utf8"), "Confirmation pending");
+		},
+	);
+
+	nodeIt(
+		"clears stale approval on a new fresh session and recognizes a spilled denial",
+		async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "piab-fresh-denial-"));
+			tempDirs.push(cwd);
+			const env = createIsolatedTestEnv({
+				PI_AGENT_BROWSER_BIN: makeFakeBinary(cwd, join(cwd, "calls.jsonl")),
+				PI_AGENT_BROWSER_MODE: "ephemeral",
+				PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+			});
+			const ledger = new LogicalLedger({});
+			const tool = createBrowserTool(createTestEventsPi(), { ledger }, { env });
+			const ctx = await createTestToolContext(cwd);
+			const run = (args: string[], outputPath?: string) =>
+				tool.execute(
+					"fresh-denial",
+					{ args, sessionMode: "fresh", ...(outputPath === undefined ? {} : { outputPath }) },
+					undefined,
+					undefined,
+					ctx,
+				);
+			assert.equal((await run(["get", "title"])).isError, false);
+			const state = ledger.current;
+			assert.ok(state?.activeFreshSession !== undefined);
+			ledger.publish({
+				...state,
+				approval: { id: "stale", action: "click", sessionName: `${state.activeFreshSession}-old` },
+			});
+			assert.equal((await run(["get", "title"])).isError, false);
+			assert.equal(ledger.current?.approval, undefined);
+			ledger.publish({ ...state, expiredApprovalId: "stale" });
+			const denied = await run(["deny", "stale"], "denied.txt");
+			assert.equal(denied.isError, false);
+			assert.equal(denied.details.outputPath, join(cwd, "denied.txt"));
+			assert.equal(ledger.current?.expiredApprovalId, undefined);
+		},
+	);
+
 	nodeIt(
 		"parses each shared response once without stripping metadata from the cached value",
 		async (t) => {

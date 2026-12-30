@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../portable/schemas.js";
 import { MAX_TIMEOUT_MS } from "../portable/tab-sync.js";
 import { join, unwrap } from "./files.js";
@@ -9,6 +10,9 @@ export const LOCK_LEASE_LOST = "Browser session lock lease lost before completio
 const LOCK_TTL_MS = 60_000;
 const LOCK_RENEW_MS = 15_000;
 const LOCK_MARGIN_MS = 5_000;
+const CORRUPT_OWNER_GRACE_MS = 2_000;
+const MAX_ACQUIRE_DELAY_MS = 240;
+const LIVE_OWNER_RECHECK_MS = 1_000;
 
 export interface LockLease {
 	readonly signal: AbortSignal;
@@ -98,6 +102,9 @@ function isAlreadyExistsError(error: { code?: string; message: string }): boolea
 		/EEXIST|already exists/iu.test(error.message)
 	);
 }
+export function isNotFoundError(code: string | undefined): boolean {
+	return code === "not_found" || code === "ENOENT";
+}
 async function clearOwner(machine: Machine, lock: string, path?: string): Promise<void> {
 	const { env, context } = cleanupMachine(machine);
 	if (path !== undefined) {
@@ -126,45 +133,93 @@ async function publish({ env, context }: Machine, lock: string, stage: string): 
 	}
 	return false;
 }
-async function recover(machine: Machine, lock: string): Promise<void> {
+function ownerExpiry(content: string): number | undefined {
+	try {
+		const owner: unknown = JSON.parse(content);
+		if (
+			isRecord(owner) &&
+			typeof owner.expiresAt === "number" &&
+			Number.isFinite(owner.expiresAt)
+		) {
+			return owner.expiresAt;
+		}
+	} catch {
+		// Invalid JSON uses the same grace period as an invalid owner record.
+	}
+	return undefined;
+}
+function observedSince(firstSeen: Map<string, number>, key: string, now: number): number {
+	const since = firstSeen.get(key) ?? now;
+	firstSeen.set(key, since);
+	return since;
+}
+async function recoverOwner(
+	machine: Machine,
+	lock: string,
+	{ name, mtimeMs }: { readonly name: string; readonly mtimeMs?: number },
+	firstSeen: Map<string, number>,
+	now: number,
+): Promise<number | undefined> {
+	if (!/^owner-[\w-]+\.json$/u.test(name)) {
+		return undefined;
+	}
+	const { env, context } = machine;
+	const path = await join(env, context, lock, name);
+	const data = await env.readTextFile(path, context);
+	if (!data.ok) {
+		return undefined;
+	}
+	const expiresAt = ownerExpiry(data.value);
+	if (expiresAt !== undefined && expiresAt > now) {
+		firstSeen.delete(name);
+		return expiresAt;
+	}
+	if (
+		expiresAt !== undefined ||
+		now - (mtimeMs ?? observedSince(firstSeen, name, now)) >= CORRUPT_OWNER_GRACE_MS
+	) {
+		await clearOwner(machine, lock, path);
+	}
+	return undefined;
+}
+async function recover(
+	machine: Machine,
+	lock: string,
+	firstSeen = new Map<string, number>(),
+): Promise<number | undefined> {
 	const { env, context } = machine;
 	const files = await env.listDir(lock, context);
 	if (!files.ok) {
-		return;
+		if (isNotFoundError(files.error.code)) {
+			firstSeen.clear();
+		}
+		return undefined;
+	}
+	const now = Date.now();
+	const names = new Set(files.value.map(({ name }) => name));
+	if (names.size === 0) {
+		names.add("");
+	}
+	for (const key of firstSeen.keys()) {
+		if (!names.has(key)) {
+			firstSeen.delete(key);
+		}
 	}
 	if (files.value.length === 0) {
 		const info = await env.fileInfo(lock, context);
-		if (
-			info.ok &&
-			info.value.mtimeMs !== undefined &&
-			Date.now() - info.value.mtimeMs > LOCK_TTL_MS
-		) {
+		if (info.ok && now - (info.value.mtimeMs ?? observedSince(firstSeen, "", now)) >= LOCK_TTL_MS) {
 			await clearOwner(machine, lock);
 		}
-		return;
+		return undefined;
 	}
+	let nextExpiry: number | undefined;
 	for (const file of files.value) {
-		if (!/^owner-[\w-]+\.json$/u.test(file.name)) {
-			continue;
-		}
-		const path = await join(env, context, lock, file.name);
-		const data = await env.readTextFile(path, context);
-		if (!data.ok) {
-			continue;
-		}
-		let owner: unknown;
-		try {
-			owner = JSON.parse(data.value);
-		} catch {
-			if (file.mtimeMs !== undefined && Date.now() - file.mtimeMs >= 2000) {
-				await clearOwner(machine, lock, path);
-			}
-			continue;
-		}
-		if (isRecord(owner) && typeof owner.expiresAt === "number" && owner.expiresAt <= Date.now()) {
-			await clearOwner(machine, lock, path);
+		const expiresAt = await recoverOwner(machine, lock, file, firstSeen, now);
+		if (expiresAt !== undefined) {
+			nextExpiry = Math.min(nextExpiry ?? expiresAt, expiresAt);
 		}
 	}
+	return nextExpiry;
 }
 export async function lockActive(
 	machine: Machine,
@@ -175,7 +230,10 @@ export async function lockActive(
 	const lock = await join(env, context, directory, name + ".lock");
 	await recover(machine, lock);
 	const files = await env.listDir(lock, context);
-	if (!files.ok && !unwrap(await env.exists(lock, context))) {
+	if (
+		!files.ok &&
+		(isNotFoundError(files.error.code) || !unwrap(await env.exists(lock, context)))
+	) {
 		return false;
 	}
 	return unwrap(files).length > 0;
@@ -201,14 +259,10 @@ async function isExpiredOrLowerOwner(
 	const path = await join(env, context, lock, name);
 	const data = await env.readTextFile(path, context);
 	if (!data.ok) {
-		return data.error.code === "not_found";
+		return isNotFoundError(data.error.code);
 	}
-	try {
-		const raw: unknown = JSON.parse(data.value);
-		return isRecord(raw) && typeof raw.expiresAt === "number" && raw.expiresAt <= Date.now();
-	} catch {
-		return false;
-	}
+	const expiry = ownerExpiry(data.value);
+	return expiry !== undefined && expiry <= Date.now();
 }
 async function verifySoleOwner(
 	machine: Machine,
@@ -262,7 +316,7 @@ async function readFenceDir(
 	const fenceDir = await join(env, context, directory, ".fences", name);
 	const listed = await env.listDir(fenceDir, context);
 	if (!listed.ok) {
-		if (listed.error.code !== "not_found" && unwrap(await env.exists(fenceDir, context))) {
+		if (!isNotFoundError(listed.error.code) && unwrap(await env.exists(fenceDir, context))) {
 			throw new Error(listed.error.message);
 		}
 		return { fenceDir, exists: false, maxFence: 0, entries: [] };
@@ -395,6 +449,9 @@ async function acquireFencedLock(
 	const { env, context } = machine;
 	const deadline = Date.now() + timeoutMs;
 	const stage = lock + ".pending-" + owner.ownerId;
+	const firstSeen = new Map<string, number>();
+	let recoverAt = 0;
+	let waitMs = 15;
 	unwrap(await env.createDir(stage, { recursive: false }, context));
 	try {
 		for (;;) {
@@ -407,13 +464,24 @@ async function acquireFencedLock(
 			if (await tryAcquireFencedLock(machine, directory, lock, name, owner, stage)) {
 				return;
 			}
-			if (Date.now() > deadline) {
+			const now = Date.now();
+			if (now >= deadline) {
 				throw new Error("Timed out waiting for the browser session lock.");
 			}
-			await recover(machine, lock);
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 30);
+			if (now >= recoverAt) {
+				const expiry = await recover(machine, lock, firstSeen);
+				recoverAt = Math.min(expiry ?? now, now + LIVE_OWNER_RECHECK_MS);
+			}
+			const signal = context.abortSignal;
+			await delay(
+				Math.min(waitMs, deadline - now),
+				undefined,
+				signal ? { signal } : undefined,
+			).catch((error: unknown) => {
+				signal?.throwIfAborted();
+				throw error;
 			});
+			waitMs = Math.min(waitMs * 2, MAX_ACQUIRE_DELAY_MS);
 		}
 	} catch (error) {
 		await env
@@ -433,11 +501,13 @@ async function releaseLock(machine: Machine, lock: string, owner: LockOwner): Pr
 				await env.remove(filePath, { force: true }, context).catch(() => undefined);
 			}
 		}
-		await clearOwner(machine, lock).catch(() => undefined);
+		if (listed.value.every((entry) => entry.name.includes(ownToken))) {
+			await clearOwner(machine, lock).catch(() => undefined);
+		}
 		return;
 	}
 	const currentPath = await join(env, context, lock, ownerFile(owner));
-	await clearOwner(machine, lock, currentPath).catch(() => undefined);
+	await env.remove(currentPath, { force: true }, context).catch(() => undefined);
 }
 export async function withLock<T>(
 	machine: Machine,
@@ -517,13 +587,7 @@ async function whileOwned<T>(
 		}, remaining);
 		expiryTimer.unref();
 	}
-	async function assertOwned(): Promise<void> {
-		if (isAborted() || Date.now() >= owner.expiresAt - LOCK_MARGIN_MS) {
-			throw abortLease();
-		}
-		if (pending) {
-			await pending;
-		}
+	async function checkOwned(): Promise<void> {
 		if (isAborted() || Date.now() >= owner.expiresAt - LOCK_MARGIN_MS) {
 			throw abortLease();
 		}
@@ -532,6 +596,18 @@ async function whileOwned<T>(
 		}
 		if (isAborted() || Date.now() >= owner.expiresAt - LOCK_MARGIN_MS) {
 			throw abortLease();
+		}
+	}
+	async function assertOwned(): Promise<void> {
+		for (let wait = pending; wait !== undefined; wait = pending) {
+			await wait;
+		}
+		const checking = checkOwned();
+		pending = checking;
+		try {
+			await checking;
+		} finally {
+			pending = undefined;
 		}
 	}
 	async function renewLock(): Promise<void> {

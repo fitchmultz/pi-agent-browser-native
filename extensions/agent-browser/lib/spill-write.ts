@@ -1,9 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { closeSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
+	closeFdQuietly,
 	commitAtomicWrite,
 	openAtomicWrite,
 	removeFileQuietly,
@@ -12,6 +9,7 @@ import {
 } from "./atomic-write.js";
 import { resolvePathWithinWorkingDirectory } from "./config.js";
 import { SPILL_BLOCK_BYTES } from "./json-document.js";
+import { newTempSpillPath, pruneTempSpills } from "./output-save.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./pi-host.js";
 
 export interface SpillWriteResult {
@@ -55,7 +53,7 @@ function countNewlines(chunk: Buffer): number {
 function streamContent(
 	content: Iterable<string>,
 	head: Buffer,
-	writeChunk?: (chunk: Buffer) => void,
+	writeChunk: (chunk: Buffer, previousBytes: number, lines: number) => void,
 ): ContentStreamResult {
 	let bytes = 0;
 	let newlines = 0;
@@ -68,15 +66,16 @@ function streamContent(
 		}
 		const chunk = Buffer.from(pending);
 		pending = "";
-		if (bytes < head.length) {
+		const previousBytes = bytes;
+		if (previousBytes < head.length) {
 			chunk.copy(head, bytes);
 		}
 		bytes += chunk.length;
 		newlines += countNewlines(chunk);
 		lastNewline = chunk.at(-1) === 10;
-		if (writeChunk !== undefined && !writeState.failed) {
+		if (!writeState.failed) {
 			try {
-				writeChunk(chunk);
+				writeChunk(chunk, previousBytes, newlines + Number(!lastNewline));
 			} catch (error) {
 				writeState.failed = true;
 				writeState.error = error;
@@ -98,38 +97,25 @@ function streamContent(
 	};
 }
 
-function shouldKeepSpillFile(
-	forceKeep: boolean,
-	stats: { readonly bytes: number; readonly lines: number },
-): boolean {
-	return forceKeep || stats.bytes > DEFAULT_MAX_BYTES || stats.lines > DEFAULT_MAX_LINES;
-}
-
 function resolveSpillDestination(cwd: string, outputPath: string | undefined): SpillDestination {
-	const trimmedPath = outputPath?.trim();
-	if (trimmedPath === undefined || trimmedPath.length === 0) {
-		const path = join(tmpdir(), "pi-agent-browser-output", `output-${randomUUID()}.txt`);
+	if (outputPath === undefined) {
 		try {
-			return { kind: "temp", handle: openAtomicWrite(path) };
+			return { kind: "temp", handle: openAtomicWrite(newTempSpillPath()) };
 		} catch (error) {
 			return { kind: "failed", saveError: errorMessage(error) };
 		}
 	}
 	let target: string;
 	try {
-		target = resolvePathWithinWorkingDirectory(trimmedPath, cwd);
+		target = resolvePathWithinWorkingDirectory(outputPath, cwd);
 	} catch (error) {
-		return { kind: "failed", saveError: errorMessage(error), saveTarget: trimmedPath };
+		return { kind: "failed", saveError: errorMessage(error), saveTarget: outputPath };
 	}
 	try {
 		return { kind: "target", handle: openAtomicWrite(target) };
 	} catch (error) {
 		return { kind: "failed", saveError: errorMessage(error), saveTarget: target };
 	}
-}
-
-function destinationFd(destination: SpillDestination): number | undefined {
-	return destination.kind === "failed" ? undefined : destination.handle.fd;
 }
 
 function destinationSaveTarget(destination: SpillDestination): string | undefined {
@@ -142,74 +128,35 @@ function destinationSaveTarget(destination: SpillDestination): string | undefine
 	return undefined;
 }
 
-function closeSpillFd(fd: number): string | undefined {
-	try {
-		closeSync(fd);
-		return undefined;
-	} catch (error) {
-		return errorMessage(error);
-	}
-}
-
-function abortSpillDestination(destination: SpillDestination): void {
-	if (destination.kind === "failed") {
-		return;
-	}
-	closeSpillFd(destination.handle.fd);
-	removeFileQuietly(destination.handle.tempPath);
-}
-
 function discardSpillWrite(handle: AtomicWriteHandle): void {
-	closeSpillFd(handle.fd);
+	closeFdQuietly(handle.fd);
 	removeFileQuietly(handle.tempPath);
 }
 
-function finishTargetSpill(handle: AtomicWriteHandle, stats: ContentStreamResult): FinishedSpill {
-	if (stats.writeFailed) {
-		discardSpillWrite(handle);
-		return { saveError: errorMessage(stats.writeError) };
-	}
-	try {
-		commitAtomicWrite(handle);
-		return { path: handle.targetPath };
-	} catch (error) {
-		return { saveError: errorMessage(error) };
-	}
-}
-
-function finishTempSpill(
-	handle: AtomicWriteHandle,
+function finishSpill(
+	destination: SpillDestination | undefined,
 	stats: ContentStreamResult,
-	forceKeep: boolean,
 ): FinishedSpill {
-	if (stats.writeFailed) {
-		discardSpillWrite(handle);
-		return { saveError: errorMessage(stats.writeError) };
-	}
-	try {
-		commitAtomicWrite(handle);
-	} catch (error) {
-		return { saveError: errorMessage(error) };
-	}
-	if (!shouldKeepSpillFile(forceKeep, stats)) {
-		removeFileQuietly(handle.targetPath);
+	if (destination === undefined) {
 		return {};
 	}
-	return { path: handle.targetPath };
-}
-
-function finishSpill(
-	destination: SpillDestination,
-	stats: ContentStreamResult,
-	forceKeep: boolean,
-): FinishedSpill {
+	if (destination.kind === "failed") {
+		return { saveError: destination.saveError };
+	}
+	const { handle } = destination;
+	if (stats.writeFailed) {
+		discardSpillWrite(handle);
+		return { saveError: errorMessage(stats.writeError) };
+	}
+	try {
+		commitAtomicWrite(handle);
+	} catch (error) {
+		return { saveError: errorMessage(error) };
+	}
 	if (destination.kind === "temp") {
-		return finishTempSpill(destination.handle, stats, forceKeep);
+		pruneTempSpills(handle.targetPath);
 	}
-	if (destination.kind === "target") {
-		return finishTargetSpill(destination.handle, stats);
-	}
-	return { saveError: destination.saveError };
+	return { path: handle.targetPath };
 }
 
 export function writeSpillStream(
@@ -218,23 +165,37 @@ export function writeSpillStream(
 	outputPath: string | undefined,
 	forceKeep = false,
 ): SpillWriteResult {
-	const destination = resolveSpillDestination(cwd, outputPath);
+	const state: { destination?: SpillDestination } = {};
+	if (outputPath !== undefined || forceKeep) {
+		state.destination = resolveSpillDestination(cwd, outputPath);
+	}
 	// Keep 4 extra bytes so trimming an incomplete trailing multi-byte UTF-8 sequence still leaves >DEFAULT_MAX_BYTES.
 	const head = Buffer.alloc(DEFAULT_MAX_BYTES + 4);
-	const fd = destinationFd(destination);
 	let stats: ContentStreamResult;
 	try {
-		stats = streamContent(
-			content,
-			head,
-			fd === undefined ? undefined : (chunk: Buffer): void => writeAllSync(fd, chunk),
-		);
+		stats = streamContent(content, head, (chunk, previousBytes, lines) => {
+			if (state.destination === undefined) {
+				if (previousBytes + chunk.length <= DEFAULT_MAX_BYTES && lines <= DEFAULT_MAX_LINES) {
+					return;
+				}
+				state.destination = resolveSpillDestination(cwd, undefined);
+				if (state.destination.kind !== "failed") {
+					writeAllSync(state.destination.handle.fd, head.subarray(0, previousBytes));
+				}
+			}
+			if (state.destination.kind !== "failed") {
+				writeAllSync(state.destination.handle.fd, chunk);
+			}
+		});
 	} catch (error) {
-		abortSpillDestination(destination);
+		if (state.destination !== undefined && state.destination.kind !== "failed") {
+			discardSpillWrite(state.destination.handle);
+		}
 		throw error;
 	}
-	const finished = finishSpill(destination, stats, forceKeep);
-	const saveTarget = destinationSaveTarget(destination);
+	const finished = finishSpill(state.destination, stats);
+	const saveTarget =
+		state.destination === undefined ? undefined : destinationSaveTarget(state.destination);
 	return {
 		...(finished.path !== undefined ? { path: finished.path } : {}),
 		bytes: stats.bytes,

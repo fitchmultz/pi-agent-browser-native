@@ -23,7 +23,8 @@ const en = {
 	defaultProfile: "Default profile",
 	defaultValue: "Default",
 	save: "Save",
-	profileLength: "Use up to 128 characters for the profile name.",
+	profileLength: (limit: number) =>
+		`Use up to ${formatNumber(limit)} characters for the profile name.`,
 	profileCharacters:
 		"Slashes (/ and \\) and control characters aren’t allowed. A name can’t be just one or two dots.",
 	provider: "Search provider",
@@ -123,6 +124,7 @@ const en = {
 	denied: "Denied a browser action",
 	browsing: "Using the browser",
 	browsed: "Used the browser",
+	browserOutputNotKept: "Browser output from this script isn’t saved in the conversation.",
 	searching: "Searching the web",
 	searched: "Searched the web",
 	searchingFor: (query: string) => `Searching the web for "${query}"`,
@@ -159,7 +161,8 @@ export const messages = agentBrowserPlugin.messages<typeof en>({
 		defaultProfile: "Standardprofil",
 		defaultValue: "Standard",
 		save: "Speichern",
-		profileLength: "Der Profilname darf höchstens 128 Zeichen lang sein.",
+		profileLength: (limit) =>
+			`Der Profilname darf höchstens ${formatNumber(limit)} Zeichen lang sein.`,
 		profileCharacters:
 			"Schrägstriche (/ und \\) und Steuerzeichen sind nicht erlaubt. Der Name darf auch nicht nur aus einem oder zwei Punkten bestehen.",
 		provider: "Suchanbieter",
@@ -263,6 +266,8 @@ export const messages = agentBrowserPlugin.messages<typeof en>({
 		denied: "Browseraktion abgelehnt",
 		browsing: "Browser wird verwendet",
 		browsed: "Browser verwendet",
+		browserOutputNotKept:
+			"Die Browserausgabe dieses Skripts wird nicht im Gesprächsverlauf gespeichert.",
 		searching: "Sucht im Web",
 		searched: "Im Web gesucht",
 		searchingFor: (query) => `Sucht im Web nach „${query}“`,

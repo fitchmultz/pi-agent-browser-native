@@ -73,6 +73,17 @@ function defaultExaTimeoutMs(searchType: ExaSearchType): number {
 }
 
 const MAX_SEARCH_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_SEARCH_TIMEOUT_MS = 2_147_483_647;
+
+export function normalizeSearchTimeoutMs(
+	timeoutMs: number | undefined,
+	fallbackMs: number,
+): number {
+	if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+		return fallbackMs;
+	}
+	return Math.max(1, Math.min(MAX_SEARCH_TIMEOUT_MS, Math.floor(timeoutMs)));
+}
 
 function normalizeSearchErrorCode(value: unknown): string | undefined {
 	if (typeof value !== "string") {
@@ -104,14 +115,15 @@ function extractSearchErrorCode(rawText: string): string | undefined {
 
 /** Read only the machine-readable error code/tag from an HTTP error body without retaining text. */
 export async function readSearchHttpErrorCode(response: Response): Promise<string | undefined> {
-	if (response.body === null) {
+	if (response.body === null || response.body.locked) {
 		return undefined;
 	}
-	const reader = response.body.getReader();
+	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 	const decoder = new TextDecoder();
 	let text = "";
 	let bytes = 0;
 	try {
+		reader = response.body.getReader();
 		while (bytes < MAX_SEARCH_ERROR_BODY_BYTES) {
 			const next = await reader.read();
 			if (next.done) {
@@ -125,7 +137,7 @@ export async function readSearchHttpErrorCode(response: Response): Promise<strin
 	} catch {
 		return undefined;
 	} finally {
-		await reader.cancel().catch(() => undefined);
+		await reader?.cancel().catch(() => undefined);
 	}
 	return extractSearchErrorCode(text);
 }
@@ -192,6 +204,21 @@ function freshnessToStartDate(freshness: FreshnessWindow): string {
 	return new Date(Date.now() - days * 86_400_000).toISOString();
 }
 
+function sliceUtf16Safe(text: string, maxChars: number): string {
+	if (text.length <= maxChars) {
+		return text;
+	}
+	let cut = maxChars;
+	if (cut > 0) {
+		const lastCode = text.charCodeAt(cut - 1);
+		const nextCode = text.charCodeAt(cut);
+		if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+			cut -= 1;
+		}
+	}
+	return text.slice(0, cut);
+}
+
 function extractHighlights(entry: Record<string, unknown>): string {
 	if (Array.isArray(entry.highlights)) {
 		const parts = entry.highlights
@@ -205,7 +232,7 @@ function extractHighlights(entry: Record<string, unknown>): string {
 		return entry.summary.trim();
 	}
 	if (typeof entry.text === "string" && entry.text.trim().length > 0) {
-		return entry.text.trim().slice(0, DEFAULT_HIGHLIGHT_CHARS);
+		return sliceUtf16Safe(entry.text.trim(), DEFAULT_HIGHLIGHT_CHARS);
 	}
 	return "";
 }
@@ -240,7 +267,7 @@ function parseGrounding(raw: readonly unknown[] | null | undefined): WebSearchGr
 	for (const entry of raw) {
 		if (
 			!isRecord(entry) ||
-			(entry.url !== undefined && typeof entry.url !== "string") ||
+			!isSearchText(entry.url) ||
 			!isSearchText(entry.title) ||
 			!isSearchList(entry.citations)
 		) {
@@ -267,8 +294,8 @@ function parseExaNotices(raw: readonly unknown[] | null | undefined): string[] {
 		if (
 			isRecord(entry) &&
 			typeof entry.message === "string" &&
-			(entry.code === undefined || typeof entry.code === "string") &&
-			(entry.path === undefined || typeof entry.path === "string")
+			isSearchText(entry.code) &&
+			isSearchText(entry.path)
 		) {
 			const msg = entry.message.trim();
 			if (msg.length === 0) {
@@ -317,10 +344,11 @@ export function buildExaPayload(req: ExaPayloadOptions): Record<string, unknown>
 		...(objective !== undefined ? { query: objective } : {}),
 	};
 
+	const safeCount = Number.isFinite(req.count) ? Math.floor(req.count) : 1;
 	const payload: Record<string, unknown> = {
 		query: req.query,
 		type: req.searchType,
-		numResults: Math.min(Math.max(1, req.count), EXA_MAX_RESULTS),
+		numResults: Math.min(Math.max(1, safeCount), EXA_MAX_RESULTS),
 		contents: { highlights },
 		...buildExaFilterFields(req),
 	};
@@ -335,6 +363,10 @@ export function buildExaPayload(req: ExaPayloadOptions): Record<string, unknown>
 	return payload;
 }
 
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+	return signal?.aborted === true;
+}
+
 function wrapExaRequestError(
 	error: unknown,
 	callerSignal: AbortSignal | undefined,
@@ -342,7 +374,7 @@ function wrapExaRequestError(
 	timeoutMs: number,
 	fallbackMessage: string,
 ): Error {
-	if (callerSignal?.aborted === true) {
+	if (isSignalAborted(callerSignal)) {
 		return new Error("Exa search aborted.", { cause: error });
 	}
 	if (timeoutSignal.aborted) {
@@ -359,7 +391,10 @@ async function fetchExaJson(
 	timeoutMs: number,
 	callerSignal?: AbortSignal,
 ): Promise<unknown> {
-	const effectiveTimeoutMs = Math.max(1, timeoutMs);
+	if (isSignalAborted(callerSignal)) {
+		throw new Error("Exa search aborted.", { cause: callerSignal?.reason });
+	}
+	const effectiveTimeoutMs = normalizeSearchTimeoutMs(timeoutMs, 15_000);
 	const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
 	const combinedSignal = callerSignal
 		? AbortSignal.any([callerSignal, timeoutSignal])
@@ -390,6 +425,15 @@ async function fetchExaJson(
 
 	if (!response.ok) {
 		const code = await readSearchHttpErrorCode(response);
+		if (isSignalAborted(callerSignal) || timeoutSignal.aborted) {
+			throw wrapExaRequestError(
+				isSignalAborted(callerSignal) ? callerSignal?.reason : timeoutSignal.reason,
+				callerSignal,
+				timeoutSignal,
+				effectiveTimeoutMs,
+				formatSearchHttpError("Exa", response.status, code),
+			);
+		}
 		throw new Error(formatSearchHttpError("Exa", response.status, code));
 	}
 
@@ -451,11 +495,12 @@ function isExaOutput(
 	);
 }
 
-function isExaCost(value: unknown): value is { total?: number } | null | undefined {
+function isExaCost(value: unknown): value is { total?: number | null } | null | undefined {
 	return (
 		value === undefined ||
 		value === null ||
-		(isRecord(value) && (value.total === undefined || Number.isFinite(value.total)))
+		(isRecord(value) &&
+			(value.total === undefined || value.total === null || Number.isFinite(value.total)))
 	);
 }
 
@@ -473,7 +518,7 @@ function parseExaResponse(raw: unknown, searchType: ExaSearchType): WebSearchRes
 	const synthesis = nonEmptyTrimmed(raw.output?.content);
 	const grounding = parseGrounding(raw.output?.grounding);
 	const notices = parseExaNotices(raw.notices);
-	const costUsd = raw.costDollars?.total;
+	const costUsd = raw.costDollars?.total ?? undefined;
 	return {
 		provider: "exa",
 		searchType,
@@ -489,7 +534,7 @@ function parseExaResponse(raw: unknown, searchType: ExaSearchType): WebSearchRes
 export async function searchExa(req: ExaSearchRequest): Promise<WebSearchResponse> {
 	const endpoint = req.endpoint ?? DEFAULT_EXA_ENDPOINT;
 	const payload = buildExaPayload(req);
-	const timeoutMs = req.timeoutMs ?? defaultExaTimeoutMs(req.searchType);
+	const timeoutMs = normalizeSearchTimeoutMs(req.timeoutMs, defaultExaTimeoutMs(req.searchType));
 	const raw = await fetchExaJson(req.fetcher, endpoint, req.apiKey, payload, timeoutMs, req.signal);
 	return parseExaResponse(raw, req.searchType);
 }

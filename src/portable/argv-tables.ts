@@ -1,7 +1,7 @@
 import type { ParseArgsOptionsConfig } from "node:util";
 
-/** Flags affecting wrapper routing, output formatting, or screenshot extraction; others pass through. */
-export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
+/** Flags affecting wrapper routing or output independently of the command. */
+export const GLOBAL_PARSE_OPTIONS = {
 	session: { type: "string" },
 	namespace: { type: "string" },
 	profile: { type: "string" },
@@ -43,14 +43,6 @@ export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	capture: { type: "string" },
 	enable: { type: "string" },
 	"ca-cert": { type: "string" },
-	// `read` may have no URL. These options' values are not URL operands.
-	filter: { type: "string" },
-	llms: { type: "string" },
-	// Screenshot-local value flags so positional output path extraction skips option values.
-	selector: { type: "string", short: "s" },
-	threshold: { type: "string" },
-	// `wait --timeout <ms>` keeps its value paired with the option for wait analysis.
-	timeout: { type: "string" },
 	// Boolean flags inspected by the wrapper.
 	help: { type: "boolean", short: "h" },
 	version: { type: "boolean", short: "V" },
@@ -82,52 +74,36 @@ export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
 	offline: { type: "boolean" },
 	quick: { type: "boolean" },
 	fix: { type: "boolean" },
-};
+} satisfies ParseArgsOptionsConfig;
 
-export const OPTIONAL_BOOL_FLAGS = new Set([
-	"json",
-	"headed",
-	"background",
-	"observe",
-	"smooth-scrolling",
-	"debug",
-	"auto-connect",
-	"no-auto-connect",
-	"ignore-https-errors",
-	"allow-file-access",
-	"hide-scrollbars",
-	"webgpu",
-	"no-webmcp",
-	"pin-tab",
-	"no-pin-tab",
-	"no-ca-cert",
-	"use-system-ca",
-	"annotate",
-	"content-boundaries",
-	"confirm-interactive",
-	"no-auto-dialog",
-	"relaunch",
-	"verbose",
-	"quiet",
-	"offline",
-	"quick",
-	"fix",
-]);
+const COMMAND_VALUE_PARSE_OPTIONS = {
+	filter: { type: "string" },
+	llms: { type: "string" },
+	selector: { type: "string", short: "s" },
+	threshold: { type: "string" },
+	timeout: { type: "string" },
+} satisfies ParseArgsOptionsConfig;
 
-/** Global flags stripped by upstream `clean_args` before command parsing. */
-const WAIT_LOCAL_VALUE_OPTION_NAMES = new Set([
-	"state",
-	"timeout",
-	"filter",
-	"llms",
-	"selector",
-	"threshold",
-]);
+export const PARSE_OPTIONS: ParseArgsOptionsConfig = {
+	...GLOBAL_PARSE_OPTIONS,
+	...COMMAND_VALUE_PARSE_OPTIONS,
+} satisfies ParseArgsOptionsConfig;
+
+const NON_OPTIONAL_BOOL_FLAGS = new Set(["help", "version", "all", "restore"]);
+export const OPTIONAL_BOOL_FLAGS = new Set(
+	Object.entries(PARSE_OPTIONS)
+		.filter(([name, option]) => option.type === "boolean" && !NON_OPTIONAL_BOOL_FLAGS.has(name))
+		.map(([name]) => name),
+);
+
 /** Canonical long and short value-taking option names derived from `PARSE_OPTIONS`. */
-function collectOptionFlags(type: "string" | "boolean"): ReadonlySet<string> {
+function collectOptionFlags(
+	options: ParseArgsOptionsConfig,
+	includes: (name: string, type: "string" | "boolean") => boolean,
+): Set<string> {
 	const flags = new Set<string>();
-	for (const [name, option] of Object.entries(PARSE_OPTIONS)) {
-		if (option.type !== type) {
+	for (const [name, option] of Object.entries(options)) {
+		if (!includes(name, option.type)) {
 			continue;
 		}
 		flags.add(`--${name}`);
@@ -137,24 +113,35 @@ function collectOptionFlags(type: "string" | "boolean"): ReadonlySet<string> {
 	}
 	return flags;
 }
-export const VALUE_TAKING_OPTIONS = collectOptionFlags("string");
+export const GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = collectOptionFlags(
+	GLOBAL_PARSE_OPTIONS,
+	(_name, type) => type === "string",
+);
+export const VALUE_TAKING_OPTIONS: ReadonlySet<string> = collectOptionFlags(
+	PARSE_OPTIONS,
+	(_name, type) => type === "string",
+);
 /** Canonical long and short boolean option names derived from `PARSE_OPTIONS`. */
-export const BOOLEAN_OPTIONS = collectOptionFlags("boolean");
-export const GLOBAL_WAIT_VALUE_FLAGS = new Set<string>();
-export const GLOBAL_WAIT_BOOL_FLAGS = new Set<string>();
-for (const [name, option] of Object.entries(PARSE_OPTIONS)) {
-	const rawName = `--${name}`;
-	if (option.type === "string" && !WAIT_LOCAL_VALUE_OPTION_NAMES.has(name)) {
-		GLOBAL_WAIT_VALUE_FLAGS.add(rawName);
-		if (option.short !== undefined) {
-			GLOBAL_WAIT_VALUE_FLAGS.add(`-${option.short}`);
-		}
-	} else if (option.type === "boolean" && OPTIONAL_BOOL_FLAGS.has(name)) {
-		GLOBAL_WAIT_BOOL_FLAGS.add(rawName);
-		if (option.short !== undefined) {
-			GLOBAL_WAIT_BOOL_FLAGS.add(`-${option.short}`);
-		}
-	}
+export const BOOLEAN_OPTIONS: ReadonlySet<string> = collectOptionFlags(
+	PARSE_OPTIONS,
+	(_name, type) => type === "boolean",
+);
+export const GLOBAL_WAIT_BOOL_FLAGS = collectOptionFlags(GLOBAL_PARSE_OPTIONS, (name) =>
+	OPTIONAL_BOOL_FLAGS.has(name),
+);
+export const GLOBAL_WAIT_VALUE_FLAGS = new Set(
+	[...GLOBAL_VALUE_OPTIONS].filter((flag) => flag !== "--state"),
+);
+
+const GLOBAL_INLINE_FLAG =
+	/^(?:--restore=|--cdp-headers=|--capabilities=|--observe=|--background=(?:true|false)$)/u;
+
+export function isGlobalInlineOption(arg: string): boolean {
+	return GLOBAL_INLINE_FLAG.test(arg);
+}
+
+export function isBooleanText(value: string | undefined): boolean {
+	return value === "true" || value === "false";
 }
 
 /**
@@ -162,96 +149,71 @@ for (const [name, option] of Object.entries(PARSE_OPTIONS)) {
  * keep `#` literal, toggle quotes, and unescape `\x` outside single quotes.
  */
 export function splitBatchCommand(command: string): string[] {
-	const splitter = new ShellWordSplitter();
-	const chars = Array.from(command);
-	let index = 0;
-	while (index < chars.length) {
-		index = splitter.consume(chars, index);
+	const args: string[] = [];
+	let current = "";
+	let quote: "'" | '"' | undefined;
+	let escaped = false;
+	for (const char of command) {
+		if (escaped) {
+			current += char;
+			escaped = false;
+		} else if (char === "\\" && quote !== "'") {
+			escaped = true;
+		} else if (char === quote) {
+			quote = undefined;
+		} else if (quote === undefined && (char === "'" || char === '"')) {
+			quote = char;
+		} else if (quote === undefined && char === " ") {
+			if (current.length > 0) {
+				args.push(current);
+				current = "";
+			}
+		} else {
+			current += char;
+		}
 	}
-	splitter.finishWord();
-	return splitter.args;
+	if (current.length > 0) {
+		args.push(current);
+	}
+	return args;
 }
 
-class ShellWordSplitter {
-	readonly args: string[] = [];
-	private current = "";
-	private inDouble = false;
-	private inSingle = false;
+const BATCH_SWITCHES = new Set([
+	"--bail",
+	"--omit-command",
+	"--restore",
+	"--help",
+	"-h",
+	"--version",
+	"-V",
+]);
 
-	consume(chars: readonly string[], index: number): number {
-		const char = chars[index];
-		if (char === undefined) {
-			return index + 1;
-		}
-		if (char === "\\" && !this.inSingle) {
-			return this.consumeEscape(chars, index);
-		}
-		if (this.toggleQuote(char)) {
-			return index + 1;
-		}
-		if (char === " " && !this.inDouble && !this.inSingle) {
-			this.finishWord();
-			return index + 1;
-		}
-		this.current += char;
-		return index + 1;
+function batchOptionWidth(arg: string, next: string | undefined): number {
+	if (GLOBAL_VALUE_OPTIONS.has(arg)) {
+		return 2;
 	}
-
-	finishWord(): void {
-		if (this.current.length > 0) {
-			this.args.push(this.current);
-			this.current = "";
-		}
+	if (GLOBAL_WAIT_BOOL_FLAGS.has(arg)) {
+		return isBooleanText(next) ? 2 : 1;
 	}
-
-	private consumeEscape(chars: readonly string[], index: number): number {
-		if (index + 1 < chars.length) {
-			this.current += chars[index + 1] ?? "";
-			return index + 2;
-		}
-		return index + 1;
-	}
-
-	private toggleQuote(char: string): boolean {
-		if (char === '"' && !this.inSingle) {
-			this.inDouble = !this.inDouble;
-			return true;
-		}
-		if (char === "'" && !this.inDouble) {
-			this.inSingle = !this.inSingle;
-			return true;
-		}
-		return false;
-	}
-}
-
-function consumesBatchOptionOperand(args: readonly string[], index: number, arg: string): boolean {
-	if (GLOBAL_WAIT_VALUE_FLAGS.has(arg) || arg === "--state") {
-		return true;
-	}
-	const next = args[index + 1];
-	return GLOBAL_WAIT_BOOL_FLAGS.has(arg) && (next === "true" || next === "false");
+	return BATCH_SWITCHES.has(arg) || isGlobalInlineOption(arg) ? 1 : 0;
 }
 
 export function batchPositionalCommands(args: readonly string[], commandIndex: number): string[] {
 	const commands: string[] = [];
-	let positionalOnly = false;
 	for (let i = commandIndex + 1; i < args.length; i++) {
 		const arg = args[i];
 		if (arg === undefined) {
 			continue;
 		}
-		if (!positionalOnly && arg === "--") {
-			positionalOnly = true;
-			continue;
+		if (arg === "--") {
+			return commands.concat(args.slice(i));
 		}
-		if (!positionalOnly && arg.startsWith("-")) {
-			if (consumesBatchOptionOperand(args, i, arg)) {
-				i += 1;
-			}
-			continue;
+		const width = batchOptionWidth(arg, args[i + 1]);
+		if (width === 0) {
+			commands.push(arg);
+		} else {
+			i += width - 1;
 		}
-		commands.push(arg);
 	}
 	return commands;
 }
@@ -308,6 +270,7 @@ export const TOP_LEVEL_COMMANDS = new Set([
 	"storage",
 	"cookies",
 	"tab",
+	"bringtofront",
 	"window",
 	"frame",
 	"dialog",
@@ -338,6 +301,7 @@ export const TOP_LEVEL_COMMANDS = new Set([
 	"profiles",
 	"skills",
 	"dashboard",
+	"pip",
 	"plugin",
 	"plugins",
 	"poppy",
@@ -354,6 +318,8 @@ const WAIT_OPERAND_FLAG_GROUPS = [
 	{ names: new Set(["--download", "-d"]), optional: true },
 ] as const;
 
+const NO_WAIT_OPERAND_INDICES: ReadonlySet<number> = new Set();
+
 export function consumedWaitOperandIndices(tokens: readonly string[]): ReadonlySet<number> {
 	for (const group of WAIT_OPERAND_FLAG_GROUPS) {
 		const index = tokens.findIndex((token) => group.names.has(token));
@@ -362,10 +328,10 @@ export function consumedWaitOperandIndices(tokens: readonly string[]): ReadonlyS
 		}
 		const next = tokens[index + 1];
 		return next === undefined || (group.optional && next.startsWith("--"))
-			? new Set<number>()
+			? NO_WAIT_OPERAND_INDICES
 			: new Set([index + 1]);
 	}
-	return new Set<number>();
+	return NO_WAIT_OPERAND_INDICES;
 }
 
 export function findUnsupportedWaitTimeout(

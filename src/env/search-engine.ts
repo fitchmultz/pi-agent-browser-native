@@ -196,23 +196,31 @@ async function prepareEnvWebSearchPlan(
 				: {}),
 		});
 		signal?.throwIfAborted();
+		if (key === undefined) {
+			const label = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
+			throw new Error(
+				`Could not resolve ${label} / webSearch.${provider}ApiKey with the configured secret command.`,
+			);
+		}
 		return key;
 	};
 	let { provider } = selection;
-	let apiKey = await resolveKey(provider);
-	if (apiKey === undefined && selection.fallback !== undefined) {
-		provider = selection.fallback;
+	let apiKey: string;
+	try {
 		apiKey = await resolveKey(provider);
-	}
-	if (apiKey === undefined) {
-		const label = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
-		return {
-			ok: false,
-			result: searchErrorResult(
-				`Could not resolve ${label} / webSearch.${provider}ApiKey with the configured secret command.`,
-				provider,
-			),
-		};
+	} catch (primaryError) {
+		signal?.throwIfAborted();
+		if (selection.fallback === undefined) {
+			throw primaryError;
+		}
+		try {
+			apiKey = await resolveKey(selection.fallback);
+		} catch {
+			signal?.throwIfAborted();
+			setProvider(provider);
+			throw primaryError;
+		}
+		provider = selection.fallback;
 	}
 	return {
 		ok: true,
@@ -241,12 +249,6 @@ export async function prepareEnvWebSearch(
 		};
 	}
 }
-function isAbortFailure(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.name === "AbortError" || /^abort(?:ed)?\b/iu.test(error.message))
-	);
-}
 interface SearchOutputSpill {
 	readonly structuredResult: ReturnType<typeof buildStructured>;
 	readonly warning: string;
@@ -264,13 +266,8 @@ async function spillSearchOutput(
 	try {
 		const file = await spill(options.env, options.context ?? {}, fullText, "piab-search-");
 		return { structuredResult: buildStructured(sanitized, file), warning: "" };
-	} catch (error) {
-		if (options.context?.abortSignal?.aborted === true) {
-			options.context.abortSignal.throwIfAborted();
-		}
-		if (isAbortFailure(error)) {
-			throw error;
-		}
+	} catch {
+		options.context?.abortSignal?.throwIfAborted();
 		return { structuredResult, warning: " Could not save the full search output." };
 	}
 }

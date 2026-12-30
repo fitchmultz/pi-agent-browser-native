@@ -36,23 +36,27 @@ const loadEsbuild = (url) => import(url);
 /** @param {string} url @returns {Promise<typeof import("typescript/async")>} */
 const loadTypeScript = (url) => import(url);
 
-/** @returns {"npm" | "pnpm" | "bun"} */
-function packageManagerKind() {
+/** @param {string | undefined} execPath
+ * @returns {"npm" | "pnpm" | "bun"}
+ */
+function packageManagerKind(execPath) {
+	if (execPath !== undefined && execPath.length > 0) {
+		const name = basename(execPath).toLowerCase();
+		if (name.includes("pnpm")) {
+			return "pnpm";
+		}
+		if (name.includes("bun")) {
+			return "bun";
+		}
+		if (name.includes("npm")) {
+			return "npm";
+		}
+	}
 	const userAgent = process.env.npm_config_user_agent ?? "";
 	if (userAgent.startsWith("pnpm/")) {
 		return "pnpm";
 	}
 	if (userAgent.startsWith("bun/")) {
-		return "bun";
-	}
-	if (userAgent.startsWith("npm/")) {
-		return "npm";
-	}
-	const name = basename(process.env.npm_execpath ?? "").toLowerCase();
-	if (name.includes("pnpm")) {
-		return "pnpm";
-	}
-	if (name.includes("bun")) {
 		return "bun";
 	}
 	return "npm";
@@ -70,19 +74,47 @@ function installArgs(kind) {
 	}
 }
 
-/** @param {readonly string[]} args @param {string} cwd */
-function runPackageManager(args, cwd) {
-	const manager = process.env.npm_execpath;
+/** @returns {string} */
+function windowsComSpec() {
+	for (const [key, value] of Object.entries(process.env)) {
+		if (key.toUpperCase() === "COMSPEC" && value !== undefined && value.trim().length > 0) {
+			return value.trim();
+		}
+	}
+	return "cmd.exe";
+}
+
+/** @param {string} cwd */
+function runPackageManager(cwd) {
+	const manager = process.env.npm_execpath?.trim();
+	const kind = packageManagerKind(manager);
+	const args = installArgs(kind);
 	if (manager !== undefined && manager.length > 0) {
 		const extension = extname(manager).toLowerCase();
 		if (extension === ".js" || extension === ".cjs" || extension === ".mjs") {
 			execFileSync(process.execPath, [manager, ...args], { cwd, stdio: "inherit" });
-		} else {
-			execFileSync(manager, args, { cwd, stdio: "inherit" });
+			return;
 		}
+		if (process.platform === "win32" && (extension === ".cmd" || extension === ".bat")) {
+			execFileSync(windowsComSpec(), ["/d", "/c", manager, ...args], {
+				cwd,
+				stdio: "inherit",
+				windowsHide: true,
+			});
+			return;
+		}
+		execFileSync(manager, args, { cwd, stdio: "inherit" });
 		return;
 	}
-	execFileSync("npm", args, { cwd, stdio: "inherit" });
+	if (process.platform === "win32" && (kind === "npm" || kind === "pnpm")) {
+		execFileSync(windowsComSpec(), ["/d", "/c", `${kind}.cmd`, ...args], {
+			cwd,
+			stdio: "inherit",
+			windowsHide: true,
+		});
+		return;
+	}
+	execFileSync(kind, args, { cwd, stdio: "inherit" });
 }
 
 /** @param {ResolvedTooling} tooling */
@@ -124,7 +156,7 @@ if (local !== undefined) {
 				2,
 			)}\n`,
 		);
-		runPackageManager(installArgs(packageManagerKind()), prefix);
+		runPackageManager(prefix);
 		const require = createRequire(join(prefix, "package.json"));
 		await runBuild({
 			esbuildUrl: pathToFileURL(require.resolve("esbuild")).href,

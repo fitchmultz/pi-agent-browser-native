@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { writeStringAtomically } from "./atomic-write.js";
 import { browserTiming } from "./browser-timing.js";
 import { getSharedProfilesRoot, resolveNativePath } from "./config.js";
 import { isHostWatcher } from "./process-identity.js";
@@ -12,7 +13,9 @@ const label = (dir: string, pid: number) => `pi-agent-browser-watch:${pid}:${dir
 // JSON emitted by writeSessionMarker is compact and owners is always a numeric array.
 export const HOST_WATCH_SCRIPT = `
 host=$1 profile=$2 session=$3 interval=$4 grace=$5 tabs=$6 needle=$7 node=$8 cli=$9
-trap 'if [ -n "$timer" ]; then kill "$timer" 2>/dev/null; fi; exit 0' TERM
+sleep_pid= reap_pid=
+trap 'if [ -n "$reap_pid" ]; then kill "$reap_pid" 2>/dev/null; fi; exit 0' TERM
+trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null; fi' 0
 set -f
 has_identity() {
   pid=$1
@@ -61,10 +64,14 @@ has_owner() {
         ;;
     esac
     found=1
+    case "$line" in *'"owners":['*) ;; *) continue ;; esac
     owners=\${line#*'"owners":['}
     owners=\${owners%%]*}
+    previous_ifs=$IFS
     IFS=,
-    for pid in $owners; do
+    set -- $owners
+    IFS=$previous_ifs
+    for pid do
       case "$pid" in ''|*[!0-9]*) continue ;; esac
       created=
       case "$line" in
@@ -83,9 +90,9 @@ has_owner() {
 }
 while kill -0 "$host" 2>/dev/null; do
   sleep "$interval" &
-  timer=$!
-  wait "$timer"
-  timer=
+  sleep_pid=$!
+  wait "$sleep_pid"
+  sleep_pid=
   kill -0 "$host" 2>/dev/null || exit 0
   grace=$((grace - 1))
   if has_owner; then
@@ -94,7 +101,12 @@ while kill -0 "$host" 2>/dev/null; do
     # Only the CLI can verify the host identity, holds and leases under lock.
     [ "$grace" -gt 0 ] || exit 0
   elif [ "$found" = 1 ] || [ "$grace" -le 0 ]; then
-    if PI_AGENT_BROWSER_WATCH_PID=$$ "$node" "$cli" _reap-host "$profile" "$session"; then exit 0; fi
+    PI_AGENT_BROWSER_WATCH_PID=$$ "$node" "$cli" _reap-host "$profile" "$session" &
+    reap_pid=$!
+    wait "$reap_pid"
+    status=$?
+    reap_pid=
+    [ "$status" -ne 0 ] || exit 0
     grace=$5
   fi
 done
@@ -149,6 +161,30 @@ function watchCli(): string | undefined {
 	return existsSync(cli) && existsSync(join(root, "dist", "cli", "config.js")) ? cli : undefined;
 }
 
+export function hostWatchShell(
+	platform: NodeJS.Platform,
+	env: NodeJS.ProcessEnv,
+	isExecutable: (path: string) => boolean = canExecute,
+): string {
+	if (platform !== "android") {
+		return "/bin/sh";
+	}
+	const candidates = ["/system/bin/sh", "/bin/sh"];
+	if (env.PREFIX !== undefined && env.PREFIX.length > 0) {
+		candidates.unshift(join(env.PREFIX, "bin", "sh"));
+	}
+	return candidates.find(isExecutable) ?? "sh";
+}
+
+function canExecute(path: string): boolean {
+	try {
+		accessSync(path, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export function startHostWatch(
 	options: {
 		readonly profileDir: string;
@@ -187,7 +223,7 @@ export function startHostWatch(
 
 	const profiles = getSharedProfilesRoot(env);
 	const child = spawn(
-		"/bin/sh",
+		hostWatchShell(process.platform, env),
 		[
 			"-c",
 			HOST_WATCH_SCRIPT,
@@ -218,7 +254,15 @@ export function startHostWatch(
 	});
 	child.unref();
 	if (child.pid !== undefined) {
-		writeFileSync(watchFile(profileDir), String(child.pid), { mode: 0o600 });
+		try {
+			writeStringAtomically(watchFile(profileDir), String(child.pid));
+		} catch {
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// The watcher may already have exited. Browser startup can still proceed.
+			}
+		}
 	}
 }
 
@@ -233,7 +277,14 @@ export function watcherPid(profileDir: string): number | undefined {
 
 export async function stopHostWatch(profileDir: string, hostPid: number): Promise<void> {
 	const pid = watcherPid(profileDir);
-	if (pid !== undefined && (await isHostWatcher(pid, label(profileDir, hostPid)))) {
+	// When the watcher's own CLI is stopping the host, let it finish and return normally.
+	const childOfWatcher =
+		pid === process.ppid && process.env.PI_AGENT_BROWSER_WATCH_PID === String(pid);
+	if (
+		pid !== undefined &&
+		!childOfWatcher &&
+		(await isHostWatcher(pid, label(profileDir, hostPid)))
+	) {
 		try {
 			process.kill(pid, "SIGTERM");
 		} catch {

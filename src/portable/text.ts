@@ -72,7 +72,7 @@ export function truncateHead(
 /** Slice a string to at most `maxBytes` UTF-8 bytes without splitting a code point. */
 export function sliceUtf8Head(text: string, maxBytes: number): string {
 	const limit = Math.max(0, Math.floor(maxBytes));
-	if (limit === 0 || text.length === 0) {
+	if (!(limit > 0) || text.length === 0) {
 		return "";
 	}
 	if (Buffer.byteLength(text, "utf8") <= limit) {
@@ -98,12 +98,12 @@ export function sliceUtf8Head(text: string, maxBytes: number): string {
 	}
 	return text.slice(0, end);
 }
-export function stripTerminalSequences(text: string): string {
+function stripTerminalSequences(text: string): string {
 	return stripVTControlCharacters(
 		text.replace(/(?:\x1b[PX^_\]]|[\x90\x98\x9d-\x9f])[\s\S]*?(?:\x07|\x1b\\|\x9c|$)/gu, ""),
 	);
 }
-export function replaceControlCharacters(text: string): string {
+function replaceControlCharacters(text: string): string {
 	return text.replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
 }
 const BIDI_OVERRIDE_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;

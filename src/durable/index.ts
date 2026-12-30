@@ -88,14 +88,20 @@ export function createAgentBrowserStateDoc<T extends DurableStateDocHandle>(
 		checkpointWhen: () => true,
 	});
 }
+function utf16Prefix(value: string, end: number): string {
+	const before = value.charCodeAt(end - 1);
+	const after = value.charCodeAt(end);
+	const splitsPair = before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+	return value.slice(0, splitsPair ? end - 1 : end);
+}
 function compact(value: string, max: number): string {
 	if (max < 2) {
 		return "";
 	}
 	const safe = redactText(value);
-	let prefix = safe.slice(0, max);
+	let prefix = utf16Prefix(safe, max);
 	while (JSON.stringify(prefix).length > max) {
-		prefix = prefix.slice(0, Math.floor(prefix.length * 0.8));
+		prefix = utf16Prefix(prefix, Math.floor(prefix.length * 0.8));
 	}
 	return prefix;
 }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
@@ -8,19 +8,17 @@ import {
 	mergeWebSearchLayer,
 	parseMode,
 	type BrowserConfig,
-	type DefaultProfileConfig,
 	type ResolvedConfig as PortableResolvedConfig,
 	type WebSearchConfig,
 } from "../../../src/portable/config-shared.js";
+import { nonEmptyString } from "../../../src/portable/config-sources.js";
 import { isRecord } from "../../../src/portable/schemas.js";
-import { hasText } from "../../../src/portable/text.js";
 
 export type {
 	BrowserConfig,
 	DefaultProfileConfig,
 	WebSearchConfig,
 } from "../../../src/portable/config-shared.js";
-export type BrowserProfileConfig = DefaultProfileConfig;
 export { sanitizeProfileName } from "../../../src/portable/config-shared.js";
 
 export interface ConfigLayerError {
@@ -249,42 +247,55 @@ export function resolveNativePath(targetPath: string, cwd: string): string {
 	return `${parent}${parent.endsWith(sep) ? "" : sep}${targetPath.slice(root.length)}`;
 }
 
-export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-	if (hasText(env.PI_AGENT_BROWSER_GLOBAL_CONFIG)) {
-		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_GLOBAL_CONFIG));
+function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+	return nonEmptyString(env.HOME) ?? nonEmptyString(env.USERPROFILE) ?? homedir();
+}
+
+function isMissingFileError(error: unknown): boolean {
+	if (!(error instanceof Error) || !("code" in error)) {
+		return false;
 	}
-	return join(homedir(), ".pi", "config", "pi-agent-browser-native", "config.json");
+	return error.code === "ENOENT" || error.code === "ENOTDIR";
+}
+
+export function getGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	const override = nonEmptyString(env.PI_AGENT_BROWSER_GLOBAL_CONFIG);
+	if (override !== undefined) {
+		return resolvePathSafe(expandHome(override, env));
+	}
+	return join(resolveHomeDir(env), ".pi", "config", "pi-agent-browser-native", "config.json");
 }
 
 export function getProjectConfigPath(cwd: string): string {
 	return join(resolvePathSafe(cwd), ".pi", "config", "pi-agent-browser-native", "config.json");
 }
 
-export function expandHome(input: string): string {
+export function expandHome(input: string, env: NodeJS.ProcessEnv = process.env): string {
 	if (input === "~") {
-		return homedir();
+		return resolveHomeDir(env);
 	}
-	if (input.startsWith("~/")) {
-		return join(homedir(), input.slice(2));
+	if (input.startsWith("~/") || input.startsWith("~\\")) {
+		return join(resolveHomeDir(env), input.slice(2));
 	}
 	return input;
 }
 
 export function getSharedProfilesRoot(env: NodeJS.ProcessEnv = process.env): string {
-	if (hasText(env.PI_AGENT_BROWSER_PROFILE_ROOT)) {
-		return resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_PROFILE_ROOT));
+	const override = nonEmptyString(env.PI_AGENT_BROWSER_PROFILE_ROOT);
+	if (override !== undefined) {
+		return resolvePathSafe(expandHome(override, env));
 	}
-	return join(homedir(), ".pi", "agent-browser");
+	return join(resolveHomeDir(env), ".pi", "agent-browser");
 }
 
 function readLayer(filePath: string): ReadLayerResult {
-	if (!existsSync(filePath)) {
-		return { ok: true, layer: undefined };
-	}
 	let raw: string;
 	try {
 		raw = readFileSync(filePath, "utf8");
 	} catch (error) {
+		if (isMissingFileError(error)) {
+			return { ok: true, layer: undefined };
+		}
 		return {
 			ok: false,
 			error: `cannot read (${error instanceof Error ? error.message : String(error)})`,
@@ -314,8 +325,12 @@ function collectConfigPaths(options: LoadConfigOptions, env: NodeJS.ProcessEnv):
 			candidatePaths.push(projectPath);
 		}
 	}
-	if (hasText(env.PI_AGENT_BROWSER_CONFIG)) {
-		candidatePaths.push(resolvePathSafe(expandHome(env.PI_AGENT_BROWSER_CONFIG)));
+	const explicitOverride = nonEmptyString(env.PI_AGENT_BROWSER_CONFIG);
+	if (explicitOverride !== undefined) {
+		const explicitPath = resolvePathSafe(expandHome(explicitOverride, env));
+		if (explicitPath !== candidatePaths.at(-1)) {
+			candidatePaths.push(explicitPath);
+		}
 	}
 	return candidatePaths;
 }
@@ -371,10 +386,16 @@ export function createStartupConfigLoader(env: NodeJS.ProcessEnv) {
 		let stat;
 		try {
 			stat = statSync(filePath, { bigint: true, throwIfNoEntry: false });
-		} catch {
-			return { ok: true, layer: undefined };
+		} catch (error) {
+			if (isMissingFileError(error)) {
+				return { ok: true, layer: undefined };
+			}
+			return {
+				ok: false,
+				error: `cannot read (${error instanceof Error ? error.message : String(error)})`,
+			};
 		}
-		if (!stat) {
+		if (stat === undefined) {
 			return { ok: true, layer: undefined };
 		}
 		const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;

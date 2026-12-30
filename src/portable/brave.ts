@@ -5,6 +5,7 @@ import {
 	formatSearchHttpError,
 	isSearchList,
 	isSearchText,
+	normalizeSearchTimeoutMs,
 	readSearchHttpErrorCode,
 	type FreshnessWindow,
 	type SafeSearchLevel,
@@ -215,6 +216,35 @@ export function resetBraveRateLimiter(): void {
 	braveQueue = Promise.resolve();
 }
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+	quot: '"',
+	apos: "'",
+	lt: "<",
+	gt: ">",
+	amp: "&",
+};
+
+function decodeHtmlEntity(
+	match: string,
+	hex: string | undefined,
+	dec: string | undefined,
+	named: string | undefined,
+): string {
+	if (named !== undefined) {
+		return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? match;
+	}
+	const code = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec ?? "", 10);
+	if (
+		!Number.isFinite(code) ||
+		code <= 0 ||
+		code > 0x10_ffff ||
+		(code >= 0xd800 && code <= 0xdfff)
+	) {
+		return match;
+	}
+	return String.fromCodePoint(code);
+}
+
 /**
  * Decode standard HTML-escaped characters returned by Brave Search API `description` / `extra_snippets`
  * even when `text_decorations=false` (live Brave responses return UTF-8 punctuation like `—`/`…` directly
@@ -223,28 +253,13 @@ export function resetBraveRateLimiter(): void {
  */
 function decodeBraveHtmlEntities(raw: string): string {
 	return raw
-		.replace(/&#x([0-9a-f]+);/giu, (_, hex: string) => {
-			const code = Number.parseInt(hex, 16);
-			return Number.isFinite(code) && code > 0 && code <= 0x10_ffff
-				? String.fromCodePoint(code)
-				: _;
-		})
-		.replace(/&#([0-9]+);/gu, (_, dec: string) => {
-			const code = Number.parseInt(dec, 10);
-			return Number.isFinite(code) && code > 0 && code <= 0x10_ffff
-				? String.fromCodePoint(code)
-				: _;
-		})
-		.replace(/&quot;/giu, '"')
-		.replace(/&apos;/giu, "'")
-		.replace(/&lt;/giu, "<")
-		.replace(/&gt;/giu, ">")
-		.replace(/&amp;/giu, "&")
+		.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|(quot|apos|lt|gt|amp));/giu, decodeHtmlEntity)
 		.trim();
 }
 
 function buildBraveSearchUrl(req: BraveSearchRequest): URL {
-	const clampedCount = Math.min(Math.max(1, req.count), BRAVE_MAX_RESULTS);
+	const safeCount = Number.isFinite(req.count) ? Math.floor(req.count) : 1;
+	const clampedCount = Math.min(Math.max(1, safeCount), BRAVE_MAX_RESULTS);
 	const url = new URL(req.endpoint ?? DEFAULT_BRAVE_ENDPOINT);
 	url.searchParams.set("q", req.query);
 	url.searchParams.set("count", String(clampedCount));
@@ -293,7 +308,11 @@ async function fetchBraveJson(
 	timeoutMs: number,
 	callerSignal?: AbortSignal,
 ): Promise<unknown> {
-	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	if (isAborted(callerSignal)) {
+		throw createBraveAbortError(callerSignal?.reason);
+	}
+	const effectiveTimeoutMs = normalizeSearchTimeoutMs(timeoutMs, DEFAULT_BRAVE_TIMEOUT_MS);
+	const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
 	const combinedSignal = callerSignal
 		? AbortSignal.any([callerSignal, timeoutSignal])
 		: timeoutSignal;
@@ -314,13 +333,22 @@ async function fetchBraveJson(
 			error,
 			callerSignal,
 			timeoutSignal,
-			timeoutMs,
+			effectiveTimeoutMs,
 			"Brave search network request failed.",
 		);
 	}
 
 	if (!response.ok) {
 		const code = await readSearchHttpErrorCode(response);
+		if (isAborted(callerSignal) || timeoutSignal.aborted) {
+			throw wrapBraveRequestError(
+				isAborted(callerSignal) ? callerSignal?.reason : timeoutSignal.reason,
+				callerSignal,
+				timeoutSignal,
+				effectiveTimeoutMs,
+				formatSearchHttpError("Brave", response.status, code),
+			);
+		}
 		throw new Error(formatSearchHttpError("Brave", response.status, code));
 	}
 
@@ -331,7 +359,7 @@ async function fetchBraveJson(
 			error,
 			callerSignal,
 			timeoutSignal,
-			timeoutMs,
+			effectiveTimeoutMs,
 			"Brave search returned invalid JSON.",
 		);
 	}
@@ -384,12 +412,14 @@ function parseBraveResultItem(item: unknown): WebSearchResultItem | undefined {
 }
 
 export async function searchBrave(req: BraveSearchRequest): Promise<WebSearchResponse> {
-	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS, req.signal);
 	const url = buildBraveSearchUrl(req);
-	const timeoutMs = req.timeoutMs ?? DEFAULT_BRAVE_TIMEOUT_MS;
+	const timeoutMs = normalizeSearchTimeoutMs(req.timeoutMs, DEFAULT_BRAVE_TIMEOUT_MS);
+	await scheduleBraveSlot(req.rateLimitMs ?? DEFAULT_BRAVE_MIN_GAP_MS, req.signal);
 	const raw = await fetchBraveJson(req.fetcher, url, req.apiKey, timeoutMs, req.signal);
 	if (
 		!isRecord(raw) ||
+		raw.type === "ErrorResponse" ||
+		Object.hasOwn(raw, "error") ||
 		(raw.web !== undefined && raw.web !== null && !isRecord(raw.web)) ||
 		!isSearchList(raw.web?.results)
 	) {

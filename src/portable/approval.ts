@@ -9,6 +9,7 @@ import {
 	classifyTabAction,
 	readApproval,
 	readResponseData,
+	resolveBatchCommand,
 	type Approval,
 	type TabSyncAction,
 } from "./tab-sync.js";
@@ -40,21 +41,31 @@ interface Guidance {
 
 export type PresentedApproval = Approval & Guidance;
 
+const UNSAFE_FLAG_VALUE = /[\s"'`\\$|&;<>()*?[\]{}~!#\u0000-\u001f\u007f]/u;
+
 function formatFlagValue(value: string): string {
-	return /[\s"'`\\]/u.test(value) ? JSON.stringify(value) : value;
+	return value.length === 0 || UNSAFE_FLAG_VALUE.test(value)
+		? `'${value.replaceAll("'", "'\\''")}'`
+		: value;
+}
+
+function pushFlagToken(tokens: string[], flag: string, value: string | undefined): void {
+	if (value === undefined) {
+		return;
+	}
+	const formatted = formatFlagValue(value);
+	if (value.startsWith("-")) {
+		tokens.push(`${flag}=${formatted}`);
+	} else {
+		tokens.push(flag, formatted);
+	}
 }
 
 function approvalCommandPrefix(options?: ApprovalGuidanceOptions): string {
 	const tokens: string[] = [];
-	if (options?.configArg !== undefined) {
-		tokens.push("--config", formatFlagValue(options.configArg));
-	}
-	if (options?.namespaceArg !== undefined) {
-		tokens.push("--namespace", formatFlagValue(options.namespaceArg));
-	}
-	if (options?.sessionArg !== undefined) {
-		tokens.push("--session", formatFlagValue(options.sessionArg));
-	}
+	pushFlagToken(tokens, "--config", options?.configArg);
+	pushFlagToken(tokens, "--namespace", options?.namespaceArg);
+	pushFlagToken(tokens, "--session", options?.sessionArg);
 	return tokens.length === 0 ? "" : `${tokens.join(" ")} `;
 }
 
@@ -99,8 +110,20 @@ interface Slot {
 	readonly step?: Record<string, unknown>;
 }
 
+function confirmedApprovalRecord(value: unknown): Record<string, unknown> | undefined {
+	const payload = readResponseData(value) ?? value;
+	if (!isRecord(payload) || payload.confirmed !== true) {
+		return undefined;
+	}
+	return readResponseData(payload.result);
+}
+
 /** Inspect only native response boundaries, never arbitrary eval or page data. */
-function approvalSlots(data: unknown, command: string | undefined): Slot[] {
+function approvalSlots(
+	data: unknown,
+	command: string | undefined,
+	batchCommands?: readonly ParsedArgv[],
+): Slot[] {
 	const slots: Slot[] = [];
 	function add(record: unknown, step?: Record<string, unknown>): void {
 		if (isRecord(record) && record.confirmation_required === true) {
@@ -108,20 +131,21 @@ function approvalSlots(data: unknown, command: string | undefined): Slot[] {
 		}
 	}
 	add(data);
-	if (command === "confirm" && isRecord(data)) {
-		add(readResponseData(data.result));
+	if (command === "confirm") {
+		add(confirmedApprovalRecord(data));
 	}
 	if (command === "batch") {
 		for (const step of batchResults(data) ?? []) {
 			if (!isRecord(step) || step.success !== true) {
 				continue;
 			}
+			const stepCommand = resolveBatchCommand(step, batchCommands)?.command;
 			add(step, step);
 			add(step.result, step);
 			add(step.data, step);
-			add(readResponseData(step.result), step);
-			if (isRecord(step.result) && step.result.confirmed === true) {
-				add(readResponseData(step.result.result), step);
+			if (stepCommand !== "eval") {
+				add(readResponseData(step.result), step);
+				add(confirmedApprovalRecord(step.result), step);
 			}
 		}
 	}
@@ -137,7 +161,11 @@ export function approvalFromResult(
 	const command = parsed?.command ?? (Array.isArray(response) ? "batch" : undefined);
 	const data =
 		command === "batch" && isRecord(response) ? response.data : readResponseData(response);
-	const slot = approvalSlots(Array.isArray(response) ? response : data, command).at(-1);
+	const slot = approvalSlots(
+		Array.isArray(response) ? response : data,
+		command,
+		parsed?.batchCommands,
+	).at(-1);
 	if (slot === undefined) {
 		return undefined;
 	}
@@ -175,7 +203,7 @@ export function presentApprovals(
 	parsed: ParsedArgv,
 	options?: ApprovalGuidanceOptions,
 ): PresentedApproval | undefined {
-	const slots = approvalSlots(data, parsed.command);
+	const slots = approvalSlots(data, parsed.command, parsed.batchCommands);
 	const active = slots.pop()?.record;
 	const approval = readApproval(active);
 	if (active === undefined || approval === undefined) {
@@ -184,6 +212,7 @@ export function presentApprovals(
 	for (const { record } of slots) {
 		delete record.confirm;
 		delete record.deny;
+		delete record.previousCommandSummary;
 		record.superseded = true;
 		record.message = "Superseded by a later batch approval; this command did not run.";
 	}

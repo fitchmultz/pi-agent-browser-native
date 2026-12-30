@@ -98,6 +98,111 @@ for (const { scenario, cancel, spill } of [
 }
 
 await it(
+	"escalates timeoutMs to SIGKILL when a CLI ignores SIGTERM and skips renderOverflow on timeout or abort",
+	{ skip: process.platform === "win32" },
+	async () => {
+		using dir = mkdtempDisposableSync(join(tmpdir(), "piab-timeout-"));
+		const env = { ...process.env, PI_AGENT_BROWSER_BIN: process.execPath };
+		let overflowCalls = 0;
+		const script = `
+			const fs = require("node:fs");
+			process.on("SIGTERM", () => {});
+			process.stdout.write(Buffer.alloc(300 * 1024, "a"));
+			fs.writeFileSync("pid", String(process.pid));
+			fs.renameSync("pid", "ready");
+			setTimeout(() => process.exit(0), 10_000);
+		`;
+		const result = await runAgentBrowser({
+			args: ["-e", script],
+			cwd: dir.path,
+			env,
+			timeoutMs: 180,
+			renderOverflow: () => {
+				overflowCalls++;
+				return;
+			},
+		});
+		assert.equal(result.timedOut, true);
+		assert.equal(result.aborted, false);
+		assert.equal(result.exitCode, 124);
+		assert.equal(overflowCalls, 0, "timed-out output must skip renderOverflow");
+		const ready = join(dir.path, "ready");
+		if (existsSync(ready)) {
+			const pid = Number(readFileSync(ready, "utf8"));
+			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+		}
+
+		// Aborted output that spilled must also skip renderOverflow.
+		const controller = new AbortController();
+		const abortScript = `
+			const fs = require("node:fs");
+			process.stdout.write(Buffer.alloc(300 * 1024, "b"));
+			fs.writeFileSync("ready-abort", "1");
+			setTimeout(() => process.exit(0), 10_000);
+		`;
+		const pending = runAgentBrowser({
+			args: ["-e", abortScript],
+			cwd: dir.path,
+			env,
+			signal: controller.signal,
+			renderOverflow: () => {
+				overflowCalls++;
+				return;
+			},
+		});
+		const readyAbort = join(dir.path, "ready-abort");
+		const deadline = AbortSignal.timeout(5_000);
+		while (!existsSync(readyAbort)) {
+			await sleep(10, undefined, { signal: deadline });
+		}
+		controller.abort();
+		const aborted = await pending;
+		assert.equal(aborted.aborted, true);
+		assert.equal(aborted.exitCode, 130);
+		assert.equal(overflowCalls, 0, "aborted output must skip renderOverflow");
+	},
+);
+
+await it("returns clean RunProcessResult for synchronous spawn errors and invalid timeoutMs while preserving timeoutMs: 0", async () => {
+	const env = { ...process.env, PI_AGENT_BROWSER_BIN: process.execPath };
+	const nulResult = await runAgentBrowser({
+		args: ["-e", "process.exit(0)", "bad\0arg"],
+		cwd: process.cwd(),
+		env,
+	});
+	assert.equal(nulResult.exitCode, 1);
+	assert.equal(nulResult.timedOut, false);
+	assert.equal(nulResult.aborted, false);
+	assert.ok((nulResult.spawnError ?? "").length > 0);
+
+	for (const badTimeout of [
+		-1,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		2_147_483_648,
+		4_294_967_296,
+	]) {
+		const res = await runAgentBrowser({
+			args: ["-e", "process.exit(0)"],
+			cwd: process.cwd(),
+			env,
+			timeoutMs: badTimeout,
+		});
+		assert.equal(res.exitCode, 1, `timeoutMs=${String(badTimeout)}`);
+		assert.match(res.spawnError ?? "", /Invalid timeoutMs/u);
+	}
+
+	const noWatchdog = await runAgentBrowser({
+		args: ["-e", "process.stdout.write('ok')"],
+		cwd: process.cwd(),
+		env,
+		timeoutMs: 0,
+	});
+	assert.equal(noWatchdog.exitCode, 0);
+	assert.equal(noWatchdog.stdout, "ok");
+});
+
+await it(
 	"fails closed with no absolute agent-browser executable on Windows",
 	{
 		skip: process.platform !== "win32",
