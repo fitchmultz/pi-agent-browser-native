@@ -206,14 +206,7 @@ interface BranchSessionManager {
 }
 
 function readDeferredBranch(sessionManager: BranchSessionManager | undefined): readonly unknown[] {
-	if (sessionManager?.getBranch === undefined) {
-		return [];
-	}
-	try {
-		return sessionManager.getBranch(undefined, { images: "defer" });
-	} catch {
-		return sessionManager.getBranch();
-	}
+	return sessionManager?.getBranch?.(undefined, { images: "defer" }) ?? [];
 }
 
 interface ShutdownTabScan {
@@ -283,6 +276,25 @@ function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
+function createShutdownBudget(budgetMs: number): {
+	readonly controller: AbortController;
+	readonly isAborted: () => boolean;
+	readonly clear: () => void;
+} {
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		controller.abort(
+			new Error(`Timed out after ${budgetMs}ms waiting for browser session shutdown.`),
+		);
+	}, budgetMs);
+	timer.unref();
+	return {
+		controller,
+		isAborted: () => controller.signal.aborted,
+		clear: () => clearTimeout(timer),
+	};
+}
+
 async function runSessionShutdown(options: {
 	readonly event: SessionShutdownEvent;
 	readonly ctx: ExtensionContext;
@@ -297,22 +309,15 @@ async function runSessionShutdown(options: {
 }): Promise<void> {
 	const { event, ctx, runtime, env, release, ownerPid, sessionId, root, rootSessionName } = options;
 	const timeoutMs = browserTiming.shutdownTimeoutMs;
-	const controller = new AbortController();
-	const isAborted = (): boolean => controller.signal.aborted;
-	const timer = setTimeout(() => {
-		controller.abort(
-			new Error(`Timed out after ${timeoutMs}ms waiting for browser session shutdown.`),
-		);
-	}, timeoutMs);
-	timer.unref();
+	const primary = createShutdownBudget(timeoutMs);
 	try {
 		// An intentional exit retires rollback even when the replacement never became ready.
-		if (!release && !(await managedHostReady(ctx, controller.signal))) {
+		if (!release && !(await managedHostReady(ctx, primary.controller.signal))) {
 			return;
 		}
 		const [{ initRuntime, shutdownManaged, keepsRootAttachment }, { closeSharedAttachedSession }] =
 			await Promise.all([import("./lib/managed-sessions.js"), import("./lib/shared-browser.js")]);
-		if (isAborted()) {
+		if (primary.isAborted()) {
 			return;
 		}
 		const safeCwd = resolveWorkingDirectory(ctx.cwd);
@@ -327,36 +332,42 @@ async function runSessionShutdown(options: {
 			sessionId,
 			root,
 			event,
-			signal: controller.signal,
+			signal: primary.controller.signal,
 			...markerOption,
 		});
 		for (const message of failures) {
 			notifyShutdownWarning(ctx, message);
 		}
-		if (isAborted()) {
-			return;
+		// Never let an exhausted managed phase skip healthy shared lease handoffs or releases.
+		const sharedBudget = primary.isAborted()
+			? createShutdownBudget(Math.min(1_000, timeoutMs))
+			: undefined;
+		const shared = sharedBudget ?? primary;
+		try {
+			const result = await closeSharedAttachedSession({
+				instanceId: managed.instance,
+				handoff: keepsRootAttachment(event),
+				sessionName: rootSessionName,
+				sessionId,
+				cwd: safeCwd,
+				ownerPid,
+				env,
+				signal: shared.controller.signal,
+				...markerOption,
+			});
+			if (!result.closed) {
+				notifyShutdownWarning(ctx, result.stderr.length > 0 ? result.stderr : result.stdout);
+			}
+		} catch (error) {
+			if (!shared.isAborted()) {
+				throw error;
+			}
+			notifyShutdownWarning(ctx, error instanceof Error ? error.message : String(error));
+		} finally {
+			sharedBudget?.clear();
 		}
-		const result = await closeSharedAttachedSession({
-			instanceId: managed.instance,
-			handoff: keepsRootAttachment(event),
-			sessionName: rootSessionName,
-			sessionId,
-			cwd: safeCwd,
-			ownerPid,
-			env,
-			signal: controller.signal,
-			...markerOption,
-		});
-		if (!result.closed) {
-			notifyShutdownWarning(ctx, result.stderr.length > 0 ? result.stderr : result.stdout);
-		}
-	} catch (error) {
-		if (!isAborted()) {
-			throw error;
-		}
-		notifyShutdownWarning(ctx, error instanceof Error ? error.message : String(error));
 	} finally {
-		clearTimeout(timer);
+		primary.clear();
 	}
 }
 

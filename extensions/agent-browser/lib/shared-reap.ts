@@ -2,13 +2,14 @@ import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:f
 import { basename, join } from "node:path";
 import {
 	type BrowserEndpoint,
+	cdpProbeSignal,
 	parseBrowserEndpoint,
 	readBrowserEndpoint,
 	readBrowserEndpointFile,
 	verifyBrowserEndpoint,
 	isCdpConnectionRefused,
 } from "./browser-cdp.js";
-import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
+import { DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 import { getSharedProfilesRoot } from "./config.js";
 import {
 	authMarkerPath,
@@ -90,15 +91,16 @@ export async function probeProfileEndpoint(
 	if (recorded === null || (recorded !== undefined && !sameEndpoint(recorded, endpoint))) {
 		return { kind: "mismatch" };
 	}
-	const kind = await verifyBrowserEndpoint(endpoint);
+	const kind = await verifyBrowserEndpoint(endpoint, options.signal);
 	options.signal?.throwIfAborted();
 	return kind === "match" ? { kind, endpoint } : { kind };
 }
 
 export async function verifiedProfileEndpoint(
 	profileDir: string,
+	signal?: AbortSignal,
 ): Promise<BrowserEndpoint | undefined> {
-	const result = await probeProfileEndpoint(profileDir);
+	const result = await probeProfileEndpoint(profileDir, signal !== undefined ? { signal } : {});
 	return result.kind === "match" ? result.endpoint : undefined;
 }
 
@@ -110,24 +112,24 @@ export async function verifiedProfileEndpoint(
 async function closeTargetViaCdp(
 	port: number,
 	targetId: string,
+	signal?: AbortSignal,
 ): Promise<"closed" | "not-found" | "host-down" | "failed"> {
+	signal?.throwIfAborted();
 	try {
 		const response = await fetch(
 			`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`,
-			{
-				method: "PUT",
-				signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
-			},
+			{ method: "PUT", signal: cdpProbeSignal(signal) },
 		);
 		await response.body?.cancel();
 		if (response.ok) {
 			return "closed";
 		}
-		if (response.status === 404 || !(await hasTarget(port, targetId))) {
+		if (response.status === 404 || !(await hasTarget(port, targetId, signal))) {
 			return "not-found";
 		}
 		return "failed";
 	} catch (error) {
+		signal?.throwIfAborted();
 		return isCdpConnectionRefused(error) ? "host-down" : "failed";
 	}
 }
@@ -203,20 +205,29 @@ export function closeUnsharedTargets<T>(
 	record: AttachedSessionRecord,
 	path: string,
 	env: NodeJS.ProcessEnv,
-	close: (targets: AttachedSessionRecord) => Promise<T>,
+	close: (targets: AttachedSessionRecord, signal?: AbortSignal) => Promise<T>,
 	signal?: AbortSignal,
 ): Promise<T> {
+	signal?.throwIfAborted();
 	if (getOwnedTargets(record).length === 0) {
-		return close(record);
+		return close(record, signal);
 	}
 	return withTabProfileLock(
 		record.profileDir,
-		async () => close(await unsharedTargets(record, path, env)),
+		async () => {
+			const targets = await unsharedTargets(record, path, env);
+			signal?.throwIfAborted();
+			return close(targets, signal);
+		},
 		signal,
 	);
 }
 
-export async function closeRecordedTarget(record: AttachedSessionRecord): Promise<CloseResult> {
+export async function closeRecordedTarget(
+	record: AttachedSessionRecord,
+	signal?: AbortSignal,
+): Promise<CloseResult> {
+	signal?.throwIfAborted();
 	const ownedTargets = getOwnedTargets(record);
 	if (ownedTargets.length === 0) {
 		return CLOSED;
@@ -225,7 +236,7 @@ export async function closeRecordedTarget(record: AttachedSessionRecord): Promis
 	if (endpoint === undefined) {
 		return CLOSED;
 	}
-	const verification = await verifyBrowserEndpoint(endpoint);
+	const verification = await verifyBrowserEndpoint(endpoint, signal);
 	if (verification === "mismatch") {
 		return CLOSED;
 	}
@@ -238,7 +249,7 @@ export async function closeRecordedTarget(record: AttachedSessionRecord): Promis
 	}
 	const failed: string[] = [];
 	for (const targetId of ownedTargets) {
-		const status = await closeTargetViaCdp(record.port, targetId);
+		const status = await closeTargetViaCdp(record.port, targetId, signal);
 		if (status === "host-down") {
 			return CLOSED;
 		}
@@ -262,8 +273,12 @@ const REAP_CALLBACKS = {
 	disconnectDaemon,
 };
 
-export async function hasTarget(port: number, targetId: string): Promise<boolean> {
-	const pages = await listPageTargets(port);
+export async function hasTarget(
+	port: number,
+	targetId: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const pages = await listPageTargets(port, signal);
 	return pages.some((target) => target.id === targetId);
 }
 
@@ -272,9 +287,12 @@ export interface PageTargetInfo {
 	readonly url?: string;
 }
 
-export async function listPageTargets(port: number): Promise<PageTargetInfo[]> {
+export async function listPageTargets(
+	port: number,
+	signal?: AbortSignal,
+): Promise<PageTargetInfo[]> {
 	const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-		signal: AbortSignal.timeout(browserTiming.cdpProbeMs),
+		signal: cdpProbeSignal(signal),
 	});
 	if (!res.ok) {
 		throw new Error(`Cannot list shared browser targets: HTTP ${res.status}`);
@@ -464,6 +482,7 @@ export function holdsHost(
 export interface ReapCallbacks {
 	readonly closeRecordedTarget: (
 		record: AttachedSessionRecord,
+		signal?: AbortSignal,
 	) => Promise<{ readonly closed: boolean }>;
 	readonly inspectActiveDaemonPid: typeof inspectActiveDaemonPid;
 	readonly disconnectDaemon: (
@@ -831,13 +850,18 @@ async function stopUnusedHostLocked(options: {
 	readonly candidate: StopHostCandidate;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
 }): Promise<boolean> {
-	const { candidate, cwd, env } = options;
+	const { candidate, cwd, env, signal } = options;
+	signal?.throwIfAborted();
 	const { profileDir, hostSession, expectedEndpoints } = candidate;
 	if (await hasHeadedOrDebugHold(profileDir, env)) {
 		return false;
 	}
-	const probe = await probeProfileEndpoint(profileDir);
+	const probe = await probeProfileEndpoint(profileDir, {
+		env,
+		...(signal !== undefined ? { signal } : {}),
+	});
 	if (probe.kind === "inconclusive") {
 		return false;
 	}
@@ -848,7 +872,13 @@ async function stopUnusedHostLocked(options: {
 	if ((await countLiveOwnersReadOnlyAsync(env, profileDir, liveEndpoint)) > 0) {
 		return false;
 	}
-	await stopSharedHostLocked({ profileDir, hostSession, cwd, env });
+	await stopSharedHostLocked({
+		profileDir,
+		hostSession,
+		cwd,
+		env,
+		...(signal !== undefined ? { signal } : {}),
+	});
 	return true;
 }
 
@@ -864,19 +894,25 @@ async function tryStopCandidateHost(options: {
 		return false;
 	}
 	const { profileDir, expectedEndpoints } = candidate;
-	const endpoint = await verifiedProfileEndpoint(profileDir);
-	if (
-		!matchesExpectedHost(profileDir, endpoint, expectedEndpoints) ||
-		hasUnreapedHostOwner(reap, profileDir, endpoint) ||
-		(await countLiveOwnersReadOnlyAsync(env, profileDir, endpoint)) > 0 ||
-		(await hasHeadedOrDebugHold(profileDir, env))
-	) {
-		return false;
-	}
 	try {
+		const endpoint = await verifiedProfileEndpoint(profileDir, signal);
+		if (
+			!matchesExpectedHost(profileDir, endpoint, expectedEndpoints) ||
+			hasUnreapedHostOwner(reap, profileDir, endpoint) ||
+			(await countLiveOwnersReadOnlyAsync(env, profileDir, endpoint)) > 0 ||
+			(await hasHeadedOrDebugHold(profileDir, env))
+		) {
+			return false;
+		}
 		return await withProfileLock(
 			`${profileDir}.lock`,
-			() => stopUnusedHostLocked({ candidate, cwd, env }),
+			() =>
+				stopUnusedHostLocked({
+					candidate,
+					cwd,
+					env,
+					...(signal !== undefined ? { signal } : {}),
+				}),
 			signal,
 		);
 	} catch {

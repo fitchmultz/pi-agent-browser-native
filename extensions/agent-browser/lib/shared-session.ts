@@ -293,6 +293,25 @@ export function ownership(
 	};
 }
 
+const retiredSharedHandoffs = new Set<string>();
+
+export function markRetiredSharedHandoff(instanceId: string): void {
+	if (retiredSharedHandoffs.size >= 1024) {
+		const oldest = retiredSharedHandoffs.values().next().value;
+		if (oldest !== undefined) {
+			retiredSharedHandoffs.delete(oldest);
+		}
+	}
+	retiredSharedHandoffs.add(instanceId);
+}
+
+function isClaimHandoff(claim: SharedClaim): boolean {
+	return (
+		claim.handoff === true ||
+		(claim.instanceId !== undefined && retiredSharedHandoffs.has(claim.instanceId))
+	);
+}
+
 /** Drop a retiring PID only once its last claim has transferred. Unstamped
  * legacy owners still release through the ordinary PID-based path. */
 function remainingSharedOwners(
@@ -301,7 +320,7 @@ function remainingSharedOwners(
 	releasing?: number,
 ): number[] {
 	const retiring = new Set(
-		record?.sharedClaims?.filter((c) => c.handoff === true && isLocalMachine(c)).map((c) => c.pid),
+		record?.sharedClaims?.filter((c) => isClaimHandoff(c) && isLocalMachine(c)).map((c) => c.pid),
 	);
 	if (releasing !== undefined) {
 		retiring.add(releasing);
@@ -368,7 +387,7 @@ export async function claimSharedOwnerWithPrefetch(
 }
 
 export function isSharedHandoff(claim: SharedClaim, sessionId: string | undefined): boolean {
-	return claim.handoff === true && claim.sessionId === sessionId && isLocalMachine(claim);
+	return isClaimHandoff(claim) && claim.sessionId === sessionId && isLocalMachine(claim);
 }
 
 function selectedClaim(
@@ -379,7 +398,7 @@ function selectedClaim(
 ) {
 	const matches = (claim: SharedClaim) =>
 		claim.pid === pid && (sessionId === undefined || claim.sessionId === sessionId);
-	const active = (c: SharedClaim) => matches(c) && c.instanceId !== undefined && c.handoff !== true;
+	const active = (c: SharedClaim) => matches(c) && c.instanceId !== undefined && !isClaimHandoff(c);
 	const own = claims.some((c) => active(c) && c.instanceId === instanceId);
 	const sibling = claims.some((c) => active(c) && c.instanceId !== instanceId);
 	return (claim: SharedClaim) =>
@@ -485,7 +504,7 @@ export function releaseSharedOwner(
 		const claims = valid?.filter(
 			(entry) =>
 				!own(entry) ||
-				(entry.handoff === true && instanceId !== undefined && entry.instanceId === instanceId),
+				(isClaimHandoff(entry) && instanceId !== undefined && entry.instanceId === instanceId),
 		);
 		const sharedOwners = remainingSharedOwners(sourceRecord, claims, ownerPid);
 		const next = ownership(

@@ -31,7 +31,7 @@ import { setTimeout as sleepRef } from "node:timers/promises";
 import { isWindowsExecutable } from "../../../scripts/windows-paths.mjs";
 import {
 	type BrowserEndpoint,
-	browserWebSocketUrl,
+	closeHostViaCdp,
 	parseBrowserEndpoint,
 	readBrowserEndpoint,
 	verifyBrowserEndpoint,
@@ -95,7 +95,6 @@ const POLL_MS = 100;
 const DIRECT_HOST_READY_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 /** Match `shared-browser`'s existing 5s host-close grace window for graceful profile flush. */
 const PROCESS_EXIT_TIMEOUT_MS = 5_000;
-const CDP_CLOSE_TIMEOUT_MS = 3_000;
 
 export function buildDirectBrowserFlags(env: NodeJS.ProcessEnv, cwd: string): string[] {
 	const args = [...buildLinuxContainerBrowserFlags(env), ...buildUpstreamLaunchFlags(env, cwd)];
@@ -271,51 +270,20 @@ function writeProcessMarker(path: string, record: ProcessMarkerRecord): void {
 	}
 }
 
-async function waitForProcessExit(pid: number, deadline: number): Promise<boolean> {
+async function waitForProcessExit(
+	pid: number,
+	deadline: number,
+	signal?: AbortSignal,
+): Promise<boolean> {
 	if (probeProcess(pid) === "dead") {
 		return true;
 	}
+	signal?.throwIfAborted();
 	if (Date.now() >= deadline) {
 		return false;
 	}
-	await sleepRef(POLL_MS);
-	return waitForProcessExit(pid, deadline);
-}
-
-/**
- * Gracefully shut down the recorded CDP browser so Chromium flushes profile data.
- */
-async function closeHostViaCdp(endpoint: BrowserEndpoint): Promise<boolean> {
-	if ((await verifyBrowserEndpoint(endpoint)) !== "match") {
-		return false;
-	}
-	return new Promise<boolean>((resolvePromise) => {
-		let settled = false;
-		let sent = false;
-		const finish = (ok: boolean): void => {
-			if (!settled) {
-				settled = true;
-				clearTimeout(timer);
-				resolvePromise(ok);
-			}
-		};
-		const timer = setTimeout(() => {
-			try {
-				ws.close();
-			} catch {
-				finish(sent);
-				return;
-			}
-			finish(sent);
-		}, CDP_CLOSE_TIMEOUT_MS);
-		const ws = new WebSocket(browserWebSocketUrl(endpoint));
-		ws.addEventListener("open", () => {
-			sent = true;
-			ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
-		});
-		ws.addEventListener("close", () => finish(sent));
-		ws.addEventListener("error", () => finish(sent));
-	});
+	await sleepRef(POLL_MS, undefined, signal !== undefined ? { signal } : undefined);
+	return waitForProcessExit(pid, deadline, signal);
 }
 
 interface SpawnedBrowser {
@@ -584,14 +552,16 @@ async function terminateMarkedBrowser(
 	graceMs: number,
 	stillRunning: string,
 	env?: NodeJS.ProcessEnv,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const ownership = await inspectProfileBrowserProcess(browser, dirname(markerPath), env);
+	signal?.throwIfAborted();
 	if (ownership.kind === "unknown") {
 		throw unverifiedMarkerError(markerPath, browser.pid);
 	}
 	if (ownership.kind === "match") {
 		sendSigtermSafely(browser.pid);
-		if (!(await waitForProcessExit(browser.pid, Date.now() + graceMs))) {
+		if (!(await waitForProcessExit(browser.pid, Date.now() + graceMs, signal))) {
 			throw new Error(stillRunning);
 		}
 	}
@@ -633,13 +603,16 @@ async function closeDelegatedDaemon(options: {
 	readonly hostSession: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
 }): Promise<void> {
-	const { profileDir, hostSession, cwd } = options;
+	const { profileDir, hostSession, cwd, signal } = options;
+	signal?.throwIfAborted();
 	const env = delegatedEnv(profileDir, options.env);
 	if (env === undefined) {
 		return;
 	}
 	const daemon = await inspectActiveDaemonPid(hostSession, cwd, env);
+	signal?.throwIfAborted();
 	if (daemon.status === "unknown") {
 		throw new Error(`Cannot verify browser daemon PID ${daemon.pid}.`);
 	}
@@ -649,6 +622,7 @@ async function closeDelegatedDaemon(options: {
 			cwd,
 			env,
 			timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
+			...(signal !== undefined ? { signal } : {}),
 		});
 		if (!closeSucceeded(result)) {
 			throw new Error(
@@ -664,15 +638,20 @@ export async function stopSharedHostLocked(options: {
 	readonly hostSession: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
 }): Promise<void> {
+	const { signal } = options;
+	signal?.throwIfAborted();
 	const markerPath = hostMarkerPath(options.profileDir);
 	const marker = readProcessMarker(markerPath);
 	const host = await readVerifiedProcessMarker(markerPath, options.env);
+	signal?.throwIfAborted();
 	if (host !== undefined) {
-		const closedViaCdp = host.endpoint !== undefined && (await closeHostViaCdp(host.endpoint));
+		const closedViaCdp =
+			host.endpoint !== undefined && (await closeHostViaCdp(host.endpoint, signal));
 		if (
 			closedViaCdp &&
-			(await waitForProcessExit(host.pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS))
+			(await waitForProcessExit(host.pid, Date.now() + PROCESS_EXIT_TIMEOUT_MS, signal))
 		) {
 			rmSync(markerPath, { force: true });
 		} else {
@@ -682,13 +661,14 @@ export async function stopSharedHostLocked(options: {
 				browserTiming.sigtermGraceMs,
 				`Shared browser (PID ${host.pid}) is still running. Quit the browser using this profile, then retry.`,
 				options.env,
+				signal,
 			);
 		}
 	} else {
 		const endpoint = marker === undefined ? readBrowserEndpoint(options.profileDir) : undefined;
 		await closeDelegatedDaemon(options);
-		if (endpoint !== undefined && (await closeHostViaCdp(endpoint))) {
-			await sleepRef(250);
+		if (endpoint !== undefined && (await closeHostViaCdp(endpoint, signal))) {
+			await sleepRef(250, undefined, signal !== undefined ? { signal } : undefined);
 		}
 	}
 	if (marker !== undefined) {

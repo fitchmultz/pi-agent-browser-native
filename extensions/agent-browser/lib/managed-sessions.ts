@@ -171,8 +171,24 @@ function sameSession(lease: ManagedLease, owner: LeaseOwner): boolean {
 	);
 }
 
+const retiredHandoffInstances = new Set<string>();
+
+function markRetiredHandoff(instanceId: string): void {
+	if (retiredHandoffInstances.size >= 1024) {
+		const oldest = retiredHandoffInstances.values().next().value;
+		if (oldest !== undefined) {
+			retiredHandoffInstances.delete(oldest);
+		}
+	}
+	retiredHandoffInstances.add(instanceId);
+}
+
 function isSessionHandoff(lease: ManagedLease, owner: LeaseOwner): boolean {
-	return lease.handoff === true && isLocalMachine(lease) && lease.sessionId === owner.sessionId;
+	return (
+		(lease.handoff === true || retiredHandoffInstances.has(lease.id)) &&
+		isLocalMachine(lease) &&
+		lease.sessionId === owner.sessionId
+	);
 }
 
 /** An active instance releases its own lease, never a sibling's pending handoff. */
@@ -433,6 +449,12 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 			withSessionLock(`${path}.lock`, () => releaseLocked(path, options), options.signal),
 		),
 	);
+	if (
+		keepsRootAttachment(options.event) &&
+		results.some((result) => result.status === "rejected")
+	) {
+		markRetiredHandoff(runtime.instance);
+	}
 	return results.flatMap((result) =>
 		result.status === "rejected"
 			? [result.reason instanceof Error ? result.reason.message : "Browser cleanup failed."]

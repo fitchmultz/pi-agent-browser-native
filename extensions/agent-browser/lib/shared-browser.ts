@@ -51,6 +51,7 @@ import {
 import {
 	type AttachmentAttempt,
 	handoffSharedOwner,
+	markRetiredSharedHandoff,
 	claimSharedOwnerWithPrefetch,
 	daemonInventory,
 	sessionPath,
@@ -795,17 +796,25 @@ export async function closeSharedAttachedSession(options: {
 	}
 	let result = CLOSED;
 	for (const [location, targetSessionName] of targets) {
-		const closed = await releaseSessionPath({
-			path: location,
-			sessionId: options.sessionId,
-			instanceId: options.instanceId,
-			handoff: options.handoff === true,
-			cwd,
-			env,
-			ownerPid,
-			sessionName: targetSessionName,
-			signal: options.signal,
-		});
+		let closed: CloseResult;
+		try {
+			closed = await releaseSessionPath({
+				path: location,
+				sessionId: options.sessionId,
+				instanceId: options.instanceId,
+				handoff: options.handoff === true,
+				cwd,
+				env,
+				ownerPid,
+				sessionName: targetSessionName,
+				signal: options.signal,
+			});
+		} catch (error) {
+			if (options.handoff === true && options.instanceId !== undefined) {
+				markRetiredSharedHandoff(options.instanceId);
+			}
+			throw error;
+		}
 		if (!closed.closed || (closed.hostStopped === true && result.closed)) {
 			result = closed;
 		}
