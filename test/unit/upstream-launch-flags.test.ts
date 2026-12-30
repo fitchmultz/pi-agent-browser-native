@@ -12,6 +12,8 @@ import {
 	buildLinuxContainerBrowserFlags,
 	buildUpstreamLaunchFlags,
 	resolveUpstreamLaunchFlags,
+	resolveUpstreamLaunchState,
+	upstreamLaunchRequiresAgentBrowser,
 } from "../../extensions/agent-browser/lib/upstream-launch-flags.js";
 
 const tempDirs: string[] = [];
@@ -276,6 +278,104 @@ nodeDescribe("upstream launch flags & container sandbox parity", () => {
 			assert.deepEqual(malformedCredResult.flags, ["--proxy-server=http://proxy:abc"]);
 			assert.ok(
 				!malformedCredResult.flags.some((f) => f.includes("alice") || f.includes("s3cr3t")),
+			);
+		},
+	);
+
+	nodeIt(
+		"restricts proxy credential scanning to authority and resolves unified launch state in one pass",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-upstream-state-"));
+			tempDirs.push(dir);
+
+			// @ in path, query, or fragment must never mangle host or trigger hasProxyAuth.
+			for (const proxy of [
+				"http://proxy.corp:8080/path/@user",
+				"http://proxy.corp:8080?email=alice@example.com",
+				"http://proxy.corp:8080#section@2",
+			]) {
+				const res = resolveUpstreamLaunchFlags({ AGENT_BROWSER_PROXY: proxy });
+				assert.equal(res.hasProxyAuth, false, proxy);
+				assert.deepEqual(res.flags, [`--proxy-server=${proxy}`]);
+			}
+
+			// Credentialed URLs without '/' strip ?query and #fragment and handle '@' inside password.
+			for (const proxy of [
+				"http://alice:s3cr3t@proxy.corp:8080?token=secret",
+				"http://alice:p@ss@proxy.corp:8080#frag",
+			]) {
+				const res = resolveUpstreamLaunchFlags({ AGENT_BROWSER_PROXY: proxy });
+				assert.equal(res.hasProxyAuth, true, proxy);
+				assert.deepEqual(res.flags, ["--proxy-server=http://proxy.corp:8080"]);
+			}
+
+			// Scheme-relative proxies redact credentials and set hasProxyAuth=true without exposing secrets.
+			for (const proxy of [
+				"//alice:secret@proxy.corp:8080",
+				"//alice:secret@proxy.corp:8080?token=1",
+				"//alice:p@ss@proxy.corp:8080/path",
+			]) {
+				const res = resolveUpstreamLaunchFlags({ AGENT_BROWSER_PROXY: proxy });
+				assert.equal(res.hasProxyAuth, true, proxy);
+				assert.deepEqual(res.flags, ["--proxy-server=//proxy.corp:8080"]);
+				assert.ok(!res.flags.some((f) => f.includes("alice") || f.includes("secret")));
+			}
+			const schemeRelNoAuth = resolveUpstreamLaunchFlags({
+				AGENT_BROWSER_PROXY: "//proxy.corp:8080/path/@user",
+			});
+			assert.equal(schemeRelNoAuth.hasProxyAuth, false);
+			assert.deepEqual(schemeRelNoAuth.flags, ["--proxy-server=//proxy.corp:8080/path/@user"]);
+
+			// Whitespace-only env vars do not force agent-browser delegation.
+			assert.equal(
+				upstreamLaunchRequiresAgentBrowser({
+					HOME: dir,
+					AGENT_BROWSER_CA_CERT: "   ",
+					AGENT_BROWSER_EXTENSIONS: "\t",
+					AGENT_BROWSER_INIT_SCRIPTS: "\n",
+					AGENT_BROWSER_ENABLE: "  ",
+				}),
+				false,
+			);
+			assert.equal(
+				upstreamLaunchRequiresAgentBrowser({ HOME: dir, AGENT_BROWSER_CA_CERT: " /ca.pem " }),
+				true,
+			);
+
+			// Single-pass resolveUpstreamLaunchState combines flags, proxy auth, executablePath, and requiresAgentBrowser.
+			const cfgPath = join(dir, "explicit.json");
+			writeFileSync(
+				cfgPath,
+				JSON.stringify({
+					proxy: "http://u:p@egress.corp:8080?k=v",
+					executablePath: "/opt/custom-browser",
+					userAgent: "StateUA/1",
+					extensions: ["/ext/one"],
+				}),
+			);
+			const state = resolveUpstreamLaunchState({ AGENT_BROWSER_CONFIG: cfgPath }, dir);
+			assert.equal(state.hasProxyAuth, true);
+			assert.equal(state.requiresAgentBrowser, true);
+			assert.equal(state.executablePath, "/opt/custom-browser");
+			assert.deepEqual(state.flags, [
+				"--proxy-server=http://egress.corp:8080",
+				"--user-agent=StateUA/1",
+			]);
+
+			// Strict explicit config error reporting without existsSync TOCTOU.
+			assert.throws(
+				() => resolveUpstreamLaunchState({ AGENT_BROWSER_CONFIG: join(dir, "missing.json") }, dir),
+				/Agent-browser config not found/u,
+			);
+			const badJson = join(dir, "bad.json");
+			writeFileSync(badJson, "{not json");
+			assert.throws(
+				() => resolveUpstreamLaunchState({ AGENT_BROWSER_CONFIG: badJson }, dir),
+				/Invalid JSON in agent-browser config/u,
+			);
+			assert.throws(
+				() => resolveUpstreamLaunchState({ AGENT_BROWSER_CONFIG: dir }, dir),
+				/Failed to read agent-browser config/u,
 			);
 		},
 	);

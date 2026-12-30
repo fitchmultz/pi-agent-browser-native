@@ -110,11 +110,27 @@ async function readSplitPsCreationTimesAsync(
 	return values;
 }
 
+function extractErrorStdout(error: unknown): string | undefined {
+	if (!(error instanceof Error) || !("stdout" in error)) {
+		return undefined;
+	}
+	if (typeof error.stdout === "string") {
+		return error.stdout;
+	}
+	if (Buffer.isBuffer(error.stdout)) {
+		return error.stdout.toString("utf8");
+	}
+	return undefined;
+}
+
 export async function readPsCreationTimesAsync(
 	pids: readonly number[],
 	env: NodeJS.ProcessEnv,
 ): Promise<Map<number, string | undefined>> {
 	const values = new Map<number, string | undefined>();
+	if (pids.length === 0) {
+		return values;
+	}
 	if (pids.length === 1) {
 		const pid = pids[0];
 		if (pid !== undefined) {
@@ -140,9 +156,25 @@ export async function readPsCreationTimesAsync(
 		if (isOversizedBatchError(error)) {
 			return readSplitPsCreationTimesAsync(pids, env);
 		}
-		const fallback = await readPsCreationTimesPerPid(pids, env);
+		const partialStdout = extractErrorStdout(error);
+		const salvaged =
+			partialStdout !== undefined && partialStdout.length > 0
+				? parsePsCreationTimeRows(partialStdout)
+				: new Map<number, string>();
+		const missing: number[] = [];
 		for (const pid of pids) {
-			values.set(pid, fallback.get(pid));
+			const hit = salvaged.get(pid);
+			if (hit !== undefined) {
+				values.set(pid, hit);
+			} else {
+				missing.push(pid);
+			}
+		}
+		if (missing.length > 0) {
+			const fallback = await readPsCreationTimesPerPid(missing, env);
+			for (const pid of missing) {
+				values.set(pid, fallback.get(pid));
+			}
 		}
 	}
 	return values;

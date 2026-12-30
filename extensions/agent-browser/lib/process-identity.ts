@@ -98,12 +98,36 @@ async function readProcessCmdline(
 	}
 }
 
-export async function isHostWatcher(pid: number, label: string): Promise<boolean> {
+function matchesRawWatcherLabel(raw: string, label: string): boolean {
+	if (label.length === 0) {
+		return false;
+	}
+	for (let i = raw.indexOf(label); i !== -1; i = raw.indexOf(label, i + 1)) {
+		const before = i === 0 ? undefined : raw[i - 1];
+		const after = raw[i + label.length];
+		if (
+			(before === undefined || /\s/u.test(before)) &&
+			(after === undefined || /\s/u.test(after))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export async function isHostWatcher(
+	pid: number,
+	label: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
 	if (probeProcess(pid) !== "live") {
 		return false;
 	}
-	const command = await readProcessCmdline(pid);
-	return command?.argv?.includes(label) ?? command?.raw?.includes(label) ?? false;
+	const command = await readProcessCmdline(pid, process.platform, env);
+	if (command?.argv !== undefined) {
+		return command.argv.includes(label);
+	}
+	return command?.raw !== undefined && matchesRawWatcherLabel(command.raw, label);
 }
 
 function isDaemonBinaryToken(
@@ -122,6 +146,58 @@ function isDaemonBinaryToken(
 	return configuredBin !== "agent-browser" && (token === configuredBin || base === configuredBase);
 }
 
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+const NODE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+const NODE_VALUE_FLAGS = new Set(
+	"-r --require --import --loader --experimental-loader --env-file --env-file-if-exists -C --conditions --title --redirect-warnings --diagnostic-dir --heap-prof-dir --cpu-prof-dir --inspect-port".split(
+		" ",
+	),
+);
+const MAX_INTERPRETER_DEPTH = 3;
+
+function isNodeCodeFlag(token: string): boolean {
+	return NODE_CODE_FLAGS.has(token) || token.startsWith("--eval=") || token.startsWith("--print=");
+}
+
+function advanceNodeArgvFlag(argv: readonly string[], index: number): number | undefined {
+	const token = argv[index];
+	if (token === undefined || isNodeCodeFlag(token)) {
+		return undefined;
+	}
+	return index + (NODE_VALUE_FLAGS.has(token) ? 2 : 1);
+}
+
+function skipArgvInterpreterOptions(
+	argv: readonly string[],
+	startIndex: number,
+	interpreter: string,
+): number | undefined {
+	let index = startIndex;
+	while (index < argv.length) {
+		const token = argv[index];
+		if (token === undefined) {
+			return undefined;
+		}
+		if (interpreter === "env" && ENV_ASSIGNMENT_RE.test(token)) {
+			index += 1;
+			continue;
+		}
+		if (interpreter === "node" && token.startsWith("-")) {
+			if (token === "--") {
+				return index + 1;
+			}
+			const next = advanceNodeArgvFlag(argv, index);
+			if (next === undefined) {
+				return undefined;
+			}
+			index = next;
+			continue;
+		}
+		return index;
+	}
+	return undefined;
+}
+
 function matchesDaemonArgv(
 	argv: readonly string[],
 	configuredBin: string,
@@ -134,34 +210,84 @@ function matchesDaemonArgv(
 	if (isDaemonBinaryToken(first, configuredBin, configuredBase)) {
 		return true;
 	}
-	if (!SCRIPT_INTERPRETERS.has(basename(first).toLowerCase())) {
+	let interpreter = basename(first).toLowerCase();
+	if (!SCRIPT_INTERPRETERS.has(interpreter)) {
 		return false;
 	}
-	for (let i = 1; i < Math.min(argv.length, 4); i++) {
-		const token = argv[i];
-		if (token === undefined || token.startsWith("-")) {
+	let index = 1;
+	for (let depth = 1; depth <= MAX_INTERPRETER_DEPTH; depth++) {
+		const nextIndex = skipArgvInterpreterOptions(argv, index, interpreter);
+		const token = nextIndex === undefined ? undefined : argv[nextIndex];
+		if (nextIndex === undefined || token === undefined || token.startsWith("-")) {
 			return false;
 		}
-		if (SCRIPT_INTERPRETERS.has(basename(token).toLowerCase())) {
-			continue;
+		if (isDaemonBinaryToken(token, configuredBin, configuredBase)) {
+			return true;
 		}
-		return isDaemonBinaryToken(token, configuredBin, configuredBase);
+		const base = basename(token).toLowerCase();
+		if (!SCRIPT_INTERPRETERS.has(base)) {
+			return false;
+		}
+		interpreter = base;
+		index = nextIndex + 1;
 	}
 	return false;
+}
+
+function nextRawToken(text: string): string {
+	return text.split(/\s/u, 1)[0] ?? "";
+}
+
+function skipRawNodeFlags(text: string): string | undefined {
+	let rest = text;
+	for (let token = nextRawToken(rest); token.startsWith("-"); token = nextRawToken(rest)) {
+		if (token === "--") {
+			return rest.slice(token.length).trimStart();
+		}
+		if (isNodeCodeFlag(token)) {
+			return undefined;
+		}
+		rest = rest.slice(token.length).trimStart();
+		if (NODE_VALUE_FLAGS.has(token)) {
+			rest = rest.slice(nextRawToken(rest).length).trimStart();
+		}
+	}
+	return rest;
+}
+
+function stripLeadingInterpreters(raw: string): string | undefined {
+	let rest = raw.trimStart();
+	for (let i = 0; i < MAX_INTERPRETER_DEPTH; i++) {
+		const token = nextRawToken(rest);
+		const base = basename(token).toLowerCase();
+		if (token.length === 0 || !SCRIPT_INTERPRETERS.has(base)) {
+			return rest;
+		}
+		rest = rest.slice(token.length).trimStart();
+		if (base === "env") {
+			for (let next = nextRawToken(rest); ENV_ASSIGNMENT_RE.test(next); next = nextRawToken(rest)) {
+				rest = rest.slice(next.length).trimStart();
+			}
+		} else if (base === "node") {
+			const next = skipRawNodeFlags(rest);
+			if (next === undefined) {
+				return undefined;
+			}
+			rest = next;
+		}
+	}
+	return rest;
 }
 
 function matchesDaemonRaw(raw: string, configuredBin: string, configuredBase: string): boolean {
 	// ps flattens argv too. Keep matching a configured path containing spaces,
 	// including when it is the script passed to a shebang interpreter.
-	const argv = raw.split(/\s+/u);
-	const first = argv[0] ?? "";
-	const path = SCRIPT_INTERPRETERS.has(basename(first).toLowerCase())
-		? raw.slice(first.length).trimStart()
-		: raw;
+	const path = stripLeadingInterpreters(raw);
 	return (
-		path === configuredBin ||
-		path.startsWith(`${configuredBin} `) ||
-		matchesDaemonArgv(argv, configuredBin, configuredBase)
+		path !== undefined &&
+		(path === configuredBin ||
+			path.startsWith(`${configuredBin} `) ||
+			matchesDaemonArgv(raw.trim().split(/\s+/u), configuredBin, configuredBase))
 	);
 }
 
@@ -217,10 +343,14 @@ export async function inspectDaemonProcess(
 		configuredBin === undefined
 			? undefined
 			: await verifyDaemonProcess(pid, configuredBin, platform, env);
-	if (matches === undefined) {
-		return probeProcess(pid) === "dead" ? "dead" : "unknown";
+	if (matches === false) {
+		return "dead";
 	}
-	return matches ? "live" : "dead";
+	const current = probeProcess(pid);
+	if (current !== "live") {
+		return current;
+	}
+	return matches === true ? "live" : "unknown";
 }
 
 export async function matchesAgentBrowserDaemonProcess(
@@ -293,7 +423,14 @@ function readSingletonOwner(
 	if (!Number.isSafeInteger(targetPid) || targetPid <= 0) {
 		return "other";
 	}
-	return probeProcess(targetPid) === "dead" ? "missing" : "other";
+	switch (probeProcess(targetPid)) {
+		case "dead":
+			return "missing";
+		case "live":
+			return "other";
+		case "unknown":
+			return "unknown";
+	}
 }
 
 function matchesFlattenedExecutable(
@@ -505,10 +642,7 @@ async function readPs(
 		},
 	);
 	const output = stdout.trim();
-	const start = /^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}/u.exec(output)?.[0];
-	if (start === undefined) {
-		throw new Error("Missing process start time");
-	}
+	const start = parsePsCreationTime(output);
 	return {
 		creationTime: start,
 		...(withCommand ? { raw: output.slice(start.length).trimStart() } : {}),
@@ -597,6 +731,31 @@ function excludeConfirmedDeadPids(
 	return livePids;
 }
 
+const WINDOWS_PREFETCH_CONCURRENCY = 4;
+
+async function prefetchWindowsCreationTimes(
+	pids: readonly number[],
+	pass: Map<number, string | undefined>,
+	env: NodeJS.ProcessEnv,
+): Promise<void> {
+	const livePids = excludeConfirmedDeadPids(pids, pass);
+	if (livePids.length === 0) {
+		return;
+	}
+	let nextIndex = 0;
+	const worker = async (): Promise<void> => {
+		while (nextIndex < livePids.length) {
+			const pid = livePids[nextIndex];
+			nextIndex += 1;
+			if (pid !== undefined) {
+				pass.set(pid, (await readWindowsProcess(pid, env))?.creationTime);
+			}
+		}
+	};
+	const workerCount = Math.min(WINDOWS_PREFETCH_CONCURRENCY, livePids.length);
+	await Promise.all(Array.from({ length: workerCount }, () => worker()));
+}
+
 export async function prefetchProcessCreationTimes(
 	pids: Iterable<number>,
 	env: NodeJS.ProcessEnv,
@@ -611,11 +770,7 @@ export async function prefetchProcessCreationTimes(
 		return;
 	}
 	if (platform === "win32") {
-		await Promise.all(
-			missing.map(async (pid) => {
-				pass.set(pid, (await readWindowsProcess(pid, env))?.creationTime);
-			}),
-		);
+		await prefetchWindowsCreationTimes(missing, pass, env);
 		return;
 	}
 	if (platform === "linux" || platform === "android") {
