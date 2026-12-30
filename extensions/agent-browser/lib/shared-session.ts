@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { sep } from "node:path";
 import type { ParsedArgv } from "../../../src/portable/argv.js";
+import { writeStringAtomically } from "./atomic-write.js";
 import { type BrowserEndpoint, verifyBrowserEndpoint } from "./browser-cdp.js";
 import { getSharedProfilesRoot } from "./config.js";
 import { withSessionLock, withTabProfileLock } from "./profile-lock.js";
@@ -46,7 +47,6 @@ import {
 	type SharedSessionRecord,
 	withOwnerPidCreationTime,
 	withoutOwnerPidCreationTimesWhenUnreadable,
-	writeAtomicSessionFile,
 	writeSessionMarker,
 } from "./tab-sync.js";
 import { approvalFromResult } from "../../../src/portable/approval.js";
@@ -576,8 +576,7 @@ export function ensurePinnedTargetBinding(
 		return;
 	}
 	try {
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		writeAtomicSessionFile(targetPath, JSON.stringify({ targetId, url: "", pinned: true }));
+		writeStringAtomically(targetPath, JSON.stringify({ targetId, url: "", pinned: true }));
 	} catch {
 		// Best-effort hint; upstream attachment still enforces `--pin-tab`.
 	}

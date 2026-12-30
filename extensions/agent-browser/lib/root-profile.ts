@@ -1,14 +1,14 @@
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText } from "../../../src/portable/text.js";
+import { writeStringAtomically } from "./atomic-write.js";
 import {
 	inventoryEnv,
 	scopedMarkerPath,
 	setSharedProfileSelection,
 	type DaemonInventory,
 } from "./shared-session.js";
-import { readLocalSessionMarker, writeAtomicSessionFile } from "./tab-sync.js";
+import { readLocalSessionMarker } from "./tab-sync.js";
 
 export function rootProfileSelectionPath(
 	baseRootSession: string,
@@ -55,8 +55,7 @@ export function writeRootProfileSelection(
 		rmSync(file, { force: true });
 		return;
 	}
-	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-	writeAtomicSessionFile(file, `${trimmed}\n`);
+	writeStringAtomically(file, `${trimmed}\n`);
 }
 
 export async function syncRootProfileSelection(options: {

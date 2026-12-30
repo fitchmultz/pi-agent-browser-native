@@ -1,8 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { removeFileQuietly } from "./atomic-write.js";
+import { writeStringAtomically } from "./atomic-write.js";
 import { isLocalMachine } from "./machine-id.js";
 import { isValidPid } from "./session-identity.js";
 import { isRecord } from "../../../src/portable/schemas.js";
@@ -597,18 +596,7 @@ export function readLocalSessionMarker(
 }
 
 export function writeSessionMarker(path: string, record: SharedSessionRecord): void {
-	writeAtomicSessionFile(path, JSON.stringify(record));
-}
-
-export function writeAtomicSessionFile(path: string, contents: string): void {
-	const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(temp, contents, { mode: 0o600 });
-		renameSync(temp, path);
-	} catch (error) {
-		removeFileQuietly(temp);
-		throw error;
-	}
+	writeStringAtomically(path, JSON.stringify(record));
 }
 
 export function getOwnedTargets(record: AttachedSessionRecord): string[] {

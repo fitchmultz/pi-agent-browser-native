@@ -604,20 +604,17 @@ nodeDescribe("extension session bookkeeping", () => {
 		assert.ok(readdirSync(f.cwd).every((name) => !name.endsWith(".tmp")));
 	});
 
-	nodeIt(
-		"surfaces root profile I/O failures and removes temporary files after a failed rename",
-		() => {
-			const f = sessionFixture();
-			const path = rootProfileSelectionPath(f.sessionName, f.inventory, f.env);
-			assert.equal(readRootProfileSelection(f.sessionName, f.inventory, f.env), undefined);
-			mkdirSync(path);
-			assert.throws(() => readRootProfileSelection(f.sessionName, f.inventory, f.env), {
-				code: "EISDIR",
-			});
-			assert.throws(() => writeRootProfileSelection(f.sessionName, f.inventory, f.env, "work"));
-			assert.deepEqual(readdirSync(join(f.cwd, ".pi-tabs")), [basename(path)]);
-		},
-	);
+	nodeIt("surfaces root profile I/O failures without leaving temporary files", () => {
+		const f = sessionFixture();
+		const path = rootProfileSelectionPath(f.sessionName, f.inventory, f.env);
+		assert.equal(readRootProfileSelection(f.sessionName, f.inventory, f.env), undefined);
+		mkdirSync(path);
+		assert.throws(() => readRootProfileSelection(f.sessionName, f.inventory, f.env), {
+			code: "EISDIR",
+		});
+		assert.throws(() => writeRootProfileSelection(f.sessionName, f.inventory, f.env, "work"));
+		assert.deepEqual(readdirSync(join(f.cwd, ".pi-tabs")), [basename(path)]);
+	});
 
 	nodeIt(
 		"reconciles a closing profile without deleting a newer legacy selection under the lock",

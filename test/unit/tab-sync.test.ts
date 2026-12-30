@@ -149,7 +149,7 @@ nodeDescribe("shared tab sync & rogue launch recovery", () => {
 		});
 	});
 
-	nodeIt("removes the staged marker when publishing it fails", () => {
+	nodeIt("leaves no temporary file when the marker path is a directory", () => {
 		const dir = mkdtempSync(join(tmpdir(), "piab-marker-rename-"));
 		fixtures.tempDirs.push(dir);
 		const path = join(dir, "session.json");
@@ -157,6 +157,21 @@ nodeDescribe("shared tab sync & rogue launch recovery", () => {
 		assert.throws(() => writeSessionMarker(path, { daemonOnly: true, owners: [] }));
 		assert.deepEqual(readdirSync(dir), ["session.json"]);
 	});
+
+	nodeIt(
+		"writes and replaces a marker with a 255-byte basename",
+		{ skip: process.platform === "win32" },
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-marker-long-name-"));
+			fixtures.tempDirs.push(dir);
+			const name = `${"s".repeat(250)}.json`;
+			const path = join(dir, name);
+			writeSessionMarker(path, { daemonOnly: true, owners: [] });
+			writeSessionMarker(path, { daemonOnly: true, owners: [42] });
+			assert.deepEqual(readSessionMarker(path), { daemonOnly: true, owners: [42] });
+			assert.deepEqual(readdirSync(dir), [name]);
+		},
+	);
 
 	nodeIt("caps derived watchdogs at the 615s ceiling and extracts gone tab events", () => {
 		assert.equal(resolveWatchdogTimeoutMs(undefined, undefined), DEFAULT_TIMEOUT_MS);
