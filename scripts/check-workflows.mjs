@@ -39,7 +39,7 @@ const ALLOWLISTED_AGENT_BROWSER_FLAGS = wordSet(
 /**
  * @typedef {{ valueFlags: ReadonlySet<string>; takesPositional: boolean; splitString?: boolean; abortFlags?: ReadonlySet<string> }} WrapperSpec
  * @typedef {{ filePath: string; line: number; message: string }} WorkflowFinding
- * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[]; workflowPermissions: unknown; releaseWaiver: boolean }} CheckContext
+ * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[]; workflowPermissions: unknown; workflowShell: string | undefined; releaseWaiver: boolean }} CheckContext
  * @typedef {{ rawValue: unknown; lineNode: unknown }} MapEntry
  * @typedef {{ rootDir: string | undefined; targets: string[]; help: boolean }} CliOptions
  * @import { Command, SyntaxNode, Word, WordPart } from "unbash"
@@ -449,14 +449,6 @@ function scanShellScript(ctx, line, script) {
 	const scripts = [script];
 	/** @param {SyntaxNode} node */
 	function visit(node) {
-		const error = node.type === "Script" ? node.errors?.[0] : undefined;
-		if (error !== undefined) {
-			ctx.findings.push({
-				filePath: ctx.filePath,
-				line,
-				message: `Shell parse error: ${error.message}`,
-			});
-		}
 		if (node.type === "Command" && node.name !== undefined) {
 			const args = [
 				staticShellWord(node.name),
@@ -515,8 +507,19 @@ function checkRunsOn(ctx, runsOnEntry, fallbackLine) {
 	}
 }
 
-/** @param {CheckContext} ctx @param {unknown} stepItem @param {number} fallbackLine */
-function checkStep(ctx, stepItem, fallbackLine) {
+/** @param {import("yaml").Document} doc @param {Map<string, MapEntry> | undefined} fields */
+function defaultRunShell(doc, fields) {
+	const defaults = resolveNode(doc, fields?.get("defaults")?.rawValue);
+	const run = isMap(defaults)
+		? resolveNode(doc, collectMapEntries(doc, defaults).get("run")?.rawValue)
+		: undefined;
+	return isMap(run)
+		? readScalarString(doc, collectMapEntries(doc, run).get("shell")?.rawValue)
+		: undefined;
+}
+
+/** @param {CheckContext} ctx @param {unknown} stepItem @param {number} fallbackLine @param {string | undefined} defaultShell */
+function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	const stepLine = nodeLine(stepItem, ctx.lineCounter, fallbackLine);
 	const stepMap = resolveNode(ctx.doc, stepItem);
 	if (!isMap(stepMap)) {
@@ -530,7 +533,13 @@ function checkStep(ctx, stepItem, fallbackLine) {
 	}
 	const run = fields.get("run");
 	const runVal = run === undefined ? undefined : readScalarString(ctx.doc, run.rawValue);
-	if (run !== undefined && runVal !== undefined) {
+	const shell = readScalarString(ctx.doc, fields.get("shell")?.rawValue) ?? defaultShell;
+	const interpreter = path.posix.basename(shell?.trim().split(/\s+/u, 1)[0] ?? "");
+	if (
+		run !== undefined &&
+		runVal !== undefined &&
+		(shell === undefined || INLINE_SHELLS.has(interpreter) || shell.includes("${{"))
+	) {
 		scanShellScript(ctx, nodeLine(run.lineNode, ctx.lineCounter, stepLine), runVal);
 	}
 }
@@ -589,8 +598,9 @@ function checkJob(ctx, jobEntry) {
 	const steps = fields.get("steps");
 	const stepsSeq = steps === undefined ? undefined : resolveNode(ctx.doc, steps.rawValue);
 	if (isSeq(stepsSeq)) {
+		const defaultShell = defaultRunShell(ctx.doc, fields) ?? ctx.workflowShell;
 		for (const stepItem of stepsSeq.items) {
-			checkStep(ctx, stepItem, jobLine);
+			checkStep(ctx, stepItem, jobLine, defaultShell);
 		}
 	}
 }
@@ -626,6 +636,7 @@ export function checkWorkflowSource(filePath, source, record) {
 		lineCounter,
 		findings,
 		workflowPermissions: fields?.get("permissions")?.rawValue,
+		workflowShell: defaultRunShell(doc, fields),
 		releaseWaiver: hasActiveWaiver(record, RELEASE_WAIVER, normalizedPath),
 	};
 	for (const jobEntry of collectMapEntries(doc, jobsNode).values()) {

@@ -537,6 +537,39 @@ await describe("standards gate scripts", async () => {
 				}
 			}
 		});
+		await it("uses step and job shell overrides before workflow defaults", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-shell-"));
+			const workflowPath = ".github/workflows/ci.yml";
+			const workflow = [
+				"defaults: { run: { shell: python } }",
+				"jobs:",
+				"  python:",
+				"    runs-on: ubuntu-latest",
+				"    steps:",
+				'      - run: print("$(npm ci)")',
+				"      - shell: bash",
+				"        run: npm ci",
+				"  bash:",
+				"    runs-on: ubuntu-latest",
+				"    defaults: { run: { shell: bash } }",
+				"    steps:",
+				"      - run: npm ci",
+				"      - shell: python",
+				'        run: print("$(npm ci)")',
+				"",
+			].join("\n");
+			writeRepoFile(dir.path, workflowPath, workflow);
+
+			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1);
+			assert.deepEqual(
+				result.stderr
+					.trim()
+					.split("\n")
+					.map((finding) => finding.split(": ", 1)[0]),
+				[`${workflowPath}:8`, `${workflowPath}:13`],
+			);
+		});
 	});
 
 	await describe("scripts/check-waivers.mjs", async () => {

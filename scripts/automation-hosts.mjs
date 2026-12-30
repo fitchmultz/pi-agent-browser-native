@@ -103,8 +103,8 @@ export async function loadHostAutomation(directory) {
 		 * @param {Readonly<PreparedHost>} host
 		 * @param {Readonly<NodeJS.ProcessEnv>} env
 		 */
-		selectDevelopmentHost(root, host, env) {
-			const selected = select(root, host, env);
+		async selectDevelopmentHost(root, host, env) {
+			const selected = await select(root, host, env);
 			assert.ok(isHostIdentity(selected), "Invalid selected host from shared automation.");
 			return selected;
 		},
