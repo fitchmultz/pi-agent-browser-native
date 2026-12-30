@@ -40,7 +40,10 @@ const ALLOWLISTED_AGENT_BROWSER_FLAGS = wordSet(
  * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[] }} CheckContext
  * @typedef {{ rawValue: unknown; lineNode: unknown }} MapEntry
  * @typedef {{ rootDir: string | undefined; targets: string[]; help: boolean }} CliOptions
- * @typedef {{ delimiter: string; quoted: boolean; stripTabs: boolean }} HereDoc
+ * @typedef {{ script: string }} ShellInput
+ * @typedef {{ args: string[]; stdin: ShellInput | undefined }} ShellCommand
+ * @typedef {{ commands: ShellCommand[]; nestedScripts: string[] }} ShellScan
+ * @typedef {{ delimiter: string; quoted: boolean; stripTabs: boolean; stdin: ShellInput | undefined }} HereDoc
  * @typedef {{ kind: "word"; text: string; quoted: boolean; end: number } | { kind: "redirect"; operator: string; end: number } | { kind: "separator"; ch: string; end: number } | { kind: "ignored"; end: number }} ShellToken
  */
 
@@ -288,40 +291,39 @@ function readDoubleQuoteEscape(script, i) {
 	return { chunk: '"\\$`'.includes(next) ? next : `\\${next}`, step: 2 };
 }
 
-/** @param {string} script @param {number} open @param {string[] | undefined} nested @param {HereDoc[]} [docs] @returns {number} */
-function readShellGroup(script, open, nested, docs) {
+/** @param {string} script @param {number} open @param {ShellScan | undefined} scan @param {HereDoc[]} [docs] @returns {number} */
+function readShellGroup(script, open, scan, docs) {
 	if (script[open + 1] === "(") {
 		// Arithmetic shifts are not redirections.
 		const group = readBalancedParen(script, open + 1);
 		if (script[group.end + 1] === ")") {
-			if (nested !== undefined) {
-				scanExpansions(group.inner, nested);
+			if (scan !== undefined) {
+				scanExpansions(group.inner, scan);
 			}
 			return group.end + 2;
 		}
 	}
-	const { end, docs: pendingDocs } = parseShellScript(script, open + 1);
+	const { end, docs: pendingDocs } = parseShellScript(script, open + 1, scan);
 	// A subshell can close on the same line as a heredoc whose body follows it.
 	docs?.push(...pendingDocs);
-	nested?.push(script.slice(open + 1, end));
 	return Math.min(end + 1, script.length);
 }
 
-/** @param {string} script @param {number} i @param {string[] | undefined} nested @param {boolean} [inDoubleQuote] */
-function readShellExpansion(script, i, nested, inDoubleQuote = false) {
+/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {boolean} [inDoubleQuote] */
+function readShellExpansion(script, i, scan, inDoubleQuote = false) {
 	if (script[i] === "$" && script[i + 1] === "(") {
-		return readShellGroup(script, i + 1, nested);
+		return readShellGroup(script, i + 1, scan);
 	}
 	if (script[i] === "`") {
 		const bt = readBacktick(script, i, inDoubleQuote);
-		nested?.push(bt.inner);
+		scan?.nestedScripts.push(bt.inner);
 		return bt.end + 1;
 	}
 	return;
 }
 
-/** @param {string} script @param {number} start @param {string[] | undefined} nested */
-function readDoubleQuoted(script, start, nested) {
+/** @param {string} script @param {number} start @param {ShellScan | undefined} scan */
+function readDoubleQuoted(script, start, scan) {
 	let text = "";
 	let i = start + 1;
 	while (i < script.length) {
@@ -334,7 +336,7 @@ function readDoubleQuoted(script, start, nested) {
 			text += esc.chunk;
 			i += esc.step;
 		} else {
-			const end = readShellExpansion(script, i, nested, true) ?? i + 1;
+			const end = readShellExpansion(script, i, scan, true) ?? i + 1;
 			text += script.slice(i, end);
 			i = end;
 		}
@@ -342,8 +344,8 @@ function readDoubleQuoted(script, start, nested) {
 	return { text, end: script.length };
 }
 
-/** @param {string} script @param {number} start @param {string[] | undefined} nested */
-function readShellWord(script, start, nested) {
+/** @param {string} script @param {number} start @param {ShellScan | undefined} scan */
+function readShellWord(script, start, scan) {
 	let text = "";
 	let quoted = false;
 	let i = start;
@@ -367,11 +369,11 @@ function readShellWord(script, start, nested) {
 			i = end + 1;
 		} else if (ch === '"') {
 			quoted = true;
-			const dq = readDoubleQuoted(script, i, nested);
+			const dq = readDoubleQuoted(script, i, scan);
 			text += dq.text;
 			i = dq.end;
 		} else {
-			const end = readShellExpansion(script, i, nested) ?? i + 1;
+			const end = readShellExpansion(script, i, scan) ?? i + 1;
 			text += script.slice(i, end);
 			i = end;
 		}
@@ -379,8 +381,8 @@ function readShellWord(script, start, nested) {
 	return { text, quoted, end: i };
 }
 
-/** @param {string} script @param {number} i @param {string[] | undefined} nested @param {HereDoc[]} docs @returns {ShellToken} */
-function readShellToken(script, i, nested, docs) {
+/** @param {string} script @param {number} i @param {ShellScan | undefined} scan @param {HereDoc[]} docs @returns {ShellToken} */
+function readShellToken(script, i, scan, docs) {
 	const ch = script.charAt(i);
 	const operator = "<>&".includes(ch) ? SHELL_REDIRECT_RE.exec(script.slice(i))?.[0] : undefined;
 	if (operator !== undefined) {
@@ -394,35 +396,37 @@ function readShellToken(script, i, nested, docs) {
 		return { kind: "ignored", end: nl === -1 ? script.length : nl };
 	}
 	if (ch === "(") {
-		return { kind: "separator", ch, end: readShellGroup(script, i, nested, docs) };
+		return { kind: "separator", ch, end: readShellGroup(script, i, scan, docs) };
 	}
 	if ("\n;|&)".includes(ch)) {
 		const step = DOUBLE_SHELL_OPS.has(script.slice(i, i + 2)) ? 2 : 1;
 		return { kind: "separator", ch, end: i + step };
 	}
-	const word = readShellWord(script, i, nested);
+	const word = readShellWord(script, i, scan);
 	return word.text === "" && !word.quoted
 		? { kind: "ignored", end: word.end }
 		: { kind: "word", ...word };
 }
 
-/** @param {string} script @param {string[]} nested */
-function scanExpansions(script, nested) {
+/** @param {string} script @param {ShellScan} scan */
+function scanExpansions(script, scan) {
 	for (let i = 0; i < script.length;) {
-		i = script[i] === "\\" ? i + 2 : (readShellExpansion(script, i, nested) ?? i + 1);
+		i = script[i] === "\\" ? i + 2 : (readShellExpansion(script, i, scan) ?? i + 1);
 	}
 }
 
-/** @param {string} script @param {number} start @param {HereDoc[]} docs @param {string[] | undefined} nested */
-function skipHereDocs(script, start, docs, nested) {
+/** @param {string} script @param {number} start @param {HereDoc[]} docs @param {ShellScan | undefined} scan */
+function skipHereDocs(script, start, docs, scan) {
 	let i = start;
-	for (const { delimiter, quoted, stripTabs } of docs) {
+	for (const { delimiter, quoted, stripTabs, stdin } of docs) {
+		const expandable = quoted ? undefined : scan;
 		let body = "";
 		let line = "";
 		while (i < script.length) {
 			const nl = script.indexOf("\n", i);
-			line += script.slice(i, nl === -1 ? script.length : nl);
-			i = nl === -1 ? script.length : nl + 1;
+			const end = nl === -1 ? script.length : nl;
+			line += script.slice(i, end);
+			i = end + 1;
 			// In an expanding body, an unescaped backslash joins physical lines before matching the delimiter.
 			if (!quoted && nl !== -1 && /(?:^|[^\\])(?:\\\\)*\\$/u.test(line)) {
 				line = line.slice(0, -1);
@@ -434,16 +438,19 @@ function skipHereDocs(script, start, docs, nested) {
 			if (line === delimiter) {
 				break;
 			}
-			if (!quoted && nested !== undefined) {
+			if (stdin !== undefined || expandable !== undefined) {
 				body += `${line}\n`;
 			}
 			line = "";
 		}
-		if (!quoted && nested !== undefined) {
-			scanExpansions(body, nested);
+		if (expandable !== undefined) {
+			scanExpansions(body, expandable);
+		}
+		if (stdin !== undefined) {
+			stdin.script = quoted ? body : body.replace(/\\([\\$`])/gu, "$1");
 		}
 	}
-	return i;
+	return Math.min(i, script.length);
 }
 
 /** @param {string} text @param {boolean} quoted @param {string} next */
@@ -451,32 +458,43 @@ function isRedirectFd(text, quoted, next) {
 	return !quoted && (next === "<" || next === ">") && /^[0-9]+$/u.test(text);
 }
 
-/** @param {string} script @param {number} [start] @returns {{ commands: string[][]; nestedScripts: string[]; docs: HereDoc[]; end: number }} */
-function parseShellScript(script, start = 0) {
-	/** @type {string[][]} */
-	const commands = [];
-	/** @type {string[]} */
-	const nestedScripts = [];
-	// A nonzero start is a lookahead for a matching ')', without collecting substitutions.
-	const nested = start === 0 ? nestedScripts : undefined;
+/** @param {ShellCommand} command @param {string} operator @param {number | undefined} fd @param {{ text: string; quoted: boolean }} word @param {HereDoc[]} docs */
+function attachRedirection(command, operator, fd, word, docs) {
+	const isStdin = fd === undefined ? operator.startsWith("<") : fd === 0;
+	if (operator === "<<" || operator === "<<-") {
+		const stdin = isStdin ? { script: "" } : undefined;
+		docs.push({ delimiter: word.text, quoted: word.quoted, stripTabs: operator === "<<-", stdin });
+		if (isStdin) {
+			command.stdin = stdin;
+		}
+	} else if (isStdin) {
+		command.stdin = operator === "<<<" ? { script: `${word.text}\n` } : undefined;
+	}
+}
+
+/** @param {string} script @param {number} start @param {ShellScan | undefined} scan @returns {{ docs: HereDoc[]; end: number }} */
+function parseShellScript(script, start, scan) {
 	/** @type {HereDoc[]} */
 	const docs = [];
-	/** @type {string[]} */
-	let args = [];
+	/** @type {ShellCommand} */
+	let command = { args: [], stdin: undefined };
 	/** @type {string | undefined} */
 	let redirect;
+	/** @type {number | undefined} */
+	let fd;
 	const flushCmd = () => {
-		if (args.length > 0) {
-			commands.push(args);
-			args = [];
+		if (command.args.length > 0) {
+			scan?.commands.push(command);
 		}
+		command = { args: [], stdin: undefined };
 		redirect = undefined;
+		fd = undefined;
 	};
 
 	let i = start;
 	while (i < script.length) {
 		const isHereDoc = redirect === "<<" || redirect === "<<-";
-		const token = readShellToken(script, i, isHereDoc ? undefined : nested, docs);
+		const token = readShellToken(script, i, isHereDoc ? undefined : scan, docs);
 		i = token.end;
 		switch (token.kind) {
 			case "redirect":
@@ -485,30 +503,30 @@ function parseShellScript(script, start = 0) {
 			case "separator":
 				flushCmd();
 				if (token.ch === ")" && start > 0) {
-					return { commands, nestedScripts, docs, end: i - 1 };
+					return { docs, end: i - 1 };
 				}
 				if (token.ch === "\n") {
-					i = skipHereDocs(script, i, docs, nested);
+					i = skipHereDocs(script, i, docs, scan);
 					docs.length = 0;
 				}
 				break;
 			case "word":
-				if (isHereDoc) {
-					docs.push({ delimiter: token.text, quoted: token.quoted, stripTabs: redirect === "<<-" });
-				} else if (
-					redirect === undefined &&
-					!isRedirectFd(token.text, token.quoted, script.charAt(i))
-				) {
-					args.push(token.text);
+				if (redirect !== undefined) {
+					attachRedirection(command, redirect, fd, token, docs);
+					redirect = undefined;
+					fd = undefined;
+				} else if (isRedirectFd(token.text, token.quoted, script.charAt(i))) {
+					fd = Number(token.text);
+				} else {
+					command.args.push(token.text);
 				}
-				redirect = undefined;
 				break;
 			case "ignored":
 				break;
 		}
 	}
 	flushCmd();
-	return { commands, nestedScripts, docs, end: i };
+	return { docs, end: i };
 }
 
 /** @param {string} flag @param {string | undefined} nextArg */
@@ -564,23 +582,35 @@ function skipShellPrefixes(args, nested) {
 	return idx;
 }
 
-/** @param {readonly string[]} args @param {number} start */
-function extractInlineShellScript(args, start) {
+/** @param {readonly string[]} args @param {number} start @param {string | undefined} stdin */
+function extractInlineShellScript(args, start, stdin) {
 	let sawC = false;
-	for (let i = start + 1; i < args.length; i += 1) {
+	let sawS = false;
+	let i = start + 1;
+	for (; i < args.length; i += 1) {
 		const arg = args[i] ?? "";
-		if (arg === "--") {
-			return sawC ? args[i + 1] : undefined;
-		}
-		if (/^[-+][A-Za-z]*o$/u.test(arg)) {
+		if (arg === "--" || arg === "-") {
 			i += 1;
-		} else if (arg === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/u.test(arg)) {
-			sawC = true;
-		} else if (!arg.startsWith("-") && !arg.startsWith("+")) {
-			return sawC ? arg : undefined;
+			break;
+		}
+		if (!/^[-+][A-Za-z]+$|^--/u.test(arg)) {
+			break;
+		}
+		sawC ||= /^-[A-Za-z]*c[A-Za-z]*$/u.test(arg);
+		sawS ||= /^-[A-Za-z]*s[A-Za-z]*$/u.test(arg);
+		if (
+			/^[-+][A-Za-z]*[oO]$/u.test(arg) ||
+			arg === "--init-file" ||
+			arg === "--rcfile" ||
+			arg === "--emulate"
+		) {
+			i += 1;
 		}
 	}
-	return;
+	if (sawC) {
+		return args[i];
+	}
+	return sawS || i >= args.length ? stdin : undefined;
 }
 
 /** @param {string} token @param {string | undefined} nextToken */
@@ -674,8 +704,11 @@ function scanShellScript(ctx, line, script, depth = 0) {
 	if (depth > 16) {
 		return;
 	}
-	const { commands, nestedScripts } = parseShellScript(script);
-	for (const args of commands) {
+	/** @type {ShellScan} */
+	const scan = { commands: [], nestedScripts: [] };
+	parseShellScript(script, 0, scan);
+	const { commands, nestedScripts } = scan;
+	for (const { args, stdin } of commands) {
 		const start = skipShellPrefixes(args, nestedScripts);
 		if (start >= args.length) {
 			continue;
@@ -683,7 +716,7 @@ function scanShellScript(ctx, line, script, depth = 0) {
 		const cmd = args[start] ?? "";
 		const base = cmd.slice(cmd.lastIndexOf("/") + 1);
 		if (INLINE_SHELLS.has(base)) {
-			const inlineScript = extractInlineShellScript(args, start);
+			const inlineScript = extractInlineShellScript(args, start, stdin?.script);
 			if (inlineScript !== undefined) {
 				nestedScripts.push(inlineScript);
 			}

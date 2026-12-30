@@ -401,13 +401,14 @@ await describe("standards gate scripts", async () => {
 			}
 		});
 
-		await it("keeps redirections out of argv and scans only expanded heredoc content", () => {
+		await it("keeps redirections out of argv and scans expanded or executed heredoc content", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-redirections-"));
 			const relPath = ".github/workflows/ci.yml";
 			const safe = [
 				"cat <<'EOF'\nnpm ci\n$(npm ci)\nEOF",
 				"cat <<EOF\nnpm ci\nEOF",
 				"cat <<- 'EOF'\n\tnpm ci\n\tEOF",
+				"cat <<'EOF'\nnpm ci\nEOF",
 				'cat <<"EOF"\n`npm ci`\nEOF',
 				"cat <<\\EOF\n$(npm ci)\nEOF",
 				"cat >/dev/null 3<<EOF <<-'END'\nnpm ci\nEOF\n\t$(npm ci)\n\tEND",
@@ -417,8 +418,23 @@ await describe("standards gate scripts", async () => {
 				"(cat <<EOF)\nnpm ci\nEOF",
 				"npm --ignore-scripts > install.log ci 2>&1",
 				"npm install --global agent-browser@0.45.0 >install.log 2>&1",
+				"bash -s <<'EOF'\nnpm ci --ignore-scripts\nEOF",
+				"bash script.sh <<'EOF'\nnpm ci\nEOF",
+				"bash -sc 'printf data' <<'EOF'\nnpm ci\nEOF",
+				"bash 3<<'EOF'\nnpm ci\nEOF",
+				"bash <<'EOF' </dev/null\nnpm ci\nEOF",
+				"bash <<'EOF' <<< 'printf data'\nnpm ci\nEOF",
+				"cat <<'DATA'; bash <<'SCRIPT'\nnpm ci\nDATA\nnpm ci --ignore-scripts\nSCRIPT",
 			];
 			const unsafe = [
+				"bash -s <<'EOF'\nnpm ci\nEOF",
+				"sh <<'EOF'\nnpm ci\nEOF",
+				"sh -eu <<'EOF'\nnpm ci\nEOF",
+				"bash <<< 'npm ci'",
+				"0<<-'EOF' bash -es -- arg\n\tnpm ci\n\tEOF",
+				"cat <<'DATA'; bash 0<<< 'npm ci'\ntext\nDATA",
+				"(bash <<'EOF')\nnpm ci\nEOF",
+				"bash <<EOF\necho \\$(npm ci)\nEOF",
 				">install.log npm ci",
 				"> install.log npm ci",
 				"2>/dev/null npm ci",
