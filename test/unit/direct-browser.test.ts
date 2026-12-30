@@ -1463,6 +1463,63 @@ printf '%s /opt/chromium/chromium --user-data-dir=%s\\n' '${start}' ${JSON.strin
 					return true;
 				},
 			);
+
+			// Aborting while the final ownership probe in waitForDirectHostEndpoint is pending must clean up instead of committing the endpoint.
+			const finalAbortProfile = join(dir, "final-abort-profile");
+			mkdirSync(finalAbortProfile, { recursive: true });
+			const finalAbortLog = join(dir, "final-abort.log");
+			const finalAbortBrowser = makeFakeBrowser(dir, finalAbortLog, cdp.port);
+			const finalAbortBin = join(dir, "final-abort-bin");
+			mkdirSync(finalAbortBin, { recursive: true });
+			const finalPsCount = join(dir, "final-abort-ps.count");
+			const inFinalProbe = join(dir, "in-final-probe");
+			writeFileSync(
+				join(finalAbortBin, "ps"),
+				`#!/bin/sh
+printf x >> ${JSON.stringify(finalPsCount)}
+count=$(wc -c < ${JSON.stringify(finalPsCount)})
+if [ "$count" -eq 2 ]; then
+  : > ${JSON.stringify(`${inFinalProbe}.tmp`)}
+  mv ${JSON.stringify(`${inFinalProbe}.tmp`)} ${JSON.stringify(inFinalProbe)}
+  sleep 0.35
+fi
+printf '%s %s --user-data-dir=%s --headless=new\\n' '${start}' ${JSON.stringify(finalAbortBrowser)} ${JSON.stringify(finalAbortProfile)}
+`,
+				{ mode: 0o755 },
+			);
+			const finalAbortEnv = makeIsolatedTestEnv(dir, {
+				PATH: `${finalAbortBin}:${process.env.PATH ?? ""}`,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+			});
+			const finalAbortAc = new AbortController();
+			const finalAbortPromise = startDirectHeadlessHost({
+				executablePath: finalAbortBrowser,
+				profileDir: finalAbortProfile,
+				cwd: dir,
+				env: finalAbortEnv,
+				signal: finalAbortAc.signal,
+			});
+			const finalAbortSettled = Promise.allSettled([finalAbortPromise]);
+			try {
+				for (let i = 0; i < 120 && !existsSync(inFinalProbe); i++) {
+					await sleep(25);
+				}
+				assert.equal(existsSync(inFinalProbe), true, "expected to reach final ownership probe");
+				finalAbortAc.abort();
+				await assert.rejects(finalAbortPromise, { name: "AbortError" });
+				const [entry] = parseLaunchEntries(finalAbortLog);
+				assert.ok(entry !== undefined && entry.pid > 0);
+				assert.equal(probeProcess(entry.pid), "dead", "aborted browser must be terminated");
+				assert.equal(
+					existsSync(join(finalAbortProfile, ".pi-host.json")),
+					false,
+					"aborted launch must not leave host marker committed",
+				);
+			} finally {
+				finalAbortAc.abort();
+				await finalAbortSettled;
+				killLoggedPids(finalAbortLog);
+			}
 		},
 	);
 

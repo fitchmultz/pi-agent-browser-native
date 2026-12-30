@@ -365,15 +365,22 @@ function sanitizeProxyServer(rawProxy: string): {
 	readonly hasCredentials: boolean;
 } {
 	const schemeIdx = rawProxy.indexOf("://");
-	const scheme = schemeIdx >= 0 ? rawProxy.slice(0, schemeIdx + 3) : "";
-	const afterScheme = schemeIdx >= 0 ? rawProxy.slice(schemeIdx + 3) : rawProxy;
+	let prefix = "";
+	let afterScheme = rawProxy;
+	if (schemeIdx >= 0) {
+		prefix = rawProxy.slice(0, schemeIdx + 3);
+		afterScheme = rawProxy.slice(schemeIdx + 3);
+	} else if (rawProxy.startsWith("//")) {
+		prefix = "//";
+		afterScheme = rawProxy.slice(2);
+	}
 	const authorityEnd = /[/?#]/u.exec(afterScheme);
 	const authority = authorityEnd === null ? afterScheme : afterScheme.slice(0, authorityEnd.index);
 	const atIdx = authority.lastIndexOf("@");
 	if (atIdx >= 0) {
 		const hostPort = authority.slice(atIdx + 1);
 		return {
-			server: trimProxyTrailingSlashes(`${scheme}${hostPort}`),
+			server: trimProxyTrailingSlashes(`${prefix}${hostPort}`),
 			hasCredentials: true,
 		};
 	}

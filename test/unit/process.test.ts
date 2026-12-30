@@ -175,7 +175,13 @@ await it("returns clean RunProcessResult for synchronous spawn errors and invali
 	assert.equal(nulResult.aborted, false);
 	assert.ok((nulResult.spawnError ?? "").length > 0);
 
-	for (const badTimeout of [-1, Number.NaN, Number.POSITIVE_INFINITY, 4_294_967_296]) {
+	for (const badTimeout of [
+		-1,
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		2_147_483_648,
+		4_294_967_296,
+	]) {
 		const res = await runAgentBrowser({
 			args: ["-e", "process.exit(0)"],
 			cwd: process.cwd(),

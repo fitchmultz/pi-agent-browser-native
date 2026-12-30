@@ -309,6 +309,23 @@ nodeDescribe("upstream launch flags & container sandbox parity", () => {
 				assert.deepEqual(res.flags, ["--proxy-server=http://proxy.corp:8080"]);
 			}
 
+			// Scheme-relative proxies redact credentials and set hasProxyAuth=true without exposing secrets.
+			for (const proxy of [
+				"//alice:secret@proxy.corp:8080",
+				"//alice:secret@proxy.corp:8080?token=1",
+				"//alice:p@ss@proxy.corp:8080/path",
+			]) {
+				const res = resolveUpstreamLaunchFlags({ AGENT_BROWSER_PROXY: proxy });
+				assert.equal(res.hasProxyAuth, true, proxy);
+				assert.deepEqual(res.flags, ["--proxy-server=//proxy.corp:8080"]);
+				assert.ok(!res.flags.some((f) => f.includes("alice") || f.includes("secret")));
+			}
+			const schemeRelNoAuth = resolveUpstreamLaunchFlags({
+				AGENT_BROWSER_PROXY: "//proxy.corp:8080/path/@user",
+			});
+			assert.equal(schemeRelNoAuth.hasProxyAuth, false);
+			assert.deepEqual(schemeRelNoAuth.flags, ["--proxy-server=//proxy.corp:8080/path/@user"]);
+
 			// Whitespace-only env vars do not force agent-browser delegation.
 			assert.equal(
 				upstreamLaunchRequiresAgentBrowser({

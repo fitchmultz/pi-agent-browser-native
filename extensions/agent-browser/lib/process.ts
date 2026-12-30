@@ -145,7 +145,8 @@ export {
 /** Short flush grace after `exit` so a detached background browser holding piped FDs never hangs spawn. */
 const EXIT_STDIO_GRACE_MS = 250;
 const SIGTERM_GRACE_MS = 250;
-const MAX_ABORT_SIGNAL_TIMEOUT_MS = 4_294_967_295;
+/** Node's signed 32-bit timer ceiling (`TIMEOUT_MAX`); higher values warn and fire in 1 ms. */
+const MAX_ABORT_SIGNAL_TIMEOUT_MS = 2_147_483_647;
 
 export function getAgentBrowserBinary(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (process.platform === "win32") {
@@ -249,7 +250,11 @@ export function runAgentBrowser(options: RunProcessOptions): Promise<RunProcessR
 		});
 	}
 
-	if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_ABORT_SIGNAL_TIMEOUT_MS) {
+	if (
+		!Number.isFinite(timeoutMs) ||
+		timeoutMs < 0 ||
+		Math.ceil(timeoutMs) > MAX_ABORT_SIGNAL_TIMEOUT_MS
+	) {
 		return Promise.resolve(spawnErrorResult(`Invalid timeoutMs: ${String(timeoutMs)}`));
 	}
 

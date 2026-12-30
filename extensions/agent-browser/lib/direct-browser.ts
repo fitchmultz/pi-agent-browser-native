@@ -485,6 +485,7 @@ async function tryVerifyDirectHostEndpoint(
 	}
 	signal?.throwIfAborted();
 	const ownership = await inspectProfileBrowserProcess(browser, profileDir, env);
+	signal?.throwIfAborted();
 	switch (ownership.kind) {
 		case "match":
 			writeProcessMarker(markerPath, { ...browser, endpoint });
