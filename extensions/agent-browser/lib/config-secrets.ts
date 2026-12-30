@@ -177,7 +177,10 @@ export function getSecretSourceState(
 					configured: true,
 					resolved: false,
 					source: "env",
-					problem: `environment variable ${name} is not set`,
+					problem:
+						env[name] === undefined
+							? `environment variable ${name} is not set`
+							: `environment variable ${name} is empty`,
 				};
 	}
 	return { configured: true, resolved: true, source: "literal" };

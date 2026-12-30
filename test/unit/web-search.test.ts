@@ -141,6 +141,8 @@ nodeDescribe("Exa payload & URL deduplication", () => {
 			);
 			const searchTypeProp = expectRecord(props.searchType, "properties.searchType");
 			assert.deepEqual(searchTypeProp.enum, ["deep", "deep-lite", "auto", "lite"]);
+			const providerProp = expectRecord(props.provider, "properties.provider");
+			assert.deepEqual(providerProp.enum, ["auto", "exa", "brave"]);
 			assert.match(
 				String(searchTypeProp.description),
 				/configured defaultSearchType, else deep.*cited synthesis/u,
@@ -919,7 +921,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 					assert.equal(sc.outputPath, structSpillPath);
 				} finally {
 					if (structSpillPath !== undefined) {
-						rmSync(join(structSpillPath, ".."), { recursive: true, force: true });
+						rmSync(structSpillPath, { force: true });
 					}
 					await closeServer(server2);
 				}
@@ -1027,7 +1029,7 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				);
 			} finally {
 				if (spillPath !== undefined) {
-					rmSync(join(spillPath, ".."), { recursive: true, force: true });
+					rmSync(spillPath, { force: true });
 				}
 				await closeServer(server);
 			}
@@ -1109,11 +1111,138 @@ nodeDescribe("agent_browser_web_search tool", () => {
 				assert.ok(fullSaved.includes('1. Result "One"'));
 			} finally {
 				if (spillPath !== undefined) {
-					rmSync(join(spillPath, ".."), { recursive: true, force: true });
+					rmSync(spillPath, { force: true });
 				}
 				rmSync(parentDir, { recursive: true, force: true });
 				await closeServer(server);
 			}
+		},
+	);
+
+	nodeIt("renders a non-empty bounded preview when line 1 exceeds DEFAULT_MAX_BYTES", async () => {
+		const server = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					results: [
+						{ title: "Single", url: "https://example.com/1", highlights: ["short snippet"] },
+					],
+				}),
+			);
+		});
+		const port = await listenOnLoopback(server);
+		const ctx = await createTestToolContext(process.cwd(), "ws-first-line-limit");
+		let spillPath: string | undefined;
+		try {
+			const tool = createWebSearchTool({
+				exaEndpoint: `http://127.0.0.1:${port}/search`,
+				env: isolatedEnv({ EXA_API_KEY: "test-exa" }),
+			});
+			const hugeQuery = "q".repeat(DEFAULT_MAX_BYTES + 2_048);
+			const res = await tool.execute("fl1", { query: hugeQuery }, undefined, undefined, ctx);
+			assert.equal(res.isError, false);
+			spillPath = res.details.outputPath;
+			const text = getFirstText(res.content);
+			assert.match(text, /^Exa web search \(deep\) for: q+/u);
+			assert.match(text, /\[Truncated to 1\/\d+ lines/u);
+			assert.ok(spillPath !== undefined && existsSync(spillPath));
+		} finally {
+			if (spillPath !== undefined) {
+				rmSync(spillPath, { force: true });
+			}
+			await closeServer(server);
+		}
+	});
+
+	nodeIt(
+		"formats malformed/empty secret errors cleanly, preserves details.provider, reports double-provider failures, and short-circuits pre-abort before loadConfig",
+		async (t) => {
+			const dir = mkdtempSync(join(tmpdir(), "piab-ws-errors-"));
+			t.after(() => rmSync(dir, { recursive: true, force: true }));
+			const cfgPath = join(dir, "config.json");
+			const ctx = await createTestToolContext(dir, "ws-errors");
+			const runWithConfig = async (
+				webSearch: Record<string, unknown>,
+				params: Parameters<ReturnType<typeof createWebSearchTool>["execute"]>[1],
+				extraEnv: NodeJS.ProcessEnv = {},
+			) => {
+				writeFileSync(cfgPath, JSON.stringify({ webSearch }));
+				const tool = createWebSearchTool({
+					env: isolatedEnv({ PI_AGENT_BROWSER_GLOBAL_CONFIG: cfgPath, ...extraEnv }),
+				});
+				return await tool.execute("err", params, undefined, undefined, ctx);
+			};
+
+			const badCmd = await runWithConfig({ exaApiKey: "!" }, { query: "test", provider: "exa" });
+			assert.equal(badCmd.isError, true);
+			assert.equal(badCmd.details.provider, "exa");
+			const badCmdText = getFirstText(badCmd.content);
+			assert.match(
+				badCmdText,
+				/Could not resolve EXA_API_KEY \(webSearch\.exaApiKey\): Malformed secret source:/u,
+			);
+			assert.equal(badCmdText.includes(".."), false);
+			assert.equal(badCmdText.includes("with the configured secret command"), false);
+
+			const badEnv = await runWithConfig({ exaApiKey: "$" }, { query: "test", provider: "exa" });
+			assert.equal(badEnv.isError, true);
+			assert.equal(badEnv.details.provider, "exa");
+			const badEnvText = getFirstText(badEnv.content);
+			assert.match(
+				badEnvText,
+				/Could not resolve EXA_API_KEY \(webSearch\.exaApiKey\): Malformed secret source:/u,
+			);
+			assert.equal(badEnvText.includes(".."), false);
+
+			const emptyEnv = await runWithConfig(
+				{ braveApiKey: "$EMPTY_BRAVE" },
+				{ query: "test", provider: "brave" },
+				{ EMPTY_BRAVE: "   " },
+			);
+			assert.equal(emptyEnv.isError, true);
+			assert.equal(emptyEnv.details.provider, "brave");
+			assert.match(getFirstText(emptyEnv.content), /environment variable EMPTY_BRAVE is empty\./u);
+
+			const missingExplicit = await runWithConfig({}, { query: "test", provider: "exa" });
+			assert.equal(missingExplicit.isError, true);
+			assert.equal(missingExplicit.details.provider, "exa");
+
+			const incompatFallback = await runWithConfig(
+				{ braveApiKey: "brave-ok" },
+				{ query: "test", includeDomains: ["example.com"] },
+			);
+			assert.equal(incompatFallback.isError, true);
+			assert.equal(incompatFallback.details.provider, "brave");
+
+			const bothFailed = await runWithConfig(
+				{ exaApiKey: "$MISSING_EXA", braveApiKey: "$MISSING_BRAVE" },
+				{ query: "test" },
+			);
+			assert.equal(bothFailed.isError, true);
+			const bothText = getFirstText(bothFailed.content);
+			assert.match(bothText, /MISSING_EXA is not set/u);
+			assert.match(bothText, /MISSING_BRAVE is not set/u);
+
+			// Pre-aborted signal short-circuits before loadConfig / ctx.isProjectTrusted().
+			let trustChecked = false;
+			const abortCtx = await createTestToolContext(dir, "ws-pre-abort");
+			Object.defineProperty(abortCtx, "isProjectTrusted", {
+				value: () => {
+					trustChecked = true;
+					throw new Error("should not call isProjectTrusted when pre-aborted");
+				},
+				configurable: true,
+			});
+			const abortTool = createWebSearchTool({ env: isolatedEnv({ EXA_API_KEY: "ok" }) });
+			const aborted = await abortTool.execute(
+				"pre-abort",
+				{ query: "test" },
+				AbortSignal.abort(),
+				undefined,
+				abortCtx,
+			);
+			assert.equal(aborted.isError, true);
+			assert.equal(trustChecked, false);
 		},
 	);
 });

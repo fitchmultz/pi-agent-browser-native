@@ -36,10 +36,6 @@ import {
 	type WebSearchToolOptions,
 } from "./lib/web-search-tool.js";
 
-function nonEmpty(value: string | undefined): string | undefined {
-	return value !== undefined && value.length > 0 ? value : undefined;
-}
-
 const AUTH_COMMAND_USAGE = "Usage: /browser-auth [url] [--profile <name>] [--headless]";
 
 type ParsedAuthCommand =
@@ -188,12 +184,15 @@ function parseAuthCommandArgs(raw: string): ParsedAuthCommand {
 		if (url !== undefined) {
 			return { ok: false, error: `Unexpected argument "${token}".` };
 		}
-		url = token;
+		const trimmedUrl = token.trim();
+		if (trimmedUrl.length === 0) {
+			return { ok: false, error: "URL must not be empty." };
+		}
+		url = trimmedUrl;
 	}
-	const normalizedUrl = nonEmpty(url);
 	return {
 		ok: true,
-		...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
+		...(url !== undefined ? { url } : {}),
 		...(profile !== undefined ? { profile } : {}),
 		headless,
 	};
@@ -288,20 +287,33 @@ function notifyShutdownWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
-async function withShutdownBudget<T>(
+export async function withShutdownBudget<T>(
 	budgetMs: number,
 	run: (signal: AbortSignal) => Promise<T>,
 ): Promise<
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
-	const signal = AbortSignal.timeout(budgetMs);
+	const controller = new AbortController();
+	const { signal } = controller;
+	const timeout = Promise.withResolvers<never>();
+	const timer = setTimeout(() => {
+		const reason = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+		controller.abort(reason);
+		timeout.reject(reason);
+	}, budgetMs);
+	timer.unref();
+	const operation = Promise.try(() => run(signal));
+	// Prevent late rejections from turning into unhandled rejections after the budget expires.
+	operation.catch(() => undefined);
 	try {
-		return { ok: true, value: await run(signal) };
+		return { ok: true, value: await Promise.race([operation, timeout.promise]) };
 	} catch (error) {
 		if (!signal.aborted) {
 			throw error;
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -373,7 +385,12 @@ async function runSessionShutdown(options: {
 		notifyShutdownWarning(ctx, sharedOutcome.message);
 	} else if (!sharedOutcome.value.closed) {
 		const { stderr, stdout } = sharedOutcome.value;
-		notifyShutdownWarning(ctx, stderr.length > 0 ? stderr : stdout);
+		const stderrTrimmed = stderr.trim();
+		const detail = stderrTrimmed.length > 0 ? stderrTrimmed : stdout.trim();
+		notifyShutdownWarning(
+			ctx,
+			detail.length > 0 ? detail : "Failed to close shared browser session.",
+		);
 	}
 }
 
@@ -408,6 +425,7 @@ export default function agentBrowserExtension(
 	pi.registerTool(createBrowserTool(pi, runtime, { env }));
 
 	const searchOptions = { env, ...options.webSearch };
+	let searchTool: ReturnType<typeof createWebSearchTool> | undefined;
 	let searchVisible = false;
 	const syncWebSearch = (config: WebSearchConfig): void => {
 		const visible = hasConfiguredSearchProvider(config, searchOptions.env);
@@ -415,9 +433,10 @@ export default function agentBrowserExtension(
 			return;
 		}
 		ledger.surface = { ...ledger.surface, searchVisible: visible };
+		searchTool ??= createWebSearchTool(searchOptions);
 		// Pi withdraws a registered tool from both model and nested calls via hidden exposure.
 		pi.registerTool({
-			...createWebSearchTool(searchOptions),
+			...searchTool,
 			exposure: visible ? "direct" : "hidden",
 		});
 		searchVisible = visible;

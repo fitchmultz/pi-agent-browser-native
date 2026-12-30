@@ -1,5 +1,6 @@
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./pi-host.js";
+import { boundedPreviewFromText } from "./output-save.js";
+import { formatSize } from "./pi-host.js";
 import type { WebSearchDetails, WebSearchParams, WebSearchToolOptions } from "./web-search-tool.js";
 import { DEFAULT_BRAVE_ENDPOINT } from "../../../src/portable/brave.js";
 import { DEFAULT_EXA_ENDPOINT, type WebSearchResponse } from "../../../src/portable/exa.js";
@@ -7,7 +8,6 @@ import {
 	dispatchProviderSearch,
 	parseSearchInputs,
 	validateProviderParams,
-	type ValidatedSearchInputs,
 } from "../../../src/portable/search-common.js";
 import {
 	getSecretSourceState,
@@ -104,57 +104,69 @@ function secretFailureMessage(
 	}
 	const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
 	const configKey = provider === "exa" ? "webSearch.exaApiKey" : "webSearch.braveApiKey";
+	const problem = state.problem.replace(/\.+$/u, "");
+	if (problem.startsWith("Malformed secret source:")) {
+		return `Could not resolve ${envName} (${configKey}): ${problem}.`;
+	}
 	if (state.source === "command") {
-		return `Could not resolve ${envName} with the configured secret command (${state.problem}).`;
+		return `Could not resolve ${envName} with the configured secret command (${problem}).`;
 	}
-	if (state.source === "env" && state.problem.startsWith("environment variable")) {
-		return `Could not resolve ${envName}: ${state.problem}.`;
+	if (state.source === "env" && problem.startsWith("environment variable")) {
+		return `Could not resolve ${envName}: ${problem}.`;
 	}
-	return `Could not resolve ${envName} (${configKey}): ${state.problem}.`;
+	return `Could not resolve ${envName} (${configKey}): ${problem}.`;
 }
 
-async function selectProviderLazy(
-	options: SelectProviderOptions,
-): Promise<{ readonly provider: WebSearchProvider; readonly apiKey: string }> {
-	const { requested, config, env, signal } = options;
-	const primary = resolvePrimaryProvider(options);
-	const resolveOne = async (
-		provider: WebSearchProvider,
-	): Promise<{ readonly apiKey: string | undefined; readonly state: SecretSourceState }> => {
-		const raw = provider === "exa" ? config.exaApiKey : config.braveApiKey;
-		const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
-		if (signal?.aborted !== true && isUncachedCommandSecret(raw, env)) {
-			preconnectSearch(provider, options.toolOptions);
-		}
-		const apiKey = await resolveSecretValueAsync(raw, envName, env, signal);
-		return {
-			apiKey: hasText(apiKey) ? apiKey : undefined,
-			state: getSecretSourceState(raw, envName, env),
-		};
-	};
-	const missingConfiguredError = (
-		provider: WebSearchProvider,
-		state: SecretSourceState,
-	): Error | undefined => {
-		const failure = secretFailureMessage(provider, state);
-		return failure === undefined ? undefined : new Error(failure);
-	};
+type SelectProviderResult =
+	| { readonly ok: true; readonly provider: WebSearchProvider; readonly apiKey: string }
+	| { readonly ok: false; readonly message: string; readonly provider?: WebSearchProvider };
 
-	const primaryResult = await resolveOne(primary);
-	if (primaryResult.apiKey !== undefined) {
-		return { provider: primary, apiKey: primaryResult.apiKey };
+async function resolveProviderSecret(
+	provider: WebSearchProvider,
+	options: SelectProviderOptions,
+): Promise<{ readonly apiKey: string | undefined; readonly state: SecretSourceState }> {
+	const { config, env, signal } = options;
+	const raw = provider === "exa" ? config.exaApiKey : config.braveApiKey;
+	const envName = provider === "exa" ? "EXA_API_KEY" : "BRAVE_API_KEY";
+	if (signal?.aborted !== true && isUncachedCommandSecret(raw, env)) {
+		preconnectSearch(provider, options.toolOptions);
 	}
-	const primaryError = missingConfiguredError(primary, primaryResult.state);
+	const apiKey = await resolveSecretValueAsync(raw, envName, env, signal);
+	return {
+		apiKey: hasText(apiKey) ? apiKey : undefined,
+		state: getSecretSourceState(raw, envName, env),
+	};
+}
+
+function explicitMissingProviderResult(
+	requested: WebSearchProvider,
+	primaryError: string | undefined,
+): SelectProviderResult {
+	if (primaryError !== undefined) {
+		return { ok: false, message: primaryError, provider: requested };
+	}
+	const label = requested === "exa" ? "Exa" : "Brave";
+	const envName =
+		requested === "exa"
+			? "EXA_API_KEY / webSearch.exaApiKey"
+			: "BRAVE_API_KEY / webSearch.braveApiKey";
+	return {
+		ok: false,
+		message: `${label} search requested, but ${envName} is not configured.`,
+		provider: requested,
+	};
+}
+
+async function selectProviderLazy(options: SelectProviderOptions): Promise<SelectProviderResult> {
+	const { requested, config } = options;
+	const primary = resolvePrimaryProvider(options);
+	const primaryResult = await resolveProviderSecret(primary, options);
+	if (primaryResult.apiKey !== undefined) {
+		return { ok: true, provider: primary, apiKey: primaryResult.apiKey };
+	}
+	const primaryError = secretFailureMessage(primary, primaryResult.state);
 	if (requested !== "auto") {
-		if (primaryError !== undefined) {
-			throw primaryError;
-		}
-		const label = requested === "exa" ? "Exa" : "Brave";
-		const envName =
-			requested === "exa"
-				? "EXA_API_KEY / webSearch.exaApiKey"
-				: "BRAVE_API_KEY / webSearch.braveApiKey";
-		throw new Error(`${label} search requested, but ${envName} is not configured.`);
+		return explicitMissingProviderResult(requested, primaryError);
 	}
 	const fallback: WebSearchProvider = primary === "exa" ? "brave" : "exa";
 	const compatError = validateProviderParams(
@@ -164,22 +176,33 @@ async function selectProviderLazy(
 		false,
 	);
 	if (compatError !== undefined) {
-		throw primaryError ?? new Error(compatError.message);
+		if (primaryError !== undefined) {
+			return { ok: false, message: primaryError, provider: primary };
+		}
+		return {
+			ok: false,
+			message: compatError.message,
+			...(compatError.provider !== undefined ? { provider: compatError.provider } : {}),
+		};
 	}
-	const fallbackResult = await resolveOne(fallback);
+	const fallbackResult = await resolveProviderSecret(fallback, options);
 	if (fallbackResult.apiKey !== undefined) {
-		return { provider: fallback, apiKey: fallbackResult.apiKey };
+		return { ok: true, provider: fallback, apiKey: fallbackResult.apiKey };
 	}
-	const fallbackError = missingConfiguredError(fallback, fallbackResult.state);
+	const fallbackError = secretFailureMessage(fallback, fallbackResult.state);
+	if (primaryError !== undefined && fallbackError !== undefined) {
+		return { ok: false, message: `${primaryError} ${fallbackError}` };
+	}
 	if (primaryError !== undefined) {
-		throw primaryError;
+		return { ok: false, message: primaryError, provider: primary };
 	}
 	if (fallbackError !== undefined) {
-		throw fallbackError;
+		return { ok: false, message: fallbackError, provider: fallback };
 	}
-	throw new Error(
-		`No web search API key configured (preferred provider: ${config.preferredProvider}). Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via \`npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'\`.`,
-	);
+	return {
+		ok: false,
+		message: `No web search API key configured (preferred provider: ${config.preferredProvider}). Set EXA_API_KEY (recommended) or BRAVE_API_KEY, or configure via \`npx --package pi-agent-browser-native pi-agent-browser set webSearch.exaApiKey '$EXA_API_KEY'\`.`,
+	};
 }
 
 function searchErrorResult(
@@ -218,14 +241,11 @@ function buildSearchSuccessResult(
 		results: dedupeResults(rawResponse.results).slice(0, count),
 	});
 	const fullText = formatWebSearchText(query, sanitized, "full", { alreadySanitized: true });
-	const truncated = truncateHead(fullText, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		maxLines: DEFAULT_MAX_LINES,
-	});
+	const preview = boundedPreviewFromText(fullText);
 	const { structured: structuredResult, spillFailed } = buildStructuredWithSpill(
 		sanitized,
 		fullText,
-		truncated.truncated,
+		preview.truncated,
 	);
 	const savedPath = structuredResult.spillPath;
 	let notice = "";
@@ -235,10 +255,10 @@ function buildSearchSuccessResult(
 		notice = " Could not save the full search output.";
 	}
 	let renderedText: string;
-	if (truncated.truncated) {
+	if (preview.truncated) {
 		renderedText =
-			truncated.content +
-			`\n\n[Truncated to ${truncated.outputLines}/${truncated.totalLines} lines (${formatSize(truncated.outputBytes)}/${formatSize(truncated.totalBytes)}).${notice}]`;
+			preview.content +
+			`\n\n[Truncated to ${preview.lines}/${preview.totalLines} lines (${formatSize(preview.bytes)}/${formatSize(preview.totalBytes)}).${notice}]`;
 	} else if (structuredResult.truncated) {
 		renderedText = `${fullText}\n\n[Structured output truncated to fit context budget.${notice}]`;
 	} else {
@@ -259,46 +279,6 @@ function buildSearchSuccessResult(
 	};
 }
 
-async function selectAndValidateProvider(options: {
-	readonly inputs: ValidatedSearchInputs;
-	readonly toolOptions: WebSearchToolOptions;
-	readonly config: WebSearchConfig;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<
-	| { readonly ok: true; readonly provider: WebSearchProvider; readonly apiKey: string }
-	| { readonly ok: false; readonly error: AgentToolResult<WebSearchDetails> }
-> {
-	const { inputs } = options;
-	let selected: { readonly provider: WebSearchProvider; readonly apiKey: string };
-	try {
-		selected = await selectProviderLazy({
-			requested: inputs.requestedProvider,
-			toolOptions: options.toolOptions,
-			config: options.config,
-			env: options.env,
-			exaOnlyParams: inputs.exaOnlyParams,
-			braveOnlyParams: inputs.braveOnlyParams,
-			...(options.signal ? { signal: options.signal } : {}),
-		});
-	} catch (error) {
-		return {
-			ok: false,
-			error: searchErrorResult(error instanceof Error ? error.message : String(error)),
-		};
-	}
-	const compatError = validateProviderParams(
-		selected.provider,
-		inputs.exaOnlyParams,
-		inputs.braveOnlyParams,
-		false,
-	);
-	if (compatError !== undefined) {
-		return { ok: false, error: searchErrorResult(compatError.message, compatError.provider) };
-	}
-	return { ok: true, provider: selected.provider, apiKey: selected.apiKey };
-}
-
 async function resolveSearchDispatchContext(
 	params: WebSearchParams,
 	options: WebSearchToolOptions,
@@ -308,6 +288,12 @@ async function resolveSearchDispatchContext(
 	| { readonly ok: true; readonly dispatch: DispatchSearchContext }
 	| { readonly ok: false; readonly error: AgentToolResult<WebSearchDetails> }
 > {
+	if (signal?.aborted === true) {
+		const reason: unknown = signal.reason;
+		const message =
+			reason instanceof Error && reason.message.length > 0 ? reason.message : "Web search aborted.";
+		return { ok: false, error: searchErrorResult(message) };
+	}
 	const env = options.env ?? process.env;
 	const config = loadConfig({
 		cwd: ctx.cwd,
@@ -330,15 +316,25 @@ async function resolveSearchDispatchContext(
 		};
 	}
 	const { inputs } = parsed;
-	const selected = await selectAndValidateProvider({
-		inputs,
-		toolOptions: options,
-		config: config.webSearch,
-		env,
-		...(signal ? { signal } : {}),
-	});
+	let selected: SelectProviderResult;
+	try {
+		selected = await selectProviderLazy({
+			requested: inputs.requestedProvider,
+			toolOptions: options,
+			config: config.webSearch,
+			env,
+			exaOnlyParams: inputs.exaOnlyParams,
+			braveOnlyParams: inputs.braveOnlyParams,
+			...(signal ? { signal } : {}),
+		});
+	} catch (error) {
+		return {
+			ok: false,
+			error: searchErrorResult(error instanceof Error ? error.message : String(error)),
+		};
+	}
 	if (!selected.ok) {
-		return selected;
+		return { ok: false, error: searchErrorResult(selected.message, selected.provider) };
 	}
 
 	return {
