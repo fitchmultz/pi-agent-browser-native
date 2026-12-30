@@ -39,6 +39,7 @@ import {
 	resolvePathWithinWorkingDirectory,
 	resolveSelectedWorkingDirectory,
 	resolveSharedProfileDir,
+	secretCommandTiming,
 	setConfigKey,
 	unsetConfigKey,
 } from "../../extensions/agent-browser/lib/config.js";
@@ -1016,8 +1017,8 @@ throw new Error("Should never load");
 	);
 
 	nodeIt(
-		"tolerates >1 MiB stderr, rejects >1 MiB stdout, and enforces SIGKILL on TERM-ignoring helpers",
-		async () => {
+		"tolerates >1 MiB stderr, rejects >1 MiB stdout, and settles TERM-ignoring or background-pipe helpers at the command deadline",
+		async (t) => {
 			const noisyStderr = `!${JSON.stringify(process.execPath)} -e 'process.stderr.write("e".repeat(1_200_000)); process.stdout.write("noisy-secret")'`;
 			assert.equal(await resolveSecretValueAsync(noisyStderr, "EXA_API_KEY", {}), "noisy-secret");
 
@@ -1030,15 +1031,21 @@ throw new Error("Should never load");
 			);
 
 			if (process.platform !== "win32") {
+				t.mock.property(secretCommandTiming, "timeoutMs", 200);
 				const termStarted = performance.now();
-				const termIgnored = `!${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 60_000);'`;
-				await assert.rejects(
-					() => resolveSecretValueAsync(termIgnored, "EXA_API_KEY", {}, AbortSignal.timeout(200)),
-					/aborted/iu,
-				);
+				const termIgnored = `!${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 1_500);'`;
+				assert.equal(await resolveSecretValueAsync(termIgnored, "EXA_API_KEY", {}), undefined);
 				assert.ok(
-					performance.now() - termStarted < 2_000,
-					"SIGTERM-ignoring secret helper must settle promptly at the deadline",
+					performance.now() - termStarted < 1_000,
+					"SIGTERM-ignoring secret helper must settle at the internal command deadline",
+				);
+
+				const bgStarted = performance.now();
+				const bgHolder = `!sleep 1.5 & printf secret`;
+				assert.equal(await resolveSecretValueAsync(bgHolder, "EXA_API_KEY", {}), undefined);
+				assert.ok(
+					performance.now() - bgStarted < 1_000,
+					"exited shell with descendant holding stdout must settle at the internal command deadline",
 				);
 			}
 		},

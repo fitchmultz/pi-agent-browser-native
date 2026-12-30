@@ -1,5 +1,6 @@
 import { execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import {
 	accessSync,
 	closeSync,
@@ -107,7 +108,9 @@ export {
 	type WebSearchProvider,
 };
 
-const SECRET_COMMAND_TIMEOUT_MS = 10_000;
+export const secretCommandTiming = {
+	timeoutMs: 10_000,
+};
 const SECRET_COMMAND_MAX_STDOUT_BYTES = 1024 * 1024;
 
 function runShellSecretCommand(
@@ -115,13 +118,12 @@ function runShellSecretCommand(
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 ): Promise<string> {
-	const combined = AbortSignal.any([signal, AbortSignal.timeout(SECRET_COMMAND_TIMEOUT_MS)]);
+	const combined = AbortSignal.any([signal, AbortSignal.timeout(secretCommandTiming.timeoutMs)]);
 	return new Promise<string>((resolvePromise, rejectPromise) => {
 		const child = spawn(command, {
 			shell: true,
 			cwd: resolveWorkingDirectory(),
 			env,
-			signal: combined,
 			stdio: ["ignore", "pipe", "ignore"],
 			windowsHide: true,
 		});
@@ -134,6 +136,7 @@ function runShellSecretCommand(
 			}
 			settled = true;
 			chunks.length = 0;
+			abortListener[Symbol.dispose]();
 			child.stdout.off("data", onData);
 			if (error !== undefined) {
 				child.stdout.destroy();
@@ -160,6 +163,9 @@ function runShellSecretCommand(
 		const onError = (error: Error): void => {
 			finish(new Error(error.message, { cause: error }));
 		};
+		const abortListener = addAbortListener(combined, () => {
+			finish(new Error("Secret command aborted.", { cause: combined.reason }));
+		});
 		child.stdout.on("data", onData);
 		child.stdout.on("error", onError);
 		child.on("error", onError);
