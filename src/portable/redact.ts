@@ -2,6 +2,7 @@ import { parseArgv } from "./argv.js";
 import {
 	BOOLEAN_OPTIONS,
 	OPTIONAL_BOOL_FLAGS,
+	TOP_LEVEL_COMMANDS,
 	VALUE_TAKING_OPTIONS,
 	splitBatchCommand,
 } from "./argv-tables.js";
@@ -448,7 +449,35 @@ export class ArgvRedactor {
 	private redactNext = false;
 	private skipNextOptionValue = false;
 	private optionalBoolPending = false;
+	private restoreKeyPending = false;
 	private commandState: RedactCommandState = { kind: "start" };
+
+	private consumePendingOperand(
+		prefix: string,
+		isComplete: boolean,
+	): ArgvTokenDecision | undefined {
+		if (this.redactNext) {
+			this.redactNext = false;
+			return { kind: "replace", value: REDACTED };
+		}
+		if (this.skipNextOptionValue) {
+			this.skipNextOptionValue = false;
+			return { kind: "stream" };
+		}
+		if (this.optionalBoolPending) {
+			this.optionalBoolPending = false;
+			if (isComplete && (prefix === "true" || prefix === "false")) {
+				return { kind: "stream" };
+			}
+		}
+		if (this.restoreKeyPending) {
+			this.restoreKeyPending = false;
+			if (!prefix.startsWith("-") && !(isComplete && TOP_LEVEL_COMMANDS.has(prefix))) {
+				return { kind: "stream" };
+			}
+		}
+		return undefined;
+	}
 
 	private stepKnownNonSecretFlag(
 		prefix: string,
@@ -459,11 +488,9 @@ export class ArgvRedactor {
 			return { kind: "stream" };
 		}
 		if (isComplete && KNOWN_BOOL_FLAGS.has(prefix)) {
-			if (
-				this.commandState.kind !== "secret-slot" &&
-				prefix.startsWith("--") &&
-				OPTIONAL_BOOL_FLAGS.has(prefix.slice(2))
-			) {
+			if (prefix === "--restore" && this.commandState.kind === "start") {
+				this.restoreKeyPending = true;
+			} else if (prefix.startsWith("--") && OPTIONAL_BOOL_FLAGS.has(prefix.slice(2))) {
 				this.optionalBoolPending = true;
 			}
 			return { kind: "stream" };
@@ -495,19 +522,9 @@ export class ArgvRedactor {
 
 	/** Classify one string token using only its decoded prefix (handles arbitrarily long tokens). */
 	stepString(prefix: string, isComplete: boolean): ArgvTokenDecision {
-		if (this.redactNext) {
-			this.redactNext = false;
-			return { kind: "replace", value: REDACTED };
-		}
-		if (this.skipNextOptionValue) {
-			this.skipNextOptionValue = false;
-			return { kind: "stream" };
-		}
-		if (this.optionalBoolPending) {
-			this.optionalBoolPending = false;
-			if (isComplete && (prefix === "true" || prefix === "false")) {
-				return { kind: "stream" };
-			}
+		const pending = this.consumePendingOperand(prefix, isComplete);
+		if (pending !== undefined) {
+			return pending;
 		}
 		if (!this.afterEndOfOptions) {
 			const optionDecision = this.stepOptionToken(prefix, isComplete);
@@ -527,6 +544,7 @@ export class ArgvRedactor {
 			return { kind: "replace", value: REDACTED };
 		}
 		this.optionalBoolPending = false;
+		this.restoreKeyPending = false;
 		if (this.skipNextOptionValue) {
 			this.skipNextOptionValue = false;
 			return { kind: "stream" };

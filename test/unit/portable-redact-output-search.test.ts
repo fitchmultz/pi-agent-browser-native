@@ -18,6 +18,7 @@ import {
 	searchExa,
 } from "../../src/portable/exa.js";
 import {
+	ArgvRedactor,
 	redactArgv,
 	redactArgvItems,
 	redactChunks,
@@ -146,28 +147,21 @@ nodeDescribe("portable browser output", () => {
 			sparse: [1, null, null, null, null, null, "custom"],
 		});
 
-		let threwOnce = false;
-		const prettyArr: unknown[] = [];
-		prettyArr[0] = 1;
-		prettyArr[2] = { toJSON: () => "x" };
-		const prettyTarget = {
-			a: 1,
-			omit: undefined,
-			arr: prettyArr,
-			trigger: {
-				toJSON(): unknown {
-					if (!threwOnce) {
-						threwOnce = true;
-						throw new RangeError("simulated stack overflow");
-					}
-					return { ok: true, dropped: undefined };
-				},
-			},
-		};
-		const prettyResult = stringify(prettyTarget, true);
+		let deepPretty: unknown = { ok: true, omit: undefined };
+		for (let i = 0; i < 20_000; i++) {
+			deepPretty = [deepPretty];
+		}
+		const deepPrettyResult = stringify(deepPretty, true);
+		assert.equal(deepPrettyResult.length, 40_000 + '{"ok":true}'.length);
+		let deepInner = deepPrettyResult;
+		for (let i = 0; i < 20_000; i++) {
+			assert.ok(deepInner.startsWith("[") && deepInner.endsWith("]"));
+			deepInner = deepInner.slice(1, -1);
+		}
+		assert.deepEqual(JSON.parse(deepInner), { ok: true });
 		assert.equal(
-			prettyResult,
-			JSON.stringify({ a: 1, arr: [1, null, "x"], trigger: { ok: true } }, null, 2),
+			stringify({ a: 1, arr: [1, 2] }, true),
+			JSON.stringify({ a: 1, arr: [1, 2] }, null, 2),
 		);
 	});
 
@@ -475,6 +469,52 @@ nodeDescribe("portable redaction hardening", () => {
 			123,
 			"[REDACTED]",
 		]);
+		assert.deepEqual(redactArgv(["cookies", "set", "--json", "true", "sid", "hunter2"]), [
+			"cookies",
+			"set",
+			"--json",
+			"true",
+			"sid",
+			"[REDACTED]",
+		]);
+		assert.deepEqual(redactArgvItems(["cookies", "set", "--json", "true", 123, "hunter2"]), [
+			"cookies",
+			"set",
+			"--json",
+			"true",
+			123,
+			"[REDACTED]",
+		]);
+		const streamingRedactor = new ArgvRedactor();
+		const streamTokens = ["cookies", "set", "--json", "true", "sid", "hunter2"];
+		const streamDecisions = streamTokens.map((token) => streamingRedactor.stepString(token, true));
+		assert.deepEqual(streamDecisions, [
+			{ kind: "stream" },
+			{ kind: "stream" },
+			{ kind: "stream" },
+			{ kind: "stream" },
+			{ kind: "stream" },
+			{ kind: "replace", value: "[REDACTED]" },
+		]);
+		assert.deepEqual(redactArgv(["--restore", "my-profile", "cookies", "set", "sid", "hunter2"]), [
+			"--restore",
+			"my-profile",
+			"cookies",
+			"set",
+			"sid",
+			"[REDACTED]",
+		]);
+		assert.deepEqual(redactArgv(["--restore", "cookies", "set", "sid", "hunter2"]), [
+			"--restore",
+			"cookies",
+			"set",
+			"sid",
+			"[REDACTED]",
+		]);
+		assert.deepEqual(
+			redactArgvItems(["--restore", "my-profile", "cookies", "set", 123, "hunter2"]),
+			["--restore", "my-profile", "cookies", "set", 123, "[REDACTED]"],
+		);
 	});
 });
 

@@ -479,7 +479,7 @@ export function isJson(value: unknown): value is JsonValue {
 type StringifyFrame =
 	| { readonly kind: "token"; readonly text: string }
 	| { readonly kind: "exit"; readonly container: object }
-	| { readonly kind: "value"; readonly value: unknown; readonly depth: number };
+	| { readonly kind: "value"; readonly value: unknown };
 
 function isOmittedJsonValue(value: unknown): boolean {
 	return value === undefined || typeof value === "function" || typeof value === "symbol";
@@ -503,8 +503,6 @@ function isJsonPrimitiveObject(value: object): boolean {
 
 function pushArrayStringifyWork(
 	item: readonly unknown[],
-	depth: number,
-	pretty: boolean,
 	output: string[],
 	work: StringifyFrame[],
 ): boolean {
@@ -521,30 +519,19 @@ function pushArrayStringifyWork(
 		const next = resolveToJson(item[i], String(i));
 		resolved.push(isOmittedJsonValue(next) ? null : next);
 	}
-	const childIndent = pretty ? "  ".repeat(depth + 1) : "";
-	const close = pretty ? `\n${"  ".repeat(depth)}]` : "]";
-	output.push(pretty ? "[\n" : "[");
+	output.push("[");
 	work.push({ kind: "exit", container: item });
-	work.push({ kind: "token", text: close });
+	work.push({ kind: "token", text: "]" });
 	for (let i = resolved.length - 1; i >= 0; i--) {
-		work.push({ kind: "value", value: resolved[i], depth: depth + 1 });
-		if (pretty) {
-			work.push({ kind: "token", text: childIndent });
-		}
+		work.push({ kind: "value", value: resolved[i] });
 		if (i > 0) {
-			work.push({ kind: "token", text: pretty ? ",\n" : "," });
+			work.push({ kind: "token", text: "," });
 		}
 	}
 	return true;
 }
 
-function pushObjectStringifyWork(
-	item: object,
-	depth: number,
-	pretty: boolean,
-	output: string[],
-	work: StringifyFrame[],
-): boolean {
+function pushObjectStringifyWork(item: object, output: string[], work: StringifyFrame[]): boolean {
 	const entries: [string, unknown][] = [];
 	for (const [key, rawValue] of Object.entries(item)) {
 		const resolved = resolveToJson(rawValue, key);
@@ -556,34 +543,32 @@ function pushObjectStringifyWork(
 		output.push("{}");
 		return false;
 	}
-	const childIndent = pretty ? "  ".repeat(depth + 1) : "";
-	const colon = pretty ? ": " : ":";
-	const close = pretty ? `\n${"  ".repeat(depth)}}` : "}";
-	output.push(pretty ? "{\n" : "{");
+	output.push("{");
 	work.push({ kind: "exit", container: item });
-	work.push({ kind: "token", text: close });
+	work.push({ kind: "token", text: "}" });
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry === undefined) {
 			continue;
 		}
-		work.push({ kind: "value", value: entry[1], depth: depth + 1 });
-		work.push({ kind: "token", text: `${childIndent}${JSON.stringify(entry[0])}${colon}` });
+		work.push({ kind: "value", value: entry[1] });
+		work.push({ kind: "token", text: `${JSON.stringify(entry[0])}:` });
 		if (i > 0) {
-			work.push({ kind: "token", text: pretty ? ",\n" : "," });
+			work.push({ kind: "token", text: "," });
 		}
 	}
 	return true;
 }
 
-function stringifyIterative(value: unknown, pretty: boolean): string {
+// Keep fallback output compact so O(depth) nesting never expands into O(depth^2) indentation.
+function stringifyIterative(value: unknown): string {
 	const root = resolveToJson(value, "");
 	if (isOmittedJsonValue(root)) {
 		return "";
 	}
 	const output: string[] = [];
 	const active = new WeakSet<object>();
-	const work: StringifyFrame[] = [{ kind: "value", value: root, depth: 0 }];
+	const work: StringifyFrame[] = [{ kind: "value", value: root }];
 	while (work.length > 0) {
 		const frame = work.pop();
 		if (frame === undefined) {
@@ -606,8 +591,8 @@ function stringifyIterative(value: unknown, pretty: boolean): string {
 			throw new TypeError("Converting circular structure to JSON");
 		}
 		const entered = Array.isArray(item)
-			? pushArrayStringifyWork(item, frame.depth, pretty, output, work)
-			: pushObjectStringifyWork(item, frame.depth, pretty, output, work);
+			? pushArrayStringifyWork(item, output, work)
+			: pushObjectStringifyWork(item, output, work);
 		if (entered) {
 			active.add(item);
 		}
@@ -624,7 +609,7 @@ export function stringify(value: unknown, pretty = false): string {
 			throw error;
 		}
 	}
-	return stringifyIterative(value, pretty);
+	return stringifyIterative(value);
 }
 export interface BrowserRender {
 	readonly approval: PresentedApproval | undefined;
