@@ -812,7 +812,8 @@ export async function closeSharedAttachedSession(options: {
 		);
 	}
 	let result = CLOSED;
-	for (const [location, targetSessionName] of targets) {
+	const targetEntries = [...targets];
+	for (const [index, [location, targetSessionName]] of targetEntries.entries()) {
 		let closed: CloseResult;
 		try {
 			closed = await releaseSessionPath({
@@ -832,13 +833,15 @@ export async function closeSharedAttachedSession(options: {
 				options.instanceId !== undefined &&
 				options.sessionId !== undefined
 			) {
-				recordRetiredHandoff({
-					instanceId: options.instanceId,
-					markerPath: location,
-					sessionId: options.sessionId,
-					ownerPid: ownerPid ?? process.pid,
-					env,
-				});
+				for (const [remainingLocation] of targetEntries.slice(index)) {
+					recordRetiredHandoff({
+						instanceId: options.instanceId,
+						markerPath: remainingLocation,
+						sessionId: options.sessionId,
+						ownerPid: ownerPid ?? process.pid,
+						env,
+					});
+				}
 			}
 			throw error;
 		}

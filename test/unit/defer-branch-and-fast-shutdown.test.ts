@@ -1217,4 +1217,123 @@ await shutdownHandlers[0](
 			);
 		},
 	);
+
+	nodeIt(
+		"retires all remaining shared targets on handoff timeout so a fresh replacement worker cleans up every target",
+		async (t) => {
+			const dir = createTempDir("piab-multi-shared-handoff-");
+			const tracker = createSharedFixtureTracker();
+			t.after(tracker.cleanup);
+			const cdpDefault = await tracker.startMockCdpServer();
+			const cdpWork = await tracker.startMockCdpServer();
+			const env = createIsolatedTestEnv({
+				HOME: dir,
+				PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+				AGENT_BROWSER_SOCKET_DIR: dir,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: join(dir, "missing-config.json"),
+			});
+			const sessionId = "multi-shared-handoff-session";
+			const defaultRoot = buildRootSessionName(sessionId);
+			const workRoot = buildRootSessionName(sessionId, "work");
+			const defaultMarker = sessionPath(defaultRoot, dir, env);
+			const workMarker = sessionPath(workRoot, dir, env);
+			const retiredDir = join(dir, ".pi-retired-handoffs");
+			mkdirSync(join(dir, ".pi-tabs"), { recursive: true });
+
+			const worker1 = initRuntime({});
+			writeSessionMarker(defaultMarker, {
+				sessionName: defaultRoot,
+				port: cdpDefault.port,
+				browserId: "/devtools/browser/fixture",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				sharedClaims: [{ pid: process.pid, sessionId, instanceId: worker1.instance }],
+				targetId: "T2",
+				ownedTargetIds: ["T2"],
+			});
+			writeSessionMarker(workMarker, {
+				sessionName: workRoot,
+				port: cdpWork.port,
+				browserId: "/devtools/browser/fixture",
+				owners: [process.pid],
+				sharedOwners: [process.pid],
+				sharedClaims: [{ pid: process.pid, sessionId, instanceId: worker1.instance }],
+				targetId: "T2",
+				ownedTargetIds: ["T2"],
+			});
+
+			// Hold ONLY the first target's lock so handoff aborts before visiting the second target.
+			const defaultLock = `${defaultMarker}.lock`;
+			mkdirSync(defaultLock, { recursive: true });
+			writeFileSync(join(defaultLock, "owner-held"), `${process.pid}\n`);
+
+			await assert.rejects(
+				closeSharedAttachedSession({
+					instanceId: worker1.instance,
+					handoff: true,
+					sessionId,
+					sessionName: defaultRoot,
+					ownerPid: process.pid,
+					cwd: dir,
+					env,
+					signal: AbortSignal.timeout(50),
+				}),
+			);
+
+			assert.equal(readSessionMarker(defaultMarker)?.sharedClaims?.[0]?.handoff, undefined);
+			assert.equal(readSessionMarker(workMarker)?.sharedClaims?.[0]?.handoff, undefined);
+			assert.equal(existsSync(retiredDir), true);
+			assert.equal(
+				readdirSync(retiredDir).length,
+				2,
+				"both the timed-out target and the unvisited second target must get retirement markers",
+			);
+
+			rmSync(defaultLock, { recursive: true, force: true });
+
+			const replacementScript = `
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import agentBrowserExtension from "./extensions/agent-browser/index.ts";
+const shutdownHandlers = [];
+const pi = {
+	registerTool() {},
+	registerCommand() {},
+	events: createEventBus(),
+	on(event, handler) {
+		if (event === "session_shutdown") shutdownHandlers.push(handler);
+		return () => {};
+	},
+};
+agentBrowserExtension(pi, { env: process.env });
+await shutdownHandlers[0](
+	{ type: "session_shutdown", reason: "quit", disposition: "release" },
+	{
+		cwd: ${JSON.stringify(dir)},
+		hasUI: false,
+		isProjectTrusted: () => false,
+		ui: { notify() {} },
+		sessionManager: {
+			getSessionId: () => ${JSON.stringify(sessionId)},
+			getBranch: () => [],
+		},
+		managedHost: {
+			owner: { pid: ${process.pid} },
+			ready: Promise.resolve(true),
+		},
+	},
+);
+`;
+			await execFileAsync(
+				process.execPath,
+				["--import", "tsx", "--input-type=module", "-e", replacementScript],
+				{ env, timeout: 10_000 },
+			);
+
+			assert.equal(existsSync(defaultMarker), false, "first shared target must be removed");
+			assert.equal(existsSync(workMarker), false, "second shared target must be removed");
+			assert.deepEqual(cdpDefault.closedTargets, ["T2"]);
+			assert.deepEqual(cdpWork.closedTargets, ["T2"]);
+			assert.equal(existsSync(retiredDir), false, "retired handoffs dir must be cleaned up");
+		},
+	);
 });
