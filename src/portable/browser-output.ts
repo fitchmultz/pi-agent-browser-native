@@ -58,6 +58,8 @@ function sanitizeBatchStep(step: unknown): unknown {
 	return { ...step, command: redactArgvItems(step.command) };
 }
 
+const DEFAULT_BATCH_ERROR = "One or more batch steps failed.";
+
 function parseBatchEnvelope(
 	parsed: readonly unknown[],
 	warning: string | undefined,
@@ -83,7 +85,7 @@ function parseBatchEnvelope(
 	return {
 		ok: !failed,
 		data: cleaned,
-		error: failed ? "One or more batch steps failed." : undefined,
+		error: failed ? DEFAULT_BATCH_ERROR : undefined,
 		code: outcomeUnknown ? "outcome_unknown" : firstCode,
 		warning,
 		isBatch: true,
@@ -192,14 +194,20 @@ function inlineBatchStep(step: unknown): unknown {
 		!Array.isArray(step.command) ||
 		step.command[0] !== "snapshot" ||
 		step.command.includes("--json") ||
+		step.command.includes("--json=true") ||
 		nonEmptyString(step.warning) !== undefined
 	) {
 		return step;
 	}
 	if (isRecord(step.result)) {
-		return { ...step, result: inlineSnapshot(step.result) };
+		const compact = inlineSnapshot(step.result);
+		return compact === step.result ? step : { ...step, result: compact };
 	}
-	return isRecord(step.data) ? { ...step, data: inlineSnapshot(step.data) } : step;
+	if (isRecord(step.data)) {
+		const compact = inlineSnapshot(step.data);
+		return compact === step.data ? step : { ...step, data: compact };
+	}
+	return step;
 }
 
 function withEnvelopeWarning(rendered: string, warning: string | undefined): string {
@@ -281,11 +289,13 @@ function stripBoundaryLifecycle(data: unknown, batch: boolean): unknown {
 }
 
 function stripWrappedBatchLifecycle(packet: Record<string, unknown>): Record<string, unknown> {
+	const cleanedPacket = omitDirectLifecycle(packet);
+	const base = isRecord(cleanedPacket) ? cleanedPacket : packet;
 	if (!isRecord(packet.data)) {
-		return packet;
+		return base;
 	}
 	const cleanedData = stripBoundaryLifecycle(packet.data, true);
-	return cleanedData === packet.data ? packet : { ...packet, data: cleanedData };
+	return cleanedData === packet.data ? base : { ...base, data: cleanedData };
 }
 
 export function inlineSnapshotText(
@@ -293,8 +303,20 @@ export function inlineSnapshotText(
 	data: unknown,
 	original: string,
 ): string {
-	const results = envelope?.isBatch === true ? batchResults(data)?.map(inlineBatchStep) : undefined;
-	if (results) {
+	const rawResults = envelope?.isBatch === true ? batchResults(data) : undefined;
+	if (rawResults !== undefined) {
+		let changed = false;
+		const results: unknown[] = [];
+		for (const step of rawResults) {
+			const next = inlineBatchStep(step);
+			if (next !== step) {
+				changed = true;
+			}
+			results.push(next);
+		}
+		if (!changed) {
+			return original;
+		}
 		const compact = stringify(isRecord(data) ? { ...data, results } : results, true);
 		return withEnvelopeWarning(compact, envelope?.warning);
 	}
@@ -308,7 +330,7 @@ function formatExplicitJsonText(
 	redactedData: unknown,
 ): string {
 	if (!envelope) {
-		return redactText(pickNonEmpty(proc.stdout, proc.stderr).trim());
+		return redactText(pickNonEmpty(proc.stdout.trim(), proc.stderr.trim()));
 	}
 	const payload = envelope.isBatch
 		? redactedData
@@ -342,11 +364,13 @@ function formatFailedBatchText(steps: readonly unknown[], data: unknown, error?:
 			summaryLines.push(formatBatchFailureStepLine(step, i + 1));
 		}
 	}
-	const header =
-		summaryLines.length > 0
-			? `One or more batch steps failed:\n${summaryLines.join("\n")}`
-			: redactText(error ?? "One or more batch steps failed.");
-	return `${header}\n\n${stringify(data, true)}`;
+	const body = stringify(data, true);
+	if (summaryLines.length > 0) {
+		const prefix =
+			hasText(error) && error !== DEFAULT_BATCH_ERROR ? `Error: ${redactText(error)}\n\n` : "";
+		return `${prefix}One or more batch steps failed:\n${summaryLines.join("\n")}\n\n${body}`;
+	}
+	return `${redactText(error ?? DEFAULT_BATCH_ERROR)}\n\n${body}`;
 }
 
 function formatJsonEnvelopeFailure(
@@ -381,29 +405,216 @@ function formatJsonEnvelopeText(
 	if (envelope) {
 		return withEnvelopeWarning(formatCleanData(redactedData), envelope.warning);
 	}
-	const fallback = pickNonEmpty(proc.stdout, proc.stderr).trim();
+	const fallback = pickNonEmpty(proc.stdout.trim(), proc.stderr.trim());
 	return redactText(fallback.length > 0 ? fallback : "OK");
 }
 
+type IsJsonFrame =
+	| { readonly kind: "visit"; readonly value: unknown }
+	| { readonly kind: "exit"; readonly node: object };
+
+function isJsonPrimitive(value: unknown): boolean {
+	return (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "boolean" ||
+		(typeof value === "number" && Number.isFinite(value))
+	);
+}
+
+function enqueueJsonContainer(node: object, todo: IsJsonFrame[]): boolean {
+	if (Array.isArray(node)) {
+		todo.push({ kind: "exit", node });
+		for (let i = 0; i < node.length; i++) {
+			if (!Object.hasOwn(node, i)) {
+				return false;
+			}
+			todo.push({ kind: "visit", value: node[i] });
+		}
+		return true;
+	}
+	const proto: unknown = Object.getPrototypeOf(node);
+	if (proto !== Object.prototype && proto !== null) {
+		return false;
+	}
+	todo.push({ kind: "exit", node });
+	for (const child of Object.values(node)) {
+		todo.push({ kind: "visit", value: child });
+	}
+	return true;
+}
+
 export function isJson(value: unknown): value is JsonValue {
-	const todo = [value];
+	const todo: IsJsonFrame[] = [{ kind: "visit", value }];
+	const ancestors = new WeakSet<object>();
+	const completed = new WeakSet<object>();
 	while (todo.length > 0) {
-		const next = todo.pop();
-		if (next === null || typeof next === "string" || typeof next === "boolean") {
+		const frame = todo.pop();
+		if (frame === undefined) {
 			continue;
 		}
-		if (typeof next === "number" && Number.isFinite(next)) {
+		if (frame.kind === "exit") {
+			ancestors.delete(frame.node);
+			completed.add(frame.node);
 			continue;
 		}
-		if (typeof next !== "object") {
+		const next = frame.value;
+		if (isJsonPrimitive(next)) {
+			continue;
+		}
+		if (typeof next !== "object" || next === null || ancestors.has(next)) {
 			return false;
 		}
-		for (const child of Object.values(next)) {
-			todo.push(child);
+		if (completed.has(next)) {
+			continue;
+		}
+		ancestors.add(next);
+		if (!enqueueJsonContainer(next, todo)) {
+			return false;
 		}
 	}
 	return true;
 }
+
+type StringifyFrame =
+	| { readonly kind: "token"; readonly text: string }
+	| { readonly kind: "exit"; readonly container: object }
+	| { readonly kind: "value"; readonly value: unknown; readonly depth: number };
+
+function isOmittedJsonValue(value: unknown): boolean {
+	return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function resolveToJson(value: unknown, key: string): unknown {
+	if (typeof value !== "object" || value === null) {
+		return value;
+	}
+	const candidate = (value as { toJSON?: unknown }).toJSON;
+	if (typeof candidate === "function") {
+		return Reflect.apply(candidate, value, [key]);
+	}
+	return value;
+}
+
+function isJsonPrimitiveObject(value: object): boolean {
+	const tag = Object.prototype.toString.call(value);
+	return tag === "[object Number]" || tag === "[object String]" || tag === "[object Boolean]";
+}
+
+function pushArrayStringifyWork(
+	item: readonly unknown[],
+	depth: number,
+	pretty: boolean,
+	output: string[],
+	work: StringifyFrame[],
+): boolean {
+	if (item.length === 0) {
+		output.push("[]");
+		return false;
+	}
+	const resolved: unknown[] = [];
+	for (let i = 0; i < item.length; i++) {
+		if (!Object.hasOwn(item, i)) {
+			resolved.push(null);
+			continue;
+		}
+		const next = resolveToJson(item[i], String(i));
+		resolved.push(isOmittedJsonValue(next) ? null : next);
+	}
+	const childIndent = pretty ? "  ".repeat(depth + 1) : "";
+	const close = pretty ? `\n${"  ".repeat(depth)}]` : "]";
+	output.push(pretty ? "[\n" : "[");
+	work.push({ kind: "exit", container: item });
+	work.push({ kind: "token", text: close });
+	for (let i = resolved.length - 1; i >= 0; i--) {
+		work.push({ kind: "value", value: resolved[i], depth: depth + 1 });
+		if (pretty) {
+			work.push({ kind: "token", text: childIndent });
+		}
+		if (i > 0) {
+			work.push({ kind: "token", text: pretty ? ",\n" : "," });
+		}
+	}
+	return true;
+}
+
+function pushObjectStringifyWork(
+	item: object,
+	depth: number,
+	pretty: boolean,
+	output: string[],
+	work: StringifyFrame[],
+): boolean {
+	const entries: [string, unknown][] = [];
+	for (const [key, rawValue] of Object.entries(item)) {
+		const resolved = resolveToJson(rawValue, key);
+		if (!isOmittedJsonValue(resolved)) {
+			entries.push([key, resolved]);
+		}
+	}
+	if (entries.length === 0) {
+		output.push("{}");
+		return false;
+	}
+	const childIndent = pretty ? "  ".repeat(depth + 1) : "";
+	const colon = pretty ? ": " : ":";
+	const close = pretty ? `\n${"  ".repeat(depth)}}` : "}";
+	output.push(pretty ? "{\n" : "{");
+	work.push({ kind: "exit", container: item });
+	work.push({ kind: "token", text: close });
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry === undefined) {
+			continue;
+		}
+		work.push({ kind: "value", value: entry[1], depth: depth + 1 });
+		work.push({ kind: "token", text: `${childIndent}${JSON.stringify(entry[0])}${colon}` });
+		if (i > 0) {
+			work.push({ kind: "token", text: pretty ? ",\n" : "," });
+		}
+	}
+	return true;
+}
+
+function stringifyIterative(value: unknown, pretty: boolean): string {
+	const root = resolveToJson(value, "");
+	if (isOmittedJsonValue(root)) {
+		return "";
+	}
+	const output: string[] = [];
+	const active = new WeakSet<object>();
+	const work: StringifyFrame[] = [{ kind: "value", value: root, depth: 0 }];
+	while (work.length > 0) {
+		const frame = work.pop();
+		if (frame === undefined) {
+			continue;
+		}
+		if (frame.kind === "token") {
+			output.push(frame.text);
+			continue;
+		}
+		if (frame.kind === "exit") {
+			active.delete(frame.container);
+			continue;
+		}
+		const item = frame.value;
+		if (typeof item !== "object" || item === null || isJsonPrimitiveObject(item)) {
+			output.push(JSON.stringify(item));
+			continue;
+		}
+		if (active.has(item)) {
+			throw new TypeError("Converting circular structure to JSON");
+		}
+		const entered = Array.isArray(item)
+			? pushArrayStringifyWork(item, frame.depth, pretty, output, work)
+			: pushObjectStringifyWork(item, frame.depth, pretty, output, work);
+		if (entered) {
+			active.add(item);
+		}
+	}
+	return output.join("");
+}
+
 // V8's recursive serializer can overflow on a valid, deeply nested CLI result.
 export function stringify(value: unknown, pretty = false): string {
 	try {
@@ -413,34 +624,7 @@ export function stringify(value: unknown, pretty = false): string {
 			throw error;
 		}
 	}
-	const output: string[] = [];
-	const work: (string | { value: unknown })[] = [{ value }];
-	while (work.length > 0) {
-		const next = work.pop();
-		if (typeof next === "string") {
-			output.push(next);
-			continue;
-		}
-		const item = next?.value;
-		if (typeof item !== "object" || item === null) {
-			output.push(JSON.stringify(item));
-			continue;
-		}
-		const array = Array.isArray(item);
-		output.push(array ? "[" : "{");
-		work.push(array ? "]" : "}");
-		const entries = Object.entries(item);
-		for (const [i, [key, child]] of entries.reverse().entries()) {
-			if (i > 0) {
-				work.push(",");
-			}
-			work.push({ value: child });
-			if (!array) {
-				work.push(JSON.stringify(key) + ":");
-			}
-		}
-	}
-	return output.join("");
+	return stringifyIterative(value, pretty);
 }
 export interface BrowserRender {
 	readonly approval: PresentedApproval | undefined;
