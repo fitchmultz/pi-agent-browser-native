@@ -23,19 +23,39 @@ import {
 import {
 	absolutePathDirectories,
 	detectWindowsBrowser,
+	getWindowsEnvValue,
 	isWindowsExecutable,
+	normalizeWindowsPathOverride,
 	resolveWindowsAgentBrowser,
 } from "./windows-paths.mjs";
 
 export { MINIMUM_AGENT_BROWSER_VERSION, MINIMUM_PI_VERSION, TARGET_AGENT_BROWSER_VERSION };
 
-/** @param {string} raw */
-function parseSemver(raw) {
-	const match = /(\d+)\.(\d+)\.(\d+)/u.exec(raw);
+const MIN_NODE_24 = /** @type {const} */ ([24, 22, 3]);
+const MIN_NODE_26 = /** @type {const} */ ([26, 13, 1]);
+const NODE_REQUIREMENT = `>=${MIN_NODE_24.join(".")} <25 || >=${MIN_NODE_26.join(".")}`;
+
+/** @param {RegExpExecArray | null} match */
+function toSemverTuple(match) {
 	if (!match) {
 		return;
 	}
 	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** @param {string} raw */
+function parseSemver(raw) {
+	return toSemverTuple(/^v?(\d+)\.(\d+)\.(\d+)(?=$|[\s+-])/mu.exec(raw.trim()));
+}
+
+/** @param {string} raw */
+function parseAgentBrowserVersion(raw) {
+	return toSemverTuple(/\bagent-browser\s+v?(\d+)\.(\d+)\.(\d+)/iu.exec(raw)) ?? parseSemver(raw);
+}
+
+/** @param {string} raw */
+function parsePiVersion(raw) {
+	return toSemverTuple(/\bpi\s+v?(\d+)\.(\d+)\.(\d+)/iu.exec(raw)) ?? parseSemver(raw);
 }
 
 /** @param {readonly number[]} a
@@ -58,11 +78,11 @@ export function isSupportedNode(version) {
 		return false;
 	}
 	const [major] = parsed;
-	if (major === 24) {
-		return cmpSemver(parsed, [24, 22, 3]) >= 0;
+	if (major === MIN_NODE_24[0]) {
+		return cmpSemver(parsed, MIN_NODE_24) >= 0;
 	}
-	if (major !== undefined && major >= 26) {
-		return cmpSemver(parsed, [26, 13, 1]) >= 0;
+	if (major !== undefined && major >= MIN_NODE_26[0]) {
+		return cmpSemver(parsed, MIN_NODE_26) >= 0;
 	}
 	return false;
 }
@@ -117,15 +137,17 @@ function readVersionOutput(cmd, args, env, cwd) {
 		cwd: resolveDoctorCwd(cwd),
 		encoding: "utf8",
 		timeout: 8_000,
+		killSignal: "SIGKILL",
 		windowsHide: true,
 		...(env ? { env } : {}),
 	});
 	const { error } = result;
 	if (error !== undefined) {
-		if (/\bENOENT\b/u.test(error.message)) {
+		const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
+		if (code === "ENOENT") {
 			return { status: "missing" };
 		}
-		if (/\bETIMEDOUT\b/u.test(error.message)) {
+		if (code === "ETIMEDOUT") {
 			return { status: "timeout" };
 		}
 		return { status: "failed", reason: error.message.trim() };
@@ -160,7 +182,7 @@ function readVersionOutput(cmd, args, env, cwd) {
 function reportAgentBrowserProbe(binary, probe, explicitOverride, log) {
 	const requirement = `requires >= ${MINIMUM_AGENT_BROWSER_VERSION}`;
 	if (probe.status === "ok") {
-		const abVer = parseSemver(probe.output);
+		const abVer = parseAgentBrowserVersion(probe.output);
 		const abMin = parseSemver(MINIMUM_AGENT_BROWSER_VERSION) ?? [0, 45, 0];
 		if (abVer && cmpSemver(abVer, abMin) >= 0) {
 			log(`✓ ${binary} version ${abVer.join(".")} (>= ${MINIMUM_AGENT_BROWSER_VERSION})`);
@@ -202,9 +224,9 @@ function reportAgentBrowserProbe(binary, probe, explicitOverride, log) {
  * @returns {AgentBrowserResolution}
  */
 function getAgentBrowserBinary(env = process.env, platform = process.platform) {
-	const override = env.PI_AGENT_BROWSER_BIN?.trim();
 	if (platform === "win32") {
-		if (override !== undefined && override.length > 0) {
+		const override = normalizeWindowsPathOverride(env.PI_AGENT_BROWSER_BIN);
+		if (override !== undefined) {
 			return isWindowsExecutable(override)
 				? { binary: override, explicitOverride: true }
 				: { explicitOverride: true, invalidOverride: override };
@@ -212,6 +234,7 @@ function getAgentBrowserBinary(env = process.env, platform = process.platform) {
 		const binary = resolveWindowsAgentBrowser(env);
 		return binary === undefined ? { explicitOverride: false } : { binary, explicitOverride: false };
 	}
+	const override = env.PI_AGENT_BROWSER_BIN?.trim();
 	return override !== undefined && override.length > 0
 		? { binary: override, explicitOverride: true }
 		: { binary: "agent-browser", explicitOverride: false };
@@ -230,7 +253,7 @@ export function checkAgentBrowser(options = {}) {
 	const resolution = getAgentBrowserBinary(env, options.platform);
 	if (resolution.invalidOverride !== undefined) {
 		log(
-			`✗ PI_AGENT_BROWSER_BIN is not a usable Windows executable: ${resolution.invalidOverride} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION})`,
+			`✗ PI_AGENT_BROWSER_BIN is not a usable Windows executable: ${resolution.invalidOverride} (requires >= ${MINIMUM_AGENT_BROWSER_VERSION}; runtime falls back to PATH discovery on Windows)`,
 		);
 		return false;
 	}
@@ -240,8 +263,16 @@ export function checkAgentBrowser(options = {}) {
 		);
 		return false;
 	}
+	if (!resolution.explicitOverride) {
+		const probeEnv = buildAbsolutePathEnv(env, options.platform);
+		if (probeEnv === undefined) {
+			return reportAgentBrowserProbe(resolution.binary, { status: "missing" }, false, log);
+		}
+		const probe = readVersionOutput(resolution.binary, ["--version"], probeEnv, options.cwd);
+		return reportAgentBrowserProbe(resolution.binary, probe, false, log);
+	}
 	const probe = readVersionOutput(resolution.binary, ["--version"], env, options.cwd);
-	return reportAgentBrowserProbe(resolution.binary, probe, resolution.explicitOverride, log);
+	return reportAgentBrowserProbe(resolution.binary, probe, true, log);
 }
 
 /** @param {NodeJS.ProcessEnv} [sourceEnv]
@@ -249,7 +280,7 @@ export function checkAgentBrowser(options = {}) {
  */
 function buildAbsolutePathEnv(sourceEnv = process.env, platform = process.platform) {
 	if (platform === "win32") {
-		const dirs = [...absolutePathDirectories(sourceEnv)];
+		const dirs = [...absolutePathDirectories(sourceEnv, platform)];
 		if (dirs.length === 0) {
 			return;
 		}
@@ -262,7 +293,7 @@ function buildAbsolutePathEnv(sourceEnv = process.env, platform = process.platfo
 			}
 			env[key] = value;
 		}
-		env.PATH = dirs.join(delimiter);
+		env.PATH = dirs.join(";");
 		env.NoDefaultCurrentDirectoryInExePath = "1";
 		return env;
 	}
@@ -285,9 +316,11 @@ function readPiVersion(sourceEnv = process.env, cwd, platform = process.platform
 	if (env === undefined) {
 		return { status: "missing" };
 	}
+	const rawComSpec = getWindowsEnvValue(sourceEnv, "COMSPEC")?.trim();
+	const comSpec = rawComSpec !== undefined && rawComSpec.length > 0 ? rawComSpec : "cmd.exe";
 	const probe =
 		platform === "win32"
-			? readVersionOutput(sourceEnv.ComSpec ?? "cmd.exe", ["/d", "/c", "pi", "--version"], env, cwd)
+			? readVersionOutput(comSpec, ["/d", "/c", "pi", "--version"], env, cwd)
 			: readVersionOutput("pi", ["--version"], env, cwd);
 	if (
 		platform === "win32" &&
@@ -312,7 +345,7 @@ export function checkPi(options = {}) {
 	const probe = readPiVersion(options.env, options.cwd, options.platform);
 	const piMin = parseSemver(MINIMUM_PI_VERSION);
 	if (probe.status === "ok") {
-		const piVer = parseSemver(probe.output);
+		const piVer = parsePiVersion(probe.output);
 		if (piVer && piMin && cmpSemver(piVer, piMin) >= 0) {
 			log(`✓ Pi version satisfies the minimum runtime floor: ${piVer.join(".")}`);
 			return true;
@@ -447,19 +480,6 @@ function readConfiguredExecutablePathFromFile(filePath) {
  * @returns {{ executablePath?: string; problems: string[] }}
  */
 function readConfiguredBrowserExecutablePath(env = process.env, cwd) {
-	/** @type {string[]} */
-	const problems = [];
-	/** @type {string | undefined} */
-	let executablePath;
-	/** @param {string} filePath @param {string} label */
-	const readLayer = (filePath, label) => {
-		const layer = readConfiguredExecutablePathFromFile(filePath);
-		if (layer.error !== undefined) {
-			problems.push(`Malformed config file ${filePath} (${label}): ${layer.error}`);
-		} else if (layer.executablePath !== undefined) {
-			executablePath = layer.executablePath;
-		}
-	};
 	const globalOverride = env.PI_AGENT_BROWSER_GLOBAL_CONFIG?.trim();
 	const globalPath =
 		globalOverride !== undefined && globalOverride.length > 0
@@ -481,17 +501,32 @@ function readConfiguredBrowserExecutablePath(env = process.env, cwd) {
 			label: "PI_AGENT_BROWSER_CONFIG",
 		});
 	}
-	let previousPath;
+	/** @type {Map<string, ConfiguredPathLayer>} */
+	const cache = new Map();
+	/** @type {Map<string, string>} */
+	const problemsByPath = new Map();
+	/** @type {string | undefined} */
+	let executablePath;
 	for (const layer of layers) {
-		if (layer.filePath === previousPath) {
-			continue;
+		let parsed = cache.get(layer.filePath);
+		if (parsed === undefined) {
+			parsed = readConfiguredExecutablePathFromFile(layer.filePath);
+			cache.set(layer.filePath, parsed);
 		}
-		readLayer(layer.filePath, layer.label);
-		previousPath = layer.filePath;
+		if (parsed.error !== undefined) {
+			if (!problemsByPath.has(layer.filePath)) {
+				problemsByPath.set(
+					layer.filePath,
+					`Malformed config file ${layer.filePath} (${layer.label}): ${parsed.error}`,
+				);
+			}
+		} else if (parsed.executablePath !== undefined) {
+			executablePath = parsed.executablePath;
+		}
 	}
 	return {
 		...(executablePath !== undefined ? { executablePath } : {}),
-		problems,
+		problems: [...problemsByPath.values()],
 	};
 }
 
@@ -543,10 +578,14 @@ function reportBrowserExecutable(label, candidate, platform, log) {
 		log(`✓ ${label} set: ${candidate}`);
 		return true;
 	}
+	const fallbackNote =
+		platform === "win32" && label === "AGENT_BROWSER_EXECUTABLE_PATH"
+			? " (runtime falls back to auto-detected Brave/Chrome/Chromium on Windows)"
+			: "";
 	log(
 		problem === "not found"
-			? `✗ ${label} not found: ${candidate}`
-			: `✗ ${label} ${problem}: ${candidate}`,
+			? `✗ ${label} not found: ${candidate}${fallbackNote}`
+			: `✗ ${label} ${problem}: ${candidate}${fallbackNote}`,
 	);
 	return false;
 }
@@ -557,12 +596,12 @@ function reportBrowserExecutable(label, candidate, platform, log) {
 function collectUnixBrowserDirs(env = process.env, platform = process.platform) {
 	/** @type {Set<string>} */
 	const dirs = new Set();
-	if (env.PREFIX !== undefined && env.PREFIX.length > 0) {
+	if (env.PREFIX !== undefined && env.PREFIX.length > 0 && isAbsolute(env.PREFIX)) {
 		dirs.add(join(env.PREFIX, "bin"));
 	}
 	if (env.PATH !== undefined && env.PATH.length > 0) {
 		for (const entry of env.PATH.split(delimiter)) {
-			if (entry.length > 0) {
+			if (entry.length > 0 && isAbsolute(entry)) {
 				dirs.add(entry);
 			}
 		}
@@ -585,7 +624,7 @@ function detectSharedBrowserBinary(env = process.env, platform = process.platfor
 			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 			"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		].find((candidate) => existsSync(candidate));
+		].find((candidate) => isUsableUnixBrowser(candidate));
 	}
 	const dirs = collectUnixBrowserDirs(env, platform);
 	const names = [
@@ -627,7 +666,8 @@ export function checkBrowserBinary(options = {}) {
 			log,
 		);
 	}
-	const envPath = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	const rawEnvPath = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
+	const envPath = platform === "win32" ? normalizeWindowsPathOverride(rawEnvPath) : rawEnvPath;
 	if (envPath !== undefined && envPath.length > 0) {
 		return reportBrowserExecutable(
 			"AGENT_BROWSER_EXECUTABLE_PATH",
@@ -655,9 +695,7 @@ function checkNodeVersion(nodeVer, log) {
 		log(`✓ Node.js version is supported: ${nodeVer}`);
 		return true;
 	}
-	log(
-		`✗ Node running this doctor is unsupported: ${nodeVer} (requires >=24.22.3 <25 || >=26.13.1)`,
-	);
+	log(`✗ Node running this doctor is unsupported: ${nodeVer} (requires ${NODE_REQUIREMENT})`);
 	log("  Note: Pi may use a different runtime or Node executable.");
 	return false;
 }
@@ -695,7 +733,7 @@ export function runDoctor(options = {}) {
 
 Usage: pi-agent-browser-doctor
 
-Checks Node.js (>=24.22.3 <25 || >=26.13.1), agent-browser (or PI_AGENT_BROWSER_BIN, >= ${MINIMUM_AGENT_BROWSER_VERSION}),
+Checks Node.js (${NODE_REQUIREMENT}), agent-browser (or PI_AGENT_BROWSER_BIN, >= ${MINIMUM_AGENT_BROWSER_VERSION}),
 Pi (>= ${MINIMUM_PI_VERSION}), and browser binary configuration (browser.executablePath,
 AGENT_BROWSER_EXECUTABLE_PATH, or auto-detected Brave/Chrome/Chromium).`);
 		return 0;

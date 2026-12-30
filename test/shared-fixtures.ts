@@ -69,46 +69,64 @@ if (profileIdx !== -1 && args.includes("open")) {
 	process.exit(0);
 }
 if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
-	const session = args[args.indexOf("--session") + 1];
-	const pidPath = path.join(${JSON.stringify(dir)}, session + ".pid");
-	const statePath = path.join(${JSON.stringify(dir)}, session + ".fixture.json");
-	const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
+	const sessionIdx = args.indexOf("--session");
+	const session = sessionIdx !== -1 ? args[sessionIdx + 1] : undefined;
+	const pidPath = session !== undefined ? path.join(${JSON.stringify(dir)}, session + ".pid") : undefined;
+	const statePath = session !== undefined ? path.join(${JSON.stringify(dir)}, session + ".fixture.json") : undefined;
+	const state = statePath !== undefined && fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : {};
 	const reply = (data, pad = false) => {
 		const output = JSON.stringify({ success: true, data, error: null });
 		if (pad) {
-			process.stdout.write(output + " ".repeat(270_000), () => process.exit(0));
-		} else {
-			console.log(output);
+			const buf = Buffer.from(output + " ".repeat(270_000));
+			let offset = 0;
+			while (offset < buf.length) {
+				try {
+					offset += fs.writeSync(1, buf, offset, buf.length - offset);
+				} catch (err) {
+					if (err && err.code === "EAGAIN") {
+						Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+						continue;
+					}
+					throw err;
+				}
+			}
 			process.exit(0);
 		}
+		console.log(output);
+		process.exit(0);
 	};
 	if (args.includes("session") && args.includes("info")) {
 		if (state.active && state.confirm?.split(",").includes("session_info")) {
 			state.pending = { action: "session_info", id: "fixture-info-approval" };
-			fs.writeFileSync(statePath, JSON.stringify(state));
+			if (statePath !== undefined) fs.writeFileSync(statePath, JSON.stringify(state));
 			reply({ active: true, pid: Number(process.env.FAKE_DAEMON_PID), runtime: { confirmation_required: true, confirmation_id: state.pending.id, action: state.pending.action } });
+			return;
 		}
 		reply({ active: state.active === true, pid: state.pid ?? process.ppid, runtime: { browserLaunched: state.attached === true } });
+		return;
 	}
 	if (args.includes("close")) {
-		fs.rmSync(statePath, { force: true });
-		fs.rmSync(pidPath, { force: true });
+		if (statePath !== undefined) fs.rmSync(statePath, { force: true });
+		if (pidPath !== undefined) fs.rmSync(pidPath, { force: true });
 		reply({ closed: true });
+		return;
 	}
 	state.active = true;
-	fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
+	if (pidPath !== undefined) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
 	const policy = args.indexOf("--action-policy");
 	if (policy !== -1) state.deny = JSON.parse(fs.readFileSync(args[policy + 1], "utf8")).deny;
 	const confirmation = args.indexOf("--confirm-actions");
 	if (confirmation !== -1) state.confirm = args[confirmation + 1];
-	const save = () => fs.writeFileSync(statePath, JSON.stringify(state));
+	const save = () => {
+		if (statePath !== undefined) fs.writeFileSync(statePath, JSON.stringify(state));
+	};
 	const park = (action, id, url) => {
 		state.pending = { action, id, url };
 		save();
 		reply({ confirmation_required: true, confirmation_id: id, action });
 	};
 	if (args.includes("read")) {
-		state.readLocked = fs.readdirSync(path.join(${JSON.stringify(dir)}, ".pi-tabs")).some(file=>file.startsWith(session+".") && file.endsWith(".json.lock"));
+		state.readLocked = session !== undefined && fs.readdirSync(path.join(${JSON.stringify(dir)}, ".pi-tabs")).some(file=>file.startsWith(session+".") && file.endsWith(".json.lock"));
 		const hold = process.env.FAKE_HOLD_READ;
 		if (hold && args.includes(hold)) {
 			const release = path.join(${JSON.stringify(dir)}, "read.release");
@@ -157,18 +175,23 @@ if (process.env.FAKE_TRACK_ROOT_STATE === "1") {
 			state.attached = true;
 			save();
 			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { targetId: "T2" } } }, process.env.FAKE_APPROVAL_OVERFLOW === "1");
+			return;
 		}
 		save();
 		if (args.includes("confirm")) {
 			reply({ confirmed: true, action: pending.action, result: { id: pending.id, success: true, data: { url: pending.url } } });
+			return;
 		}
 		reply({ action: pending.action, ...(args.includes("deny") ? { denied: true } : {}) });
+		return;
 	}
 	if (args.includes("--cdp")) state.attached = true;
 	save();
 }
-const pidPath = path.join(${JSON.stringify(dir)}, args[args.indexOf("--session") + 1] + ".pid");
-if (args.includes("--cdp") && process.env.FAKE_DAEMON_PID) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
+const tailSessionIdx = args.indexOf("--session");
+const tailSession = tailSessionIdx !== -1 ? args[tailSessionIdx + 1] : undefined;
+const pidPath = tailSession !== undefined ? path.join(${JSON.stringify(dir)}, tailSession + ".pid") : undefined;
+if (pidPath !== undefined && args.includes("--cdp") && process.env.FAKE_DAEMON_PID) fs.writeFileSync(pidPath, process.env.FAKE_DAEMON_PID);
 if (args.includes("tab") && args.includes("new")) {
 	console.log(JSON.stringify({ success: true, data: { tabId: "t2", targetId: "T2", url: "about:blank" }, error: null }));
 	process.exit(0);
@@ -178,7 +201,7 @@ if (args.includes("tab") && args.includes("close")) {
 	process.exit(0);
 }
 if (args.includes("close")) {
-	fs.rmSync(pidPath, { force: true });
+	if (pidPath !== undefined) fs.rmSync(pidPath, { force: true });
 	console.log(JSON.stringify({ success: true, data: { closed: true }, error: null }));
 	process.exit(0);
 }
@@ -189,6 +212,52 @@ console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
 	return bin;
 }
 
+function hasChildExited(child: ChildProcess): boolean {
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+	if (hasChildExited(child)) {
+		return;
+	}
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		controller.abort();
+	}, timeoutMs);
+	timer.unref();
+	try {
+		await once(child, "exit", { signal: controller.signal });
+	} catch {
+		// Timed out or aborted waiting for child exit.
+	} finally {
+		clearTimeout(timer);
+		controller.abort();
+	}
+}
+
+async function stopDaemonProcess(child: ChildProcess): Promise<void> {
+	if (hasChildExited(child)) {
+		return;
+	}
+	const waitTerm = waitForChildExit(child, 1_000);
+	try {
+		child.kill("SIGTERM");
+	} catch {
+		// Process may have exited before SIGTERM was delivered.
+	}
+	await waitTerm;
+	if (hasChildExited(child)) {
+		return;
+	}
+	const waitKill = waitForChildExit(child, 1_000);
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		// Process may have exited before SIGKILL was delivered.
+	}
+	await waitKill;
+}
+
 export function createSharedFixtureTracker(): SharedFixtureTracker {
 	const tempDirs: string[] = [];
 	const servers: Server[] = [];
@@ -197,11 +266,24 @@ export function createSharedFixtureTracker(): SharedFixtureTracker {
 	async function spawnFakeDaemonProcess(fakeBin: string): Promise<number> {
 		const child = fork(fakeBin, ["--fake-daemon"], { execArgv: [], stdio: "ignore" });
 		spawnedDaemons.push(child);
-		// Linux can expose a live PID with an empty /proc/<pid>/cmdline during exec.
-		const result: unknown[] = await Promise.race([once(child, "message"), once(child, "exit")]);
-		assert.equal(result[0], "ready", "fake daemon exited before signaling readiness");
-		assert.ok(child.pid !== undefined, "expected fake daemon child to have a pid");
-		return child.pid;
+		const controller = new AbortController();
+		const timer = setTimeout(() => {
+			controller.abort(new Error("Timed out waiting for fake daemon readiness"));
+		}, 10_000);
+		timer.unref();
+		try {
+			// Linux can expose a live PID with an empty /proc/<pid>/cmdline during exec.
+			const result: unknown[] = await Promise.race([
+				once(child, "message", { signal: controller.signal }),
+				once(child, "exit", { signal: controller.signal }),
+			]);
+			assert.equal(result[0], "ready", "fake daemon exited before signaling readiness");
+			assert.ok(child.pid !== undefined, "expected fake daemon child to have a pid");
+			return child.pid;
+		} finally {
+			clearTimeout(timer);
+			controller.abort();
+		}
 	}
 
 	async function fakeRootEnv(dir: string, log: string, port: number) {
@@ -296,18 +378,16 @@ export function createSharedFixtureTracker(): SharedFixtureTracker {
 	}
 
 	async function cleanup(): Promise<void> {
-		while (spawnedDaemons.length > 0) {
-			const child = spawnedDaemons.pop();
-			if (child !== undefined && child.exitCode === null) {
-				child.kill("SIGTERM");
-			}
-		}
+		const daemons = spawnedDaemons.splice(0, spawnedDaemons.length);
+		await Promise.allSettled(daemons.map((child) => stopDaemonProcess(child)));
 		const toClose = servers.splice(0, servers.length);
-		await Promise.all(toClose.map((s) => closeServer(s)));
-		while (tempDirs.length > 0) {
-			const d = tempDirs.pop();
-			if (d !== undefined) {
+		await Promise.allSettled(toClose.map((s) => closeServer(s)));
+		const dirs = tempDirs.splice(0, tempDirs.length);
+		for (const d of dirs) {
+			try {
 				rmSync(d, { recursive: true, force: true });
+			} catch {
+				// Best-effort temp directory cleanup.
 			}
 		}
 	}

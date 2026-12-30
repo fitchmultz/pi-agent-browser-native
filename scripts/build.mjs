@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
@@ -17,8 +17,25 @@ const srcDir = resolve(root, "src");
  * }} DeclarationTooling
  */
 
-/**
- * @param {typeof import("esbuild")} esbuild
+const CREATE_REQUIRE_SHIM =
+	'import { createRequire as requireFrom } from "node:module";\nconst require = requireFrom(import.meta.url);\n';
+
+/** @param {readonly import("esbuild").OutputFile[] | undefined} outputFiles */
+function writeBundledOutputs(outputFiles) {
+	if (outputFiles === undefined) {
+		throw new Error("esbuild build with write: false did not return outputFiles.");
+	}
+	for (const file of outputFiles) {
+		mkdirSync(dirname(file.path), { recursive: true });
+		if (/^var __require\s*=/mu.test(file.text)) {
+			writeFileSync(file.path, `${CREATE_REQUIRE_SHIM}${file.text}`);
+		} else {
+			writeFileSync(file.path, file.contents);
+		}
+	}
+}
+
+/** @param {typeof import("esbuild")} esbuild
  * @param {DeclarationTooling | undefined} tooling
  */
 export async function buildPackage(esbuild, tooling) {
@@ -27,9 +44,26 @@ export async function buildPackage(esbuild, tooling) {
 			"buildPackage requires a resolved TypeScript compiler and typeRoots for declaration emission.",
 		);
 	}
+	const wsLicense = readFileSync(resolve(tooling.wsPackageDir, "LICENSE"), "utf8");
+	const wsWrapperPath = resolve(tooling.wsPackageDir, "wrapper.mjs");
 	rmSync(distDir, { recursive: true, force: true });
 
-	const wsLicense = readFileSync(resolve(tooling.wsPackageDir, "LICENSE"), "utf8");
+	/** @type {import("esbuild").Plugin} */
+	const wsLicensePlugin = {
+		name: "ws-license",
+		setup(build) {
+			build.onLoad({ filter: /wrapper\.mjs$/ }, (args) => {
+				if (resolve(args.path) !== wsWrapperPath) {
+					return null;
+				}
+				return {
+					contents: `/*! ws license\n${wsLicense}*/\n${readFileSync(args.path, "utf8")}`,
+					loader: "js",
+				};
+			});
+		},
+	};
+
 	const sharedOptions = {
 		bundle: true,
 		format: /** @type {const} */ ("esm"),
@@ -37,11 +71,10 @@ export async function buildPackage(esbuild, tooling) {
 		target: "node24",
 		sourcemap: false,
 		minify: false,
+		write: false,
 		// Bundle the CommonJS CDP client without adding an npm runtime dependency.
 		nodePaths: [dirname(tooling.wsPackageDir)],
-		banner: {
-			js: `/*! ws license\n${wsLicense}*/\nimport { createRequire as requireFrom } from "node:module";\nconst require = requireFrom(import.meta.url);`,
-		},
+		plugins: [wsLicensePlugin],
 		external: [
 			"@earendil-works/pi-ai",
 			"@earendil-works/pi-coding-agent",
@@ -50,7 +83,7 @@ export async function buildPackage(esbuild, tooling) {
 		],
 	};
 
-	await Promise.all([
+	const [extensionResult, cliResult] = await Promise.all([
 		esbuild.build({
 			...sharedOptions,
 			entryPoints: [resolve(root, "extensions/agent-browser/index.ts")],
@@ -74,6 +107,8 @@ export async function buildPackage(esbuild, tooling) {
 			outfile: resolve(distDir, "durable/index.js"),
 		}),
 	]);
+	writeBundledOutputs(extensionResult.outputFiles);
+	writeBundledOutputs(cliResult.outputFiles);
 	chmodSync(resolve(root, "scripts/config-cli.mjs"), 0o755);
 	chmodSync(resolve(root, "scripts/doctor.mjs"), 0o755);
 	const { API, EmitOnly, ModuleKind, ModuleResolutionKind, ScriptTarget, formatDiagnostics } =
@@ -144,5 +179,10 @@ async function resolveLocalTooling() {
 }
 
 if (import.meta.main) {
-	await buildPackage(await import("esbuild"), await resolveLocalTooling());
+	const esbuild = await import("esbuild");
+	try {
+		await buildPackage(esbuild, await resolveLocalTooling());
+	} finally {
+		await esbuild.stop();
+	}
 }

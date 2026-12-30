@@ -7,7 +7,9 @@ import {
 	checkAgentBrowser,
 	checkBrowserBinary,
 	checkPi,
+	isSupportedNode,
 	MINIMUM_AGENT_BROWSER_VERSION,
+	runDoctor,
 } from "../../scripts/doctor.mjs";
 
 function browserFixture(dir: string, name: string): string {
@@ -35,9 +37,9 @@ function writeWindowsExe(path: string): void {
 	buffer.writeUInt32LE(0x00004550, 64);
 	buffer.writeUInt16LE(0x8664, 68);
 	buffer.writeUInt16LE(1, 70);
-	buffer.writeUInt16LE(96, 84);
+	buffer.writeUInt16LE(112, 84);
 	buffer.writeUInt16LE(0x0002, 86);
-	buffer.writeUInt16LE(0x10b, 88);
+	buffer.writeUInt16LE(0x20b, 88);
 	writeFileSync(path, buffer);
 }
 
@@ -111,6 +113,13 @@ nodeDescribe("doctor browser executable checks", () => {
 				malformed.lines,
 				/Malformed config file .*config\.json \(project\): invalid JSON/u,
 			);
+
+			writeFileSync(globalPath, "{");
+			writeConfig(projectPath, { browser: { executablePath: second } });
+			const deduped = check({ ...clean, PI_AGENT_BROWSER_CONFIG: globalPath });
+			assert.equal(deduped.ok, false, deduped.lines);
+			const malformedMatches = deduped.lines.match(/Malformed config file/gu) ?? [];
+			assert.equal(malformedMatches.length, 1, deduped.lines);
 		},
 	);
 
@@ -205,6 +214,25 @@ nodeDescribe("doctor browser executable checks", () => {
 		const validEnv = check({ AGENT_BROWSER_EXECUTABLE_PATH: executable });
 		assert.equal(validEnv.ok, true, validEnv.lines);
 		assert.ok(validEnv.lines.includes(`AGENT_BROWSER_EXECUTABLE_PATH set: ${executable}`));
+
+		const quotedEnv = check({ AGENT_BROWSER_EXECUTABLE_PATH: `"${executable}"` });
+		assert.equal(quotedEnv.ok, true, quotedEnv.lines);
+		assert.ok(quotedEnv.lines.includes(`AGENT_BROWSER_EXECUTABLE_PATH set: ${executable}`));
+
+		assert.match(invalidEnv.lines, /falls back to auto-detected/u);
+
+		const agentLines: string[] = [];
+		const invalidAgentOk = checkAgentBrowser({
+			env: { PATH: "", PI_AGENT_BROWSER_BIN: `"${invalid}"` },
+			cwd: dir.path,
+			platform: "win32",
+			log: (line) => agentLines.push(line),
+		});
+		assert.equal(invalidAgentOk, false);
+		assert.match(
+			agentLines.join("\n"),
+			/PI_AGENT_BROWSER_BIN is not a usable Windows executable:.*falls back to PATH discovery/u,
+		);
 	});
 
 	nodeIt(
@@ -242,6 +270,18 @@ nodeDescribe("doctor browser executable checks", () => {
 			const snapResult = check(baseEnv);
 			assert.equal(snapResult.ok, false, snapResult.lines);
 			assert.match(snapResult.lines, /browser\.executablePath is a confined Snap wrapper/u);
+
+			const relBin = join(dir.path, "rel-browser");
+			mkdirSync(relBin);
+			browserFixture(relBin, "google-chrome");
+			writeConfig(globalPath, {});
+			const relativePathResult = check({
+				PATH: "rel-browser",
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: globalPath,
+				PI_AGENT_BROWSER_CONFIG: "",
+			});
+			assert.equal(relativePathResult.ok, true, relativePathResult.lines);
+			assert.doesNotMatch(relativePathResult.lines, /rel-browser\/google-chrome/u);
 		},
 	);
 });
@@ -298,6 +338,51 @@ nodeDescribe("doctor version probes", () => {
 			const usable = check({ PI_AGENT_BROWSER_BIN: good });
 			assert.equal(usable.ok, true, usable.lines);
 			assert.match(usable.lines, /version 0\.45\.0 \(>=/u);
+
+			const enoentDir = join(dir.path, "ENOENT");
+			mkdirSync(enoentDir);
+			const nonExecutable = join(enoentDir, "agent-browser");
+			writeFileSync(nonExecutable, "#!/bin/sh\necho 0.45.0\n", { mode: 0o644 });
+			chmodSync(nonExecutable, 0o644);
+			const eacces = check({ PI_AGENT_BROWSER_BIN: nonExecutable });
+			assert.equal(eacces.ok, false, eacces.lines);
+			assert.match(eacces.lines, /--version failed:/u);
+			assert.doesNotMatch(eacces.lines, /not found/u);
+
+			const prefixedOld = makeScript(
+				dir.path,
+				"prefixed-old",
+				"#!/bin/sh\necho 'Chromium 135.0.0.0; agent-browser 0.44.0'\n",
+			);
+			const maskedOld = check({ PI_AGENT_BROWSER_BIN: prefixedOld });
+			assert.equal(maskedOld.ok, false, maskedOld.lines);
+			assert.match(maskedOld.lines, /is too old/u);
+
+			const unrelatedOnly = makeScript(
+				dir.path,
+				"unrelated-only",
+				"#!/bin/sh\necho 'Chromium 135.0.0.0'\n",
+			);
+			const unparseable = check({ PI_AGENT_BROWSER_BIN: unrelatedOnly });
+			assert.equal(unparseable.ok, false, unparseable.lines);
+			assert.match(unparseable.lines, /unparseable version output/u);
+
+			const relBinDir = join(dir.path, "rel-ab");
+			mkdirSync(relBinDir);
+			makeScript(
+				relBinDir,
+				"agent-browser",
+				`#!/bin/sh\necho 'agent-browser ${MINIMUM_AGENT_BROWSER_VERSION}'\n`,
+			);
+			const relLines: string[] = [];
+			const relOk = checkAgentBrowser({
+				env: { PATH: "rel-ab" },
+				cwd: dir.path,
+				platform: "linux",
+				log: (line) => relLines.push(line),
+			});
+			assert.equal(relOk, false, relLines.join("\n"));
+			assert.match(relLines.join("\n"), /agent-browser is not installed on PATH/u);
 		},
 	);
 
@@ -352,12 +437,10 @@ nodeDescribe("doctor version probes", () => {
 	});
 
 	nodeIt(
-		"keeps broken Windows Pi shim errors instead of reporting it missing",
+		"keeps broken Windows Pi shim errors instead of reporting it missing and trims case-insensitive COMSPEC",
 		{ skip: process.platform === "win32" },
 		() => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-doctor-cmd-"));
-			const binDir = join(dir.path, "bin");
-			mkdirSync(binDir);
 			const fakeCmd = makeScript(
 				dir.path,
 				"cmd.exe",
@@ -365,7 +448,7 @@ nodeDescribe("doctor version probes", () => {
 			);
 			const lines: string[] = [];
 			const ok = checkPi({
-				env: { PATH: binDir, ComSpec: fakeCmd },
+				env: { PATH: "C:\\Windows\\System32", ComSpec: fakeCmd },
 				cwd: dir.path,
 				platform: "win32",
 				log: (line) => lines.push(line),
@@ -374,6 +457,97 @@ nodeDescribe("doctor version probes", () => {
 			const output = lines.join("\n");
 			assert.match(output, /exited with status 1: 'node' is not recognized/u);
 			assert.doesNotMatch(output, /Pi was not found on PATH/u);
+
+			const okCmd = makeScript(dir.path, "ok-cmd.exe", "#!/bin/sh\necho '1.9.0'\n");
+			const upperLines: string[] = [];
+			const upperOk = checkPi({
+				env: { PATH: "C:\\Windows\\System32;relative", COMSPEC: `  ${okCmd}  ` },
+				cwd: dir.path,
+				platform: "win32",
+				log: (line) => upperLines.push(line),
+			});
+			assert.equal(upperOk, true, upperLines.join("\n"));
+			assert.match(upperLines.join("\n"), /minimum runtime floor: 1\.9\.0/u);
+		},
+	);
+});
+
+nodeDescribe("doctor Node floor and CLI entry", () => {
+	nodeIt("enforces exact Node 24 and Node 26 semver boundaries", () => {
+		assert.equal(isSupportedNode("24.22.2"), false);
+		assert.equal(isSupportedNode("24.22.3"), true);
+		assert.equal(isSupportedNode("v24.99.0"), true);
+		assert.equal(isSupportedNode("25.0.0"), false);
+		assert.equal(isSupportedNode("25.9.9"), false);
+		assert.equal(isSupportedNode("26.13.0"), false);
+		assert.equal(isSupportedNode("26.13.1"), true);
+		assert.equal(isSupportedNode("v26.15.1"), true);
+		assert.equal(isSupportedNode("27.0.0"), true);
+		assert.equal(isSupportedNode("Chromium 135.0.0.0"), false);
+		assert.equal(isSupportedNode("not-a-version"), false);
+	});
+
+	nodeIt(
+		"handles --help/-h and returns exit code 0 or 1 from runDoctor",
+		{ skip: process.platform === "win32" },
+		() => {
+			for (const flag of ["--help", "-h"]) {
+				const helpLines: string[] = [];
+				const code = runDoctor({ argv: [flag], log: (line) => helpLines.push(line) });
+				assert.equal(code, 0);
+				const text = helpLines.join("\n");
+				assert.match(text, />=24\.22\.3 <25 \|\| >=26\.13\.1/u);
+				assert.match(text, /PI_AGENT_BROWSER_BIN/u);
+			}
+
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-run-doctor-"));
+			const binDir = join(dir.path, "bin");
+			mkdirSync(binDir);
+			makeScript(
+				binDir,
+				"agent-browser",
+				`#!/bin/sh\necho 'agent-browser ${MINIMUM_AGENT_BROWSER_VERSION}'\n`,
+			);
+			makeScript(binDir, "pi", "#!/bin/sh\necho '1.9.0'\n");
+			const browser = browserFixture(dir.path, "chrome");
+			const cfg = join(dir.path, "global.json");
+			writeConfig(cfg, { browser: { executablePath: browser } });
+			const baseEnv = {
+				PATH: binDir,
+				PI_AGENT_BROWSER_GLOBAL_CONFIG: cfg,
+				PI_AGENT_BROWSER_CONFIG: "",
+			};
+
+			const passLines: string[] = [];
+			assert.equal(
+				runDoctor({
+					argv: [],
+					env: baseEnv,
+					cwd: dir.path,
+					platform: "linux",
+					nodeVersion: "26.13.1",
+					log: (line) => passLines.push(line),
+				}),
+				0,
+				passLines.join("\n"),
+			);
+			assert.match(passLines.join("\n"), /Doctor checks passed\./u);
+
+			const failLines: string[] = [];
+			assert.equal(
+				runDoctor({
+					argv: [],
+					env: baseEnv,
+					cwd: dir.path,
+					platform: "linux",
+					nodeVersion: "25.0.0",
+					log: (line) => failLines.push(line),
+				}),
+				1,
+				failLines.join("\n"),
+			);
+			assert.match(failLines.join("\n"), /requires >=24\.22\.3 <25 \|\| >=26\.13\.1/u);
+			assert.match(failLines.join("\n"), /Doctor found setup failures\./u);
 		},
 	);
 });

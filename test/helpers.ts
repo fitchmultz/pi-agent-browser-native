@@ -24,11 +24,21 @@ import type { AgentBrowserExtensionAPI } from "../extensions/agent-browser/index
 
 let cachedModelRegistry: Promise<ModelRegistry> | undefined;
 
+async function createTestModelRegistry(): Promise<ModelRegistry> {
+	try {
+		const runtime = await ModelRuntime.create({
+			refreshOnCreate: false,
+			modelsPath: null,
+		});
+		return new ModelRegistry(runtime);
+	} catch (error) {
+		cachedModelRegistry = undefined;
+		throw error;
+	}
+}
+
 function getTestModelRegistry(): Promise<ModelRegistry> {
-	cachedModelRegistry ??= ModelRuntime.create({
-		refreshOnCreate: false,
-		modelsPath: null,
-	}).then((runtime) => new ModelRegistry(runtime));
+	cachedModelRegistry ??= createTestModelRegistry();
 	return cachedModelRegistry;
 }
 
@@ -149,8 +159,13 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 }
 
 export async function listenOnLoopback(server: Server): Promise<number> {
-	await new Promise<void>((resolve) => {
+	await new Promise<void>((resolve, reject) => {
+		const onError = (error: Error): void => {
+			reject(error);
+		};
+		server.once("error", onError);
 		server.listen(0, "127.0.0.1", () => {
+			server.off("error", onError);
 			resolve();
 		});
 	});
@@ -182,33 +197,37 @@ export function parseJsonRecord(raw: string): Record<string, unknown> {
 	return expectRecord(parsed, "parsed JSON");
 }
 
-const SCRUBBED_TEST_ENV_KEYS = [
-	"PI_INTERCOM_ROOT_SESSION_ID",
-	"PI_INTERCOM_PARENT_SESSION_ID",
-	"PI_SUBAGENT_CHILD",
-	"PI_SUBAGENT_ROOT_SESSION_ID",
-	"PI_SESSION_ID",
-	"PI_AGENT_BROWSER_BIN",
-	"PI_AGENT_BROWSER_MODE",
-	"PI_AGENT_BROWSER_PROFILE_ROOT",
-	"PI_AGENT_BROWSER_GLOBAL_CONFIG",
-	"PI_AGENT_BROWSER_CONFIG",
-	"PI_AGENT_BROWSER_KEEP_HOST",
-	"AGENT_BROWSER_BACKGROUND",
-	"AGENT_BROWSER_EXECUTABLE_PATH",
-	"AGENT_BROWSER_SOCKET_DIR",
-	"AGENT_BROWSER_IDLE_TIMEOUT_MS",
-	"AGENT_BROWSER_ARGS",
-	"AGENT_BROWSER_PROXY",
-	"AGENT_BROWSER_PROXY_BYPASS",
-	"EXA_API_KEY",
-	"BRAVE_API_KEY",
+const SCRUBBED_TEST_ENV_PREFIXES = [
+	"PI_AGENT_BROWSER_",
+	"AGENT_BROWSER_",
+	"PI_INTERCOM_",
+	"PI_SUBAGENT_",
 ] as const;
 
+const SCRUBBED_TEST_ENV_KEYS = new Set([
+	"PI_SESSION_ID",
+	"EXA_API_KEY",
+	"BRAVE_API_KEY",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"NO_PROXY",
+]);
+
+function isScrubbedTestEnvKey(key: string): boolean {
+	const upper = key.toUpperCase();
+	return (
+		SCRUBBED_TEST_ENV_KEYS.has(upper) ||
+		SCRUBBED_TEST_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+	);
+}
+
 export function createIsolatedTestEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env };
-	for (const key of SCRUBBED_TEST_ENV_KEYS) {
-		delete env[key];
+	const env: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (!isScrubbedTestEnvKey(key)) {
+			env[key] = value;
+		}
 	}
 	for (const [key, value] of Object.entries(overrides)) {
 		if (value === undefined) {

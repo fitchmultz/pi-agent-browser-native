@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, posix, resolve } from "node:path";
 import process from "node:process";
 import { mock } from "node:test";
 
@@ -49,6 +49,7 @@ const REQUIRED_PACKED_FILES = [
 	"scripts/agent-browser-target.mjs",
 	"scripts/windows-paths.mjs",
 	"README.md",
+	"CHANGELOG.md",
 	"LICENSE",
 ];
 
@@ -109,6 +110,70 @@ function listTarballEntries(tarball) {
 		.filter((line) => line.length > 0);
 }
 
+/** @param {readonly (string | undefined)[]} entries */
+function joinPathEntries(entries) {
+	return entries
+		.flatMap((entry) => (entry ?? "").split(delimiter))
+		.filter((entry) => entry.length > 0)
+		.join(delimiter);
+}
+
+/** @param {string} specifier */
+function toDeclarationSpecifier(specifier) {
+	if (/\.d\.[cm]?ts$/u.test(specifier)) {
+		return specifier;
+	}
+	if (specifier.endsWith(".mjs")) {
+		return `${specifier.slice(0, -4)}.d.mts`;
+	}
+	if (specifier.endsWith(".cjs")) {
+		return `${specifier.slice(0, -4)}.d.cts`;
+	}
+	if (specifier.endsWith(".js")) {
+		return `${specifier.slice(0, -3)}.d.ts`;
+	}
+	return `${specifier}.d.ts`;
+}
+
+/** @param {string} installedPkgDir
+ * @param {readonly string[]} packedFiles
+ */
+function verifyPackedDurableDeclarations(installedPkgDir, packedFiles) {
+	const packed = new Set(packedFiles);
+	/** @type {Set<string>} */
+	const visited = new Set();
+	const queue = ["dist/durable/index.d.ts", "dist/types/durable/index.d.ts"];
+	while (queue.length > 0) {
+		const current = queue.shift();
+		if (current === undefined || visited.has(current)) {
+			continue;
+		}
+		visited.add(current);
+		assert.ok(packed.has(current), `Declaration missing from tarball: ${current}`);
+		const content = readFileSync(join(installedPkgDir, current), "utf8");
+		for (const match of content.matchAll(/(?:from\s+|import\s*\(\s*)["'](\.[^"']+)["']/gu)) {
+			const specifier = match[1];
+			if (specifier === undefined) {
+				continue;
+			}
+			const resolved = posix.normalize(
+				posix.join(posix.dirname(current), toDeclarationSpecifier(specifier)),
+			);
+			assert.ok(
+				packed.has(resolved),
+				`Declaration specifier "${specifier}" from ${current} resolved to missing tarball entry: ${resolved}`,
+			);
+			assert.ok(
+				existsSync(join(installedPkgDir, resolved)),
+				`Declaration target not found in installed package: ${resolved}`,
+			);
+			if (!visited.has(resolved)) {
+				queue.push(resolved);
+			}
+		}
+	}
+}
+
 /** @param {string} consumerDir
  * @param {string} tarball
  * @param {{ readonly omitPeers?: boolean }} [options]
@@ -130,7 +195,18 @@ function installConsumer(consumerDir, tarball, options = {}) {
 		"--ignore-scripts",
 		"--no-audit",
 		"--no-fund",
+		"--cache",
+		join(consumerDir, ".npm-cache"),
 	]);
+
+	const topLevelModules = readdirSync(join(consumerDir, "node_modules")).filter(
+		(entry) => !entry.startsWith("."),
+	);
+	assert.equal(
+		topLevelModules.join(","),
+		"pi-agent-browser-native",
+		`Expected isolated node_modules to contain only pi-agent-browser-native, got: ${topLevelModules.join(", ")}`,
+	);
 
 	const installedPkgDir = join(consumerDir, "node_modules", "pi-agent-browser-native");
 	/** @type {unknown} */
@@ -141,17 +217,24 @@ function installConsumer(consumerDir, tarball, options = {}) {
 	);
 
 	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
+	const readme = readFileSync(join(installedPkgDir, "README.md"), "utf8");
+	assert.ok(
+		readme.includes("## Install and start"),
+		'Packed README.md must retain the "## Install and start" heading',
+	);
 	return installedPkgDir;
 }
 
 /** @param {string} workDir
  * @param {string} tarball
+ * @param {readonly string[]} packedFiles
  */
-function runPackagedDurableSmoke(workDir, tarball) {
+function runPackagedDurableSmoke(workDir, tarball, packedFiles) {
 	const consumerDir = join(workDir, "durable-clean");
 	// Install with normal npm peer semantics (no --omit=peer / --legacy-peer-deps) to prove
 	// optional peerDependencies are never pulled in automatically.
 	const installedPkgDir = installConsumer(consumerDir, tarball, { omitPeers: false });
+	verifyPackedDurableDeclarations(installedPkgDir, packedFiles);
 	const fromDurable = createRequire(join(installedPkgDir, "dist/durable/index.js"));
 	for (const peer of [
 		"typebox",
@@ -200,7 +283,7 @@ try {
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
 			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
 		},
 	});
@@ -295,7 +378,7 @@ console.log("✓ Packaged Roam contract loaded and server, worker, and web facet
 			TMPDIR: consumerDir,
 			TEMP: consumerDir,
 			TMP: consumerDir,
-			PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+			PATH: joinPathEntries([dirname(process.execPath), process.env.PATH]),
 			...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
 		},
 	});
@@ -353,7 +436,7 @@ function runPackagedPiSmoke(workDir, tarball) {
 					TMPDIR: home,
 					TEMP: home,
 					TMP: home,
-					PATH: [fakeBinDir, dirname(process.execPath), process.env.PATH].join(delimiter),
+					PATH: joinPathEntries([fakeBinDir, dirname(process.execPath), process.env.PATH]),
 					PI_OFFLINE: "1",
 					EXA_API_KEY: "packaged-smoke",
 					// Windows does not run shebangs. Use Node for the --version round trip.
@@ -382,6 +465,7 @@ async function smokeConsumer() {
 		additionalExtensionPaths: [installedPkgDir],
 	});
 	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir,
@@ -395,6 +479,7 @@ async function smokeConsumer() {
 		const active = session.agent.state.tools.find((t) => t.name === "agent_browser");
 		assert.ok(active, "Packaged agent_browser tool was not active");
 		const result = await active.execute("pkg-smoke-1", { args: ["--version"] });
+		assert.notEqual(result.isError, true, JSON.stringify(result));
 		const text = result.content
 			.filter((b) => b.type === "text")
 			.map((b) => b.text)
@@ -412,6 +497,7 @@ async function smokeConsumer() {
 		);
 		try {
 			const found = await search.execute("pkg-smoke-2", { query: "smoke", searchType: "auto" });
+			assert.notEqual(found.isError, true, JSON.stringify(found));
 			assert.equal(request.mock.callCount(), 1);
 			assert.partialDeepStrictEqual(found.structuredContent, {
 				ok: true,
@@ -430,6 +516,16 @@ async function smokeConsumer() {
 		assert.ok(
 			cliHelp.includes("pi-agent-browser (config & shared-auth CLI)"),
 			`Expected config-cli --help output, got: ${cliHelp}`,
+		);
+
+		const doctorHelp = execFileSync(
+			process.execPath,
+			[join(installedPkgDir, "scripts", "doctor.mjs"), "--help"],
+			{ cwd, encoding: "utf8" },
+		);
+		assert.ok(
+			doctorHelp.includes("pi-agent-browser-doctor"),
+			`Expected doctor --help output, got: ${doctorHelp}`,
 		);
 	} finally {
 		await Promise.try(() => session.dispose());
@@ -454,7 +550,7 @@ function verifyPackage(workDir) {
 		console.log(files.join("\n"));
 	}
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
-	runPackagedDurableSmoke(workDir, tarball);
+	runPackagedDurableSmoke(workDir, tarball, files);
 	runPackagedRoamSmoke(workDir, tarball);
 
 	if (smokePi) {

@@ -11,6 +11,7 @@ import { runAgentBrowser } from "../../extensions/agent-browser/lib/process.js";
 import { stopSharedHost } from "../../extensions/agent-browser/lib/shared-browser.js";
 import {
 	closeServer,
+	createIsolatedTestEnv,
 	createTestEventsPi,
 	createTestToolContext,
 	expectRecord,
@@ -29,7 +30,14 @@ async function listLiveHostPages(
 		"utf8",
 	);
 	const port = Number.parseInt(portText.split(/\r?\n/u)[0] ?? "", 10);
-	const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+	assert.ok(
+		Number.isInteger(port) && port > 0 && port <= 65_535,
+		`Invalid DevToolsActivePort value: ${portText.trim()}`,
+	);
+	const resp = await fetch(`http://127.0.0.1:${port}/json/list`, {
+		signal: AbortSignal.timeout(5_000),
+	});
+	assert.ok(resp.ok, `Expected HTTP 2xx from /json/list, got ${resp.status}`);
 	const rawTargets: unknown = await resp.json();
 	assert.ok(Array.isArray(rawTargets), "expected /json/list array");
 	const pages: Array<{ readonly id: string; readonly url: string }> = [];
@@ -47,10 +55,10 @@ async function listLiveHostPages(
 }
 
 nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLED }, () => {
-	let server: Server;
-	let baseUrl: string;
-	let tempDir: string;
-	let env: NodeJS.ProcessEnv;
+	let server: Server | undefined;
+	let baseUrl = "";
+	let tempDir: string | undefined;
+	let env: NodeJS.ProcessEnv | undefined;
 	const runtime = initRuntime({});
 	const sessions = new Set<string>();
 
@@ -62,17 +70,13 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 
 	before(async () => {
 		tempDir = mkdtempSync(join(tmpdir(), "pa-"));
-		env = {
-			...process.env,
+		env = createIsolatedTestEnv({
 			PI_AGENT_BROWSER_PROFILE_ROOT: join(tempDir, "profiles"),
 			PI_AGENT_BROWSER_MODE: "shared",
 			PI_AGENT_BROWSER_GLOBAL_CONFIG: join(tempDir, "no-config.json"),
-			PI_INTERCOM_ROOT_SESSION_ID: "",
-			PI_INTERCOM_PARENT_SESSION_ID: "",
-			PI_SUBAGENT_CHILD: "0",
 			AGENT_BROWSER_SOCKET_DIR: tempDir,
 			...(process.platform === "darwin" ? { AGENT_BROWSER_ARGS: "--use-mock-keychain" } : {}),
-		};
+		});
 
 		server = createServer((req, res) => {
 			if (req.url === "/alpha") {
@@ -91,31 +95,51 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 
 	after(async () => {
 		// Clean up test-owned shared host & sessions.
+		const workDir = tempDir;
+		const runEnv = env;
 		try {
-			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false, env });
-			await stopSharedHost({
-				config: cfg.browser,
-				profileOverride: "real-test",
-				cwd: tempDir,
-				env,
-			});
+			if (workDir !== undefined && runEnv !== undefined) {
+				const cfg = loadConfig({ cwd: workDir, isProjectTrusted: false, env: runEnv });
+				await stopSharedHost({
+					config: cfg.browser,
+					profileOverride: "real-test",
+					cwd: workDir,
+					env: runEnv,
+				});
+			}
 		} finally {
-			await Promise.all(
-				[...sessions, ...runtime.activeFreshSessions.values()].map((session) =>
-					runAgentBrowser({ args: ["--session", session, "close"], cwd: tempDir, env }),
-				),
-			);
-			await closeServer(server);
-			rmSync(tempDir, { recursive: true, force: true });
+			try {
+				if (workDir !== undefined && runEnv !== undefined) {
+					const uniqueSessions = new Set([...sessions, ...runtime.activeFreshSessions.values()]);
+					await Promise.allSettled(
+						[...uniqueSessions].map((session) =>
+							runAgentBrowser({ args: ["--session", session, "close"], cwd: workDir, env: runEnv }),
+						),
+					);
+				}
+			} finally {
+				try {
+					if (server !== undefined) {
+						await closeServer(server);
+					}
+				} finally {
+					if (workDir !== undefined) {
+						rmSync(workDir, { recursive: true, force: true });
+					}
+				}
+			}
 		}
 	});
 
 	nodeIt(
 		"shares cookies/localStorage/IndexedDB across concurrent isolated agent tabs and persists across host restart",
 		async () => {
-			const tool = createBrowserTool(createTestEventsPi(), runtime, { env });
-			const ctxA = await createTestToolContext(tempDir, "real-agent-A");
-			const ctxB = await createTestToolContext(tempDir, "real-agent-B");
+			assert.ok(tempDir !== undefined && env !== undefined, "before() did not initialize fixture");
+			const workDir = tempDir;
+			const testEnv = env;
+			const tool = createBrowserTool(createTestEventsPi(), runtime, { env: testEnv });
+			const ctxA = await createTestToolContext(workDir, "real-agent-A");
+			const ctxB = await createTestToolContext(workDir, "real-agent-B");
 
 			// Agent A opens /alpha, fills "|", and sets cookie + localStorage + IndexedDB.
 			const openA = await tool.execute(
@@ -148,12 +172,15 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 					await new Promise((res, rej) => {
 						const r = indexedDB.open('pi_real_db', 1);
 						r.onupgradeneeded = () => r.result.createObjectStore('kv');
+						r.onblocked = () => rej(new Error('indexedDB open blocked'));
 						r.onsuccess = () => {
 							const tx = r.result.transaction('kv', 'readwrite');
 							tx.objectStore('kv').put('idb_ok', 'k');
 							tx.oncomplete = () => { r.result.close(); res(); };
+							tx.onerror = () => { r.result.close(); rej(tx.error ?? new Error('indexedDB tx error')); };
+							tx.onabort = () => { r.result.close(); rej(tx.error ?? new Error('indexedDB tx aborted')); };
 						};
-						r.onerror = () => rej(r.error);
+						r.onerror = () => rej(r.error ?? new Error('indexedDB open error'));
 					});
 					return document.querySelector('#box').value;
 				})()`,
@@ -190,13 +217,14 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			assert.ok(getFirstText(urlA.content).includes("/alpha"));
 
 			// Agent B navigates to /alpha and reads A's live auth + takes a native screenshot!
-			await tool.execute(
+			const navB = await tool.execute(
 				"r6",
 				{ args: ["open", `${baseUrl}/alpha`], profile: "real-test" },
 				undefined,
 				undefined,
 				ctxB,
 			);
+			assert.equal(navB.isError, false, getFirstText(navB.content));
 			const readB = await tool.execute(
 				"r7",
 				{
@@ -243,37 +271,39 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				[...runtime.activeFreshSessions.values()].map((freshSession) =>
 					runAgentBrowser({
 						args: ["--session", freshSession, "close"],
-						cwd: tempDir,
-						env,
+						cwd: workDir,
+						env: testEnv,
 					}),
 				),
 			);
 			runtime.activeFreshSessions.clear();
 
 			// Close A & B, restart shared host, and verify C still has all 3 auth stores persisted!
-			await tool.execute(
+			const closeA = await tool.execute(
 				"r10",
 				{ args: ["close"], profile: "real-test" },
 				undefined,
 				undefined,
 				ctxA,
 			);
-			await tool.execute(
+			assert.equal(closeA.isError, false, getFirstText(closeA.content));
+			const closeB = await tool.execute(
 				"r11",
 				{ args: ["close"], profile: "real-test" },
 				undefined,
 				undefined,
 				ctxB,
 			);
-			const cfg = loadConfig({ cwd: tempDir, isProjectTrusted: false, env });
+			assert.equal(closeB.isError, false, getFirstText(closeB.content));
+			const cfg = loadConfig({ cwd: workDir, isProjectTrusted: false, env: testEnv });
 			await stopSharedHost({
 				config: cfg.browser,
 				profileOverride: "real-test",
-				cwd: tempDir,
-				env,
+				cwd: workDir,
+				env: testEnv,
 			});
 
-			const ctxC = await createTestToolContext(tempDir, "real-agent-C");
+			const ctxC = await createTestToolContext(workDir, "real-agent-C");
 			const openC = await tool.execute(
 				"r12",
 				{ args: ["open", `${baseUrl}/alpha`], profile: "real-test" },
@@ -282,6 +312,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				ctxC,
 			);
 			trackSession(openC.details.session);
+			assert.equal(openC.isError, false, getFirstText(openC.content));
 			const readC = await tool.execute(
 				"r13",
 				{
@@ -290,12 +321,16 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 					stdin: `(async () => {
 					const idb = await new Promise((res, rej) => {
 						const r = indexedDB.open('pi_real_db', 1);
+						r.onblocked = () => rej(new Error('indexedDB open blocked'));
 						r.onsuccess = () => {
 							const tx = r.result.transaction('kv', 'readonly');
 							const g = tx.objectStore('kv').get('k');
 							g.onsuccess = () => { r.result.close(); res(g.result); };
+							g.onerror = () => { r.result.close(); rej(g.error ?? new Error('indexedDB get error')); };
+							tx.onerror = () => { r.result.close(); rej(tx.error ?? new Error('indexedDB tx error')); };
+							tx.onabort = () => { r.result.close(); rej(tx.error ?? new Error('indexedDB tx aborted')); };
 						};
-						r.onerror = () => rej(r.error);
+						r.onerror = () => rej(r.error ?? new Error('indexedDB open error'));
 					});
 					return JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('pi_ls'), idb, webdriver: navigator.webdriver });
 				})()`,
@@ -323,7 +358,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			// Simulate unexpected daemon exit behind the wrapper's back: follow-up call must
 			// reuse the pinned tab via the live host without growing the live CDP page count,
 			// and still read shared cookies. Query Chromium's /json/list directly to avoid host daemon cache lag.
-			const pagesBeforeCrash = await listLiveHostPages(tempDir);
+			const pagesBeforeCrash = await listLiveHostPages(workDir);
 			const oldTarget = pagesBeforeCrash.find((p) => p.url.includes("/alpha"));
 			assert.ok(oldTarget, "expected live /alpha page target before simulated daemon exit");
 			const cSession = readC.details.session;
@@ -333,8 +368,8 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 			);
 			await runAgentBrowser({
 				args: ["--session", cSession, "close"],
-				cwd: tempDir,
-				env,
+				cwd: workDir,
+				env: testEnv,
 			});
 			const reopenC = await tool.execute(
 				"r13b",
@@ -344,7 +379,7 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				ctxC,
 			);
 			assert.equal(reopenC.isError, false);
-			const pagesAfterRecover = await listLiveHostPages(tempDir);
+			const pagesAfterRecover = await listLiveHostPages(workDir);
 			assert.ok(
 				pagesAfterRecover.some((p) => p.id === oldTarget.id && p.url === oldTarget.url),
 				`reattach must preserve target ${oldTarget.id}`,
@@ -366,13 +401,14 @@ nodeDescribe("real agent-browser upstream integration (opt-in)", { skip: !ENABLE
 				getFirstText(cookieAfterRecover.content).includes("pi_auth=alive"),
 				"recovered session must still be attached to the authenticated shared host",
 			);
-			await tool.execute(
+			const closeC = await tool.execute(
 				"r14",
 				{ args: ["close"], profile: "real-test" },
 				undefined,
 				undefined,
 				ctxC,
 			);
+			assert.equal(closeC.isError, false, getFirstText(closeC.content));
 		},
 	);
 });
