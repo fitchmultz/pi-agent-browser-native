@@ -135,7 +135,7 @@ nodeDescribe("portable config layers", () => {
 		}
 	});
 
-	nodeIt("ignores invalid defaultProfile names and avoids phantom defaultProfile objects", () => {
+	nodeIt("rejects invalid defaultProfile names and avoids phantom defaultProfile objects", () => {
 		assert.equal(
 			mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: {} }).defaultProfile,
 			undefined,
@@ -145,34 +145,55 @@ nodeDescribe("portable config layers", () => {
 				.defaultProfile,
 			undefined,
 		);
-		for (const invalidName of [
-			"../escape",
-			".",
-			"..",
-			"a/b",
-			"a\\b",
-			"bad\0name",
-			"work\n",
-			"\twork",
-			"work\r",
-		]) {
-			assert.equal(
-				mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: { name: invalidName } })
-					.defaultProfile,
-				undefined,
+
+		const invalidNames: readonly (readonly [string, RegExp])[] = [
+			["../escape", /path separators/u],
+			["work/account", /path separators/u],
+			[".", /cannot be "\." or "\.\."/u],
+			["..", /cannot be "\." or "\.\."/u],
+			["a/b", /path separators/u],
+			["a\\b", /path separators/u],
+			["bad\0name", /control characters/u],
+			["work\n", /control characters/u],
+			["\twork", /control characters/u],
+			["work\r", /control characters/u],
+			["\n", /control characters/u],
+		];
+		for (const [invalidName, pattern] of invalidNames) {
+			assert.throws(
+				() => mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, { defaultProfile: { name: invalidName } }),
+				pattern,
 				JSON.stringify(invalidName),
 			);
 		}
-		const base = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, {
-			defaultProfile: { name: "work", path: "/data/work", policy: "opt-in" },
+
+		// Lower layer sets opt-in personal profile; higher layer with an invalid name and always policy
+		// must fail instead of silently inheriting and activating the opt-in personal profile.
+		const lower = mergeBrowserLayer(DEFAULT_BROWSER_CONFIG, {
+			mode: "profile",
+			defaultProfile: { name: "personal", policy: "opt-in" },
 		});
+		assert.throws(
+			() =>
+				mergeBrowserLayer(lower, {
+					defaultProfile: { name: "work/account", policy: "always" },
+				}),
+			/path separators/u,
+		);
+		assert.throws(
+			() => mergeBrowserLayer(lower, { defaultProfile: { name: "work\n", policy: "always" } }),
+			/control characters/u,
+		);
+
+		// Blank or omitted names still inherit the lower layer's selector.
 		assert.deepEqual(
-			mergeBrowserLayer(base, { defaultProfile: { name: "../escape" } }).defaultProfile,
-			{ name: "work", path: "/data/work", policy: "opt-in" },
+			mergeBrowserLayer(lower, { defaultProfile: { name: "   ", policy: "always" } })
+				.defaultProfile,
+			{ name: "personal", policy: "always" },
 		);
 		assert.deepEqual(
-			mergeBrowserLayer(base, { defaultProfile: { name: "work\n" } }).defaultProfile,
-			{ name: "work", path: "/data/work", policy: "opt-in" },
+			mergeBrowserLayer(lower, { defaultProfile: { policy: "always" } }).defaultProfile,
+			{ name: "personal", policy: "always" },
 		);
 	});
 
@@ -471,25 +492,7 @@ nodeDescribe("portable live desktop browser profile guard", () => {
 		);
 		assert.throws(
 			() => assertIsolatedProfileDirPath("/Users/alice/Library/Application Support/Google/Chrome"),
-			/Refusing to open live system browser profile directory.*default: ~\/\.pi\/agent-browser\/profile/u,
-		);
-		assert.throws(
-			() =>
-				assertIsolatedProfileDirPath(
-					"/Users/alice/Library/Application Support/Google/Chrome",
-					undefined,
-					"   ",
-				),
-			/default: ~\/\.pi\/agent-browser\/profile/u,
-		);
-		assert.throws(
-			() =>
-				assertIsolatedProfileDirPath(
-					"/Users/alice/Library/Application Support/Google/Chrome",
-					undefined,
-					"/custom/root/profile",
-				),
-			/Refusing to open live system browser profile directory.*default: \/custom\/root\/profile/u,
+			/Refusing to open live system browser profile directory in-place \(\/Users\/alice\/Library\/Application Support\/Google\/Chrome\)\. Use an isolated profile directory/u,
 		);
 		assert.throws(
 			() =>

@@ -83,7 +83,13 @@ function parseIdleTimeoutMs(value: unknown, fallback: number): number {
 }
 
 function parseDefaultProfileName(value: unknown): string | undefined {
-	return typeof value === "string" && isValidProfileName(value) ? value.trim() : undefined;
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	if (!CONTROL_CHARACTER_PATTERN.test(value) && value.trim().length === 0) {
+		return undefined;
+	}
+	return validateProfileName(value);
 }
 
 function resolveProfilePolicy(
@@ -98,9 +104,11 @@ function resolveProfilePolicy(
 
 /**
  * Merge one `browser.defaultProfile` layer onto a lower layer field by field.
- * Name and path fall back to the lower layer when omitted, blank, or invalid;
- * policy only defaults to `"always"` when neither layer sets one. Legacy values
- * (for example `"explicit-only"`) stay `"opt-in"`.
+ * Omitted or blank names and paths inherit the lower layer; explicitly supplied
+ * nonblank invalid names throw via `validateProfileName` so a higher layer
+ * cannot silently promote a lower layer's profile under a new policy. Policy
+ * only defaults to `"always"` when neither layer sets one. Legacy values (for
+ * example `"explicit-only"`) stay `"opt-in"`.
  */
 function mergeDefaultProfile(
 	current: DefaultProfileConfig | undefined,
@@ -364,26 +372,19 @@ export function isLiveSystemBrowserDir(normalizedPath: string): boolean {
 	return collapsed !== path && matchesLiveSystemBrowserFragment(collapsed);
 }
 
-const DEFAULT_ISOLATED_PROFILE_DIR_HINT = "~/.pi/agent-browser/profile";
-
 /**
  * Refuse to open a live desktop browser profile directory in-place.
  * Pass the resolved path and, when available, its realpath-canonicalized path so
  * symlink aliases are blocked before a browser process can corrupt SQLite/keychain data.
  */
-export function assertIsolatedProfileDirPath(
-	resolvedPath: string,
-	realPath?: string,
-	defaultDir?: string,
-): void {
+export function assertIsolatedProfileDirPath(resolvedPath: string, realPath?: string): void {
 	if (
 		isLiveSystemBrowserDir(resolvedPath) ||
 		(realPath !== undefined && isLiveSystemBrowserDir(realPath))
 	) {
-		const fallbackDir = nonEmptyString(defaultDir) ?? DEFAULT_ISOLATED_PROFILE_DIR_HINT;
 		throw new Error(
 			`Refusing to open live system browser profile directory in-place (${resolvedPath}). ` +
-				`Use an isolated directory (default: ${fallbackDir}) so your desktop browser is never corrupted.`,
+				"Use an isolated profile directory so your desktop browser is never corrupted.",
 		);
 	}
 }
