@@ -299,12 +299,8 @@ export async function withShutdownBudget<T>(
 	const signal = AbortSignal.timeout(budgetMs);
 	const hardCutoff = Promise.withResolvers<never>();
 	let graceTimer: NodeJS.Timeout | undefined;
-	let settled = false;
 	const graceMs = Math.min(SHUTDOWN_CLEANUP_GRACE_MS, Math.max(budgetMs * 5, 25));
 	const listener = addAbortListener(signal, () => {
-		if (settled) {
-			return;
-		}
 		// Give cooperative operations (e.g. SIGTERM + profile lock release) a bounded grace window
 		// before cutting off a truly hung promise that ignores `signal`.
 		graceTimer = setTimeout(() => {
@@ -323,7 +319,6 @@ export async function withShutdownBudget<T>(
 		}
 		return { ok: false, message: describeShutdownFailure(error, signal) };
 	} finally {
-		settled = true;
 		listener[Symbol.dispose]();
 		if (graceTimer !== undefined) {
 			clearTimeout(graceTimer);

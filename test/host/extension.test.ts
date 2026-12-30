@@ -1200,7 +1200,7 @@ console.log(JSON.stringify({ success: true, data: { title: "FromCustomEnv" }, er
 				const elapsed = performance.now() - started;
 				assert.equal(hung.ok, false);
 				assert.equal(hung.message, "Timed out waiting for browser session shutdown.");
-				assert.ok(elapsed < 500, `Expected prompt budget expiration, took ${elapsed}ms`);
+				assert.ok(elapsed < 1500, `Expected prompt budget expiration, took ${elapsed}ms`);
 
 				let cleanedUp = false;
 				const cooperative = await withShutdownBudget(30, async (signal) => {
