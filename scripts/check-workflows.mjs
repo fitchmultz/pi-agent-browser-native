@@ -26,6 +26,7 @@ const AGENT_BROWSER_SPEC_RE = /^agent-browser@.+$/u;
 
 const wordSet = (/** @type {string} */ s) => new Set(s.split(" "));
 const INLINE_SHELLS = wordSet("sh bash dash zsh ash ksh");
+const NON_BASH_SHELLS = wordSet("cmd powershell pwsh python");
 const NPM_INSTALL_SUBCOMMANDS = wordSet(
 	"ci clean-install ic install-clean cit clean-install-test install-ci-test install i in ins inst insta instal isnt isnta isntal isntall add",
 );
@@ -535,11 +536,8 @@ function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	const runVal = run === undefined ? undefined : readScalarString(ctx.doc, run.rawValue);
 	const shell = readScalarString(ctx.doc, fields.get("shell")?.rawValue) ?? defaultShell;
 	const interpreter = path.posix.basename(shell?.trim().split(/\s+/u, 1)[0] ?? "");
-	if (
-		run !== undefined &&
-		runVal !== undefined &&
-		(shell === undefined || INLINE_SHELLS.has(interpreter) || shell.includes("${{"))
-	) {
+	// Custom shell templates can wrap a Bash interpreter, so keep scanning unknown shells.
+	if (run !== undefined && runVal !== undefined && !NON_BASH_SHELLS.has(interpreter)) {
 		scanShellScript(ctx, nodeLine(run.lineNode, ctx.lineCounter, stepLine), runVal);
 	}
 }
