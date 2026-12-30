@@ -12,6 +12,7 @@ import { buildPackage } from "./build.mjs";
  *   esbuildUrl: string;
  *   typescriptUrl: string;
  *   typeRoots: readonly string[];
+ *   wsPackageDir: string;
  * }} ResolvedTooling
  */
 
@@ -23,6 +24,7 @@ function localTooling() {
 			esbuildUrl: pathToFileURL(require.resolve("esbuild")).href,
 			typescriptUrl: pathToFileURL(require.resolve("typescript/async")).href,
 			typeRoots: [dirname(dirname(require.resolve("@types/node/package.json")))],
+			wsPackageDir: dirname(require.resolve("ws/package.json")),
 		};
 	} catch {
 		return;
@@ -90,6 +92,7 @@ async function runBuild(tooling) {
 		await buildPackage(esbuild, {
 			typescript: await loadTypeScript(tooling.typescriptUrl),
 			typeRoots: tooling.typeRoots,
+			wsPackageDir: tooling.wsPackageDir,
 		});
 	} finally {
 		await esbuild.stop();
@@ -114,6 +117,7 @@ if (local !== undefined) {
 						"@types/node": manifest.devDependencies["@types/node"],
 						esbuild: manifest.devDependencies.esbuild,
 						typescript: manifest.devDependencies.typescript,
+						ws: manifest.devDependencies.ws,
 					},
 				},
 				null,
@@ -126,6 +130,7 @@ if (local !== undefined) {
 			esbuildUrl: pathToFileURL(require.resolve("esbuild")).href,
 			typescriptUrl: pathToFileURL(require.resolve("typescript/async")).href,
 			typeRoots: [dirname(dirname(require.resolve("@types/node/package.json")))],
+			wsPackageDir: dirname(require.resolve("ws/package.json")),
 		});
 	} finally {
 		rmSync(prefix, { recursive: true, force: true });

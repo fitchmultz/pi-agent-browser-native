@@ -38,7 +38,11 @@ import {
 } from "./browser-cdp.js";
 import { isRecord } from "../../../src/portable/schemas.js";
 import { hasText, sliceUtf8Head } from "../../../src/portable/text.js";
-import { browserTiming, DAEMON_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
+import {
+	browserTiming,
+	DAEMON_CLOSE_TIMEOUT_MS,
+	type DaemonCloseTiming,
+} from "./browser-timing.js";
 import { darwinAuthWindowProbe } from "./darwin-auth-window.js";
 import {
 	type BrowserConfig,
@@ -598,13 +602,14 @@ function delegatedEnv(profileDir: string, env: NodeJS.ProcessEnv): NodeJS.Proces
 		: undefined;
 }
 
-async function closeDelegatedDaemon(options: {
-	readonly profileDir: string;
-	readonly hostSession: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<void> {
+async function closeDelegatedDaemon(
+	options: DaemonCloseTiming & {
+		readonly profileDir: string;
+		readonly hostSession: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+	},
+): Promise<void> {
 	const { profileDir, hostSession, cwd, signal } = options;
 	signal?.throwIfAborted();
 	const env = delegatedEnv(profileDir, options.env);
@@ -621,7 +626,7 @@ async function closeDelegatedDaemon(options: {
 			args: ["--json", "--session", hostSession, "close"],
 			cwd,
 			env,
-			timeoutMs: DAEMON_CLOSE_TIMEOUT_MS,
+			timeoutMs: options.daemonCloseTimeoutMs ?? DAEMON_CLOSE_TIMEOUT_MS,
 			...(signal !== undefined ? { signal } : {}),
 		});
 		if (!closeSucceeded(result)) {
@@ -633,13 +638,14 @@ async function closeDelegatedDaemon(options: {
 	rmSync(delegatedPath(profileDir), { force: true });
 }
 
-export async function stopSharedHostLocked(options: {
-	readonly profileDir: string;
-	readonly hostSession: string;
-	readonly cwd: string;
-	readonly env: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<void> {
+export async function stopSharedHostLocked(
+	options: DaemonCloseTiming & {
+		readonly profileDir: string;
+		readonly hostSession: string;
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+	},
+): Promise<void> {
 	const { signal } = options;
 	signal?.throwIfAborted();
 	const markerPath = hostMarkerPath(options.profileDir);

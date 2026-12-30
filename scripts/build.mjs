@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
@@ -13,6 +13,7 @@ const srcDir = resolve(root, "src");
  * @typedef {{
  *   typescript: typeof import("typescript/async");
  *   typeRoots: readonly string[];
+ *   wsPackageDir: string;
  * }} DeclarationTooling
  */
 
@@ -28,6 +29,7 @@ export async function buildPackage(esbuild, tooling) {
 	}
 	rmSync(distDir, { recursive: true, force: true });
 
+	const wsLicense = readFileSync(resolve(tooling.wsPackageDir, "LICENSE"), "utf8");
 	const sharedOptions = {
 		bundle: true,
 		format: /** @type {const} */ ("esm"),
@@ -35,6 +37,11 @@ export async function buildPackage(esbuild, tooling) {
 		target: "node24",
 		sourcemap: false,
 		minify: false,
+		// Bundle the CommonJS CDP client without adding an npm runtime dependency.
+		nodePaths: [dirname(tooling.wsPackageDir)],
+		banner: {
+			js: `/*! ws license\n${wsLicense}*/\nimport { createRequire as requireFrom } from "node:module";\nconst require = requireFrom(import.meta.url);`,
+		},
 		external: [
 			"@earendil-works/pi-ai",
 			"@earendil-works/pi-coding-agent",
@@ -126,10 +133,11 @@ async function resolveLocalTooling() {
 	try {
 		const require = createRequire(import.meta.url);
 		const typeRoots = [dirname(dirname(require.resolve("@types/node/package.json")))];
-		return { typescript: await import("typescript/async"), typeRoots };
+		const wsPackageDir = dirname(require.resolve("ws/package.json"));
+		return { typescript: await import("typescript/async"), typeRoots, wsPackageDir };
 	} catch (error) {
 		throw new Error(
-			"TypeScript and @types/node are required to emit declarations; install devDependencies first.",
+			"TypeScript, @types/node, and ws are required to build; install devDependencies first.",
 			{ cause: error },
 		);
 	}

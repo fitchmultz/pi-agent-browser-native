@@ -1,6 +1,7 @@
+import { addAbortListener } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { browserTiming } from "./browser-timing.js";
+import { browserTiming, CDP_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
 
 export interface BrowserEndpoint {
 	readonly port: number;
@@ -95,8 +96,6 @@ export async function verifyBrowserEndpoint(
 	}
 }
 
-const CDP_CLOSE_TIMEOUT_MS = 3_000;
-
 /**
  * Gracefully shut down the recorded CDP browser so Chromium flushes profile data.
  */
@@ -108,53 +107,33 @@ export async function closeHostViaCdp(
 	if ((await verifyBrowserEndpoint(endpoint, signal)) !== "match") {
 		return false;
 	}
-	return new Promise<boolean>((resolvePromise, rejectPromise) => {
-		let settled = false;
-		let sent = false;
-		const cleanup = (): void => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
-		};
-		const finish = (ok: boolean): void => {
-			if (!settled) {
-				settled = true;
-				cleanup();
-				resolvePromise(ok);
-			}
-		};
-		const onAbort = (): void => {
-			if (!settled) {
-				settled = true;
-				cleanup();
-				try {
-					ws.close();
-				} catch {
-					// WebSocket may still be connecting or already closed.
-				}
-				const reason: unknown = signal?.reason;
-				rejectPromise(reason instanceof Error ? reason : new Error(String(reason)));
-			}
-		};
-		const timer = setTimeout(() => {
-			try {
-				ws.close();
-			} catch {
-				finish(sent);
-				return;
-			}
-			finish(sent);
-		}, CDP_CLOSE_TIMEOUT_MS);
-		const ws = new WebSocket(browserWebSocketUrl(endpoint));
-		signal?.addEventListener("abort", onAbort, { once: true });
-		if (signal?.aborted === true) {
-			onAbort();
-			return;
+	const { WebSocket } = await import("ws");
+	signal?.throwIfAborted();
+	const timeout = AbortSignal.timeout(CDP_CLOSE_TIMEOUT_MS);
+	const closeSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+	const ws = new WebSocket(browserWebSocketUrl(endpoint));
+	const { promise, resolve } = Promise.withResolvers<undefined>();
+	let sent = false;
+	const sendClose = (): void => {
+		ws.send('{"id":1,"method":"Browser.close"}');
+		sent = true;
+	};
+	const ignoreError = (): void => {
+		// A failed socket emits close too, including when terminated during its handshake.
+	};
+	ws.once("open", sendClose);
+	ws.once("close", () => resolve(undefined));
+	ws.on("error", ignoreError);
+	// close() would wait for the peer's WebSocket handshake after the deadline.
+	using _abort = addAbortListener(closeSignal, () => ws.terminate());
+	try {
+		await promise;
+		if (closeSignal.aborted && closeSignal.reason !== timeout.reason) {
+			closeSignal.throwIfAborted();
 		}
-		ws.addEventListener("open", () => {
-			sent = true;
-			ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
-		});
-		ws.addEventListener("close", () => finish(sent));
-		ws.addEventListener("error", () => finish(sent));
-	});
+		return sent;
+	} finally {
+		ws.off("open", sendClose);
+		ws.off("error", ignoreError);
+	}
 }

@@ -9,7 +9,7 @@ import type {
 	SessionStartEvent,
 	SessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
-import { browserTiming } from "./lib/browser-timing.js";
+import { browserTiming, describeShutdownFailure } from "./lib/browser-timing.js";
 import { LogicalLedger } from "./lib/logical-ledger.js";
 import type { AgentBrowserLogicalState } from "../../src/portable/logical-state.js";
 import { createBrowserTool } from "./lib/browser-tool.js";
@@ -294,22 +294,14 @@ async function withShutdownBudget<T>(
 ): Promise<
 	{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 > {
-	const controller = new AbortController();
-	const timer = setTimeout(() => {
-		controller.abort(
-			new Error(`Timed out after ${budgetMs}ms waiting for browser session shutdown.`),
-		);
-	}, budgetMs);
-	timer.unref();
+	const signal = AbortSignal.timeout(budgetMs);
 	try {
-		return { ok: true, value: await run(controller.signal) };
+		return { ok: true, value: await run(signal) };
 	} catch (error) {
-		if (!controller.signal.aborted) {
+		if (!signal.aborted) {
 			throw error;
 		}
-		return { ok: false, message: error instanceof Error ? error.message : String(error) };
-	} finally {
-		clearTimeout(timer);
+		return { ok: false, message: describeShutdownFailure(error, signal) };
 	}
 }
 
@@ -366,6 +358,7 @@ async function runSessionShutdown(options: {
 	const sharedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
 		closeSharedAttachedSession({
 			instanceId: managed.instance,
+			daemonCloseTimeoutMs: 0,
 			handoff: keepsRootAttachment(event),
 			sessionName: rootSessionName,
 			sessionId,

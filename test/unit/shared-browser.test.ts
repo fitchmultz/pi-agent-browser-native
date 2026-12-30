@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { getEventListeners } from "node:events";
 import {
 	chmodSync,
 	existsSync,
@@ -13,7 +14,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe as nodeDescribe, it as nodeIt } from "node:test";
+import { WebSocketServer } from "ws";
 import agentBrowserExtension from "../../extensions/agent-browser/index.js";
+import { closeHostViaCdp } from "../../extensions/agent-browser/lib/browser-cdp.js";
 import { createBrowserTool } from "../../extensions/agent-browser/lib/browser-tool.js";
 import {
 	initRuntime,
@@ -73,6 +76,62 @@ import {
 
 const fixtures = createSharedFixtureTracker();
 afterEach(() => fixtures.cleanup());
+
+for (const outcome of ["peer close", "CDP timeout", "caller abort"] as const) {
+	nodeIt(
+		`cleans up the CDP socket and abort listener after ${outcome}`,
+		{ timeout: 8_000 },
+		async (t) => {
+			const browserId = "/devtools/browser/close-fixture";
+			const server = createServer((req, res) => {
+				res.end(
+					JSON.stringify({ webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}${browserId}` }),
+				);
+			});
+			const wsServer = new WebSocketServer({ server });
+			t.after(async () => {
+				for (const peer of wsServer.clients) {
+					peer.terminate();
+				}
+				wsServer.close();
+				await closeServer(server);
+			});
+			const port = await listenOnLoopback(server);
+			const request = Promise.withResolvers<string>();
+			const peerClosed = Promise.withResolvers<number>();
+			const caller = new AbortController();
+			const reason = new Error("Caller cancelled CDP close");
+			wsServer.once("connection", (peer) => {
+				peer.once("close", peerClosed.resolve);
+				peer.once("message", (message) => {
+					assert.ok(Buffer.isBuffer(message));
+					request.resolve(message.toString("utf8"));
+					if (outcome === "peer close") {
+						peer.close(1000);
+					} else {
+						peer.pause();
+						if (outcome === "caller abort") {
+							caller.abort(reason);
+						}
+					}
+				});
+			});
+
+			const closing = closeHostViaCdp({ port, browserId }, caller.signal);
+			if (outcome === "caller abort") {
+				await assert.rejects(closing, (error) => error === reason);
+			} else {
+				assert.equal(await closing, true);
+			}
+			assert.deepEqual(JSON.parse(await request.promise), { id: 1, method: "Browser.close" });
+			for (const peer of wsServer.clients) {
+				peer.resume();
+			}
+			assert.equal(await peerClosed.promise, outcome === "peer close" ? 1000 : 1006);
+			assert.deepEqual(getEventListeners(caller.signal, "abort"), []);
+		},
+	);
+}
 
 function installFakePs(dir: string, startFile: string, logFile: string): void {
 	const ps = join(dir, "ps");

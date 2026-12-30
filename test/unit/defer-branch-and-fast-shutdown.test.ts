@@ -27,7 +27,10 @@ import {
 import agentBrowserExtension, {
 	type AgentBrowserExtensionAPI,
 } from "../../extensions/agent-browser/index.js";
-import { browserTiming } from "../../extensions/agent-browser/lib/browser-timing.js";
+import {
+	browserTiming,
+	DAEMON_CLOSE_TIMEOUT_MS,
+} from "../../extensions/agent-browser/lib/browser-timing.js";
 import {
 	initRuntime,
 	runManaged,
@@ -847,10 +850,16 @@ nodeDescribe("bounded shutdown lock and readiness waits", () => {
 	);
 
 	nodeIt(
-		"aborts slow delegated host stop within the shutdown deadline instead of waiting 10s",
+		"uses only the shutdown deadline for a slow delegated daemon close",
 		{ skip: process.platform === "win32" },
 		async (t) => {
 			t.mock.property(browserTiming, "shutdownTimeoutMs", 120);
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			const observedTimeouts: number[] = [];
+			t.mock.method(AbortSignal, "timeout", (ms: number) => {
+				observedTimeouts.push(ms);
+				return timeout(ms);
+			});
 			const dir = createTempDir("piab-shutdown-host-stop-bound-");
 			const fakeBin = join(dir, "slow-agent-browser");
 			writeFileSync(
@@ -940,6 +949,8 @@ setTimeout(() => process.exit(0), 10_000);
 				elapsedMs < 1_000,
 				`slow delegated host stop took ${elapsedMs}ms (expected ~120ms)`,
 			);
+			assert.ok(observedTimeouts.includes(browserTiming.shutdownTimeoutMs));
+			assert.ok(!observedTimeouts.includes(DAEMON_CLOSE_TIMEOUT_MS));
 			assert.equal(existsSync(`${profileDir}.lock`), false, "profile lock must be released");
 		},
 	);

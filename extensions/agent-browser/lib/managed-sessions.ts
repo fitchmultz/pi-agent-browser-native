@@ -1,6 +1,6 @@
 import type { SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { SHUTDOWN_CLOSE_TIMEOUT_MS } from "./browser-timing.js";
+import { browserTiming, describeShutdownFailure } from "./browser-timing.js";
 import { buildRootSessionName } from "./session.js";
 import { runAgentBrowser, type RunProcessResult } from "./process.js";
 import type { LogicalLedger } from "./logical-ledger.js";
@@ -334,7 +334,7 @@ async function shutdownClose(
 		args: ["--json", "--session", name, "close"],
 		env,
 		cwd,
-		timeoutMs: SHUTDOWN_CLOSE_TIMEOUT_MS,
+		timeoutMs: signal === undefined ? browserTiming.shutdownTimeoutMs : 0,
 		...(signal !== undefined ? { signal } : {}),
 	});
 	if (!closeSucceeded(result)) {
@@ -482,8 +482,6 @@ export async function shutdownManaged(options: Shutdown): Promise<string[]> {
 		}
 	}
 	return results.flatMap((result) =>
-		result.status === "rejected"
-			? [result.reason instanceof Error ? result.reason.message : "Browser cleanup failed."]
-			: [],
+		result.status === "rejected" ? [describeShutdownFailure(result.reason, options.signal)] : [],
 	);
 }
