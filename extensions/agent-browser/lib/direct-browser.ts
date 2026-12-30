@@ -610,7 +610,7 @@ async function closeDelegatedDaemon(
 		readonly env: NodeJS.ProcessEnv;
 	},
 ): Promise<void> {
-	const { profileDir, hostSession, cwd, signal } = options;
+	const { profileDir, hostSession, cwd, signal, shutdown } = options;
 	signal?.throwIfAborted();
 	const env = delegatedEnv(profileDir, options.env);
 	if (env === undefined) {
@@ -626,7 +626,7 @@ async function closeDelegatedDaemon(
 			args: ["--json", "--session", hostSession, "close"],
 			cwd,
 			env,
-			timeoutMs: options.daemonCloseTimeoutMs ?? DAEMON_CLOSE_TIMEOUT_MS,
+			timeoutMs: shutdown === true ? 0 : DAEMON_CLOSE_TIMEOUT_MS,
 			...(signal !== undefined ? { signal } : {}),
 		});
 		if (!closeSucceeded(result)) {

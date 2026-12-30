@@ -793,9 +793,17 @@ export async function closeSharedAttachedSession(
 		readonly markerFiles?: readonly string[];
 	},
 ): Promise<CloseResult> {
-	const env = options.env ?? process.env;
-	const { sessionName, cwd, ownerPid, signal, daemonCloseTimeoutMs } = options;
-	const timing = { signal, daemonCloseTimeoutMs };
+	const {
+		sessionName,
+		cwd,
+		ownerPid,
+		sessionId,
+		instanceId,
+		handoff,
+		env = process.env,
+		markerFiles,
+		...timing
+	} = options;
 	const path = sessionPath(sessionName, cwd, env);
 	const targets = await resolveReleaseTargets({
 		cwd,
@@ -803,8 +811,8 @@ export async function closeSharedAttachedSession(
 		sessionName,
 		ownerPid,
 		env,
-		sessionId: options.sessionId,
-		...(options.markerFiles !== undefined ? { markerFiles: options.markerFiles } : {}),
+		sessionId,
+		...(markerFiles !== undefined ? { markerFiles } : {}),
 	});
 	if (targets.size === 0 && ownerPid === undefined) {
 		await stopReleasedHosts(
@@ -822,9 +830,9 @@ export async function closeSharedAttachedSession(
 		try {
 			closed = await releaseSessionPath({
 				path: location,
-				sessionId: options.sessionId,
-				instanceId: options.instanceId,
-				handoff: options.handoff === true,
+				sessionId,
+				instanceId,
+				handoff: handoff === true,
 				cwd,
 				env,
 				ownerPid,
@@ -832,16 +840,12 @@ export async function closeSharedAttachedSession(
 				timing,
 			});
 		} catch (error) {
-			if (
-				options.handoff === true &&
-				options.instanceId !== undefined &&
-				options.sessionId !== undefined
-			) {
+			if (handoff === true && instanceId !== undefined && sessionId !== undefined) {
 				for (const [remainingLocation] of targetEntries.slice(index)) {
 					recordRetiredHandoff({
-						instanceId: options.instanceId,
+						instanceId,
 						markerPath: remainingLocation,
-						sessionId: options.sessionId,
+						sessionId,
 						ownerPid: ownerPid ?? process.pid,
 						env,
 					});

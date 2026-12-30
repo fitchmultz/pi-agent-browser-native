@@ -146,13 +146,13 @@ export async function disconnectDaemon(
 	sessionName: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-	{ signal, daemonCloseTimeoutMs = DAEMON_CLOSE_TIMEOUT_MS }: DaemonCloseTiming = {},
+	{ signal, shutdown }: DaemonCloseTiming = {},
 ): Promise<CloseResult> {
 	const result = await runAgentBrowser({
 		args: ["--session", sessionName, "--json", "close"],
 		cwd,
 		env,
-		timeoutMs: daemonCloseTimeoutMs,
+		timeoutMs: shutdown === true ? 0 : DAEMON_CLOSE_TIMEOUT_MS,
 		...(signal !== undefined ? { signal } : {}),
 	});
 	return {
@@ -531,13 +531,13 @@ export function removeClosedSession(path: string, record: SharedSessionRecord | 
 	rmSync(path, { force: true });
 }
 
-interface DeadMarkerOptions extends DaemonCloseTiming {
+type DeadMarkerOptions = DaemonCloseTiming & {
 	readonly filePath: string;
 	readonly sessionName: string;
 	readonly cwd: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly callbacks: ReapCallbacks;
-}
+};
 
 async function closeDeadOwnerSession(
 	current: SharedSessionRecord,

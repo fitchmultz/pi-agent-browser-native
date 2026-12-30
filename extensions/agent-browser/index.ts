@@ -358,7 +358,7 @@ async function runSessionShutdown(options: {
 	const sharedOutcome = await withShutdownBudget(timeoutMs, (signal) =>
 		closeSharedAttachedSession({
 			instanceId: managed.instance,
-			daemonCloseTimeoutMs: 0,
+			shutdown: true,
 			handoff: keepsRootAttachment(event),
 			sessionName: rootSessionName,
 			sessionId,

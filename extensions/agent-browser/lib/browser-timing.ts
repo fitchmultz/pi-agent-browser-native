@@ -21,11 +21,10 @@ export const DAEMON_CLOSE_TIMEOUT_MS = 10_000;
 // Browser.close delivery over CDP, after endpoint verification (cdpProbeMs).
 export const CDP_CLOSE_TIMEOUT_MS = 3_000;
 
-export interface DaemonCloseTiming {
-	readonly signal?: AbortSignal | undefined;
-	/** Zero disables the CLI watchdog when the signal already carries the shutdown deadline. */
-	readonly daemonCloseTimeoutMs?: number | undefined;
-}
+/** A shutdown signal replaces the CLI watchdog; ordinary cancellation does not. */
+export type DaemonCloseTiming =
+	| { readonly shutdown: true; readonly signal: AbortSignal }
+	| { readonly shutdown?: false; readonly signal?: AbortSignal | undefined };
 
 export function describeShutdownFailure(error: unknown, signal: AbortSignal | undefined): string {
 	if (
