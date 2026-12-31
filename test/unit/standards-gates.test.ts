@@ -423,7 +423,8 @@ await describe("standards gate scripts", async () => {
 	await describe("scripts/check-workflows.mjs", async () => {
 		await it("passes on pinned actions, aliases, local workflows, image digests, and script-free npm installs", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-pass-"));
-			const sharedSha = "1".repeat(40);
+			const sharedSha = "a".repeat(40);
+			const checkoutSha = "b".repeat(40);
 			const image = `nginx@sha256:${"a".repeat(64)}`;
 			const validWorkflow = [
 				"name: CI",
@@ -431,7 +432,9 @@ await describe("standards gate scripts", async () => {
 				"permissions: { contents: read }",
 				"jobs:",
 				"  local-call:",
-				"    uses: ./.github/workflows/local.yml",
+				"    uses: ./.github/workflows/release-qualification.yml",
+				"    with:",
+				`      automation-ref: ${sharedSha}`,
 				"  local-self-call:",
 				"    uses: $/.github/workflows/local.yml",
 				"  baseline:",
@@ -446,9 +449,20 @@ await describe("standards gate scripts", async () => {
 				"      db: { image: *image }",
 				"    steps:",
 				"      - &checkout",
-				"        uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
+				`        uses: actions/checkout@${checkoutSha}`,
 				"      - *checkout",
 				`      - uses: fitchmultz/.github/.github/actions/setup@${sharedSha}`,
+				`      - uses: actions/checkout@${checkoutSha}`,
+				"        with:",
+				"          repository: FitchMultz/.GitHub",
+				`          ref: ${sharedSha}`,
+				`      - uses: actions/checkout@${checkoutSha}`,
+				"        with:",
+				"          repository: another-owner/.github",
+				"          ref: main",
+				`      - uses: actions/checkout@${checkoutSha}`,
+				"        with:",
+				"          repository: fitchmultz/another-repo",
 				`      - uses: docker://${image}`,
 				"      - run: |",
 				"          npm ci --ignore-scripts",
@@ -465,6 +479,7 @@ await describe("standards gate scripts", async () => {
 		await it("rejects mutable shared automation even with read-only permissions or an old waiver", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-mutable-"));
 			const workflowPath = ".github/workflows/release.yml";
+			const checkoutSha = "c".repeat(40);
 			const workflow = [
 				"permissions: { contents: read }",
 				"jobs:",
@@ -476,6 +491,16 @@ await describe("standards gate scripts", async () => {
 				"    uses: fitchmultz/.github/.github/workflows/attest.yml@main",
 				"  resolve:",
 				"    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main",
+				"  qualify:",
+				"    runs-on: ubuntu-26.04",
+				"    steps:",
+				`      - uses: actions/checkout@${checkoutSha}`,
+				"        with:",
+				"          repository: FitchMultz/.GitHub",
+				"          ref: main",
+				`      - uses: actions/checkout@${checkoutSha}`,
+				"        with:",
+				"          repository: FitchMultz/.GitHub",
 				"",
 			].join("\n");
 			writeRepoFile(dir.path, workflowPath, workflow);
@@ -492,12 +517,19 @@ await describe("standards gate scripts", async () => {
 			assert.match(result.stderr, /release\.yml:5: Unpinned .*publish\.yml@main/u);
 			assert.match(result.stderr, /release\.yml:8: Unpinned .*attest\.yml@main/u);
 			assert.match(result.stderr, /release\.yml:10: Unpinned .*resolve-hosts\.yml@main/u);
+			const message =
+				"Shared automation with.ref must use the reviewed SHA or a resolved automation-ref.";
+			assert.deepEqual(
+				result.stderr.trim().split("\n").slice(3),
+				[17, 18].map((line) => `${workflowPath}:${line}: ${message}`),
+			);
 		});
 
-		await it("requires shared actions and reusable workflows to use the same SHA across files", () => {
+		await it("requires shared actions, reusable workflows, and checkouts to use the same SHA across files", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-shared-pins-"));
-			const expected = "1".repeat(40);
-			const different = "2".repeat(40);
+			const expected = "a".repeat(40);
+			const different = "b".repeat(40);
+			const checkoutSha = "c".repeat(40);
 			writeRepoFile(
 				dir.path,
 				".github/workflows/release.yml",
@@ -511,16 +543,25 @@ await describe("standards gate scripts", async () => {
 					"  smoke:",
 					"    runs-on: ubuntu-26.04",
 					"    steps:",
-					`      - uses: actions/checkout@${different}`,
+					`      - uses: actions/checkout@${checkoutSha}`,
 					`      - uses: Fitchmultz/.github/.github/actions/setup@${different}`,
+					`      - uses: actions/checkout@${checkoutSha}`,
+					"        with:",
+					"          repository: ' FitchMultz/.GitHub '",
+					`          ref: ${different}`,
+					"  candidate:",
+					"    uses: ./.github/workflows/release-qualification.yml",
+					"    with:",
+					`      automation-ref: ${different}`,
 					"",
 				].join("\n"),
 			);
 			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
 			assert.equal(result.status, 1, result.stderr);
-			assert.equal(
-				result.stderr.trim(),
-				`.github/workflows/smoke.yml:6: Shared automation pin ${different} must match ${expected} at .github/workflows/release.yml:3.`,
+			const message = `Shared automation pin ${different} must match ${expected} at .github/workflows/release.yml:3.`;
+			assert.deepEqual(
+				result.stderr.trim().split("\n"),
+				[6, 10, 14].map((line) => `.github/workflows/smoke.yml:${line}: ${message}`),
 			);
 		});
 

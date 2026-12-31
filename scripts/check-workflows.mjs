@@ -200,16 +200,76 @@ function validateUses(ctx, line, rawValue, jobFields) {
 		return;
 	}
 	if (SHARED_AUTOMATION_RE.test(value)) {
-		const sha = value.slice(value.lastIndexOf("@") + 1);
-		ctx.sharedAutomation.pin ??= { filePath: ctx.filePath, line, sha };
-		const expected = ctx.sharedAutomation.pin;
-		if (sha !== expected.sha) {
-			ctx.findings.push({
-				filePath: ctx.filePath,
-				line,
-				message: `Shared automation pin ${sha} must match ${expected.sha} at ${expected.filePath}:${String(expected.line)}.`,
-			});
+		checkSharedPin(ctx, line, value.slice(value.lastIndexOf("@") + 1));
+	}
+}
+
+/** @param {CheckContext} ctx @param {number} line @param {string} sha */
+function checkSharedPin(ctx, line, sha) {
+	ctx.sharedAutomation.pin ??= { filePath: ctx.filePath, line, sha };
+	const expected = ctx.sharedAutomation.pin;
+	if (sha !== expected.sha) {
+		ctx.findings.push({
+			filePath: ctx.filePath,
+			line,
+			message: `Shared automation pin ${sha} must match ${expected.sha} at ${expected.filePath}:${String(expected.line)}.`,
+		});
+	}
+}
+
+/** @param {import("yaml").Document} doc @param {string} ref */
+function isResolvedAutomationRef(doc, ref) {
+	if (/^\$\{\{\s*inputs\.automation-ref\s*\}\}$/u.test(ref)) {
+		const input = ["on", "workflow_call", "inputs", "automation-ref"];
+		return doc.getIn([...input, "required"]) === true && !doc.hasIn([...input, "default"]);
+	}
+	const job = /^\$\{\{\s*needs\.([\w-]+)\.outputs\.automation-ref\s*\}\}$/u.exec(ref)?.[1];
+	if (job === undefined) {
+		return false;
+	}
+	const producer = doc.getIn(["jobs", job, "uses"]);
+	return (
+		typeof producer === "string" &&
+		/^fitchmultz\/\.github\/\.github\/workflows\/(?:resolve-hosts|npm-release-plan)\.yml@/iu.test(
+			producer,
+		)
+	);
+}
+
+/** @param {string} uses */
+function isSharedWorkflow(uses) {
+	return (
+		SHARED_AUTOMATION_RE.test(uses) ||
+		/^[.$]\/\.github\/workflows\/release-qualification\.yml$/u.test(uses)
+	);
+}
+
+/** @param {CheckContext} ctx @param {Map<string, MapEntry>} fields @param {number} line @param {"ref" | "automation-ref"} key */
+function checkAutomationInputs(ctx, fields, line, key) {
+	const mapping = resolveNode(ctx.doc, fields.get("with")?.rawValue);
+	if (!isMap(mapping)) {
+		return;
+	}
+	const inputs = collectMapEntries(ctx.doc, mapping);
+	if (key === "ref") {
+		const repository = readScalarString(ctx.doc, inputs.get("repository")?.rawValue);
+		if (repository?.trim().toLowerCase() !== "fitchmultz/.github") {
+			return;
 		}
+	} else if (!inputs.has(key)) {
+		return;
+	}
+	const entry = inputs.get(key);
+	const ref = readScalarString(ctx.doc, entry?.rawValue) ?? "";
+	const refLine = nodeLine(entry?.lineNode, ctx.lineCounter, line);
+	if (/^[a-f0-9]{40}$/u.test(ref)) {
+		checkSharedPin(ctx, refLine, ref);
+	} else if (!isResolvedAutomationRef(ctx.doc, ref.trim())) {
+		ctx.findings.push({
+			filePath: ctx.filePath,
+			line: refLine,
+			message: `Shared automation with.${key} must use the reviewed SHA or a resolved automation-ref.`,
+		});
 	}
 }
 
@@ -571,6 +631,9 @@ function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	const usesVal = uses === undefined ? undefined : readScalarString(ctx.doc, uses.rawValue);
 	if (uses !== undefined && usesVal !== undefined) {
 		validateUses(ctx, nodeLine(uses.lineNode, ctx.lineCounter, stepLine), usesVal);
+		if (/^actions\/checkout@/iu.test(usesVal.trim())) {
+			checkAutomationInputs(ctx, fields, stepLine, "ref");
+		}
 	}
 	const run = fields.get("run");
 	const runVal = run === undefined ? undefined : readScalarString(ctx.doc, run.rawValue);
@@ -592,6 +655,9 @@ function checkJob(ctx, jobEntry) {
 	const usesVal = readScalarString(ctx.doc, uses?.rawValue);
 	if (uses !== undefined && usesVal !== undefined) {
 		validateUses(ctx, nodeLine(uses.lineNode, ctx.lineCounter, jobLine), usesVal, fields);
+		if (isSharedWorkflow(usesVal.trim())) {
+			checkAutomationInputs(ctx, fields, jobLine, "automation-ref");
+		}
 	}
 	const container = fields.get("container");
 	if (container !== undefined) {
