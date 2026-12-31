@@ -137,6 +137,9 @@
 		}
 	},
 	"overrides": {
+		"@earendil-works/pi-roam@1.12.0": {
+			"ws": "$ws"
+		},
 		"minimatch": "11.0.31"
 	},
 	"engines": {
