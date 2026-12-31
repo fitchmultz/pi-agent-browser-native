@@ -3,7 +3,6 @@ import {
 	agentKind,
 	agentTool,
 	awaitWithContext,
-	BACKGROUND_CONTEXT,
 	type Context,
 	contribute,
 	defineFacet,
@@ -11,6 +10,7 @@ import {
 	forbidden,
 	obj,
 	until,
+	untilAborted,
 	Workspace,
 	withAbortSignal,
 	withCancel,
@@ -487,18 +487,26 @@ export default defineFacet((host, facet) => {
 		let revision: SearchRevision | undefined;
 		let watchOwner: symbol | undefined;
 		let probe: { cancel: () => void; done: Promise<void> } | undefined;
-		function resetProbe() {
+		let probeLifetime: Context | undefined;
+		// The writable can be sealed before the harness stops its give.
+		self.onLive((context) => {
+			probeLifetime = context;
+			return untilAborted(context);
+		});
+		function cancelProbe() {
 			probeSequence++;
 			probe?.cancel();
 			probe = undefined;
-			available.set(false);
 		}
 		function probeSearch(open: OpenHarness, locations: readonly Location[]): Promise<void> {
 			if (probe !== undefined) {
 				return probe.done;
 			}
+			if (probeLifetime === undefined || probeLifetime.abortSignal?.aborted === true) {
+				return Promise.resolve();
+			}
 			const sequence = ++probeSequence;
-			const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+			const { context, cancel } = withCancel(probeLifetime);
 			const discover = async () => {
 				try {
 					const visible = await searchAvailable(
@@ -510,7 +518,7 @@ export default defineFacet((host, facet) => {
 						(location, child) => open.env(location, child),
 						context,
 					);
-					if (sequence === probeSequence) {
+					if (context.abortSignal?.aborted !== true && sequence === probeSequence) {
 						available.set(visible);
 					}
 				} catch (error) {
@@ -545,7 +553,7 @@ export default defineFacet((host, facet) => {
 			const use = current();
 			if (!held || !use || !held.granted.has("use")) {
 				revision = undefined;
-				resetProbe();
+				cancelProbe();
 				return {};
 			}
 			const disabled = use.disabled.value;
@@ -613,7 +621,8 @@ export default defineFacet((host, facet) => {
 			const changed = revision?.ref !== held.ref || revision.open !== open || revision.key !== key;
 			if (changed) {
 				revision = { ref: held.ref, open, key };
-				resetProbe();
+				cancelProbe();
+				available.set(false);
 			}
 			const searches = allowed(use, "web_search");
 			if (allowed(use, "browser")) {
@@ -668,7 +677,7 @@ export default defineFacet((host, facet) => {
 						if (watchOwner === owner) {
 							watchOwner = undefined;
 							revision = undefined;
-							resetProbe();
+							cancelProbe();
 						}
 					};
 				},

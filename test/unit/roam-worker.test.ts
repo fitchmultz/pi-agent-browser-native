@@ -202,25 +202,29 @@ async function loadedWorker(
 	};
 }
 
-await test("the session offers one script-only browser on its first request and withdraws it with the holding", async (t) => {
-	const { packageDir } = await packagedBrowser(t);
+async function sessionWorker(host: kit.TestServer, packageDir: string) {
 	const environments = fileURLToPath(
 		new URL("../../node_modules/@earendil-works/pi-roam/plugins/environments/", import.meta.url),
 	);
+	const machine = await host.host.root(async (ctx) => {
+		const device = await ctx.get(OneThing, { kind: ThisDevice.name });
+		return kit.ids.thing(await until(device.thing, (id) => id !== "", ctx), ThisDevice);
+	}, context);
+	return kit.testHarness(
+		host,
+		{
+			plugins: [packageDir, environments],
+			location: { machine, folder: kit.ids.folder(host.home) },
+		},
+		context,
+	);
+}
+
+await test("the session offers one script-only browser on its first request and withdraws it with the holding", async (t) => {
+	const { packageDir } = await packagedBrowser(t);
 	const host = await kit.testServer({ plugins: [packageDir, kit.TEST_MODEL_PROVIDER] }, context);
 	try {
-		const machine = await host.host.root(async (ctx) => {
-			const device = await ctx.get(OneThing, { kind: ThisDevice.name });
-			return kit.ids.thing(await until(device.thing, (id) => id !== "", ctx), ThisDevice);
-		}, context);
-		const worker = await kit.testHarness(
-			host,
-			{
-				plugins: [packageDir, environments],
-				location: { machine, folder: kit.ids.folder(host.home) },
-			},
-			context,
-		);
+		const worker = await sessionWorker(host, packageDir);
 		try {
 			const open = await worker.harness(context);
 			const conversation = await open.durable.root(context);
@@ -307,6 +311,28 @@ await test("the session offers one script-only browser on its first request and 
 		} finally {
 			await worker.close(context);
 		}
+	} finally {
+		await host.close(context);
+	}
+});
+
+await test("closing a worker with browser tools installed reports no harness errors", async (t) => {
+	const { packageDir } = await packagedBrowser(t);
+	const host = await kit.testServer({ plugins: [packageDir, kit.TEST_MODEL_PROVIDER] }, context);
+	try {
+		const worker = await sessionWorker(host, packageDir);
+		const errors = t.mock.method(console, "error");
+		try {
+			const open = await worker.harness(context);
+			await open.ready(context);
+			const conversation = await open.durable.root(context);
+			const agent = await conversation.agent(context);
+			assert.ok(agent.callable.some((tool) => tool.name === "agent_browser_web_search"));
+		} finally {
+			await worker.close(context);
+		}
+		assert.equal(errors.mock.callCount(), 0);
+		assert.deepEqual(worker.errors, []);
 	} finally {
 		await host.close(context);
 	}
@@ -1052,7 +1078,7 @@ await test("failed browser spills keep fallback text and in-budget structured da
 	});
 });
 
-await test("search probes follow relevant revisions and stop with their harness give", async (t) => {
+await test("search probes follow relevant revisions and stop with their give or worker", async (t) => {
 	const { n, workspace, store } = await world(t);
 	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
 	let resolved = 0;
@@ -1204,6 +1230,17 @@ await test("search probes follow relevant revisions and stop with their harness 
 			assert.deepEqual(kit.toolNames(latest), ["agent_browser"]);
 			stopBrowser();
 			assert.equal(superseding.aborted, true);
+
+			const closing = Promise.withResolvers<AbortSignal>();
+			pause = (signal) => {
+				closing.resolve(signal);
+				return new Promise(() => {});
+			};
+			stops.add(followPart(give, () => {}));
+			const outstanding = await awaitWithContext(closing.promise, kit.within("closing probe", ctx));
+			await worker.close(context);
+			// The object ends before the give's stop runs.
+			assert.equal(outstanding.aborted, true);
 		} finally {
 			for (const stop of stops) {
 				stop();
