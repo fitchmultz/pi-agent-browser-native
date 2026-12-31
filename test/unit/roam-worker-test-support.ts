@@ -277,7 +277,7 @@ export async function invoke(
 ): Promise<{
 	id: sdk.Conversation["id"];
 	output: string;
-	images: readonly { type: "image"; data: string; mimeType: string }[];
+	images: readonly { type: "image"; mimeType: string; data?: string | undefined }[];
 	details: unknown;
 	prompt: string | null | undefined;
 	state: ReturnType<typeof durable.parseLogicalState>;

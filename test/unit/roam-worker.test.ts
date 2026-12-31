@@ -174,13 +174,17 @@ await test("browser tools cannot outlive their switch, nearest settings, or gran
 
 		await store.switchTool({ thing, change: { tool: "browser", on: true } }, ctx);
 		const previous = give();
-		const nearest = await n.thingIn(workspace, "Nearest browser", {
+		const overrideWorkspace = await n.workspace(session);
+		const nearest = await n.thingIn(overrideWorkspace, "Nearest browser", {
 			...DEFAULTS,
 			sharedProfile: "nearest",
 		});
-		await n.holding({ kind: "worker", session }, workspace, nearest, async (ref) => {
+		await n.holding({ kind: "worker", session }, overrideWorkspace, nearest, async (ref) => {
 			const switched = part(
-				[held, { ...held, thing: nearest, ref, granted: ref.granted }],
+				[
+					held,
+					{ ...held, workspace: overrideWorkspace, thing: nearest, ref, granted: ref.granted },
+				],
 				objects,
 			);
 			assert.deepEqual(kit.toolNames(switched), ["agent_browser"]);

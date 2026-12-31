@@ -22,7 +22,7 @@ import { createSharedFixtureTracker } from "../shared-fixtures.js";
 
 async function createApprovalSession(t: TestContext, rootId = "approval-root") {
 	const fixtures = createSharedFixtureTracker();
-	t.after(() => fixtures.cleanup());
+	t.after(fixtures.cleanup);
 	const cwd = mkdtempSync(join(tmpdir(), "piab-tab-approval-"));
 	fixtures.tempDirs.push(cwd);
 	const cdp = await fixtures.startMockCdpServer();

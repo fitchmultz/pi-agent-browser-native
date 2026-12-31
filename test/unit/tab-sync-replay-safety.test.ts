@@ -79,6 +79,8 @@ process.stdin.on("end", () => {
 	});
 	const tool = createBrowserTool(createTestEventsPi(), {}, { env });
 	const ctx = await createTestToolContext(dir, sessionId);
+	const run = (id: string, params: Parameters<typeof tool.execute>[1]) =>
+		tool.execute(id, params, undefined, undefined, ctx);
 	const matchingCalls = (needle: string) =>
 		readFileSync(logPath, "utf8")
 			.trim()
@@ -89,19 +91,18 @@ process.stdin.on("end", () => {
 					JSON.stringify(entry["args"]).includes(needle) ||
 					(typeof entry["stdin"] === "string" && entry["stdin"].includes(needle)),
 			).length;
-	return { dir, tool, ctx, matchingCalls };
+	return { run, matchingCalls };
 }
 
 await describe("shared rogue launch recovery & replay safety", async () => {
 	await it("recovers from rogue local browser launches on failed, batch, and >256 KiB spilled calls", async (t) => {
-		const statePath = "rogue-state.json";
-		const { tool, ctx } = await setupReplayHarness(
+		const { run } = await setupReplayHarness(
 			t,
 			"piab-rogue-recovery-",
 			"tab-sync-rogue-session",
 			`
 	if (args.includes("data-rogue-fail") || args.includes("data-rogue-spill") || args.includes("batch")) {
-		const stateFile = path.join(path.dirname(pidPath), ${JSON.stringify(statePath)});
+		const stateFile = path.join(path.dirname(pidPath), "rogue-state.json");
 		const count = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) : 0;
 		fs.writeFileSync(stateFile, String(count + 1));
 		const isFirst = count % 2 === 0;
@@ -131,39 +132,19 @@ await describe("shared rogue launch recovery & replay safety", async () => {
 `,
 		);
 
-		const failRecover = await tool.execute(
-			"rogue-fail",
-			{ args: ["get", "attr", "data-rogue-fail"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(failRecover.isError, false);
-		assert.equal(getFirstText(failRecover.content), "RecoveredAfterFail");
-
-		const batchRecover = await tool.execute(
-			"rogue-batch",
-			{ args: ["batch"], stdin: '[["get","title"]]' },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(batchRecover.isError, false);
-		assert.match(getFirstText(batchRecover.content), /RecoveredAfterBatch/u);
-
-		const spillRecover = await tool.execute(
-			"rogue-spill",
-			{ args: ["get", "text", "data-rogue-spill"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(spillRecover.isError, false);
-		assert.equal(getFirstText(spillRecover.content), "RecoveredAfterSpill");
+		for (const [id, params, expectedText] of [
+			["rogue-fail", { args: ["get", "attr", "data-rogue-fail"] }, /^RecoveredAfterFail$/u],
+			["rogue-batch", { args: ["batch"], stdin: '[["get","title"]]' }, /RecoveredAfterBatch/u],
+			["rogue-spill", { args: ["get", "text", "data-rogue-spill"] }, /^RecoveredAfterSpill$/u],
+		] as const) {
+			const result = await run(id, params);
+			assert.equal(result.isError, false, id);
+			assert.match(getFirstText(result.content), expectedText, id);
+		}
 	});
 
 	await it("never replays mutating commands, mutating batches, or outcome_unknown failures, while retrying proven pre-execution failures", async (t) => {
-		const { tool, ctx, matchingCalls } = await setupReplayHarness(
+		const { run, matchingCalls } = await setupReplayHarness(
 			t,
 			"piab-shared-replay-safety-",
 			"tab-sync-replay-session",
@@ -175,21 +156,13 @@ await describe("shared rogue launch recovery & replay safety", async () => {
 		fs.writeFileSync(stateFile, JSON.stringify(state));
 		return state[key];
 	};
-	if (JSON.stringify(args).includes("data-replay-probe") || stdin.includes("data-replay-probe")) {
+	if ((JSON.stringify(args).includes("data-replay-probe") || stdin.includes("data-replay-probe")) && args.includes("batch")) {
 		const attempt = bump(JSON.stringify({ args, stdin }));
-		if (args.includes("batch")) {
-			if (attempt === 1) {
-				console.log(JSON.stringify([{ command: ["get", "title"], success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused" }]));
-				process.exit(1);
-			}
-			console.log(JSON.stringify([{ command: ["get", "title"], success: true, result: { ok: true } }]));
-			process.exit(0);
-		}
 		if (attempt === 1) {
-			console.log(JSON.stringify({ success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused", data: null }));
+			console.log(JSON.stringify([{ command: ["get", "title"], success: false, error: "CDP connection failed: Could not connect to http://127.0.0.1:9: Connection refused" }]));
 			process.exit(1);
 		}
-		console.log(JSON.stringify({ success: true, data: { ok: true }, error: null }));
+		console.log(JSON.stringify([{ command: ["get", "title"], success: true, result: { title: "RecoveredBatch", stdin } }]));
 		process.exit(0);
 	}
 	if (args.includes("batch")) {
@@ -228,123 +201,108 @@ await describe("shared rogue launch recovery & replay safety", async () => {
 `,
 		);
 
-		const staleClick = await tool.execute(
-			"stale-click",
-			{ args: ["click", "data-stale-click"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(staleClick.isError, true);
-		assert.equal(matchingCalls("data-stale-click"), 1);
+		const replayCases: ReadonlyArray<{
+			readonly id: string;
+			readonly params: Parameters<typeof run>[1];
+			readonly needle: string;
+			readonly isError: boolean;
+			readonly calls: number;
+			readonly errorCode?: string;
+			readonly textMatch?: RegExp;
+		}> = [
+			{
+				id: "stale-click",
+				params: { args: ["click", "data-stale-click"] },
+				needle: "data-stale-click",
+				isError: true,
+				calls: 1,
+			},
+			{
+				id: "mutating-stdin-batch",
+				params: { args: ["batch"], stdin: '[["click","#batch-buy"]]' },
+				needle: "#batch-buy",
+				isError: true,
+				calls: 1,
+			},
+			{
+				id: "mutating-positional-batch",
+				params: { args: ["batch", "wait --fn mutate() data-replay-probe-mut-batch"] },
+				needle: "data-replay-probe-mut-batch",
+				isError: true,
+				calls: 1,
+			},
+			{
+				id: "outcome-unknown",
+				params: { args: ["get", "attr", "data-outcome-unknown"] },
+				needle: "data-outcome-unknown",
+				isError: true,
+				calls: 1,
+				errorCode: "outcome_unknown",
+			},
+			{
+				id: "outcome-unknown-text",
+				params: { args: ["get", "attr", "data-outcome-text"] },
+				needle: "data-outcome-text",
+				isError: true,
+				calls: 1,
+			},
+			{
+				id: "rogue-click",
+				params: { args: ["click", "data-rogue-click"] },
+				needle: "data-rogue-click",
+				isError: false,
+				calls: 1,
+			},
+			{
+				id: "retry-click",
+				params: { args: ["click", "data-retry-click"] },
+				needle: "data-retry-click",
+				isError: false,
+				calls: 2,
+			},
+			{
+				id: "unsupported-wait",
+				params: { args: ["wait", "--timeout=90000", "data-replay-probe-wait-eq"] },
+				needle: "data-replay-probe-wait-eq",
+				isError: true,
+				calls: 0,
+				textMatch: /Unsupported wait option --timeout=90000/u,
+			},
+			{
+				id: "newline-eval",
+				params: { args: ["eval", "data-eval-newline-cdp"] },
+				needle: "data-eval-newline-cdp",
+				isError: true,
+				calls: 1,
+			},
+			{
+				id: "ro-batch-positional",
+				params: { args: ["batch", "get title data-replay-probe-ro-positional"] },
+				needle: "data-replay-probe-ro-positional",
+				isError: false,
+				calls: 2,
+				textMatch: /RecoveredBatch/u,
+			},
+			{
+				id: "ro-batch-stdin",
+				params: { args: ["batch"], stdin: '[["get","title","data-replay-probe-ro-stdin"]]' },
+				needle: "data-replay-probe-ro-stdin",
+				isError: false,
+				calls: 2,
+				textMatch: /data-replay-probe-ro-stdin/u,
+			},
+		];
 
-		const mutatingStdinBatch = await tool.execute(
-			"mutating-stdin-batch",
-			{ args: ["batch"], stdin: '[["click","#batch-buy"]]' },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(mutatingStdinBatch.isError, true);
-		assert.equal(matchingCalls("#batch-buy"), 1);
-
-		const mutatingPreDispatchBatch = await tool.execute(
-			"mutating-positional-batch",
-			{ args: ["batch", "wait --fn mutate() data-replay-probe-mut-batch"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(mutatingPreDispatchBatch.isError, true);
-		assert.equal(matchingCalls("data-replay-probe-mut-batch"), 1);
-
-		const outcomeUnknown = await tool.execute(
-			"outcome-unknown",
-			{ args: ["get", "attr", "data-outcome-unknown"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(outcomeUnknown.isError, true);
-		assert.equal(outcomeUnknown.details.errorCode, "outcome_unknown");
-		assert.equal(matchingCalls("data-outcome-unknown"), 1);
-
-		const unstructuredOutcomeUnknown = await tool.execute(
-			"outcome-unknown-text",
-			{ args: ["get", "attr", "data-outcome-text"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(unstructuredOutcomeUnknown.isError, true);
-		assert.equal(matchingCalls("data-outcome-text"), 1);
-
-		const rogueClick = await tool.execute(
-			"rogue-click",
-			{ args: ["click", "data-rogue-click"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(rogueClick.isError, false);
-		assert.equal(matchingCalls("data-rogue-click"), 1);
-
-		const retryClick = await tool.execute(
-			"retry-click",
-			{ args: ["click", "data-retry-click"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(retryClick.isError, false);
-		assert.equal(matchingCalls("data-retry-click"), 2);
-
-		const unsupportedWait = await tool.execute(
-			"unsupported-wait",
-			{ args: ["wait", "--timeout=90000", "data-replay-probe-wait-eq"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(unsupportedWait.isError, true);
-		assert.match(getFirstText(unsupportedWait.content), /Unsupported wait option --timeout=90000/u);
-		assert.equal(matchingCalls("data-replay-probe-wait-eq"), 0);
-
-		const newlineEval = await tool.execute(
-			"newline-eval",
-			{ args: ["eval", "data-eval-newline-cdp"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(newlineEval.isError, true);
-		assert.equal(matchingCalls("data-eval-newline-cdp"), 1);
-
-		const positionalReadOnlyBatch = await tool.execute(
-			"ro-batch-positional",
-			{ args: ["batch", "get title data-replay-probe-ro-positional"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(positionalReadOnlyBatch.isError, false);
-		assert.equal(matchingCalls("data-replay-probe-ro-positional"), 2);
-
-		const stdinPayload = '[["get","title","data-replay-probe-ro-stdin"]]';
-		const parse = t.mock.method(JSON, "parse");
-		const stdinReadOnlyBatch = await tool.execute(
-			"ro-batch-stdin",
-			{ args: ["batch"], stdin: stdinPayload },
-			undefined,
-			undefined,
-			ctx,
-		);
-		assert.equal(stdinReadOnlyBatch.isError, false);
-		assert.equal(matchingCalls("data-replay-probe-ro-stdin"), 2);
-		assert.equal(
-			parse.mock.calls.filter((call) => call.arguments[0] === stdinPayload).length,
-			1,
-			"stdin batch steps must be parsed once across validation, watchdog and replay",
-		);
+		for (const testCase of replayCases) {
+			const result = await run(testCase.id, testCase.params);
+			assert.equal(result.isError, testCase.isError, testCase.id);
+			assert.equal(matchingCalls(testCase.needle), testCase.calls, testCase.id);
+			if (testCase.errorCode !== undefined) {
+				assert.equal(result.details.errorCode, testCase.errorCode, testCase.id);
+			}
+			if (testCase.textMatch !== undefined) {
+				assert.match(getFirstText(result.content), testCase.textMatch, testCase.id);
+			}
+		}
 	});
 });

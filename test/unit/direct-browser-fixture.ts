@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { probeProcess } from "../../extensions/agent-browser/lib/process-observation.js";
 import { closeServer, createIsolatedTestEnv, expectRecord, listenOnLoopback } from "../helpers.js";
 
 interface Launch {
@@ -58,19 +59,12 @@ export function browserFixture(t: TestContext): BrowserFixture {
 	const logs: string[] = [];
 	const servers: Server[] = [];
 	t.after(async () => {
-		for (const log of logs) {
-			for (const { pid } of readLaunches(log)) {
-				try {
-					process.kill(pid, "SIGKILL");
-				} catch {
-					/* Fixture has already exited. */
-				}
-			}
-		}
+		const launches = logs.flatMap(readLaunches);
 		for (const server of servers) {
 			await closeServer(server);
 		}
 		rmSync(cwd, { recursive: true, force: true });
+		await waitFor(() => launches.every(({ pid }) => probeProcess(pid) === "dead") || undefined);
 	});
 	mkdirSync(profileDir);
 	const env = createIsolatedTestEnv({
@@ -116,7 +110,10 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, arg
 if (args.includes("--remote-debugging-port=0") && dataDir && ${port ?? 0}) {
 	fs.writeFileSync(path.join(dataDir, "DevToolsActivePort"), "${port ?? 0}\\n/devtools/browser/fixture\\n");
 }
-setInterval(() => {}, 60_000);
+// Tie the lifetime to the fixture instead of signaling potentially recycled PIDs.
+fs.watchFile(__filename, { interval: 50 }, stat => {
+	if (stat.nlink === 0) process.exit(0);
+});
 `,
 				{ mode: 0o755 },
 			);

@@ -40,8 +40,19 @@ await it("uses a mock Keychain only for a macOS home without Keychains or an exp
 		).includes("--use-mock-keychain"),
 	);
 	mkdirSync(join(cwd, "Library", "Keychains"), { recursive: true });
-	t.mock.property(process, "env", { ...process.env, HOME: cwd });
-	assert.ok(!buildDirectBrowserFlags({ ...env, HOME: "" }, cwd).includes("--use-mock-keychain"));
+	assert.ok(!buildDirectBrowserFlags(env, cwd).includes("--use-mock-keychain"));
+	// os.homedir() reads the native environment, not a replacement process.env object.
+	const home = process.env["HOME"];
+	try {
+		process.env["HOME"] = cwd;
+		assert.ok(!buildDirectBrowserFlags({ ...env, HOME: "" }, cwd).includes("--use-mock-keychain"));
+	} finally {
+		if (home === undefined) {
+			delete process.env["HOME"];
+		} else {
+			process.env["HOME"] = home;
+		}
+	}
 });
 
 await it("deduplicates Linux container flags against upstream arguments", (t) => {

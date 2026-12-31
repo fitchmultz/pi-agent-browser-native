@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -138,20 +138,20 @@ async function seedOldStore(
 }
 
 async function tempDataDir(t: TestContext) {
-	const root = await mkdtemp(join(tmpdir(), "roam-settings-migration-"));
-	t.after(() => rm(root, { recursive: true, force: true }));
-	const dataDir = join(root, "data");
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
+	const root = cleanup.use(await mkdtempDisposable(join(tmpdir(), "roam-settings-migration-")));
+	const dataDir = join(root.path, "data");
 	await mkdir(join(dataDir, "server"), { recursive: true });
-	return { dataDir, sqlitePath: join(dataDir, "server", "store.sqlite") };
-}
-
-async function openServer(t: TestContext, dataDir: string) {
-	const server = await kit.testServer(
-		{ plugins: [ROAM_ROOT], dataDir, recording: "none" },
-		context,
-	);
-	t.after(() => server.close(context));
-	return server;
+	async function openServer() {
+		const server = await kit.testServer(
+			{ plugins: [ROAM_ROOT], dataDir, recording: "none" },
+			context,
+		);
+		cleanup.defer(() => server.close(context));
+		return server;
+	}
+	return { openServer, sqlitePath: join(dataDir, "server", "store.sqlite") };
 }
 
 async function seededServer(
@@ -160,9 +160,9 @@ async function seededServer(
 	expectedFingerprint: string,
 	input: BrowserInput,
 ) {
-	const { dataDir, sqlitePath } = await tempDataDir(t);
+	const { openServer, sqlitePath } = await tempDataDir(t);
 	await seedOldStore(sqlitePath, pattern, expectedFingerprint, input);
-	return { server: await openServer(t, dataDir), sqlitePath, dataDir };
+	return { server: await openServer(), sqlitePath, openServer };
 }
 
 async function recordedTable(path: string) {
@@ -214,7 +214,7 @@ function writeSettings(host: ServerHost, change: SettingsChange): Promise<void> 
 }
 
 await test("legacy v1 settings migrate to v2 and persist across reopen", async (t) => {
-	const { server, sqlitePath, dataDir } = await seededServer(
+	const { server, sqlitePath, openServer } = await seededServer(
 		t,
 		LEGACY_PATTERN,
 		LEGACY_FINGERPRINT,
@@ -238,7 +238,7 @@ await test("legacy v1 settings migrate to v2 and persist across reopen", async (
 	await server.stop(context);
 
 	await assertMigratedTable(sqlitePath);
-	const reopened = await openServer(t, dataDir);
+	const reopened = await openServer();
 	assert.deepEqual(reopened.errors, []);
 	assert.deepEqual(await readSettings(reopened.host), {
 		disabled: ["browser", "web_search", "manage"],
@@ -302,8 +302,8 @@ await test("unknown v1 settings definitions stay refused with their data untouch
 });
 
 await test("fresh stores create the migrated settings table and serve settings", async (t) => {
-	const { dataDir, sqlitePath } = await tempDataDir(t);
-	const server = await openServer(t, dataDir);
+	const { openServer, sqlitePath } = await tempDataDir(t);
+	const server = await openServer();
 	assert.deepEqual(server.errors, []);
 	assert.equal(await readSettings(server.host), undefined);
 	await writeSettings(server.host, { defaultMode: "ephemeral", sharedProfile: "fresh-profile" });
@@ -318,7 +318,7 @@ await test("fresh stores create the migrated settings table and serve settings",
 });
 
 await test("invalid v1 JSON shapes are refused without replacing the stored value", async (t) => {
-	const { dataDir, sqlitePath } = await tempDataDir(t);
+	const { openServer, sqlitePath } = await tempDataDir(t);
 	await seedOldStore(sqlitePath, LEGACY_PATTERN, LEGACY_FINGERPRINT, DEFAULTS);
 	const invalid = JSON.stringify({ ...DEFAULTS, disabled: [false] });
 	const db = await openNodeSqliteDatabase(sqlitePath);
@@ -327,7 +327,7 @@ await test("invalid v1 JSON shapes are refused without replacing the stored valu
 	} finally {
 		await db.close();
 	}
-	const server = await openServer(t, dataDir);
+	const server = await openServer();
 	await assert.rejects(readSettings(server.host), (error: unknown) => {
 		assert.ok(error instanceof Error);
 		assert.match(error.message, /migrate from version 1 threw/u);

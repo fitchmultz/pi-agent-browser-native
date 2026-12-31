@@ -134,7 +134,7 @@ for (const [state, ownerPid] of [
 				assert.ok(tool);
 				const ctx = {
 					...parent.extensionRunner.createToolContext("approve", undefined),
-					managedHost: { owner: { pid: ownerPid } },
+					managedHost: { owner: { pid: ownerPid }, ready: Promise.resolve(true) },
 				};
 				const result = await tool.execute("approve", params, undefined, undefined, ctx);
 				assert.notEqual(result.isError, true, JSON.stringify(result));

@@ -126,8 +126,13 @@ await test("the commit checks current policy before initial writes, switch chang
 
 await test("normalized no-ops and unspecified settings leave the saved row untouched", async (t) => {
 	const { n, workspace, store } = await world(t);
-	const input = { ...DEFAULTS, sharedProfile: "Team", searchProvider: "off" } as const;
-	const thing = await n.thingIn(workspace, "Browser", input);
+	const thing = await n.thingIn(workspace, "Browser", DEFAULTS);
+	const read = async () => (await store.settings.ofBrowser.page({ thing }, 2, context)).items;
+	assert.deepEqual(await read(), [DEFAULTS]);
+	const change = { sharedProfile: "Team", searchProvider: "off" } as const;
+	const commits = n.count("chord.store.commits");
+	await store.setSettings({ thing, change }, context);
+	assert.equal(n.count("chord.store.commits"), commits + 1);
 	const before = n.count("chord.store.statements");
 	await store.setSettings(
 		{ thing, change: { sharedProfile: " Team ", searchProvider: "off" } },
@@ -140,7 +145,7 @@ await test("normalized no-ops and unspecified settings leave the saved row untou
 		},
 		context,
 	]);
-	await store.set({ thing, input }, context);
+	await store.set({ thing, input: { ...DEFAULTS, ...change } }, context);
 	assert.equal(n.count("chord.store.statements"), before);
-	assert.deepEqual((await store.settings.ofBrowser.page({ thing }, 2, context)).items, [input]);
+	assert.deepEqual(await read(), [{ ...DEFAULTS, ...change }]);
 });

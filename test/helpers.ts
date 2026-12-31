@@ -48,7 +48,7 @@ export async function createTestExtensionContext(
 	const ctx = runner.createContext();
 	if (ownerPid !== undefined) {
 		Object.defineProperty(ctx, "managedHost", {
-			value: { owner: { pid: ownerPid } },
+			value: { owner: { pid: ownerPid }, ready: Promise.resolve(true) },
 			configurable: true,
 			enumerable: true,
 		});

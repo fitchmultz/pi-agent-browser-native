@@ -20,6 +20,8 @@ await test("a reopened Roam session routes stdin and screenshot batches to the s
 		const worker = await start();
 		const part = (await worker.browser())([held], objects);
 		const file = join(dir, "session.sqlite");
+		const project = join(dir, "project");
+		await mkdir(project);
 		const first = await invoke(
 			part,
 			dir,
@@ -27,7 +29,7 @@ await test("a reopened Roam session routes stdin and screenshot batches to the s
 			{
 				code: 'return await tools.agent_browser({ args: ["eval", "--stdin"], stdin: "document.title" });',
 			},
-			dir,
+			project,
 			{ file, remote: false },
 		);
 		assert.match(first.output, /Browser fixture/u);
@@ -39,8 +41,6 @@ await test("a reopened Roam session routes stdin and screenshot batches to the s
 
 		const next = await start();
 		const resumed = (await next.browser())([held], objects);
-		const project = join(dir, "project");
-		await mkdir(project);
 		const png =
 			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 		const image = { type: "image", data: png, mimeType: "image/png" };
