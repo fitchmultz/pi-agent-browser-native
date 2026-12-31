@@ -489,7 +489,7 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 				PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
 			};
 			const stat = fs.statSync;
-			t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+			const unavailable = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
 				if (args[0] === path) {
 					throw Object.assign(new Error("I/O error statting the late marker"), { code: "EIO" });
 				}
@@ -499,7 +499,7 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 			try {
 				assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
 			} finally {
-				t.mock.restoreAll();
+				unavailable.mock.restore();
 				syncBuiltinESMExports();
 			}
 			assert.equal(existsSync(path), true);
