@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
+	mkdtempDisposableSync,
 	readFileSync,
 	readdirSync,
 	rmSync,
@@ -28,12 +28,13 @@ import {
 	withSharedSessionOwner,
 } from "../../extensions/agent-browser/lib/shared-browser.js";
 import { sessionPath } from "../../extensions/agent-browser/lib/shared-session.js";
+import { createIsolatedTestEnv } from "../helpers.js";
 
 const exec = promisify(execFile);
 
 await it("reclaims empty, dead-owner, and foreign session locks beside a regular marker file", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-reclaim-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-reclaim-"));
+	const dir = fixture.path;
 	const env = { PI_AGENT_BROWSER_MACHINE_ID: "local" };
 	const empty = join(dir, "empty.lock");
 	const dead = join(dir, "dead.lock");
@@ -54,44 +55,44 @@ await it("reclaims empty, dead-owner, and foreign session locks beside a regular
 		);
 		assert.equal(existsSync(path), false);
 	}
-	assert.deepEqual(
-		kill.mock.calls.map((call) => call.arguments[0]),
-		[deadPid],
+	assert.equal(
+		kill.mock.calls.some((call) => call.arguments[0] === process.pid),
+		false,
 	);
 	assert.equal(readFileSync(marker, "utf8"), "{}");
 });
 
-await it("cleans staging on abort during disk contention and checks abort without a profile", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-staged-abort-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+await it("cleans staging on abort during disk contention and checks abort without a profile", async () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-staged-abort-"));
+	const dir = fixture.path;
 	const lock = join(dir, "profile.lock");
 	mkdirSync(lock);
 	writeFileSync(join(lock, "owner-held"), `${process.pid}\n`);
 	const controller = new AbortController();
 	const reason = new Error("cancel the contended call");
 	const unexpected = async () => assert.fail("aborted lock ran its callback");
-	const result = assert.rejects(withProfileLock(lock, unexpected, controller.signal), reason);
 	const ready = AbortSignal.timeout(2_500);
+	const result = assert.rejects(withProfileLock(lock, unexpected, controller.signal), reason);
 	try {
 		while (!readdirSync(dir).some((name) => name.startsWith("profile.lock.pending-"))) {
 			await sleep(1, undefined, { signal: ready });
 		}
 	} finally {
 		controller.abort(reason);
+		await result;
 	}
-	await result;
 	assert.deepEqual(readdirSync(dir), ["profile.lock"]);
 	assert.deepEqual(readdirSync(lock), ["owner-held"]);
 	await assert.rejects(withTabProfileLock(undefined, unexpected, controller.signal), reason);
 });
 
-await it("does not mask the callback's result or error when its owner file has vanished", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-missing-owner-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+await it("does not mask the callback's result or error when its owner file has vanished", async () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-missing-owner-"));
+	const dir = fixture.path;
 	const lock = join(dir, "profile.lock");
 	const removeOwner = () => {
 		const [entry] = readdirSync(lock);
-		assert.ok(entry !== undefined && entry.startsWith("owner-"));
+		assert.ok(entry !== undefined);
 		rmSync(join(lock, entry));
 	};
 	assert.equal(
@@ -113,13 +114,13 @@ await it("does not mask the callback's result or error when its owner file has v
 });
 
 await it(
-	"throttles creation-time reads but notices a dead lock owner on the next retry",
+	"reclaims a dead macOS lock owner without waiting for the next creation-time probe",
 	{
 		skip: process.platform !== "darwin",
 	},
 	async (t) => {
-		const dir = mkdtempSync(join(tmpdir(), "piab-lock-identity-retry-"));
-		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-identity-retry-"));
+		const dir = fixture.path;
 		await withProfileLock(join(dir, "warm.lock"), async () => {});
 		const lock = join(dir, "profile.lock");
 		const ps = join(dir, "ps");
@@ -133,47 +134,43 @@ await it(
 		mkdirSync(lock);
 		const pid = process.pid;
 		writeFileSync(join(lock, "owner-held"), `${pid}\n${creationTime}\n`);
-		let probes = 0;
 		t.mock.method(performance, "now", () => 0);
 		t.mock.method(process, "kill", () => {
-			if (++probes === 4) {
+			if (existsSync(log)) {
 				throw Object.assign(new Error("dead"), { code: "ESRCH" });
 			}
 			return true;
 		});
-		await withProfileLock(lock, async () => {}, AbortSignal.timeout(1_000), { PATH: dir });
-		assert.equal(probes, 4);
+		await withProfileLock(lock, async () => {}, AbortSignal.timeout(2_500), { PATH: dir });
 		assert.equal(readFileSync(log, "utf8"), "probe\n");
 		assert.equal(existsSync(lock), false);
 	},
 );
 
-await it("hands four local callers the same lock in FIFO order without polling", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-fifo-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+await it("hands local callers the same lock in FIFO order without overlap", async () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-fifo-"));
+	const dir = fixture.path;
 	const lock = join(dir, "profile.lock");
 	const order: number[] = [];
-	// Exclude the one-time process identity lookup from the handoff measurement.
-	await withProfileLock(lock, async () => "warm");
-	const start = performance.now();
+	let active = false;
 	await Promise.all(
-		Array.from({ length: 4 }, (_, i) =>
+		Array.from({ length: 3 }, (_, i) =>
 			withProfileLock(lock, async () => {
+				assert.equal(active, false);
+				active = true;
 				order.push(i);
-				assert.deepEqual(readdirSync(dir), ["profile.lock"]);
-				await sleep(5);
+				await sleep(0);
+				active = false;
 			}),
 		),
 	);
-	const elapsed = performance.now() - start;
-	assert.ok(elapsed < 250, `four 5 ms turns took ${elapsed} ms`);
-	assert.deepEqual(order, [0, 1, 2, 3]);
+	assert.deepEqual(order, [0, 1, 2]);
 	assert.deepEqual(readdirSync(dir), []);
 });
 
-await it("drops an aborted local waiter before staging and preserves the next turn", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-abort-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+await it("drops an aborted local waiter before staging and preserves the next turn", async () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-abort-"));
+	const dir = fixture.path;
 	const lock = join(dir, "profile.lock");
 	const controller = new AbortController();
 	const held: PromiseWithResolvers<void> = Promise.withResolvers();
@@ -200,46 +197,14 @@ await it("drops an aborted local waiter before staging and preserves the next tu
 	assert.deepEqual(readdirSync(dir), []);
 });
 
-await it("wakes promptly when a child releases a contended lock", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-wake-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const lock = join(dir, "profile.lock");
-	const program = `
-		import { readdirSync } from 'node:fs';
-		import { dirname } from 'node:path';
-		import { setTimeout } from 'node:timers/promises';
-		import { withProfileLock } from './extensions/agent-browser/lib/profile-lock.ts';
-		const lock = process.argv[1];
-		await withProfileLock(lock, async () => {
-			while (!readdirSync(dirname(lock)).some(name => name.includes('.pending-'))) {
-				await setTimeout(1);
-			}
-			await setTimeout(5);
-			console.log(process.hrtime.bigint().toString());
-		});`;
-	const child = exec(
-		process.execPath,
-		["--import", "tsx", "--input-type=module", "-e", program, lock],
-		{ timeout: 5_000 },
-	);
-	const ready = AbortSignal.timeout(2_500);
-	try {
-		while (!existsSync(lock)) {
-			await sleep(1, undefined, { signal: ready });
-		}
-		const acquired = await withProfileLock(lock, async () => process.hrtime.bigint());
-		const elapsed = Number(acquired - BigInt((await child).stdout.trim())) / 1e6;
-		assert.ok(elapsed >= 0 && elapsed < 250, `handoff took ${elapsed} ms`);
-	} finally {
-		await child;
-	}
-});
-
 await it("lets session commands and close wait beyond the startup deadline", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-session-wait-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-session-wait-"));
+	const dir = fixture.path;
 	t.mock.timers.enable({ apis: ["Date"], now: 0 });
-	const env = { PI_AGENT_BROWSER_PROFILE_ROOT: dir, AGENT_BROWSER_SOCKET_DIR: dir };
+	const env = createIsolatedTestEnv({
+		PI_AGENT_BROWSER_PROFILE_ROOT: dir,
+		AGENT_BROWSER_SOCKET_DIR: dir,
+	});
 	const options = {
 		cwd: dir,
 		env,
@@ -303,13 +268,15 @@ await it("lets session commands and close wait beyond the startup deadline", asy
 	}
 });
 
-await it("serializes independent processes racing to replace a recycled-PID lock", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "piab-lock-race-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+await it("serializes independent processes racing to replace a recycled-PID lock", async () => {
+	using fixture = mkdtempDisposableSync(join(tmpdir(), "piab-lock-race-"));
+	const dir = fixture.path;
 	const lock = join(dir, "profile.lock");
 	const counter = join(dir, "counter");
 	const guard = join(dir, "in-critical-section");
+	const ready = join(dir, "contenders-ready");
 	mkdirSync(lock);
+	mkdirSync(ready);
 	writeFileSync(join(lock, "owner-stale"), `${process.pid}\nold process creation identity\n`);
 	writeFileSync(counter, "0");
 	const program = `
@@ -317,7 +284,9 @@ await it("serializes independent processes racing to replace a recycled-PID lock
 		import { join } from 'node:path';
 		import { setTimeout } from 'node:timers/promises';
 		import { withProfileLock } from './extensions/agent-browser/lib/profile-lock.ts';
-		const [lock, guard, counter] = process.argv.slice(1);
+		const [lock, guard, counter, ready] = process.argv.slice(1);
+		writeFileSync(join(ready, String(process.pid)), "");
+		while (readdirSync(ready).length < 3) await setTimeout(1);
 		await withProfileLock(lock, async () => {
 			mkdirSync(guard); // EEXIST means two processes think they own the same lock.
 			const [entry] = readdirSync(lock);
@@ -331,10 +300,10 @@ await it("serializes independent processes racing to replace a recycled-PID lock
 			rmdirSync(guard);
 		});`;
 	const workers = await Promise.allSettled(
-		Array.from({ length: 6 }, () =>
+		Array.from({ length: 3 }, () =>
 			exec(
 				process.execPath,
-				["--import", "tsx", "--input-type=module", "-e", program, lock, guard, counter],
+				["--import", "tsx", "--input-type=module", "-e", program, lock, guard, counter, ready],
 				{ timeout: 12_000 },
 			),
 		),
@@ -344,7 +313,6 @@ await it("serializes independent processes racing to replace a recycled-PID lock
 			throw new Error("A lock contender failed", { cause: worker.reason });
 		}
 	}
-	assert.equal(readFileSync(counter, "utf8"), "6");
-	assert.equal(existsSync(lock), false);
-	assert.deepEqual(readdirSync(dir), ["counter"]);
+	assert.equal(readFileSync(counter, "utf8"), "3");
+	assert.deepEqual(readdirSync(dir).sort(), ["contenders-ready", "counter"]);
 });

@@ -88,11 +88,9 @@ try {
 					"--import",
 					"tsx",
 					"--test",
-					"test/unit/browser-tool.test.ts",
-					"test/unit/durable-coding-agent-invariants.test.ts",
-					"test/unit/durable-adapter.test.ts",
-					"test/unit/durable-adapter-exec.test.ts",
-					"test/unit/durable-adapter-recovery.test.ts",
+					"test/unit/browser-tool*.test.ts",
+					"test/unit/durable-coding-agent-invariants*.test.ts",
+					"test/unit/durable-adapter*.test.ts",
 				],
 				env,
 			);
@@ -108,7 +106,7 @@ try {
 					"tsx",
 					"--test",
 					"test/unit/profile-lock.test.ts",
-					"test/unit/shared-browser-reap.test.ts",
+					"test/unit/shared-browser-reap*.test.ts",
 				],
 				env,
 			);

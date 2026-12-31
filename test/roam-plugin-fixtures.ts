@@ -57,11 +57,13 @@ export async function world(t: TestContext): Promise<{
 	workspace: WorkspaceId;
 	store: Awaited<ReturnType<typeof openBrowserStore>>;
 }> {
+	const cleanup = new AsyncDisposableStack();
+	t.after(() => cleanup.disposeAsync());
 	const n = await kit.kindServer({ name, root, server }, Kind, context);
-	t.after(() => n.close());
+	cleanup.defer(() => n.close());
 	const workspace = await n.workspace(session);
 	const store = await openBrowserStore(n);
-	t.after(() => store.release());
+	cleanup.defer(() => store.release());
 	return { n, workspace, store };
 }
 

@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { TestContext } from "node:test";
 
 import { withProfileLock } from "../extensions/agent-browser/lib/profile-lock.js";
 import { ensureSessionAttachedLocked } from "../extensions/agent-browser/lib/shared-browser.js";
 import { sessionPath } from "../extensions/agent-browser/lib/shared-session.js";
-import { closeServer, listenOnLoopback } from "./helpers.js";
+import { closeServer, createIsolatedTestEnv, listenOnLoopback } from "./helpers.js";
 
 export interface MockCdpServer {
 	readonly server: Server;
@@ -256,6 +258,34 @@ async function stopDaemonProcess(child: ChildProcess): Promise<void> {
 		// Process may have exited before SIGKILL was delivered.
 	}
 	await waitKill;
+}
+
+export const fixtureBrowserId = "/devtools/browser/fixture";
+
+export function newSharedProfile(
+	t: TestContext,
+	prefix = "piab-shared-",
+): {
+	fixtures: SharedFixtureTracker;
+	cwd: string;
+	profileDir: string;
+	tabs: string;
+	env: NodeJS.ProcessEnv;
+} {
+	const fixtures = createSharedFixtureTracker();
+	t.after(fixtures.cleanup);
+	const cwd = mkdtempSync(join(tmpdir(), prefix));
+	fixtures.tempDirs.push(cwd);
+	const profileDir = join(cwd, "profile");
+	const tabs = join(cwd, ".pi-tabs");
+	mkdirSync(profileDir);
+	mkdirSync(tabs);
+	const env = createIsolatedTestEnv({
+		HOME: cwd,
+		PI_AGENT_BROWSER_PROFILE_ROOT: cwd,
+		AGENT_BROWSER_SOCKET_DIR: cwd,
+	});
+	return { fixtures, cwd, profileDir, tabs, env };
 }
 
 export function createSharedFixtureTracker(): SharedFixtureTracker {
