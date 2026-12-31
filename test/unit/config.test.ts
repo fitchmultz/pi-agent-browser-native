@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { ChildProcess, spawnSync } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
-import {
+import fs, {
 	chmodSync,
 	existsSync,
 	lstatSync,
@@ -14,6 +14,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { afterEach, describe, it, type TestContext } from "node:test";
@@ -32,9 +33,9 @@ import {
 	isExistingDirectory,
 	isLiveSystemBrowserDir,
 	isSnapWrappedExecutable,
+	isUncachedCommandSecret,
 	loadConfig,
 	parseConfigCliValue,
-	resolveSecretValue,
 	resolveSecretValueAsync,
 	resolvePathWithinWorkingDirectory,
 	resolveSelectedWorkingDirectory,
@@ -172,20 +173,23 @@ await describe("config loading and precedence", async () => {
 		assert.equal(trusted.webSearch.defaultSearchType, "lite");
 	});
 
-	await it("resolves literal, $ENV, !command, and fallback secrets", () => {
-		assert.equal(resolveSecretValue("raw-key", "EXA_API_KEY", {}), "raw-key");
-		assert.equal(resolveSecretValue("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }), "from-env");
+	await it("resolves literal, $ENV, !command, and fallback secrets", async () => {
+		assert.equal(await resolveSecretValueAsync("raw-key", "EXA_API_KEY", {}), "raw-key");
 		assert.equal(
-			resolveSecretValue("${MY_KEY}", "EXA_API_KEY", { MY_KEY: "from-braced-env" }),
+			await resolveSecretValueAsync("$MY_KEY", "EXA_API_KEY", { MY_KEY: "from-env" }),
+			"from-env",
+		);
+		assert.equal(
+			await resolveSecretValueAsync("${MY_KEY}", "EXA_API_KEY", { MY_KEY: "from-braced-env" }),
 			"from-braced-env",
 		);
-		assert.equal(resolveSecretValue("${bad-name}", "EXA_API_KEY", {}), undefined);
+		assert.equal(await resolveSecretValueAsync("${bad-name}", "EXA_API_KEY", {}), undefined);
 		assert.equal(
-			resolveSecretValue("!printf secret-from-cmd", "EXA_API_KEY", {}),
+			await resolveSecretValueAsync("!printf secret-from-cmd", "EXA_API_KEY", {}),
 			"secret-from-cmd",
 		);
 		assert.equal(
-			resolveSecretValue(undefined, "EXA_API_KEY", { EXA_API_KEY: "fallback-key" }),
+			await resolveSecretValueAsync(undefined, "EXA_API_KEY", { EXA_API_KEY: "fallback-key" }),
 			"fallback-key",
 		);
 
@@ -200,12 +204,17 @@ await describe("config loading and precedence", async () => {
 		);
 		chmodSync(script, 0o755);
 		const customEnv: NodeJS.ProcessEnv = { ...process.env, CUSTOM_SECRET_INPUT: "recovered-key" };
-		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), undefined);
+		assert.equal(await resolveSecretValueAsync(`!${script}`, "EXA_API_KEY", customEnv), undefined);
 		writeFileSync(gate, "ok");
-		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), "recovered-key");
-		assert.equal(resolveSecretValue(`!${script}`, "EXA_API_KEY", customEnv), "recovered-key");
-		const attempts = spawnSync("wc", ["-l", countLog], { encoding: "utf8" }).stdout.trim();
-		assert.match(attempts, /^2\b/u);
+		assert.equal(
+			await resolveSecretValueAsync(`!${script}`, "EXA_API_KEY", customEnv),
+			"recovered-key",
+		);
+		assert.equal(
+			await resolveSecretValueAsync(`!${script}`, "EXA_API_KEY", customEnv),
+			"recovered-key",
+		);
+		assert.equal(readFileSync(countLog, "utf8").trim().split("\n").length, 2);
 	});
 
 	await it("rejects a pre-aborted cold command without spawning a child", async (t) => {
@@ -248,14 +257,31 @@ await describe("config loading and precedence", async () => {
 		assert.equal(await resolveSecretValueAsync(command, "KEY", empty), "retry");
 	});
 
-	await it("shares successful retries between async and synchronous resolvers", async () => {
+	await it("caches successful async retries and updates secret cache state helpers", async () => {
 		const env = { RESULT: "" };
 		const command = '!test -n "$RESULT" && printf %s "$RESULT"';
+		assert.equal(isUncachedCommandSecret(command, env), true);
 		assert.equal(await resolveSecretValueAsync(command, "KEY", env), undefined);
+		assert.equal(isUncachedCommandSecret(command, env), true);
+		assert.deepEqual(getSecretSourceState(command, "KEY", env), {
+			configured: true,
+			resolved: false,
+			source: "command",
+			problem: "secret command failed or returned empty output",
+		});
 		env.RESULT = "recovered";
 		assert.equal(await resolveSecretValueAsync(command, "KEY", env), "recovered");
+		assert.equal(isUncachedCommandSecret(command, env), false);
+		assert.deepEqual(getSecretSourceState(command, "KEY", env), {
+			configured: true,
+			resolved: true,
+			source: "command",
+		});
 		env.RESULT = "changed";
-		assert.equal(resolveSecretValue(command, "KEY", env), "recovered");
+		assert.equal(await resolveSecretValueAsync(command, "KEY", env), "recovered");
+		clearSecretCache();
+		assert.equal(isUncachedCommandSecret(command, env), true);
+		assert.equal(await resolveSecretValueAsync(command, "KEY", env), "changed");
 	});
 
 	await it("keeps a shared command alive and caches its value when one waiter aborts", async () => {
@@ -855,6 +881,32 @@ throw new Error("Should never load");
 		assert.deepEqual(JSON.parse(readFileSync(cfgFile, "utf8")), { version: 1 });
 	});
 
+	await it("syncs settings before replacement and their directory after publication on POSIX", (t) => {
+		const dir = makeTempDir();
+		const file = join(dir, "settings.json");
+		writeFileSync(file, "{}");
+		const sync = fs.fsyncSync;
+		const events: string[] = [];
+		t.mock.method(fs, "fsyncSync", (fd: number) => {
+			if (fs.fstatSync(fd).isDirectory()) {
+				assert.match(readFileSync(file, "utf8"), /"shared"/u);
+				events.push("directory");
+			} else {
+				assert.equal(readFileSync(file, "utf8"), "{}");
+				events.push("file");
+			}
+			sync(fd);
+		});
+		syncBuiltinESMExports();
+		try {
+			setConfigKey(file, "browser.mode", "shared");
+			assert.deepEqual(events, process.platform === "win32" ? ["file"] : ["file", "directory"]);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+	});
+
 	await it(
 		"upgrades regular config files to 0o600 atomically and preserves dotfiles symlinks",
 		{ skip: process.platform === "win32" },
@@ -874,10 +926,20 @@ throw new Error("Should never load");
 			symlinkSync(target, link);
 			setConfigKey(link, "browser.mode", "auto-connect");
 			assert.equal(lstatSync(link).isSymbolicLink(), true);
+			assert.equal(statSync(target).mode & 0o777, 0o600);
 			assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), {
 				version: 1,
 				browser: { mode: "auto-connect" },
 			});
+			rmSync(target);
+			rmSync(link);
+			mkdirSync(join(dir, "nested", "child"), { recursive: true });
+			symlinkSync("nested/child", join(dir, "alias"));
+			symlinkSync("alias/../dotfiles-config.json", link);
+			setConfigKey(link, "browser.mode", "shared");
+			assert.equal(lstatSync(link).isSymbolicLink(), true);
+			assert.equal(statSync(link).mode & 0o777, 0o600);
+			assert.equal(existsSync(target), false);
 		},
 	);
 

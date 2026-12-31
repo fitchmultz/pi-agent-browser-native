@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Shared browsers stay open when Pi temporarily cannot read who is using them. Cancelling a startup check no longer leaves a browser running. Durable sessions can reclaim an expired lock even if renewal was interrupted.
+- Saving browser settings replaces the file atomically, including when the configuration path is a symlink.
+
 ## 0.9.100 - 2026-12-29
 
 <!-- npm-release:unreleased:start -->

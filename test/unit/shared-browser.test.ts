@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import {
+import fs, {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -12,6 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -182,6 +183,71 @@ function newSharedProfile() {
 }
 
 await describe("shared host recovery", async () => {
+	for (const code of ["EACCES", "EIO"] as const) {
+		await it(`does not close a live shared host when the tab scan encounters ${code}`, async (t) => {
+			const { cwd, profileDir, tabs, env } = newSharedProfile();
+			const server = createServer((req, res) => {
+				res.end(
+					JSON.stringify({
+						webSocketDebuggerUrl: `ws://${req.headers.host ?? ""}${fixtureBrowserId}`,
+					}),
+				);
+			});
+			const wsServer = new WebSocketServer({ server });
+			const messages: string[] = [];
+			wsServer.on("connection", (peer) => {
+				peer.on("message", (message) => {
+					assert.ok(Buffer.isBuffer(message));
+					messages.push(message.toString("utf8"));
+					peer.close(1000);
+				});
+			});
+			t.after(async () => {
+				wsServer.close();
+				await closeServer(server);
+			});
+			const port = await listenOnLoopback(server);
+			const candidate = { port, browserId: fixtureBrowserId, profileDir, hostSession: "host" };
+			const endpointFile = join(profileDir, "DevToolsActivePort");
+			writeFileSync(endpointFile, `${port}\n${fixtureBrowserId}\n`);
+			const marker = sessionPath("live", cwd, env);
+			writeSessionMarker(marker, { ...candidate, owners: [process.pid] });
+			assert.equal(await countLiveOwnersReadOnlyAsync(env, profileDir, candidate), 1);
+			if (code === "EACCES") {
+				const read = fs.readdirSync;
+				t.mock.method(fs, "readdirSync", (...args: Parameters<typeof read>) => {
+					if (args[0] === tabs) {
+						throw Object.assign(new Error("Cannot read active tab leases"), { code });
+					}
+					return read(...args);
+				});
+			} else {
+				const stat = fs.statSync;
+				t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+					if (args[0] === marker) {
+						throw Object.assign(new Error("I/O error statting the live marker"), { code });
+					}
+					return stat(...args);
+				});
+			}
+			syncBuiltinESMExports();
+			const stop = () => maybeStopUnusedSharedHost({ cwd, env, released: [candidate] });
+			try {
+				const stopped = await stop();
+				assert.deepEqual(messages, [], "must not send Browser.close without an ownership snapshot");
+				assert.equal(stopped, false);
+				assert.equal(existsSync(endpointFile), true);
+			} finally {
+				t.mock.restoreAll();
+				syncBuiltinESMExports();
+			}
+			assert.equal(await stop(), false, "the readable live marker still pins the host");
+			rmSync(tabs, { recursive: true });
+			assert.equal(await stop(), true, "an absent marker directory does not pin the host");
+			assert.deepEqual(messages, ['{"id":1,"method":"Browser.close"}']);
+		});
+	}
+
 	await it("keeps the tab reserved by a live daemon-only approval and ignores non-file tab markers", async () => {
 		const { cwd, profileDir, tabs, env } = newSharedProfile();
 		const { port, closedTargets } = await fixtures.startMockCdpServer();
@@ -333,12 +399,33 @@ await describe("shared host recovery", async () => {
 		},
 	);
 
-	await it("removes a retired watcher registration only if it still matches under the profile lock", async () => {
+	await it("retries an unreadable watcher registration and removes it only if it matches", async (t) => {
 		const { cwd, profileDir, env } = newSharedProfile();
 		const file = join(profileDir, ".pi-host-watch.pid");
 		const watch = { profileDir, hostSession: "pi-shared-browser" };
-		const watchEnv = { ...env, PI_AGENT_BROWSER_WATCH_HOST_PID: String(process.pid) };
+		const watchEnv = {
+			...env,
+			PI_AGENT_BROWSER_WATCH_HOST_PID: String(process.pid),
+			PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
+		};
 		writeFileSync(file, String(process.pid));
+		const read = fs.readFileSync;
+		t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+			if (args[0] === file) {
+				throw Object.assign(new Error("I/O error reading the watcher registration"), {
+					code: "EIO",
+				});
+			}
+			return read(...args);
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
+		assert.equal(readFileSync(file, "utf8"), String(process.pid));
 		assert.equal(
 			await reapWatchedHost(watch, cwd, {
 				...watchEnv,
@@ -347,14 +434,9 @@ await describe("shared host recovery", async () => {
 			true,
 		);
 		assert.equal(readFileSync(file, "utf8"), String(process.pid));
-		assert.equal(
-			await reapWatchedHost(watch, cwd, {
-				...watchEnv,
-				PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
-			}),
-			true,
-		);
+		assert.equal(await reapWatchedHost(watch, cwd, watchEnv), true);
 		assert.equal(existsSync(file), false);
+		assert.equal(await reapWatchedHost(watch, cwd, watchEnv), true);
 	});
 
 	await it(
@@ -406,9 +488,27 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 				PI_AGENT_BROWSER_WATCH_HOST_PID: String(pid),
 				PI_AGENT_BROWSER_WATCH_PID: String(process.pid),
 			};
-			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			const stat = fs.statSync;
+			const unavailable = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+				if (args[0] === path) {
+					throw Object.assign(new Error("I/O error statting the late marker"), { code: "EIO" });
+				}
+				return stat(...args);
+			});
+			syncBuiltinESMExports();
+			try {
+				assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			} finally {
+				unavailable.mock.restore();
+				syncBuiltinESMExports();
+			}
 			assert.equal(existsSync(path), true);
 			assert.equal(existsSync(join(profileDir, ".pi-host.json")), true);
+			// Repeat the arrival without an I/O failure to exercise generation matching itself.
+			rmSync(path);
+			rmSync(seen);
+			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), false);
+			assert.equal(existsSync(path), true);
 			assert.equal(await reapWatchedHost(watch, cwd, watchEnv), true);
 			assert.equal(existsSync(path), false);
 			assert.equal(existsSync(join(profileDir, ".pi-host.json")), false);
@@ -646,6 +746,43 @@ printf '%s\\n' '${creationTime} /opt/chromium/chromium --user-data-dir=${profile
 		const retry = t.mock.fn(async () => {});
 		assert.equal(await reapDeadSessionsForEnsure({ ...options, runReap: retry }), true);
 		assert.equal(retry.mock.callCount(), 1);
+	});
+
+	await it("does not leave a delegated browser running when the initial marker scan is cancelled", async (t) => {
+		const { cwd, tabs, profileDir, env } = newSharedProfile();
+		const { port } = await fixtures.startMockCdpServer();
+		const browser = await fixtures.fakeRootEnv(cwd, join(cwd, "calls"), port);
+		const caller = new AbortController();
+		const reason = new Error("cancel during marker scan");
+		const read = fs.readdirSync;
+		t.mock.method(fs, "readdirSync", (...args: Parameters<typeof read>) => {
+			if (args[0] === tabs) {
+				caller.abort(reason);
+			}
+			return read(...args);
+		});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(
+				ensureSharedHost({
+					config: sharedConfig,
+					cwd,
+					env: {
+						...env,
+						...browser,
+						AGENT_BROWSER_WEBGPU: "1",
+						AGENT_BROWSER_EXECUTABLE_PATH: join(cwd, "no-browser"),
+					},
+					signal: caller.signal,
+				}),
+				reason,
+			);
+			assert.equal(existsSync(join(profileDir, ".pi-delegated.json")), false);
+			assert.equal(existsSync(join(profileDir, "DevToolsActivePort")), false);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
 	});
 
 	await it("cancels ensure while queued on a profile lock", { timeout: 3_000 }, async () => {

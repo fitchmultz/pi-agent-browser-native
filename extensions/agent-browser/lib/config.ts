@@ -1,4 +1,4 @@
-import { execSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import {
@@ -8,10 +8,10 @@ import {
 	lstatSync,
 	openSync,
 	readFileSync,
+	readlinkSync,
 	readSync,
 	realpathSync,
 	statSync,
-	writeFileSync,
 } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { writeStringAtomically } from "./atomic-write.js";
@@ -20,6 +20,7 @@ import {
 	expandHome,
 	getSharedProfilesRoot,
 	resolvePathSafe,
+	resolvePathWithinWorkingDirectory,
 	resolveWorkingDirectory,
 	sanitizeProfileName,
 	type BrowserConfig,
@@ -71,7 +72,7 @@ import {
 	type ProfilePolicy,
 	type WebSearchProvider,
 } from "../../../src/portable/config-keys.js";
-import { resolveCommandSecret, resolveCommandSecretAsync } from "./config-secrets.js";
+import { resolveCommandSecretAsync } from "./config-secrets.js";
 import {
 	nonEmptyString,
 	resolveSecretDescriptor,
@@ -415,28 +416,7 @@ export function detectPreferredBrowserExecutable(
 	return undefined;
 }
 
-/** Resolve Pi-style secret syntax: literal value, `$ENV_VAR`, `${ENV_VAR}`, or `!shell command`. */
-export function resolveSecretValue(
-	configured: string | undefined,
-	fallbackEnvName: string,
-	env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-	const descriptor = resolveSecretDescriptor(configured, fallbackEnvName, env);
-	if (descriptor.kind === "value") {
-		return descriptor.value;
-	}
-	return resolveCommandSecret(descriptor.command, env, () =>
-		execSync(descriptor.command, {
-			cwd: resolveWorkingDirectory(),
-			encoding: "utf8",
-			timeout: 10_000,
-			env,
-			stdio: ["ignore", "pipe", "ignore"],
-		}),
-	);
-}
-
-/** Async, signal-aware secret resolver so `!command` credentials never block the event loop or ignore aborts. */
+/** Resolve Pi-style secret syntax asynchronously (literal, `$ENV_VAR`, `${ENV_VAR}`, or `!shell command`) without blocking the event loop or ignoring aborts. */
 export async function resolveSecretValueAsync(
 	configured: string | undefined,
 	fallbackEnvName: string,
@@ -499,13 +479,28 @@ function readOrInitConfigRoot(filePath: string): ConfigRootReadResult {
 	return { ok: true, exists: true, root };
 }
 
+function resolveConfigWriteTarget(filePath: string): string {
+	if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+		return filePath;
+	}
+	try {
+		return realpathSync.native(filePath);
+	} catch (error) {
+		if (!isMissingFileError(error)) {
+			throw error;
+		}
+	}
+	// realpath reports cycles above. A dangling dotfiles link can still be initialized.
+	let current = filePath;
+	while (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+		current = resolvePathWithinWorkingDirectory(readlinkSync(current), dirname(current));
+	}
+	return current;
+}
+
 function writeConfigFile(filePath: string, root: Record<string, unknown>): void {
 	const content = `${JSON.stringify(root, null, 2)}\n`;
-	if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
-		writeFileSync(filePath, content, { mode: 0o600 });
-		return;
-	}
-	writeStringAtomically(filePath, content);
+	writeStringAtomically(resolveConfigWriteTarget(filePath), content, { flush: true });
 }
 
 function unsetInConfigRoot(root: Record<string, unknown>, segments: readonly string[]): boolean {

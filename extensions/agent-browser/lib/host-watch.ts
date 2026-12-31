@@ -266,13 +266,25 @@ export function startHostWatch(
 	}
 }
 
-export function watcherPid(profileDir: string): number | undefined {
+export function readWatcherPid(
+	profileDir: string,
+):
+	| { readonly ok: true; readonly value: number | undefined }
+	| { readonly ok: false; readonly error: unknown } {
 	try {
 		const pid = Number(readFileSync(watchFile(profileDir), "utf8"));
-		return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-	} catch {
-		return undefined;
+		return { ok: true, value: Number.isSafeInteger(pid) && pid > 0 ? pid : undefined };
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+			return { ok: true, value: undefined };
+		}
+		return { ok: false, error };
 	}
+}
+
+export function watcherPid(profileDir: string): number | undefined {
+	const registration = readWatcherPid(profileDir);
+	return registration.ok ? registration.value : undefined;
 }
 
 export async function stopHostWatch(profileDir: string, hostPid: number): Promise<void> {

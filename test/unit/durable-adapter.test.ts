@@ -389,6 +389,7 @@ await describe("durable adapter", async () => {
 		const r = runtime(t);
 		const stdin = '[["wait","120000"],["get","title"]]';
 		const batch = { args: ["batch", "--bail"], sessionMode: "fresh", stdin };
+		Object.assign(env, { supportsStdin: false });
 		const noPipe = await r.executeBrowser(batch, { api: env.context.api, context });
 		assert.match(plain(noPipe), /supportsStdin/u);
 		const stdinEnv = Object.assign(env, { supportsStdin: true });

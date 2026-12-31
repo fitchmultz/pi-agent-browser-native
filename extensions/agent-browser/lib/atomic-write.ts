@@ -3,6 +3,7 @@ import {
 	accessSync,
 	closeSync,
 	constants,
+	fsyncSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -89,14 +90,37 @@ export function commitAtomicWrite(handle: AtomicWriteHandle): void {
 	}
 }
 
-export function writeStringAtomically(targetPath: string, content: string): void {
+export function writeStringAtomically(
+	targetPath: string,
+	content: string,
+	options?: { readonly flush: boolean },
+): void {
 	const handle = openAtomicWrite(targetPath);
 	try {
 		writeAllSync(handle.fd, Buffer.from(content, "utf8"));
+		if (options?.flush === true) {
+			fsyncSync(handle.fd);
+		}
 	} catch (error) {
 		closeFdQuietly(handle.fd);
 		removeFileQuietly(handle.tempPath);
 		throw error;
 	}
 	commitAtomicWrite(handle);
+	if (options?.flush === true) {
+		syncParentDirectory(targetPath);
+	}
+}
+
+function syncParentDirectory(targetPath: string): void {
+	// Windows cannot open directories with O_RDONLY for POSIX fsync.
+	if (process.platform === "win32") {
+		return;
+	}
+	const dirFd = openSync(dirname(targetPath), constants.O_RDONLY | constants.O_DIRECTORY);
+	try {
+		fsyncSync(dirFd);
+	} finally {
+		closeSync(dirFd);
+	}
 }

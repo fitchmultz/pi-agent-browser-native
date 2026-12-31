@@ -153,13 +153,14 @@ await describe("durable adapter recovery and search", async () => {
 		assert.ok(before.activeFreshSession !== undefined);
 		assert.equal(a.hostCloses, 0);
 
-		// 1. Official Pi 1.12.0 NodeExecutionEnv on machine B (no processRunner) rejects stdin before load()/cleanup().
-		const officialDrop = await r.executeBrowser(
+		// 1. Machine B without a stdin-capable client rejects before load()/cleanup().
+		Object.assign(b, { supportsStdin: false });
+		const noStdinClient = await r.executeBrowser(
 			{ args: ["batch", "--bail"], stdin: '[["get","title"]]' },
 			{ api: { env: b, conversationId: 1 }, context },
 		);
-		assert.equal(officialDrop.isError, true);
-		assert.match(plain(officialDrop), /ShellExecOptions\.stdin.*supportsStdin/u);
+		assert.equal(noStdinClient.isError, true);
+		assert.match(plain(noStdinClient), /ShellExecOptions\.stdin.*supportsStdin/u);
 		assert.equal(a.hostCloses, 0);
 		assert.deepEqual(r.getLogicalState(), before);
 

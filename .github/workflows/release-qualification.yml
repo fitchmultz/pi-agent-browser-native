@@ -30,8 +30,8 @@ permissions:
 jobs:
   host:
     name: Retained browser on ${{ matrix.host }} Pi
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +49,7 @@ jobs:
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: node
         with:
           node-version: "26"
           check-latest: true
@@ -59,6 +60,32 @@ jobs:
           set -euo pipefail
           npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.host == 'fork'
+        with:
+          repository: fitchmultz/pi
+          ref: ${{ inputs.fork-ref }}
+          path: pi-host
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.host == 'fork'
+        id: sdk-cache
+        with:
+          path: pi-host/.artifacts/sdk
+          key: roam-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ inputs.fork-ref }}
+      - name: Build the private type-check SDK outside the release artifacts
+        if: matrix.host == 'fork' && steps.sdk-cache.outputs.cache-hit != 'true'
+        working-directory: pi-host
+        env:
+          PI_FORK_REF: ${{ inputs.fork-ref }}
+          PI_OFFLINE: "1"
+          PI_TELEMETRY: "0"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm --prefix packages/ai run generate-models:snapshot
+          node scripts/pack-packages.mjs --offline-model-data --include-roam --out .artifacts/sdk
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-candidate-${{ inputs.source-ref }}

@@ -51,7 +51,7 @@ export function writeRootProfileSelection(
 		rmSync(file, { force: true });
 		return;
 	}
-	writeStringAtomically(file, `${trimmed}\n`);
+	writeStringAtomically(file, `${trimmed}\n`, { flush: true });
 }
 
 export async function syncRootProfileSelection(options: {

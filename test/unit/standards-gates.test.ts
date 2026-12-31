@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempDisposableSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { isRecord } from "../../src/portable/schemas.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const SCRIPTS_DIR = join(REPO_ROOT, "scripts");
@@ -63,8 +64,33 @@ function writeDirectivesOxlintConfig(rootDir: string): string {
 		},
 		rules: {
 			"directives/ban-directives": "error",
+			"typescript/ban-ts-comment": [
+				"error",
+				{
+					"ts-check": false,
+					"ts-expect-error": true,
+					"ts-ignore": true,
+					"ts-nocheck": true,
+				},
+			],
 			"no-debugger": "error",
 		},
+		overrides: [
+			{
+				files: ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
+				rules: {
+					"typescript/ban-ts-comment": [
+						"error",
+						{
+							"ts-check": false,
+							"ts-expect-error": "allow-with-description",
+							"ts-ignore": true,
+							"ts-nocheck": true,
+						},
+					],
+				},
+			},
+		],
 	};
 	writeRepoFile(rootDir, ".oxlintrc.json", `${JSON.stringify(config, null, "\t")}\n`);
 	return join(rootDir, ".oxlintrc.json");
@@ -82,23 +108,20 @@ function runOxlintDirectives(
 	);
 }
 
-function readOptionalString(record: object, key: string): string {
-	if (!(key in record)) {
-		return "";
-	}
-	const value: unknown = Reflect.get(record, key);
+function readOptionalString(record: Record<string, unknown>, key: string): string {
+	const value = record[key];
 	return typeof value === "string" ? value : "";
 }
 
 function parseOxlintDiagnostics(stdout: string): readonly OxlintDiagnostic[] {
 	const parsed: unknown = JSON.parse(stdout);
-	assert.ok(typeof parsed === "object" && parsed !== null && "diagnostics" in parsed);
-	const rawDiagnostics: unknown = Reflect.get(parsed, "diagnostics");
+	assert.ok(isRecord(parsed));
+	const rawDiagnostics = parsed["diagnostics"];
 	assert.ok(Array.isArray(rawDiagnostics));
 	const diagnostics: OxlintDiagnostic[] = [];
 	for (const rawEntry of rawDiagnostics) {
 		const entry: unknown = rawEntry;
-		assert.ok(typeof entry === "object" && entry !== null);
+		assert.ok(isRecord(entry));
 		diagnostics.push({
 			filename: readOptionalString(entry, "filename"),
 			code: readOptionalString(entry, "code"),
@@ -132,8 +155,8 @@ function buildStandardsRecord(
 		standards: [
 			{
 				slug: "agent-baseline",
-				version: "v1.8",
-				url: "https://fitchhub.com/standards/agent-baseline.md",
+				version: "v1.9",
+				url: "https://fitchhub.com/standards/agent-baseline/v1.9.md",
 			},
 		],
 		waivers,
@@ -161,13 +184,14 @@ function createWaiver(overrides: Record<string, unknown> = {}): Record<string, u
 
 await describe("standards gate scripts", async () => {
 	await describe("scripts/oxlint-directives-plugin.mjs via oxlint", async () => {
-		await it("passes on documented oxlint-disable-next-line and ignores directive text in strings, templates, JSX text, and regexes", () => {
+		await it("passes on documented oxlint-disable-next-line, valid test-d @ts-expect-error, and directive text in strings, templates, JSX text, and regexes", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-directives-pass-"));
 			const configPath = writeDirectivesOxlintConfig(dir.path);
 			const tsSource = [
 				"// oxlint-disable-next-line no-debugger -- allowed in fixture",
 				"debugger;",
 				'export const strA = "// @ts-ignore";',
+				"/* prose mentioning @ts-ignore */",
 				'export const strB = "/* eslint-disable */";',
 				"export const tpl = `// eslint-disable-next-line no-console",
 				"// @ts-nocheck",
@@ -176,16 +200,23 @@ await describe("standards gate scripts", async () => {
 				"",
 			].join("\n");
 			const tsxSource = "export const jsx = <div>/* eslint-disable */</div>;\n";
+			const testDSource =
+				"// @ts-expect-error: intentional negative type test\nexport const ok = 1;\n";
 			writeRepoFile(dir.path, "src/clean.ts", tsSource);
 			writeRepoFile(dir.path, "src/clean.tsx", tsxSource);
+			writeRepoFile(dir.path, "src/clean.test-d.ts", testDSource);
 
-			const result = runOxlintDirectives(dir.path, configPath, ["src/clean.ts", "src/clean.tsx"]);
+			const result = runOxlintDirectives(dir.path, configPath, [
+				"src/clean.ts",
+				"src/clean.tsx",
+				"src/clean.test-d.ts",
+			]);
 			assert.equal(result.status, 0, result.stderr.length > 0 ? result.stderr : result.stdout);
 			assert.equal(result.stderr, "");
 			assert.deepEqual(parseOxlintDiagnostics(result.stdout), []);
 		});
 
-		await it("rejects banned eslint, TypeScript, blanket oxlint, self-disabling, and undocumented oxlint directives", () => {
+		await it("rejects banned eslint, TypeScript, U+FEFF, block-prefix, JS compiler, and malformed oxlint directives", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-directives-fail-"));
 			const configPath = writeDirectivesOxlintConfig(dir.path);
 
@@ -204,11 +235,62 @@ await describe("standards gate scripts", async () => {
 				["ts-ignore-now.ts", "// @ts-ignoreNow\nexport const a = 1;\n", /Banned @ts-ignore/u],
 				["ts-nocheck-semi.ts", "// @ts-nocheck;\nexport const a = 1;\n", /Banned @ts-nocheck/u],
 				["ts-nocheck-upper.ts", "/// @TS-NOCHECK\nexport const a = 1;\n", /Banned @ts-nocheck/u],
+				[
+					"ts-nocheck-kelvin.ts",
+					"// @TS-NOCHECKK\nexport const a: string = 1;\n",
+					/Banned @ts-nocheck/u,
+				],
+				[
+					"ts-ignore-cr.ts",
+					"/* text\r * @ts-ignore */\nexport const a: string = 1;\n",
+					/Banned @ts-ignore/u,
+				],
+				[
+					"ts-ignore-ls.ts",
+					"/* text\u2028 * @ts-ignore */\nexport const a: string = 1;\n",
+					/Banned @ts-ignore/u,
+				],
+				[
+					"ts-ignore-ps.ts",
+					"/* text\u2029 * @ts-ignore */\nexport const a: string = 1;\n",
+					/Banned @ts-ignore/u,
+				],
 				["ts-nocheck.mjs", "// @ts-nocheck\nexport const a = 1;\n", /Banned @ts-nocheck/u],
+				["ts-ignore.mjs", "// @ts-ignore\nexport const a = 1;\n", /Banned @ts-ignore/u],
+				[
+					"ts-expect-error.mjs",
+					"// @ts-expect-error: reason\nexport const a = 1;\n",
+					/Banned @ts-expect-error outside/u,
+				],
 				[
 					"ts-expect-error.ts",
 					"// @ts-expect-error: reason\nexport const a = 1;\n",
 					/Banned @ts-expect-error outside/u,
+				],
+				[
+					"ts-expect-error-short.test-d.ts",
+					"// @ts-expect-error ab\nexport const a = 1;\n",
+					/@ts-expect-error requires a description of at least three bytes\./u,
+				],
+				[
+					"ts-expect-error-feff.test-d.ts",
+					"//\ufeff@ts-expect-error: reason\nexport const a = 1;\n",
+					/preceded by U\+FEFF are prohibited\./u,
+				],
+				[
+					"ts-ignore-feff.ts",
+					"//\ufeff@ts-ignore\nexport const a = 1;\n",
+					/preceded by U\+FEFF are prohibited\./u,
+				],
+				[
+					"ts-ignore-block-slash-star.mjs",
+					"/*/*@ts-ignore*/\nexport const a = 1;\n",
+					/Banned @ts-ignore/u,
+				],
+				[
+					"ts-ignore-block-multiline-slash-star.ts",
+					"/*\n /*@ts-ignore\n */\nexport const a = 1;\n",
+					/Banned @ts-ignore/u,
 				],
 				["ts-check.ts", "// @ts-check\nexport const a = 1;\n", /Banned @ts-check/u],
 				[
@@ -222,19 +304,14 @@ await describe("standards gate scripts", async () => {
 					/Banned @ts-ignore/u,
 				],
 				[
-					"oxlint-blanket-then-ts-ignore.ts",
-					"/* oxlint-disable */\n// @ts-ignore\nexport const a = 1;\n",
+					"oxlint-range-rule.ts",
+					"/* oxlint-disable no-debugger */\ndebugger;\n",
 					/Use a standalone "\/\/ oxlint-disable-next-line <rules> -- <reason>" comment\./u,
 				],
 				[
-					"oxlint-dash-rule.ts",
-					"// oxlint-disable-next-line - -- reason\nexport const a = 1;\n",
+					"oxlint-invalid-rule.ts",
+					"// oxlint-disable-next-line a/b/c -- reason\nexport const a = 1;\n",
 					/Name valid rules in oxlint-disable-next-line\./u,
-				],
-				[
-					"oxlint-disable-self.ts",
-					"// oxlint-disable-next-line directives/ban-directives -- nope\nexport const a = 1;\n",
-					/The directives plugin cannot be disabled\./u,
 				],
 				[
 					"oxlint-undocumented.ts",
@@ -275,31 +352,107 @@ await describe("standards gate scripts", async () => {
 				);
 			}
 		});
+
+		await it("rejects blanket and self-disabling oxlint directives unsuppressibly, including mutual suppression and ban-ts-comment disables", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-directives-self-disable-"));
+			const configPath = writeDirectivesOxlintConfig(dir.path);
+
+			const cases: readonly (readonly [string, string])[] = [
+				["blanket-block.ts", "/* oxlint-disable */\n// @ts-ignore\nexport const a = 1;\n"],
+				[
+					"blanket-next-line.ts",
+					"// oxlint-disable-next-line -- blanket reason\nexport const a = 1;\n",
+				],
+				["blanket-dash-rule.ts", "// oxlint-disable-next-line - -- reason\nexport const a = 1;\n"],
+				[
+					"self-disable-directives.ts",
+					"// oxlint-disable-next-line directives/ban-directives -- nope\nexport const a = 1;\n",
+				],
+				[
+					"self-disable-ban-ts-comment.ts",
+					"// oxlint-disable-next-line typescript/ban-ts-comment -- nope\n/*/* @ts-ignore */\nexport const a = 1;\n",
+				],
+				[
+					"self-disable-alias-ban-ts-comment.ts",
+					"// oxlint-disable-next-line @typescript-eslint/ban-ts-comment -- nope\n// @ts-ignore\nexport const a = 1;\n",
+				],
+				[
+					"mutual-suppression-blanket.ts",
+					"/* oxlint-disable */ // oxlint-disable-line\n// @ts-ignore\ndebugger;\n",
+				],
+				[
+					"mutual-suppression-targeted.ts",
+					"/* oxlint-disable directives/ban-directives */ // oxlint-disable-line directives/ban-directives\n// @ts-ignore\n",
+				],
+			];
+
+			for (const [file, source] of cases) {
+				writeRepoFile(dir.path, file, source);
+			}
+
+			const result = runOxlintDirectives(
+				dir.path,
+				configPath,
+				cases.map(([file]) => file),
+			);
+			assert.equal(
+				result.status,
+				1,
+				`expected oxlint failure: ${result.stderr.length > 0 ? result.stderr : result.stdout}`,
+			);
+			assert.equal(result.stderr, "");
+
+			const diagnostics = parseOxlintDiagnostics(result.stdout);
+			for (const [file] of cases) {
+				const matched = diagnostics.filter(
+					(entry) =>
+						entry.filename.replaceAll("\\", "/").endsWith(file) &&
+						/Disabling directives\/ban-directives is prohibited/u.test(entry.message),
+				);
+				assert.ok(
+					matched.length > 0,
+					`expected unsuppressible self-disable error for ${file}, got: ${diagnostics
+						.filter((entry) => entry.filename.replaceAll("\\", "/").endsWith(file))
+						.map((entry) => entry.message)
+						.join("; ")}`,
+				);
+			}
+		});
 	});
 
 	await describe("scripts/check-workflows.mjs", async () => {
-		await it("passes on pinned actions, anchors, env image values, local/first-party workflows, digest docker refs, valid runs-on, and safe npm installs", () => {
+		await it("passes on pinned actions, aliases, local workflows, image digests, and script-free npm installs", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-pass-"));
+			const sharedSha = "1".repeat(40);
+			const image = `nginx@sha256:${"a".repeat(64)}`;
 			const validWorkflow = [
 				"name: CI",
 				"on: push",
 				"permissions: { contents: read }",
 				"jobs:",
 				"  local-call:",
-				"    uses: ./local.yml",
+				"    uses: ./.github/workflows/local.yml",
+				"  local-self-call:",
+				"    uses: $/.github/workflows/local.yml",
+				"  baseline:",
+				"    uses: fitchmultz/.github/.github/workflows/baseline.yml@main",
 				"  reusable:",
-				"    uses: fitchmultz/.github/.github/workflows/foo.yml@main",
+				`    uses: fitchmultz/.github/.github/workflows/foo.yml@${sharedSha}`,
 				"  build:",
 				"    runs-on: [self-hosted, Linux, home-linux-isolated]",
 				"    env: { image: production }",
+				`    container: &image ${image}`,
+				"    services:",
+				"      db: { image: *image }",
 				"    steps:",
 				"      - &checkout",
 				"        uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
 				"      - *checkout",
-				"      - uses: docker://img@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				`      - uses: fitchmultz/.github/.github/actions/setup@${sharedSha}`,
+				`      - uses: docker://${image}`,
 				"      - run: |",
 				"          npm ci --ignore-scripts",
-				"          npm install --global agent-browser@0.45.0",
+				"          npm install --global --ignore-scripts --include=optional agent-browser@0.45.1",
 				"",
 			].join("\n");
 			writeRepoFile(dir.path, ".github/workflows/ci.yml", validWorkflow);
@@ -309,10 +462,9 @@ await describe("standards gate scripts", async () => {
 			assert.equal(result.stderr, "");
 		});
 
-		await it("requires an active waiver for privileged and secret-bearing first-party workflow callers", () => {
-			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-waiver-"));
+		await it("rejects mutable shared automation even with read-only permissions or an old waiver", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-mutable-"));
 			const workflowPath = ".github/workflows/release.yml";
-			const recordPath = ".fitchhub/standards-record.json";
 			const workflow = [
 				"permissions: { contents: read }",
 				"jobs:",
@@ -322,6 +474,8 @@ await describe("standards gate scripts", async () => {
 				"  attest:",
 				"    secrets: inherit",
 				"    uses: fitchmultz/.github/.github/workflows/attest.yml@main",
+				"  resolve:",
+				"    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main",
 				"",
 			].join("\n");
 			writeRepoFile(dir.path, workflowPath, workflow);
@@ -332,26 +486,80 @@ await describe("standards gate scripts", async () => {
 				expiresOn: undefined,
 			});
 
-			for (const waivers of [
-				undefined,
-				[],
-				[{ ...waiver, scope: ".github/workflows/other.yml" }],
-				[{ ...waiver, expiresOn: "2026-01-01" }],
-				[{ ...waiver, approvedAt: "2999-01-01" }],
-				[waiver],
-			]) {
-				if (waivers !== undefined) {
-					writeRepoFile(dir.path, recordPath, buildStandardsRecord(waivers));
-				}
-				const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
-				if (waivers?.[0] === waiver) {
-					assert.equal(result.status, 0, result.stderr);
-				} else {
-					assert.equal(result.status, 1, result.stderr);
-					assert.match(result.stderr, /release\.yml:5: .*first-party-release-workflow-main-ref/u);
-					assert.match(result.stderr, /release\.yml:8: .*first-party-release-workflow-main-ref/u);
-				}
-			}
+			writeRepoFile(dir.path, ".fitchhub/standards-record.json", buildStandardsRecord([waiver]));
+			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1, result.stderr);
+			assert.match(result.stderr, /release\.yml:5: Unpinned .*publish\.yml@main/u);
+			assert.match(result.stderr, /release\.yml:8: Unpinned .*attest\.yml@main/u);
+			assert.match(result.stderr, /release\.yml:10: Unpinned .*resolve-hosts\.yml@main/u);
+		});
+
+		await it("requires shared actions and reusable workflows to use the same SHA across files", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-shared-pins-"));
+			const expected = "1".repeat(40);
+			const different = "2".repeat(40);
+			writeRepoFile(
+				dir.path,
+				".github/workflows/release.yml",
+				`jobs:\n  publish:\n    uses: fitchmultz/.github/.github/workflows/publish.yml@${expected}\n`,
+			);
+			writeRepoFile(
+				dir.path,
+				".github/workflows/smoke.yml",
+				[
+					"jobs:",
+					"  smoke:",
+					"    runs-on: ubuntu-26.04",
+					"    steps:",
+					`      - uses: actions/checkout@${different}`,
+					`      - uses: Fitchmultz/.github/.github/actions/setup@${different}`,
+					"",
+				].join("\n"),
+			);
+			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1, result.stderr);
+			assert.equal(
+				result.stderr.trim(),
+				`.github/workflows/smoke.yml:6: Shared automation pin ${different} must match ${expected} at .github/workflows/release.yml:3.`,
+			);
+		});
+
+		await it("allows a floating baseline check only with explicit read-only permissions and no secrets or OIDC", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-workflows-baseline-ref-"));
+			const workflowPath = ".github/workflows/baseline.yml";
+			const caller = "uses: fitchmultz/.github/.github/workflows/baseline.yml@main";
+			writeRepoFile(
+				dir.path,
+				workflowPath,
+				[
+					"jobs:",
+					"  read-only:",
+					"    permissions: { contents: read }",
+					`    ${caller}`,
+					"  implicit:",
+					`    ${caller}`,
+					"  empty:",
+					"    permissions: {}",
+					`    ${caller}`,
+					"  secrets:",
+					"    permissions: read-all",
+					"    secrets: inherit",
+					`    ${caller}`,
+					"  oidc:",
+					"    permissions: { id-token: write }",
+					`    ${caller}`,
+					"",
+				].join("\n"),
+			);
+			const result = runNode(CHECK_WORKFLOWS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1, result.stderr);
+			assert.deepEqual(
+				result.stderr
+					.trim()
+					.split("\n")
+					.map((finding) => finding.split(": ", 1)[0]),
+				[`${workflowPath}:6`, `${workflowPath}:13`, `${workflowPath}:16`],
+			);
 		});
 
 		await it("rejects unpinned actions, unpinned containers, conflicting cross-OS runs-on, unsafe npm installs, and YAML/shell obfuscations", () => {
@@ -385,6 +593,16 @@ await describe("standards gate scripts", async () => {
 					file: "unpinned-container.yml",
 					yaml: "jobs:\n  test:\n    runs-on: ubuntu-26.04\n    container: node:24-slim\n",
 					pattern: /Unpinned "container: node:24-slim"/u,
+				},
+				{
+					file: "unpinned-service.yml",
+					yaml: "jobs:\n  test:\n    runs-on: ubuntu-26.04\n    services:\n      db: { image: postgres:18 }\n",
+					pattern: /Unpinned "image: postgres:18"/u,
+				},
+				{
+					file: "unpinned-docker-action.yml",
+					yaml: "jobs:\n  test:\n    runs-on: ubuntu-26.04\n    steps:\n      - uses: docker://alpine:3\n",
+					pattern: /Unpinned Docker action "uses: docker:\/\/alpine:3"/u,
 				},
 				{
 					file: "cross-os-runs-on.yml",
@@ -436,6 +654,11 @@ await describe("standards gate scripts", async () => {
 					yaml: "jobs:\n  test:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: npm install --global npm@12\n",
 					pattern: /"npm install" in workflow run block must include "--ignore-scripts"/u,
 				},
+				{
+					file: "agent-browser-global-unsafe.yml",
+					yaml: "jobs:\n  test:\n    runs-on: ubuntu-26.04\n    steps:\n      - run: npm install --global agent-browser@0.45.1\n",
+					pattern: /"npm install" in workflow run block must include "--ignore-scripts"/u,
+				},
 			];
 
 			for (const entry of cases) {
@@ -466,7 +689,7 @@ await describe("standards gate scripts", async () => {
 				"echo $(cat <<'EOF'\n)\nnpm ci\nEOF\n)",
 				"(cat <<EOF)\nnpm ci\nEOF",
 				"npm --ignore-scripts > install.log ci 2>&1",
-				"npm install --global agent-browser@0.45.0 >install.log 2>&1",
+				"npm install --global --ignore-scripts agent-browser@0.45.1 >install.log 2>&1",
 				"bash -s <<'EOF'\nnpm ci --ignore-scripts\nEOF",
 				"bash script.sh <<'EOF'\nnpm ci\nEOF",
 				"bash -sc 'printf data' <<'EOF'\nnpm ci\nEOF",
@@ -581,6 +804,18 @@ await describe("standards gate scripts", async () => {
 	});
 
 	await describe("scripts/check-waivers.mjs", async () => {
+		await it("rejects HTTPS forms that URL normalizes but the record schema forbids", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-waivers-url-"));
+			writeRepoFile(
+				dir.path,
+				".fitchhub/standards-record.json",
+				buildStandardsRecord([]).replace("https://", "https:"),
+			);
+			const result = runNode(CHECK_WAIVERS, ["--root", dir.path], dir.path);
+			assert.equal(result.status, 1);
+			assert.match(result.stderr, /standards\[0\]\.url: must be a valid https:/u);
+		});
+
 		await it("passes on a valid standards record with --probe when removalCommand exits 1", () => {
 			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-waivers-pass-"));
 			initGitRepo(dir.path);
@@ -649,6 +884,131 @@ await describe("standards gate scripts", async () => {
 				assert.match(result.stderr, entry.pattern);
 			}
 		});
+
+		await it("validates v1.9 decision metadata, program field, signal probes, and exact workflow-pin scopes", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-waivers-v19-"));
+			initGitRepo(dir.path);
+			writeRepoFile(dir.path, "scripts/gen.mjs", "export const ok = true;\n");
+			writeRepoFile(dir.path, ".github/workflows/release.yml", "name: Release\n");
+			writeRepoFile(dir.path, ".github/workflows/deploy.yaml", "name: Deploy\n");
+			stageAll(dir.path);
+
+			const validWaivers: readonly Record<string, unknown>[] = [
+				createWaiver({
+					id: "W-DECISION",
+					scope: "scripts/gen.mjs",
+					decisionRef: "PAB-233",
+					decidedBy: "standards-delegate",
+					program: "generated-consumer",
+				}),
+				createWaiver({
+					id: "W-PIN-YML",
+					rule: "agent-baseline/workflow-pin",
+					scope: ".github/workflows/release.yml",
+					decisionRef: "https://example.invalid/decisions/1",
+				}),
+				createWaiver({
+					id: "W-PIN-YAML",
+					rule: "agent-baseline/workflow-pin",
+					scope: ".github/workflows/deploy.yaml",
+				}),
+			];
+			writeRepoFile(
+				dir.path,
+				".fitchhub/standards-record.json",
+				buildStandardsRecord(validWaivers),
+			);
+
+			const passResult = runNode(
+				CHECK_WAIVERS,
+				["--root", dir.path, "--today", "2026-06-01", "--probe"],
+				dir.path,
+			);
+			assert.equal(passResult.status, 0, passResult.stderr);
+			assert.equal(passResult.stderr, "");
+
+			const exactWorkflowPattern =
+				/waivers\[0\]\.scope: agent-baseline\/workflow-pin requires an exact \.github\/workflows\/<filename>\.yml or \.yaml path\./u;
+			const failCases: readonly {
+				readonly name: string;
+				readonly waiver: Record<string, unknown>;
+				readonly pattern: RegExp;
+			}[] = [
+				{
+					name: "decidedBy without decisionRef",
+					waiver: createWaiver({ scope: "scripts/gen.mjs", decidedBy: "standards-delegate" }),
+					pattern: /waivers\[0\]\.decisionRef: required when decidedBy is present\./u,
+				},
+				{
+					name: "blank decisionRef",
+					waiver: createWaiver({ scope: "scripts/gen.mjs", decisionRef: "   " }),
+					pattern: /waivers\[0\]\.decisionRef: must be a non-empty string\./u,
+				},
+				{
+					name: "blank decidedBy",
+					waiver: createWaiver({ scope: "scripts/gen.mjs", decisionRef: "PAB-233", decidedBy: "" }),
+					pattern: /waivers\[0\]\.decidedBy: must be a non-empty string\./u,
+				},
+				{
+					name: "blank program",
+					waiver: createWaiver({ scope: "scripts/gen.mjs", program: " " }),
+					pattern: /waivers\[0\]\.program: must be a non-empty string\./u,
+				},
+				{
+					name: "workflow-pin directory scope",
+					waiver: createWaiver({
+						rule: "agent-baseline/workflow-pin",
+						scope: ".github/workflows",
+					}),
+					pattern: exactWorkflowPattern,
+				},
+				{
+					name: "workflow-pin nested path",
+					waiver: createWaiver({
+						rule: "agent-baseline/workflow-pin",
+						scope: ".github/workflows/sub/release.yml",
+					}),
+					pattern: exactWorkflowPattern,
+				},
+				{
+					name: "workflow-pin non-workflow path",
+					waiver: createWaiver({
+						rule: "agent-baseline/workflow-pin",
+						scope: "scripts/gen.mjs",
+					}),
+					pattern: exactWorkflowPattern,
+				},
+				{
+					name: "workflow-pin untracked workflow file",
+					waiver: createWaiver({
+						rule: "agent-baseline/workflow-pin",
+						scope: ".github/workflows/missing.yml",
+					}),
+					pattern:
+						/Waiver W-001 is stale\/orphaned: scope "\.github\/workflows\/missing\.yml" is not a Git-tracked workflow file\./u,
+				},
+				{
+					name: "signal-terminated removalCommand",
+					waiver: createWaiver({ scope: "scripts/gen.mjs", removalCommand: "kill -TERM $$" }),
+					pattern: /Waiver W-001: broken removalCommand was terminated by SIGTERM/u,
+				},
+			];
+
+			for (const entry of failCases) {
+				writeRepoFile(
+					dir.path,
+					".fitchhub/standards-record.json",
+					buildStandardsRecord([entry.waiver]),
+				);
+				const result = runNode(
+					CHECK_WAIVERS,
+					["--root", dir.path, "--today", "2026-06-01", "--probe"],
+					dir.path,
+				);
+				assert.equal(result.status, 1, `expected failure for ${entry.name}`);
+				assert.match(result.stderr, entry.pattern);
+			}
+		});
 	});
 
 	await describe("scripts/check-size.sh", async () => {
@@ -694,6 +1054,78 @@ await describe("standards gate scripts", async () => {
 			const overrideExceeded = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
 			assert.equal(overrideExceeded.status, 1);
 			assert.match(overrideExceeded.stderr, /src\/oversized\.ts:.*1051 lines \(limit 1050\)/u);
+		});
+
+		await it("matches truthy Git attribute exemptions case-insensitively and still rejects non-exempt files", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-size-attrs-"));
+			initGitRepo(dir.path);
+			const bigSource = "// line\n".repeat(1001);
+			writeRepoFile(
+				dir.path,
+				".gitattributes",
+				[
+					"gen/a.ts linguist-generated=tRuE",
+					"vendor/b.ts linguist-vendored=yEs",
+					"tables/c.ts size-exempt=tAbLe",
+					"tables/d.ts size-exempt=sEt",
+					"src/not-exempt.ts size-exempt=false",
+					"",
+				].join("\n"),
+			);
+			writeRepoFile(dir.path, "gen/a.ts", bigSource);
+			writeRepoFile(dir.path, "vendor/b.ts", bigSource);
+			writeRepoFile(dir.path, "tables/c.ts", bigSource);
+			writeRepoFile(dir.path, "tables/d.ts", bigSource);
+			stageAll(dir.path);
+
+			const exemptPass = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
+			assert.equal(exemptPass.status, 0, exemptPass.stderr);
+			assert.equal(exemptPass.stderr, "");
+
+			writeRepoFile(dir.path, "src/not-exempt.ts", bigSource);
+			stageAll(dir.path);
+
+			const falseAttrFail = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
+			assert.equal(falseAttrFail.status, 1);
+			assert.match(falseAttrFail.stderr, /src\/not-exempt\.ts:.*1001 lines \(limit 1000\)/u);
+		});
+
+		await it("fails on unreadable non-exempt files while ignoring symlinks, exempt files, and empty extensionless files", () => {
+			using dir = mkdtempDisposableSync(join(tmpdir(), "piab-size-unreadable-"));
+			initGitRepo(dir.path);
+			writeRepoFile(dir.path, ".gitattributes", "gen/exempt.ts linguist-generated=yEs\n");
+			writeRepoFile(dir.path, "gen/exempt.ts", "export const exempt = true;\n");
+			writeRepoFile(dir.path, "src/source.ts", "export const ok = true;\n");
+			writeRepoFile(dir.path, "bin/empty-file", "");
+			writeRepoFile(dir.path, "bin/tool", "#!/usr/bin/env sh\necho hi\n");
+			symlinkSync("../gen/exempt.ts", join(dir.path, "src/link.ts"));
+			stageAll(dir.path);
+
+			const exemptPath = join(dir.path, "gen/exempt.ts");
+			const sourcePath = join(dir.path, "src/source.ts");
+			const toolPath = join(dir.path, "bin/tool");
+
+			try {
+				chmodSync(exemptPath, 0o000);
+				const exemptAndSymlinkPass = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
+				assert.equal(exemptAndSymlinkPass.status, 0, exemptAndSymlinkPass.stderr);
+				assert.equal(exemptAndSymlinkPass.stderr, "");
+
+				chmodSync(sourcePath, 0o000);
+				const unreadableSourceFail = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
+				assert.equal(unreadableSourceFail.status, 1);
+				assert.notEqual(unreadableSourceFail.stderr.trim(), "");
+				chmodSync(sourcePath, 0o644);
+
+				chmodSync(toolPath, 0o000);
+				const unreadableShebangFail = runCommand("sh", [CHECK_SIZE, "--root", dir.path], dir.path);
+				assert.equal(unreadableShebangFail.status, 1);
+				assert.notEqual(unreadableShebangFail.stderr.trim(), "");
+			} finally {
+				chmodSync(exemptPath, 0o644);
+				chmodSync(sourcePath, 0o644);
+				chmodSync(toolPath, 0o644);
+			}
 		});
 	});
 });

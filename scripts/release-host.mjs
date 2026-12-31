@@ -81,6 +81,13 @@ const runtime = {
 
 common.run("npm", ["run", "build"], { cwd: source, env: runtime, stdio: "inherit" });
 common.run("npm", ["run", "verify:package"], { cwd: source, env: runtime, stdio: "inherit" });
+if (hostFlavor === "fork") {
+	common.run(
+		process.execPath,
+		["scripts/verify-package.mjs", "--strict-roam-consumer", resolve(source, "../pi-host")],
+		{ cwd: source, env: runtime, stdio: "inherit" },
+	);
+}
 common.run("npm", ["test"], { cwd: source, env: runtime, stdio: "inherit" });
 
 assert.ok(

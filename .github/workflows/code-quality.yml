@@ -61,7 +61,15 @@ jobs:
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
+          cleanup() {
+            local rc=$?
+            trap - EXIT INT TERM
+            if ! rm -rf -- "$tmp" && ((rc == 0)); then
+              rc=1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
           actionlint_archive="$tmp/actionlint_1.7.12_linux_amd64.tar.gz"
@@ -74,9 +82,10 @@ jobs:
           8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $actionlint_archive
           28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $shellcheck_archive
           EOF
-          shellcheck_bin="$tmp/shellcheck-v0.12.0/shellcheck"
           tar -xzf "$actionlint_archive" -C "$tmp" actionlint
           tar -xJf "$shellcheck_archive" -C "$tmp" shellcheck-v0.12.0/shellcheck
+          export PATH="$tmp/shellcheck-v0.12.0:$PATH"
+          shellcheck_bin="$(command -v shellcheck)"
           "$shellcheck_bin" --version >/dev/null
           "$shellcheck_bin" scripts/check-size.sh
           shopt -s nullglob
@@ -107,7 +116,7 @@ jobs:
           node scripts/check-workflows.mjs
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
-        run: npm run format:check && npm run check:size && node scripts/check-waivers.mjs
+        run: npm run format:check && npm run check:size && npm run check:waivers
       - name: Run static checks, host-agnostic unit tests, and package smoke
         if: needs.scope.outputs.docs-only != 'true'
         run: npm run check:static
@@ -142,29 +151,10 @@ jobs:
           npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
           UPSTREAM_VERSION="$(node -e 'import("./scripts/agent-browser-target.mjs").then((m) => console.log(m.TARGET_AGENT_BROWSER_VERSION))')"
-          # agent-browser requires its postinstall script to stage its native CLI binary.
-          npm install --global "agent-browser@${UPSTREAM_VERSION}"
-          # Hosted Ubuntu already supplies Chrome's system libraries.
-          with_deps=false
-          if google-chrome --version; then
-            install_args=(install)
-          else
-            with_deps=true
-            printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "3";\n' \
-              | sudo tee /etc/apt/apt.conf.d/99ci-timeout >/dev/null
-            install_args=(install --with-deps)
-          fi
-          attempt=1
-          until timeout --kill-after=15 150 agent-browser "${install_args[@]}"; do
-            if [ "$attempt" -ge 2 ]; then
-              exit 1
-            fi
-            attempt=$((attempt + 1))
-            if [ "$with_deps" = true ]; then
-              sudo dpkg --configure -a || true
-            fi
-            echo "agent-browser ${install_args[*]} failed or timed out; retrying..." >&2
-          done
+          # The platform package provides the native CLI; hosted Ubuntu provides Chrome.
+          npm install --global --ignore-scripts --include=optional "agent-browser@${UPSTREAM_VERSION}"
+          agent-browser --version
+          google-chrome --version
       - name: Run real upstream browser lifecycle integration tests
         if: needs.scope.outputs.docs-only != 'true'
         run: |

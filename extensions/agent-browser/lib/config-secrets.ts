@@ -56,23 +56,6 @@ function cacheSecret(
 	return value;
 }
 
-export function resolveCommandSecret(
-	command: string,
-	env: NodeJS.ProcessEnv,
-	run: () => string,
-): string | undefined {
-	const cache = getEnvSecretCache(commandSecretCache, env);
-	const cached = cache.get(command);
-	if (cached !== undefined) {
-		return cached;
-	}
-	try {
-		return cacheSecret(cache, command, run());
-	} catch {
-		return undefined;
-	}
-}
-
 type RunSecretCommand = (signal: AbortSignal) => Promise<string>;
 
 function startSecretLookup(

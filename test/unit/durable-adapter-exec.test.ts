@@ -31,6 +31,19 @@ function isChordContext(candidate: adapter.DurableContext): candidate is typeof 
 	return "value" in candidate && typeof candidate.value === "function" && "telemetry" in candidate;
 }
 
+// Keep the real process and cwd checks, but model a client that discards the caller's input.
+function dropStdin(t: TestContext, env: NodeExecutionEnv) {
+	const exec = env.exec.bind(env);
+	return t.mock.method(env, "exec", (...args: Parameters<typeof exec>) => {
+		const [command, options, ctx] = args;
+		if (options && "stdin" in options) {
+			const { stdin: _stdin, ...rest } = options;
+			return exec(command, rest, ctx);
+		}
+		return exec(...args);
+	});
+}
+
 await describe("durable adapter execution env and stdin", async () => {
 	let fixtures: Awaited<ReturnType<typeof createFixtures>> | undefined;
 	const temp = (t: TestContext): Promise<string> => {
@@ -86,7 +99,7 @@ await describe("durable adapter execution env and stdin", async () => {
 			const cwd = await temp(t);
 			const env = new NodeExecutionEnv({ cwd });
 			const binary = join(cwd, "agent-browser");
-			await writeFile(binary, '#!/bin/sh\nprintf "%s" "$AGENT_BROWSER_BACKGROUND:$*"\n', {
+			await writeFile(binary, '#!/bin/sh\nprintf "%s" "$AGENT_BROWSER_BACKGROUND:$*"\n/bin/cat\n', {
 				mode: 0o700,
 			});
 			const r = runtime(t, { env: { PATH: cwd } });
@@ -95,18 +108,29 @@ await describe("durable adapter execution env and stdin", async () => {
 				{ api: { conversationId: 1, env }, context },
 			);
 			assert.equal(plain(output), "1:--json --session custom get title");
+			const piped = await r.executeBrowser(evalStdin, {
+				api: { conversationId: 1, env },
+				context,
+			});
+			// Official Pi 1.12 drops stdin. Fitch Pi delivers it, so verify the actual CLI input.
+			if (piped.isError && process.env["PI_COMPAT_HOST"] !== "fork") {
+				assert.match(plain(piped), /ShellExecOptions\.stdin.*supportsStdin/u);
+			} else {
+				assert.equal(piped.isError, false, plain(piped));
+				assert.ok(plain(piped).endsWith(evalStdin.stdin));
+			}
 		},
 	);
 
 	for (const remote of [false, true]) {
-		await test(`Official Pi 1.12.0 dropping stdin ${remote ? "with an execStdin daemon" : "locally"} rejects before locks or launch`, async (t) => {
+		await test(`a client dropping stdin ${remote ? "with an execStdin daemon" : "locally"} rejects before locks or launch`, async (t) => {
 			const cwd = await temp(t);
 			const env = new NodeExecutionEnv({ cwd });
 			const info = t.mock.fn(async () => ({ features: ["listFiles", "execStdin"] }));
 			if (remote) {
 				Object.assign(env, { connection: { info } });
 			}
-			const exec = t.mock.method(env, "exec");
+			const exec = dropStdin(t, env);
 			const createDir = t.mock.method(env, "createDir");
 			const r = runtime(t, { profileRoot: cwd, env: { PATH: cwd } });
 			for (let i = 0; i < 2; i++) {
@@ -449,7 +473,7 @@ await describe("durable adapter execution env and stdin", async () => {
 	await test("a deleted cwd reports the working directory error without retrying in a shell or caching", async (t) => {
 		const cwd = await temp(t);
 		const env = new NodeExecutionEnv({ cwd });
-		const exec = t.mock.method(env, "exec");
+		const exec = dropStdin(t, env);
 		const r = runtime(t, { env: { PATH: cwd } });
 		await rm(cwd, { recursive: true });
 		const run = () => r.executeBrowser(evalStdin, { api: { env, conversationId: 1 }, context });
