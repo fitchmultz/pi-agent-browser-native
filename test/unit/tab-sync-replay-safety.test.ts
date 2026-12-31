@@ -102,10 +102,10 @@ await describe("shared rogue launch recovery & replay safety", async () => {
 			"tab-sync-rogue-session",
 			`
 	if (args.includes("data-rogue-fail") || args.includes("data-rogue-spill") || args.includes("batch")) {
-		const stateFile = path.join(path.dirname(pidPath), "rogue-state.json");
-		const count = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) : 0;
-		fs.writeFileSync(stateFile, String(count + 1));
-		const isFirst = count % 2 === 0;
+		const key = args.includes("batch") ? "batch" : args.includes("data-rogue-fail") ? "fail" : "spill";
+		const stateFile = path.join(path.dirname(pidPath), "attempt-" + key);
+		const isFirst = !fs.existsSync(stateFile);
+		fs.writeFileSync(stateFile, "");
 		if (args.includes("data-rogue-fail")) {
 			if (isFirst) {
 				console.log(JSON.stringify({ success: false, error: "Not logged in", data: { lifecycle: { launched: true, reused: false } } }));
@@ -136,7 +136,7 @@ await describe("shared rogue launch recovery & replay safety", async () => {
 			["rogue-fail", { args: ["get", "attr", "data-rogue-fail"] }, /^RecoveredAfterFail$/u],
 			["rogue-batch", { args: ["batch"], stdin: '[["get","title"]]' }, /RecoveredAfterBatch/u],
 			["rogue-spill", { args: ["get", "text", "data-rogue-spill"] }, /^RecoveredAfterSpill$/u],
-		] as const) {
+		] satisfies [string, Parameters<typeof run>[1], RegExp][]) {
 			const result = await run(id, params);
 			assert.equal(result.isError, false, id);
 			assert.match(getFirstText(result.content), expectedText, id);
