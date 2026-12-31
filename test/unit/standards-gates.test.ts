@@ -552,7 +552,7 @@ await describe("standards gate scripts", async () => {
 					"  candidate:",
 					"    uses: ./.github/workflows/release-qualification.yml",
 					"    with:",
-					`      automation-ref: ${different}`,
+					`      AUTOMATION-REF: ${different}`,
 					"",
 				].join("\n"),
 			);

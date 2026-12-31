@@ -250,10 +250,13 @@ function checkAutomationInputs(ctx, fields, line, key) {
 	if (!isMap(mapping)) {
 		return;
 	}
-	let inputs = collectMapEntries(ctx.doc, mapping);
+	// Actions input names are case-insensitive for both checkout and reusable calls.
+	const inputs = new Map(
+		collectMapEntries(ctx.doc, mapping)
+			.entries()
+			.map(([name, entry]) => [name.toLowerCase(), entry]),
+	);
 	if (key === "ref") {
-		// The runner exports checkout input names as uppercase INPUT_* variables.
-		inputs = new Map(inputs.entries().map(([name, entry]) => [name.toLowerCase(), entry]));
 		const repository = readScalarString(ctx.doc, inputs.get("repository")?.rawValue);
 		if (repository?.trim().toLowerCase() !== "fitchmultz/.github") {
 			return;
