@@ -11,7 +11,7 @@ import { DAEMON_CLOSE_TIMEOUT_MS, type DaemonCloseTiming } from "./browser-timin
 import { getSharedProfilesRoot } from "./config.js";
 import { hostMarkerPath, readLiveProcessMarker } from "./browser-profile-markers.js";
 import { stopSharedHostLocked } from "./direct-browser.js";
-import { stopHostWatch, watcherPid } from "./host-watch.js";
+import { readWatcherPid, stopHostWatch } from "./host-watch.js";
 import { runAgentBrowser } from "./process.js";
 import {
 	closeSucceeded,
@@ -214,21 +214,46 @@ export function hasLiveSessionOwner(
 
 export function listTabMarkerFiles(env: NodeJS.ProcessEnv): readonly string[] {
 	const tabsDir = join(getSharedProfilesRoot(env), ".pi-tabs");
+	let entries: string[];
 	try {
-		return readdirSync(tabsDir)
-			.filter((entry) => entry.endsWith(".json"))
-			.map((entry) => join(tabsDir, entry))
-			.filter(isTabMarkerFile);
-	} catch {
-		return [];
+		entries = readdirSync(tabsDir);
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			"code" in error &&
+			(error.code === "ENOENT" || error.code === "ENOTDIR")
+		) {
+			return [];
+		}
+		throw error;
 	}
+	return entries
+		.filter((entry) => entry.endsWith(".json"))
+		.map((entry) => join(tabsDir, entry))
+		.filter((path) => statSync(path, { throwIfNoEntry: false })?.isFile() === true);
 }
 
-function isTabMarkerFile(path: string): boolean {
+type TabMarker = {
+	readonly filePath: string;
+	readonly record: SharedSessionRecord | undefined;
+};
+
+function readTabMarkerSnapshot(
+	env: NodeJS.ProcessEnv,
+	exclude?: string,
+):
+	| { readonly ok: true; readonly value: readonly TabMarker[] }
+	| { readonly ok: false; readonly error: Error } {
 	try {
-		return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
-	} catch {
-		return false;
+		const value = listTabMarkerFiles(env)
+			.filter((filePath) => filePath !== exclude)
+			.map((filePath) => ({ filePath, record: readSessionMarker(filePath) }));
+		return { ok: true, value };
+	} catch (error) {
+		if (!(error instanceof Error)) {
+			throw error;
+		}
+		return { ok: false, error };
 	}
 }
 
@@ -558,9 +583,12 @@ export async function reapDeadTabMarkers(
 	let hasUnknownUnreaped = false;
 
 	const { env } = options;
-	const markerRecords = listTabMarkerFiles(env)
-		.filter((filePath) => filePath !== options.lockedPath)
-		.map((filePath) => ({ filePath, record: readSessionMarker(filePath) }));
+	const snapshot = readTabMarkerSnapshot(env, options.lockedPath);
+	if (!snapshot.ok) {
+		// An incomplete snapshot cannot authorize cleanup or throttle the next reap.
+		return { reapedRecords, unreapedRecords, hasUnknownUnreaped: true };
+	}
+	const markerRecords = snapshot.value;
 	const pids = markerRecords.flatMap(({ record }) => collectSharedRecordPids(record, [], env));
 	const candidates = await runWithProcessIdentityPassAsync(
 		pids,
@@ -597,22 +625,25 @@ export async function countLiveOwnersReadOnlyAsync(
 	profileDir: string,
 	endpoint: BrowserEndpoint | undefined,
 ): Promise<number> {
-	const records = listTabMarkerFiles(env).map(readSessionMarker);
-	return countLiveOwnersInSnapshot(records, env, profileDir, endpoint);
+	const snapshot = readTabMarkerSnapshot(env);
+	if (!snapshot.ok) {
+		throw snapshot.error;
+	}
+	return countLiveOwnersInSnapshot(snapshot.value, env, profileDir, endpoint);
 }
 
 function countLiveOwnersInSnapshot(
-	records: readonly (SharedSessionRecord | undefined)[],
+	markers: readonly TabMarker[],
 	env: NodeJS.ProcessEnv,
 	profileDir: string,
 	endpoint: BrowserEndpoint | undefined,
 ): Promise<number> {
-	const pids = records.flatMap((record) => collectSharedRecordPids(record, [], env));
+	const pids = markers.flatMap(({ record }) => collectSharedRecordPids(record, [], env));
 	return runWithProcessIdentityPassAsync(
 		pids,
 		() =>
-			records.reduce(
-				(count, record) =>
+			markers.reduce(
+				(count, { record }) =>
 					record !== undefined &&
 					holdsHost(record, profileDir, endpoint) &&
 					hasLiveSessionOwner(record, env)
@@ -769,21 +800,24 @@ async function tryStopCandidateHost(
 	}
 }
 
-async function hasWatchedHostOwner(
+async function canStopWatchedHost(
 	env: NodeJS.ProcessEnv,
 	profileDir: string,
 	endpoint: BrowserEndpoint | undefined,
 ): Promise<boolean> {
-	const records = listTabMarkerFiles(env).map(readSessionMarker);
+	const snapshot = readTabMarkerSnapshot(env);
+	if (!snapshot.ok) {
+		return false;
+	}
 	// A current-generation marker may have arrived since the reap, which runs outside the profile lock.
 	// Retry before stopping so the next reap can retire it under its own session lock.
 	return (
-		records.some(
-			(record) =>
+		!snapshot.value.some(
+			({ record }) =>
 				record !== undefined &&
 				holdsHost(record, profileDir, undefined) &&
 				holdsHost(record, profileDir, endpoint),
-		) || (await countLiveOwnersInSnapshot(records, env, profileDir, endpoint)) > 0
+		) && (await countLiveOwnersInSnapshot(snapshot.value, env, profileDir, endpoint)) === 0
 	);
 }
 
@@ -798,7 +832,11 @@ export async function reapWatchedHost(
 	return withProfileLock(
 		`${profileDir}.lock`,
 		async () => {
-			if (watcherPid(profileDir) !== Number(env["PI_AGENT_BROWSER_WATCH_PID"])) {
+			const registration = readWatcherPid(profileDir);
+			if (!registration.ok) {
+				return false;
+			}
+			if (registration.value !== Number(env["PI_AGENT_BROWSER_WATCH_PID"])) {
 				return true;
 			}
 			const hostPid = Number(env["PI_AGENT_BROWSER_WATCH_HOST_PID"]);
@@ -823,7 +861,7 @@ export async function reapWatchedHost(
 				marker.identity === "unknown" ||
 				(await probeProfileEndpoint(profileDir, { env })).kind === "inconclusive" ||
 				hasUnreapedHostOwner(reap, profileDir, marker.endpoint) ||
-				(await hasWatchedHostOwner(env, profileDir, marker.endpoint))
+				!(await canStopWatchedHost(env, profileDir, marker.endpoint))
 			) {
 				return false;
 			}

@@ -164,6 +164,9 @@ export async function ensureSharedHost(options: {
 		return info;
 	}
 
+	// Finish cancellable housekeeping before launch, outside the profile lock.
+	// Once started, hand the host to attachment, which owns cleanup on abort.
+	await reapDeadSessionsForEnsure({ profileDir, cwd, env, force: true, ...timing });
 	const lockPath = `${profileDir}.lock`;
 	const info = await withProfileLock(
 		lockPath,
@@ -198,14 +201,11 @@ export async function ensureSharedHost(options: {
 				...(profileSource === "named" ? { profileFlag: profileLabel } : {}),
 				...timing,
 			});
-			signal?.throwIfAborted();
 			return { ...endpoint, profileDir, hostSession, profileLabel };
 		},
 		signal,
 		env,
 	);
-	await reapDeadSessionsForEnsure({ profileDir, cwd, env, force: true, ...timing });
-	signal?.throwIfAborted();
 	reapedOnEnsure.add(info);
 	return info;
 }

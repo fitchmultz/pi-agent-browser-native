@@ -319,7 +319,7 @@
 					{
 						"name": "node:child_process",
 						"importNames": ["exec", "execSync"],
-						"message": "Spawn subprocesses without a shell (spawn/execFile); only lib/config.ts may resolve !command secrets."
+						"message": "Use node:child_process spawn/execFile without a shell."
 					},
 					{
 						"name": "child_process",
@@ -332,23 +332,6 @@
 		]
 	},
 	"overrides": [
-		{
-			"files": ["extensions/agent-browser/lib/config.ts"],
-			"rules": {
-				"no-restricted-imports": [
-					"error",
-					{
-						"paths": [
-							{
-								"name": "agent-browser",
-								"message": "Do not bundle or import agent-browser; invoke the external CLI via child_process.spawn."
-							}
-						],
-						"patterns": ["agent-browser/*"]
-					}
-				]
-			}
-		},
 		{
 			"files": ["roam/**/*.{js,jsx,ts,tsx}"],
 			"plugins": ["react"],

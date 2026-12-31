@@ -1197,6 +1197,10 @@ await it("scopes trusted project config to canonical launch cwd, not change_dir 
 	}
 	const a = await worker(f, { trusted: true });
 	let cwd = alias;
+	// Native selection takes precedence over the optional extension event on Fitch Pi.
+	if ("executionCwd" in a.ctx) {
+		Object.defineProperty(a.ctx, "executionCwd", { get: () => cwd });
+	}
 	a.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
 		expectRecord(request)["result"] = { cwd };
 	});

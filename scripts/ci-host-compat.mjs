@@ -80,9 +80,39 @@ try {
 		execute("npm", ["run", "check:compat"], env);
 	} else if (mode === "runtime") {
 		execute("npm", ["run", "check:runtime"], env);
+		if (flavor === "fork") {
+			// The official unit lane cannot exercise native executionCwd or stdin delivery.
+			execute(
+				process.execPath,
+				[
+					"--import",
+					"tsx",
+					"--test",
+					"test/unit/browser-tool.test.ts",
+					"test/unit/durable-coding-agent-invariants.test.ts",
+					"test/unit/durable-adapter.test.ts",
+					"test/unit/durable-adapter-exec.test.ts",
+					"test/unit/durable-adapter-recovery.test.ts",
+				],
+				env,
+			);
+		}
 	} else if (mode === "smoke") {
 		execute("npm", ["run", "build"], env);
 		execute("npm", ["run", "verify:package"], env);
+		if (process.platform === "darwin") {
+			execute(
+				process.execPath,
+				[
+					"--import",
+					"tsx",
+					"--test",
+					"test/unit/profile-lock.test.ts",
+					"test/unit/shared-browser-reap.test.ts",
+				],
+				env,
+			);
+		}
 	} else {
 		retainInstalledHost = true;
 	}

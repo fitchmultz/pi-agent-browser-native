@@ -1036,6 +1036,8 @@ if (args.includes("retry-fixture") && !fs.existsSync("retry.dispatched")) {
 		});
 		const tool = createBrowserTool(pi, {}, { env });
 		const ctx = await createTestToolContext(launchDir);
+		// Exercise the event-based host even when the test runner has a native selection.
+		Object.defineProperty(ctx, "executionCwd", { value: undefined });
 		const res = await tool.execute(
 			"selected-vanished",
 			{ args: ["get", "title"] },
@@ -1117,11 +1119,13 @@ console.log(JSON.stringify({ success: true, data: { title: "ok" }, error: null }
 			assert.equal(existsSync(join(launchDir, "artifact.txt")), false);
 
 			const relativeCtx = await createTestToolContext(launchDir);
+			Object.defineProperty(relativeCtx, "executionCwd", { value: undefined });
 			Object.defineProperty(relativeCtx, "cwd", {
 				value: "selected-relative-vanished-xyz",
 				configurable: true,
 			});
 			const dotCtx = await createTestToolContext(launchDir);
+			Object.defineProperty(dotCtx, "executionCwd", { value: undefined });
 			Object.defineProperty(dotCtx, "cwd", { value: ".", configurable: true });
 			process.cwd = () => {
 				const error = Object.assign(new Error("ENOENT: uv_cwd"), { code: "ENOENT" });

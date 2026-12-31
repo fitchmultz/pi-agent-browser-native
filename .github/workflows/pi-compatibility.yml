@@ -67,7 +67,7 @@ jobs:
   resolve:
     needs: scope
     if: needs.scope.outputs.docs-only != 'true'
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
@@ -127,7 +127,7 @@ jobs:
 
   fork-package:
     needs: [scope, resolve]
-    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' && inputs.fork-artifact == '' && needs.resolve.result == 'success' }}
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' }}
     name: Build resolved fork packages
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -159,14 +159,19 @@ jobs:
           cache-dependency-path: pi-host/package-lock.json
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
+        if: inputs.fork-artifact == ''
         with:
           path: ${{ runner.temp }}/fork-package
           key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('pi-host/package-lock.json', 'pi-host/packages/ai/catalog/sources.snapshot.json.br', 'pi-host/packages/ai/src/providers/data/[!.]*.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sdk-cache
+        with:
+          path: pi-host/.artifacts/sdk
+          key: roam-sdk-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}
       - name: Use the package npm version
-        if: steps.package-cache.outputs.cache-hit != 'true'
         run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./extension/package.json").packageManager')"
       - name: Build the current fork packages
-        if: steps.package-cache.outputs.cache-hit != 'true'
+        if: steps.sdk-cache.outputs.cache-hit != 'true' || (inputs.fork-artifact == '' && steps.package-cache.outputs.cache-hit != 'true')
         working-directory: pi-host
         env:
           PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
@@ -176,11 +181,33 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$PI_FORK_REF"
           npm ci --ignore-scripts --no-audit --no-fund
-          npm --prefix packages/ai run hydrate-model-data -- --from-snapshot
+          npm --prefix packages/ai run generate-models:snapshot
           npm run build:offline
+      - name: Pack the coding agent for runtime qualification
+        if: inputs.fork-artifact == '' && steps.package-cache.outputs.cache-hit != 'true'
+        working-directory: pi-host
+        env:
+          PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+        run: |
+          set -euo pipefail
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$PI_FORK_REF"
           git diff --exit-code
+      - name: Pack the separate Roam SDK for type checking
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        working-directory: pi-host
+        run: |
+          set -euo pipefail
+          npm run build -w apps/roam
+          node scripts/pack-packages.mjs --skip-build --include-roam --out .artifacts/sdk
+      - name: Type-check the installed browser contract against the packed SDK
+        working-directory: extension
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          node scripts/verify-package.mjs --strict-roam-consumer "$GITHUB_WORKSPACE/pi-host"
+          git diff --exit-code
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.fork-artifact == ''
         with:
           name: browser-fork-host-${{ needs.resolve.outputs.fork-ref }}
           path: ${{ runner.temp }}/fork-package
@@ -189,7 +216,7 @@ jobs:
 
   fork:
     needs: [scope, resolve, fork-package]
-    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && (needs.fork-package.result == 'success' || inputs.fork-artifact != ''))) }}
+    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && needs.fork-package.result == 'success')) }}
     name: Fork Pi / Node 26
     runs-on: ubuntu-26.04
     timeout-minutes: 30

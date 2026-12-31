@@ -3,18 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { forEachChild, parse as parseShell } from "unbash";
 import { isAlias, isMap, isNode, isPair, isScalar, isSeq, LineCounter, parseDocument } from "yaml";
-import { hasActiveWaiver, resolveRepoRoot, STANDARDS_RECORD_PATH } from "./check-waivers.mjs";
 
 const WORKFLOW_FILE_RE = /\.ya?ml$/u;
+const SHARED_AUTOMATION_RE = /^fitchmultz\/\.github(?:\/|@)/iu;
+const FLOATING_BASELINE_RE = /^fitchmultz\/\.github\/\.github\/workflows\/baseline\.yml@main$/u;
 const SHA_PINNED_USES_RE =
 	/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$/u;
 const DOCKER_DIGEST_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/u;
-const FIRST_PARTY_WORKFLOW_RE =
-	/^fitchmultz\/\.github\/\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml@main$/u;
-const RELEASE_WAIVER = {
-	id: "first-party-release-workflow-main-ref",
-	rule: "agent-baseline/8-sha-pin-release-callers",
-};
 const IMAGE_DIGEST_RE = /^[^\s@]+@sha256:[0-9a-f]{64}$/u;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 const OS_PATTERNS = /** @type {const} */ ([
@@ -22,8 +17,6 @@ const OS_PATTERNS = /** @type {const} */ ([
 	["macos", /(?:^|[-_])(?:macos|darwin)(?:$|[-_])|^macos-/u],
 	["windows", /(?:^|[-_])windows(?:$|[-_])|^windows-/u],
 ]);
-const AGENT_BROWSER_SPEC_RE = /^agent-browser@.+$/u;
-
 const wordSet = (/** @type {string} */ s) => new Set(s.split(" "));
 const INLINE_SHELLS = wordSet("sh bash dash zsh ash ksh");
 const WORKFLOW_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/gu;
@@ -34,14 +27,13 @@ const NPM_INSTALL_SUBCOMMANDS = wordSet(
 const NPM_VALUE_FLAGS = wordSet(
 	"--omit --include --prefix -C --workspace -w --cache --registry --userconfig --globalconfig --loglevel --logdir --location -L --cpu --os --libc --tag --otp --scope --before --install-strategy --audit-level --script-shell --shell --node-options --proxy --https-proxy --noproxy --ca --cafile --cert --key --fetch-retries --fetch-retry-factor --fetch-retry-mintimeout --fetch-retry-maxtimeout --fetch-timeout --maxsockets",
 );
-const ALLOWLISTED_AGENT_BROWSER_FLAGS = wordSet(
-	"--global -g --no-audit --no-fund --silent --quiet",
-);
 
 /**
  * @typedef {{ valueFlags: ReadonlySet<string>; takesPositional: boolean; splitString?: boolean; abortFlags?: ReadonlySet<string> }} WrapperSpec
- * @typedef {{ filePath: string; line: number; message: string }} WorkflowFinding
- * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[]; workflowPermissions: unknown; workflowShell: string | undefined; releaseWaiver: boolean }} CheckContext
+ * @typedef {{ filePath: string; line: number }} WorkflowLocation
+ * @typedef {WorkflowLocation & { message: string }} WorkflowFinding
+ * @typedef {{ pin?: WorkflowLocation & { sha: string } }} SharedAutomation
+ * @typedef {{ filePath: string; doc: import("yaml").Document; lineCounter: LineCounter; findings: WorkflowFinding[]; workflowPermissions: unknown; workflowShell: string | undefined; sharedAutomation: SharedAutomation }} CheckContext
  * @typedef {{ rawValue: unknown; lineNode: unknown }} MapEntry
  * @typedef {{ rootDir: string | undefined; targets: string[]; help: boolean }} CliOptions
  * @import { Command, SyntaxNode, Word, WordPart } from "unbash"
@@ -150,10 +142,43 @@ function collectMapEntries(doc, map, visited = new Set()) {
 	return result;
 }
 
+/** @param {CheckContext} ctx @param {Map<string, MapEntry>} fields */
+function isReadOnlyCaller(ctx, fields) {
+	const secrets = resolveNode(ctx.doc, fields.get("secrets")?.rawValue);
+	if (secrets !== undefined && (!isMap(secrets) || collectMapEntries(ctx.doc, secrets).size > 0)) {
+		return false;
+	}
+	const override = fields.get("permissions");
+	const permissions = resolveNode(
+		ctx.doc,
+		override === undefined ? ctx.workflowPermissions : override.rawValue,
+	);
+	if (readScalarString(ctx.doc, permissions) === "read-all") {
+		return true;
+	}
+	// An unspecified token can inherit write permissions from the repository.
+	return (
+		isMap(permissions) &&
+		collectMapEntries(ctx.doc, permissions)
+			.entries()
+			.every(([permission, { rawValue }]) => {
+				const value = readScalarString(ctx.doc, rawValue);
+				return value === "none" || (permission !== "id-token" && value === "read");
+			})
+	);
+}
+
 /** @param {CheckContext} ctx @param {number} line @param {string} rawValue @param {Map<string, MapEntry>} [jobFields] */
 function validateUses(ctx, line, rawValue, jobFields) {
 	const value = rawValue.trim();
-	if (value.length === 0 || (value.startsWith("./") && value.length > 2)) {
+	const local =
+		value.length > 2 && !value.includes("@") && (value.startsWith("./") || value.startsWith("$/"));
+	if (
+		local ||
+		(jobFields !== undefined &&
+			FLOATING_BASELINE_RE.test(value) &&
+			isReadOnlyCaller(ctx, jobFields))
+	) {
 		return;
 	}
 	if (value.startsWith("docker://")) {
@@ -166,20 +191,26 @@ function validateUses(ctx, line, rawValue, jobFields) {
 		}
 		return;
 	}
-	const mainCaller = jobFields !== undefined && FIRST_PARTY_WORKFLOW_RE.test(value);
-	if (
-		SHA_PINNED_USES_RE.test(value) ||
-		(mainCaller && (ctx.releaseWaiver || isReadOnlyCaller(ctx, jobFields)))
-	) {
+	if (!SHA_PINNED_USES_RE.test(value)) {
+		ctx.findings.push({
+			filePath: ctx.filePath,
+			line,
+			message: `Unpinned "uses: ${value}"; pin external actions and reusable workflows to a full 40-char lowercase hex commit SHA.`,
+		});
 		return;
 	}
-	ctx.findings.push({
-		filePath: ctx.filePath,
-		line,
-		message: mainCaller
-			? `Pin "uses: ${value}" to a commit SHA or restore active waiver ${RELEASE_WAIVER.id} in ${STANDARDS_RECORD_PATH}.`
-			: `Unpinned "uses: ${value}"; pin to a full 40-char lowercase hex commit SHA or use a local "./..." workflow.`,
-	});
+	if (SHARED_AUTOMATION_RE.test(value)) {
+		const sha = value.slice(value.lastIndexOf("@") + 1);
+		ctx.sharedAutomation.pin ??= { filePath: ctx.filePath, line, sha };
+		const expected = ctx.sharedAutomation.pin;
+		if (sha !== expected.sha) {
+			ctx.findings.push({
+				filePath: ctx.filePath,
+				line,
+				message: `Shared automation pin ${sha} must match ${expected.sha} at ${expected.filePath}:${String(expected.line)}.`,
+			});
+		}
+	}
 }
 
 /** @param {CheckContext} ctx @param {number} line @param {string} key @param {string} rawValue */
@@ -418,36 +449,27 @@ function parseNpmInvocation(args, start) {
 	let subcommand;
 	let enabled = false;
 	let disabled = false;
-	/** @type {string[]} */
-	const flags = [];
-	/** @type {string[]} */
-	const positionals = [];
 	for (let i = start + 1; i < args.length; i += 1) {
 		const token = args[i] ?? "";
 		if (token === "--") {
-			positionals.push(...args.slice(i + 1));
 			break;
 		}
 		const ig = classifyIgnoreScriptsFlag(token, args[i + 1]);
 		if (ig !== undefined) {
-			flags.push(token);
 			enabled = enabled || ig.enable;
 			disabled = disabled || !ig.enable;
 			if (ig.consumeNext) {
 				i += 1;
 			}
 		} else if (token.startsWith("-")) {
-			flags.push(token);
 			if (NPM_VALUE_FLAGS.has(token) && i + 1 < args.length) {
 				i += 1;
 			}
 		} else if (subcommand === undefined) {
 			subcommand = token;
-		} else {
-			positionals.push(token);
 		}
 	}
-	return { subcommand, enabled, disabled, flags, positionals };
+	return { subcommand, enabled, disabled };
 }
 
 /** @param {CheckContext} ctx @param {number} line @param {readonly string[]} args @param {number} start */
@@ -459,19 +481,10 @@ function checkNpmCommand(ctx, line, args, start) {
 	if (parsed.enabled && !parsed.disabled) {
 		return;
 	}
-	const isAllowlisted =
-		(parsed.subcommand === "install" || parsed.subcommand === "i") &&
-		(parsed.flags.includes("--global") || parsed.flags.includes("-g")) &&
-		parsed.flags.every((flag) => ALLOWLISTED_AGENT_BROWSER_FLAGS.has(flag)) &&
-		parsed.positionals.length > 0 &&
-		parsed.positionals.every((spec) => AGENT_BROWSER_SPEC_RE.test(spec));
-	if (isAllowlisted) {
-		return;
-	}
 	ctx.findings.push({
 		filePath: ctx.filePath,
 		line,
-		message: `"npm ${parsed.subcommand}" in workflow run block must include "--ignore-scripts" (only global "agent-browser@..." install is allowlisted).`,
+		message: `"npm ${parsed.subcommand}" in workflow run block must include "--ignore-scripts".`,
 	});
 }
 
@@ -567,29 +580,6 @@ function checkStep(ctx, stepItem, fallbackLine, defaultShell) {
 	}
 }
 
-/** @param {CheckContext} ctx @param {Map<string, MapEntry>} fields */
-function isReadOnlyCaller(ctx, fields) {
-	const secrets = resolveNode(ctx.doc, fields.get("secrets")?.rawValue);
-	if (secrets !== undefined && (!isMap(secrets) || collectMapEntries(ctx.doc, secrets).size > 0)) {
-		return false;
-	}
-	const permissions = resolveNode(
-		ctx.doc,
-		fields.get("permissions")?.rawValue ?? ctx.workflowPermissions,
-	);
-	// An unspecified token can inherit write permissions from the repository.
-	return (
-		readScalarString(ctx.doc, permissions) === "read-all" ||
-		(isMap(permissions) &&
-			collectMapEntries(ctx.doc, permissions)
-				.values()
-				.every(({ rawValue }) => {
-					const value = readScalarString(ctx.doc, rawValue);
-					return value === "read" || value === "none";
-				}))
-	);
-}
-
 /** @param {CheckContext} ctx @param {MapEntry} jobEntry */
 function checkJob(ctx, jobEntry) {
 	const jobLine = nodeLine(jobEntry.lineNode, ctx.lineCounter, 1);
@@ -628,8 +618,8 @@ function checkJob(ctx, jobEntry) {
 	}
 }
 
-/** @param {string} filePath @param {string} source @param {unknown} [record] @returns {WorkflowFinding[]} */
-export function checkWorkflowSource(filePath, source, record) {
+/** @param {string} filePath @param {string} source @param {SharedAutomation} [sharedAutomation] @returns {WorkflowFinding[]} */
+export function checkWorkflowSource(filePath, source, sharedAutomation = {}) {
 	const normalizedPath = filePath.replaceAll("\\", "/");
 	const lineCounter = new LineCounter();
 	const doc = parseDocument(source, { lineCounter, merge: true });
@@ -660,7 +650,7 @@ export function checkWorkflowSource(filePath, source, record) {
 		findings,
 		workflowPermissions: fields?.get("permissions")?.rawValue,
 		workflowShell: defaultRunShell(doc, fields),
-		releaseWaiver: hasActiveWaiver(record, RELEASE_WAIVER, normalizedPath),
+		sharedAutomation,
 	};
 	for (const jobEntry of collectMapEntries(doc, jobsNode).values()) {
 		checkJob(ctx, jobEntry);
@@ -736,23 +726,21 @@ function main(argv) {
 		process.stderr.write(`${errors.join("\n")}\n`);
 		return 1;
 	}
-	const repoRoot = resolveRepoRoot(options.rootDir);
-	const recordPath = path.join(repoRoot, STANDARDS_RECORD_PATH);
-	/** @type {unknown} */
-	let record;
+	const repoRoot = path.resolve(options.rootDir ?? path.join(import.meta.dirname, ".."));
 	let files;
 	try {
 		files = resolveWorkflowTargets(repoRoot, options.targets);
-		record = existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, "utf8")) : undefined;
 	} catch (error) {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
 		return 1;
 	}
 	/** @type {WorkflowFinding[]} */
 	const findings = [];
+	/** @type {SharedAutomation} */
+	const sharedAutomation = {};
 	for (const file of files) {
 		const source = readFileSync(file, "utf8");
-		findings.push(...checkWorkflowSource(path.relative(repoRoot, file), source, record));
+		findings.push(...checkWorkflowSource(path.relative(repoRoot, file), source, sharedAutomation));
 	}
 	for (const f of findings) {
 		process.stderr.write(`${f.filePath}:${String(f.line)}: ${f.message}\n`);

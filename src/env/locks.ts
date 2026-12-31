@@ -638,25 +638,31 @@ async function whileOwned<T>(
 		const nextPath = await join(env, renewContext, lock, ownerFile(next));
 		// A stale reader can only unlink the generation it observed.
 		// Stage outside the lock so a crashed writer cannot prevent rmdir.
-		await atomicWrite(machine, nextPath, JSON.stringify(next), lock, renewSignal);
-		if (!isActive()) {
-			await env.remove(nextPath, { force: true }, renewContext).catch(() => undefined);
-			return;
+		try {
+			await atomicWrite(machine, nextPath, JSON.stringify(next), lock, renewSignal);
+			if (!isActive()) {
+				return;
+			}
+			const ownedAfter =
+				!isAborted() &&
+				Date.now() < owner.expiresAt - LOCK_MARGIN_MS &&
+				(await verifySoleOwner(machine, lock, owner, undefined, renewSignal));
+			if (!isActive()) {
+				return;
+			}
+			if (!ownedAfter || isAborted() || Date.now() >= owner.expiresAt - LOCK_MARGIN_MS) {
+				abortLease();
+				return;
+			}
+			Object.assign(owner, next);
+		} finally {
+			if (owner.generation !== next.generation) {
+				// A cancelled renewal can still have published. Unlink only its provisional file.
+				await env
+					.remove(nextPath, { force: true }, cleanupMachine(machine).context)
+					.catch(() => undefined);
+			}
 		}
-		const ownedAfter =
-			!isAborted() &&
-			Date.now() < owner.expiresAt - LOCK_MARGIN_MS &&
-			(await verifySoleOwner(machine, lock, owner, undefined, renewSignal));
-		if (!isActive()) {
-			await env.remove(nextPath, { force: true }, renewContext).catch(() => undefined);
-			return;
-		}
-		if (!ownedAfter) {
-			await env.remove(nextPath, { force: true }, renewContext).catch(() => undefined);
-			abortLease();
-			return;
-		}
-		Object.assign(owner, next);
 		armExpiry();
 		unwrap(await env.remove(path, { force: true }, renewContext));
 	}

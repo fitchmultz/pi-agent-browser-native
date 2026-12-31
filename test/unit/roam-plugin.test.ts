@@ -63,19 +63,12 @@ import {
 	world,
 } from "../roam-plugin-fixtures.ts";
 
-// Roam's dist/minimum-node.js exits on import below this version, even in the bundled CLI.
-const MINIMUM_NODE = "26.15.1";
-const tooOld = process.versions.node.localeCompare(MINIMUM_NODE, "en", { numeric: true }) < 0;
-await test(
-	"Roam CLI accepts the plugin repository",
-	{ skip: tooOld ? `pi-roam CLI requires Node >= ${MINIMUM_NODE}` : false },
-	async () => {
-		const cli = fileURLToPath(
-			new URL("../../../pi-roam.js", import.meta.resolve("@earendil-works/pi-roam/v1")),
-		);
-		await promisify(execFile)(process.execPath, [cli, "plugin", "check", root]);
-	},
-);
+await test("Roam CLI accepts the plugin repository", async () => {
+	const cli = fileURLToPath(
+		new URL("../../../pi-roam.js", import.meta.resolve("@earendil-works/pi-roam/v1")),
+	);
+	await promisify(execFile)(process.execPath, [cli, "plugin", "check", root]);
+});
 
 await test("Roam plugin declares an independent package and seeded browser contract", async () => {
 	const manifest: unknown = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));

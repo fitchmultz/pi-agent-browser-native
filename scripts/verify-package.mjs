@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -17,6 +18,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { mock } from "node:test";
+import packageManifest from "../package.json" with { type: "json" };
 import { MINIMUM_AGENT_BROWSER_VERSION } from "./agent-browser-target.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -131,31 +133,21 @@ function joinPathEntries(entries) {
 		.join(delimiter);
 }
 
-/** @param {string} consumerDir */
-function verifyPackedDurableDeclarations(consumerDir) {
+/** @param {string} consumerDir
+ * @param {string} source
+ */
+function verifyPackedTypes(consumerDir, source) {
 	const tsManifest = findPackageJSON("typescript", import.meta.url);
 	assert.ok(tsManifest !== undefined, "Test host must have typescript installed");
 	const nodeTypesManifest = findPackageJSON("@types/node", import.meta.url);
 	assert.ok(nodeTypesManifest !== undefined, "Test host must have @types/node installed");
 	const tscBin = join(dirname(tsManifest), "bin", "tsc");
-	const typeRoots = [dirname(dirname(nodeTypesManifest))];
-	const entryPath = join(consumerDir, "durable-types-check.mts");
-	const tsconfigPath = join(consumerDir, "tsconfig.durable-check.json");
-	writeFileSync(
-		entryPath,
-		`import {
-	createAgentBrowserDurableExtension,
-	type AgentBrowserDurableExtension,
-	type AgentBrowserDurableOptions,
-} from "pi-agent-browser-native/durable";
-
-const options: AgentBrowserDurableOptions = {
-	sessionId: "pkg-durable-types",
-};
-const extension: AgentBrowserDurableExtension = createAgentBrowserDurableExtension(options);
-void extension;
-`,
-	);
+	const consumerTypes = join(consumerDir, "node_modules", "@types");
+	const typeRoots = [
+		existsSync(consumerTypes) ? consumerTypes : dirname(dirname(nodeTypesManifest)),
+	];
+	const tsconfigPath = join(consumerDir, "tsconfig.json");
+	writeFileSync(join(consumerDir, "types-check.mts"), source);
 	writeFileSync(
 		tsconfigPath,
 		JSON.stringify(
@@ -165,6 +157,7 @@ void extension;
 					lib: ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
 					module: "NodeNext",
 					moduleResolution: "NodeNext",
+					allowImportingTsExtensions: true,
 					strict: true,
 					exactOptionalPropertyTypes: true,
 					noUncheckedIndexedAccess: true,
@@ -174,29 +167,22 @@ void extension;
 					typeRoots,
 					types: ["node"],
 				},
-				files: ["durable-types-check.mts"],
+				files: ["types-check.mts"],
 			},
 			null,
 			2,
 		),
 	);
-	try {
-		execFileSync(process.execPath, [tscBin, "-p", tsconfigPath, "--noEmit"], {
-			cwd: consumerDir,
-			encoding: "utf8",
-		});
-	} finally {
-		rmSync(entryPath, { force: true });
-		rmSync(tsconfigPath, { force: true });
-	}
+	execFileSync(process.execPath, [tscBin, "-p", tsconfigPath, "--pretty", "false"], {
+		cwd: consumerDir,
+		stdio: "inherit",
+	});
 }
 
 /** @param {string} consumerDir
  * @param {string} tarball
- * @param {{ readonly omitPeers?: boolean }} [options]
  */
-function installConsumer(consumerDir, tarball, options = {}) {
-	const omitPeers = options.omitPeers ?? true;
+function installConsumer(consumerDir, tarball) {
 	mkdirSync(consumerDir, { recursive: true });
 
 	writeFileSync(
@@ -208,7 +194,6 @@ function installConsumer(consumerDir, tarball, options = {}) {
 		tarball,
 		"--offline",
 		"--omit=dev",
-		...(omitPeers ? ["--omit=peer", "--legacy-peer-deps"] : []),
 		"--ignore-scripts",
 		"--no-audit",
 		"--no-fund",
@@ -249,8 +234,20 @@ function runPackagedDurableSmoke(workDir, tarball) {
 	const consumerDir = join(workDir, "durable-clean");
 	// Install with normal npm peer semantics (no --omit=peer / --legacy-peer-deps) to prove
 	// optional peerDependencies are never pulled in automatically.
-	const installedPkgDir = installConsumer(consumerDir, tarball, { omitPeers: false });
-	verifyPackedDurableDeclarations(consumerDir);
+	const installedPkgDir = installConsumer(consumerDir, tarball);
+	verifyPackedTypes(
+		consumerDir,
+		`import {
+	createAgentBrowserDurableExtension,
+	type AgentBrowserDurableExtension,
+	type AgentBrowserDurableOptions,
+} from "pi-agent-browser-native/durable";
+
+const options: AgentBrowserDurableOptions = { sessionId: "pkg-durable-types" };
+export const extension: AgentBrowserDurableExtension = createAgentBrowserDurableExtension(options);
+`,
+	);
+	console.log("✓ Packaged Durable declarations passed strict external type checking.");
 	const fromDurable = createRequire(join(installedPkgDir, "dist/durable/index.js"));
 	for (const peer of [
 		"typebox",
@@ -316,11 +313,15 @@ function runPackagedRoamSmoke(workDir, tarball) {
 	installConsumer(consumerDir, tarball);
 	const piRoamManifest = findPackageJSON("@earendil-works/pi-roam", import.meta.url);
 	assert.ok(piRoamManifest !== undefined, "Test host must have @earendil-works/pi-roam installed");
-	const chordManifest = findPackageJSON("@earendil-works/chord", import.meta.url);
-	assert.ok(chordManifest !== undefined, "Test host must have @earendil-works/chord installed");
+	const realRoamManifest = realpathSync(piRoamManifest);
+	const chordManifest = findPackageJSON("@earendil-works/chord", realRoamManifest);
+	assert.ok(
+		chordManifest !== undefined,
+		"Test Roam host must have @earendil-works/chord installed",
+	);
 	const scopeDir = join(consumerDir, "node_modules", "@earendil-works");
 	mkdirSync(scopeDir, { recursive: true });
-	symlinkSync(dirname(piRoamManifest), join(scopeDir, "pi-roam"), "junction");
+	symlinkSync(dirname(realRoamManifest), join(scopeDir, "pi-roam"), "junction");
 	symlinkSync(dirname(chordManifest), join(scopeDir, "chord"), "junction");
 	const registerUrl = import.meta.resolve("@earendil-works/pi-roam/v1/testing/register");
 	const smokeScript = join(consumerDir, "roam-smoke.mjs");
@@ -550,9 +551,8 @@ async function smokeConsumer() {
 	}
 }
 
-/** @param {string} workDir */
-function verifyPackage(workDir) {
-	const tarball = getTarballPath(workDir);
+/** @param {string} tarball */
+function verifyContents(tarball) {
 	const files = listTarballEntries(tarball);
 
 	for (const req of REQUIRED_PACKED_FILES) {
@@ -568,6 +568,12 @@ function verifyPackage(workDir) {
 		console.log(files.join("\n"));
 	}
 	console.log(`✓ Tarball contract passed (${files.length} files).`);
+}
+
+/** @param {string} workDir */
+function verifyPackage(workDir) {
+	const tarball = getTarballPath(workDir);
+	verifyContents(tarball);
 	runPackagedDurableSmoke(workDir, tarball);
 	runPackagedRoamSmoke(workDir, tarball);
 
@@ -576,12 +582,69 @@ function verifyPackage(workDir) {
 	}
 }
 
+/** @param {string} workDir
+ * @param {string} fork
+ */
+function verifyStrictRoamConsumer(workDir, fork) {
+	const tarball = getTarballPath(workDir);
+	verifyContents(tarball);
+	const consumerDir = join(workDir, "roam-types");
+	mkdirSync(consumerDir);
+	writeFileSync(join(consumerDir, "package.json"), JSON.stringify({ private: true }));
+	// Use the producer's integrity-checked SDK set, including transitive Chord and pi-env.
+	execFileSync(
+		process.execPath,
+		[
+			"scripts/use-local-packages.mjs",
+			"--manifest",
+			".artifacts/sdk/manifest.json",
+			"--consumer",
+			consumerDir,
+			"--package",
+			"@earendil-works/pi-roam",
+		],
+		{ cwd: fork, stdio: "inherit" },
+	);
+	runNpm(consumerDir, [
+		"install",
+		"--ignore-scripts",
+		"--no-audit",
+		"--no-fund",
+		tarball,
+		`@types/node@${packageManifest.devDependencies["@types/node"]}`,
+	]);
+	verifyPackedTypes(
+		consumerDir,
+		`import {
+	AgentBrowserKind,
+	DEFAULTS,
+	type AgentBrowserId,
+	type BrowserInput,
+} from "pi-agent-browser-native/roam/contract";
+
+export const kind = AgentBrowserKind;
+export const defaults: BrowserInput = DEFAULTS;
+export type { AgentBrowserId };
+`,
+	);
+	console.log("✓ Packaged Roam contract passed strict external type checking.");
+}
+
 if (process.argv[2] === "--smoke-consumer") {
 	await smokeConsumer();
 } else {
 	const workDir = mkdtempSync(join(tmpdir(), "piab-pkg-verify-"));
 	try {
-		verifyPackage(workDir);
+		if (process.argv[2] === "--strict-roam-consumer") {
+			const [fork, ...extra] = process.argv.slice(3);
+			assert.ok(
+				fork !== undefined && fork.length > 0 && extra.length === 0,
+				"Usage: node scripts/verify-package.mjs --strict-roam-consumer <fork-checkout>",
+			);
+			verifyStrictRoamConsumer(workDir, fork);
+		} else {
+			verifyPackage(workDir);
+		}
 	} finally {
 		rmSync(workDir, { recursive: true, force: true });
 	}

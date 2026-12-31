@@ -5,7 +5,7 @@ import { after, before as beforeAll, describe, test, type TestContext } from "no
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import * as adapter from "../../src/durable/index.js";
-import { withLock } from "../../src/env/locks.js";
+import { lockActive, withLock, type LockLease } from "../../src/env/locks.js";
 import { cleanupOrphanedHost, ensureHost, release } from "../../src/env/shared-host.js";
 import {
 	current,
@@ -1032,6 +1032,51 @@ await describe("durable adapter locks and leases", async () => {
 			}
 			assert.equal(lease.signal.aborted, false);
 		});
+	});
+
+	await test("an unconfirmed renewal does not keep a lost lock active", async (t) => {
+		const env = new Remote(await temp(t));
+		const machine = { env, context, cwd: env.cwd };
+		const lock = join(env.directory, "renew.lock");
+		const entered = Promise.withResolvers<LockLease>();
+		const finish = Promise.withResolvers<undefined>();
+		const published = Promise.withResolvers<boolean>();
+		const resume = Promise.withResolvers<undefined>();
+		const rename = env.renameFile.bind(env);
+		t.mock.method(env, "renameFile", async (...args: Parameters<typeof rename>) => {
+			const renamed = await rename(...args);
+			if (args[1].startsWith(lock + "/")) {
+				published.resolve(renamed.ok);
+				await resume.promise;
+			}
+			return renamed;
+		});
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+		const lost = assert.rejects(
+			withLock(machine, env.directory, "renew", async (lease) => {
+				entered.resolve(lease);
+				await finish.promise;
+			}),
+			/lock lease lost/u,
+		);
+		try {
+			const lease = await entered.promise;
+			t.mock.timers.tick(15_000);
+			assert.equal(await published.promise, true);
+			assert.equal((await readdir(lock)).length, 2);
+			t.mock.timers.tick(45_001);
+			assert.equal(lease.signal.aborted, true);
+			resume.resolve(undefined);
+			await assert.rejects(lease.assertOwned(), /lock lease lost/u);
+			assert.equal(await lockActive(machine, env.directory, "renew"), false);
+			await withLock(machine, env.directory, "renew", async (successor) => {
+				assert.ok(successor.fence > lease.fence);
+			});
+		} finally {
+			resume.resolve(undefined);
+			finish.resolve(undefined);
+			await lost;
+		}
 	});
 
 	await test("filesystem ENOENT does not require a second marker-existence query", async (t) => {
