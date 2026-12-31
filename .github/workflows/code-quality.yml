@@ -38,8 +38,12 @@ jobs:
           fi
           printf 'docs-only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
 
-  quality:
+  check:
     needs: scope
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.scope.outputs.docs-only == 'true' && '["static"]' || '["static", "1/2", "2/2"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -58,6 +62,7 @@ jobs:
           npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-audit --no-fund
       - name: Lint GitHub Actions workflows and shell steps
+        if: matrix.suite == 'static'
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -117,11 +122,25 @@ jobs:
       - name: Check formatting on docs-only pull request
         if: needs.scope.outputs.docs-only == 'true'
         run: npm run format:check && npm run check:size && npm run check:waivers
-      - name: Run static checks, host-agnostic unit tests, and package smoke
-        if: needs.scope.outputs.docs-only != 'true'
-        run: npm run check:static
+      - name: Run static checks and package smoke
+        if: matrix.suite == 'static' && needs.scope.outputs.docs-only != 'true'
+        run: npm run check:static && npm run verify:package
+      - name: Run unit tests
+        if: matrix.suite != 'static'
+        env:
+          SHARD: ${{ matrix.suite }}
+        run: |
+          npm run build
+          node --import tsx --test --test-shard="$SHARD" "test/unit/*.test.ts"
       - name: Ensure checks do not modify tracked files
         run: git diff --exit-code
+
+  quality:
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.check.result }}" = success
 
   native-lifecycle-linux:
     name: Native lifecycle Linux

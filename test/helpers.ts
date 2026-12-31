@@ -21,29 +21,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import type { AgentBrowserExtensionAPI } from "../extensions/agent-browser/index.js";
-
-let cachedModelRegistry: Promise<ModelRegistry> | undefined;
-
-async function createTestModelRegistry(): Promise<ModelRegistry> {
-	try {
-		const runtime = await ModelRuntime.create({
-			refreshOnCreate: false,
-			modelsPath: null,
-		});
-		return new ModelRegistry(runtime);
-	} catch (error) {
-		cachedModelRegistry = undefined;
-		throw error;
-	}
-}
-
-function getTestModelRegistry(): Promise<ModelRegistry> {
-	cachedModelRegistry ??= createTestModelRegistry();
-	return cachedModelRegistry;
-}
+import { isRecord } from "../src/portable/schemas.js";
 
 export async function createTestRunner(cwd: string, sessionId: string): Promise<ExtensionRunner> {
-	const modelRegistry = await getTestModelRegistry();
+	const modelRegistry = new ModelRegistry(
+		await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null }),
+	);
 	const sessionManager = SessionManager.inMemory(cwd, { id: sessionId });
 	return new ExtensionRunner([], createExtensionRuntime(), cwd, sessionManager, modelRegistry);
 }
@@ -97,6 +80,8 @@ export interface TestExtensionHarness {
 	readonly tools: RecordedToolInfo[];
 	readonly commands: string[];
 	readonly events: string[];
+	readonly startHandlers: ExtensionHandler<SessionStartEvent>[];
+	readonly treeHandlers: ExtensionHandler<SessionTreeEvent>[];
 	readonly shutdownHandlers: ShutdownTestHandler[];
 }
 
@@ -104,6 +89,8 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 	const tools: RecordedToolInfo[] = [];
 	const commands: string[] = [];
 	const events: string[] = [];
+	const startHandlers: ExtensionHandler<SessionStartEvent>[] = [];
+	const treeHandlers: ExtensionHandler<SessionTreeEvent>[] = [];
 	const shutdownHandlers: ShutdownTestHandler[] = [];
 
 	function on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
@@ -117,9 +104,14 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 			| ["session_start", ExtensionHandler<SessionStartEvent>]
 			| ["session_shutdown", ExtensionHandler<SessionShutdownEvent>]
 			| ["session_tree", ExtensionHandler<SessionTreeEvent>]
+			| ["working_session_save", unknown]
 	): () => void {
 		events.push(args[0]);
-		if (args[0] === "session_shutdown") {
+		if (args[0] === "session_start") {
+			startHandlers.push(args[1]);
+		} else if (args[0] === "session_tree") {
+			treeHandlers.push(args[1]);
+		} else if (args[0] === "session_shutdown") {
 			const handler = args[1];
 			shutdownHandlers.push(async (ev, ctx) => {
 				await handler(ev, ctx);
@@ -155,7 +147,7 @@ export function createTestExtensionHarness(): TestExtensionHarness {
 		events: createEventBus(),
 	};
 
-	return { pi, tools, commands, events, shutdownHandlers };
+	return { pi, tools, commands, events, startHandlers, treeHandlers, shutdownHandlers };
 }
 
 export async function listenOnLoopback(server: Server): Promise<number> {
@@ -181,10 +173,6 @@ export async function closeServer(server: Server): Promise<void> {
 			resolve();
 		});
 	});
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function expectRecord(value: unknown, label = "value"): Record<string, unknown> {

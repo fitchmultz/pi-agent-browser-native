@@ -213,10 +213,15 @@ function installConsumer(consumerDir, tarball) {
 	const installedPkgDir = join(consumerDir, "node_modules", "pi-agent-browser-native");
 	/** @type {unknown} */
 	const manifest = JSON.parse(readFileSync(join(installedPkgDir, "package.json"), "utf8"));
-	assert.ok(
-		typeof manifest === "object" && manifest !== null && !("dependencies" in manifest),
-		"Published package must have zero runtime dependencies",
-	);
+	assert.ok(typeof manifest === "object" && manifest !== null);
+	for (const field of [
+		"dependencies",
+		"optionalDependencies",
+		"bundleDependencies",
+		"bundledDependencies",
+	]) {
+		assert.ok(!(field in manifest), `Published package must not ship ${field}`);
+	}
 
 	assert.ok(!("os" in manifest), "Published package must not restrict OS installation");
 	const readme = readFileSync(join(installedPkgDir, "README.md"), "utf8");
