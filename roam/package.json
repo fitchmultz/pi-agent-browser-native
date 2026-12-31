@@ -1,6 +1,6 @@
 {
 	"name": "pi-agent-browser-native-roam",
-	"version": "0.9.100",
+	"version": "0.9.101",
 	"private": true,
 	"description": "Browser automation and web search tools with persistent shared sign-in profiles for Pi Roam.",
 	"keywords": [

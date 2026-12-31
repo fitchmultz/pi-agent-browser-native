@@ -2,8 +2,64 @@
 
 ## Unreleased
 
+## 0.9.101 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+
 - Shared browsers stay open when Pi temporarily cannot read who is using them. Cancelling a startup check no longer leaves a browser running. Durable sessions can reclaim an expired lock even if renewal was interrupted.
 - Saving browser settings replaces the file atomically, including when the configuration path is a symlink.
+
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.9.100 from 8327cc84f4c8d57109bd109e123a3993d603234f. Includes all changes since v0.9.98; the original release records remain unchanged.
+
+- Protect shared browser sessions and qualify releases under FitchHub v1.9 (#574) ([01da83b](https://github.com/fitchmultz/pi-agent-browser-native/commit/01da83b538ebbcc15eb7961670dcad1f319e3d80))
+
+### What's Changed
+
+- fix: harden replay safety, argv parsing, and vanished cwd handling by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/532
+- chore: migrate to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/534
+- feat: add Pi Durable and Pi Roam compatibility across Official and Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/535
+- feat(durable): adopt ExecutionEnv ShellExecOptions.stdin with Official 1.12.0 fallback by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/536
+- fix(durable): use caller watchdog timeout for ExecutionEnv stdin probe by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/537
+- refactor(durable): use AbortSignal.timeout with combineSignals in sharedStdinProbe by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/538
+- fix(durable): preflight machine capabilities before cross-machine browser cleanup by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/539
+- fix: end-to-end audit remediation across Pi, Durable, and Roam by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/541
+- fix: post-merge review follow-ups from #541 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/542
+- fix(roam): migrate shipped v1 settings stores safely by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/543
+- feat(roam): move agent_browser behind code mode while keeping web search direct by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/540
+- ci: qualify Node 26 instead of Node 24 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/544
+- refactor(roam): read recorded settings table through typed store by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/545
+- fix(browser): profile-scoped shared sockets, login-wall hints, and /browser-auth ergonomics by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/546
+- fix: eliminate CI launch-wrapper, apt-hang, and profile-lock flakes by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/547
+- feat(roam): fix first-snapshot settings read, add German i18n, and polish copy by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/549
+- fix(roam): declare plugin requires, browser prompt parity, search subject, and truncation details by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/550
+- Keep Code Mode search details and browser guidance by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/551
+- chore(test): remove redundant Roam plugin test assertions by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/552
+- fix: defer images in branch scans, fast-path unused shutdown, and bound shutdown locks by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/553
+- refactor: use native AbortSignal.timeout/any for shutdown budgets and align daemon close timeout by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/554
+- fix(portable): harden search providers, redaction, output formatting, and text bounds by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/556
+- fix(durable): harden engine lifecycle, process framing, result I/O, and abort handling by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/555
+- fix(portable): tighten config normalization, live-profile guards, secret syntax, and type contracts by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/558
+- fix(portable): harden argv parsing, bypass signatures, batch flags, and tool schemas by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/560
+- fix(process): harden direct browser launch, fresh-session probes, proxy redaction, and process identity by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/561
+- fix(browser-output): harden streaming spill, JSON document parsing, structured output, and execution state by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/559
+- fix(portable): harden logical-state reduction, approval parsing, tab-sync replay safety, and login-wall detection by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/562
+- fix(roam-runtime): harden plugin probes, server settings/migrations, worker lifecycle, and machine secrets by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/568
+- fix(tooling): harden doctor, packaging verification, build/prepare scripts, CI workflows, and test harnesses by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/564
+- fix(shared-browser): harden host reaping, CDP probes, watcher teardown, and abort propagation by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/557
+- fix(roam-ui): harden tool cards, settings drafts, responsive touch targets, and i18n formatting by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/567
+- fix(durable): harden session lifecycle, shared-host leases, lock recovery, markers, config, and search fallback by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/563
+- fix(extension): harden config writes, secret commands, CLI options, web search fallback, and shutdown budgets by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/565
+- refactor(extension): restore native exec for secret commands and remove shutdown grace race by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/569
+- fix(session): harden shared-session leases, tab markers, locks, managed registration, and logical ledger by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/566
+- chore(quality): align with Agentic Engineering Baseline v1.7 and Strict Oxlint/Oxfmt v6.3 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/570
+- chore(standards): adopt Agentic Engineering Baseline v1.8 and Strict Oxlint/Oxfmt v6.4 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/571
+- Fix workflow audit findings and repair shared automation by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/572
+- Stop Agent Browser search probes when Roam workers close (DOT-437) by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/573
+- Protect shared browser sessions and qualify releases under FitchHub v1.9 by @fitchmultz in https://github.com/fitchmultz/pi-agent-browser-native/pull/574
+
+**Full Changelog**: https://github.com/fitchmultz/pi-agent-browser-native/compare/v0.9.98...v0.9.101
 
 ## 0.9.100 - 2026-12-29
 
