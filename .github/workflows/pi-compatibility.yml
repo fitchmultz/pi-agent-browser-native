@@ -88,7 +88,7 @@ jobs:
   resolve:
     needs: scope
     if: ${{ !inputs.mac_worker && needs.scope.outputs.docs-only != 'true' }}
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@1ddd9902dece8414b1f954e0bfdeff0787ec2a38
     with:
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
@@ -305,7 +305,7 @@ jobs:
       actions: write
       contents: read
       statuses: read
-    uses: fitchmultz/.github/.github/workflows/macos-run.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@1ddd9902dece8414b1f954e0bfdeff0787ec2a38
     with:
       profile: macos-26
       # Carry the exact Official Pi installer identity through every runner route.
@@ -386,7 +386,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.mac_worker
     permissions:
       contents: read
-    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@479405e1c4a4b93b22fdbaf66b756481f2803fe1
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@1ddd9902dece8414b1f954e0bfdeff0787ec2a38
     with:
       sha: ${{ inputs.mac_sha }}
       profile: ${{ inputs.mac_profile }}
