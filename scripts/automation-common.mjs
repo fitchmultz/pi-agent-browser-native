@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 /** @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
-function isRecord(value) {
+export function isRecord(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
