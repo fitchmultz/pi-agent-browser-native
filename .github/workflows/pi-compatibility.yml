@@ -13,6 +13,26 @@ on:
         description: Exact maintained fork commit; blank resolves main
         type: string
         default: ""
+      mac_worker:
+        description: Run the dispatched macOS worker only
+        type: boolean
+        default: false
+      mac_sha:
+        description: Commit to test in the macOS worker
+        type: string
+        default: ""
+      mac_profile:
+        description: Runner profile for the macOS worker
+        type: string
+        default: ""
+      mac_suite:
+        description: Suite for the macOS worker
+        type: string
+        default: ""
+      mac_event:
+        description: Event that requested the macOS worker
+        type: string
+        default: ""
   workflow_call:
     inputs:
       official-version:
@@ -32,11 +52,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-compatibility-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: pi-compatibility-${{ inputs.mac_worker && format('worker-{0}-{1}-{2}', inputs.mac_sha, inputs.mac_profile, inputs.mac_suite) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !inputs.mac_worker }}
 
 jobs:
   scope:
+    if: ${{ !inputs.mac_worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -66,15 +87,15 @@ jobs:
 
   resolve:
     needs: scope
-    if: needs.scope.outputs.docs-only != 'true'
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@a89de505d7fa7fb1af1f5ed046cdda6ddd238180
+    if: ${{ !inputs.mac_worker && needs.scope.outputs.docs-only != 'true' }}
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
     with:
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
   official:
     needs: [scope, resolve]
-    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
+    if: ${{ !inputs.mac_worker && !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
     name: Official Pi / Node 26
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -127,7 +148,7 @@ jobs:
 
   fork-package:
     needs: [scope, resolve]
-    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' }}
+    if: ${{ !inputs.mac_worker && !cancelled() && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' }}
     name: Build resolved fork packages
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -216,7 +237,7 @@ jobs:
 
   fork:
     needs: [scope, resolve, fork-package]
-    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && needs.fork-package.result == 'success')) }}
+    if: ${{ !inputs.mac_worker && !cancelled() && (needs.scope.outputs.docs-only == 'true' || (needs.resolve.result == 'success' && needs.fork-package.result == 'success')) }}
     name: Fork Pi / Node 26
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -277,63 +298,54 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-  macos:
+  macos-suite:
     needs: [scope, resolve]
-    if: ${{ !cancelled() && (needs.scope.outputs.docs-only == 'true' || needs.resolve.result == 'success') }}
+    if: ${{ !inputs.mac_worker && needs.scope.outputs.docs-only != 'true' }}
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    with:
+      profile: macos-26
+      # Carry the exact Official Pi installer identity through every runner route.
+      suite: macos-smoke.${{ needs.resolve.outputs.official-version }}.${{ needs.resolve.outputs.official-installer-sha256 }}
+      workflow: pi-compatibility.yml
+      mode: hosted-first
+      timeout-minutes: 95
+
+  macos:
     name: macOS package smoke
-    runs-on: ${{ needs.scope.outputs.docs-only == 'true' && 'ubuntu-latest' || 'macos-latest' }}
-    timeout-minutes: 8
+    needs: [scope, resolve, macos-suite]
+    if: ${{ !inputs.mac_worker && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Skip macOS smoke on docs-only pull request
-        if: needs.scope.outputs.docs-only == 'true'
-        run: echo "Docs-only pull request; skipping macOS package smoke."
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.scope.outputs.docs-only != 'true'
-        with:
-          path: extension
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.scope.outputs.docs-only != 'true'
-        with:
-          repository: fitchmultz/.github
-          ref: ${{ needs.resolve.outputs.automation-ref }}
-          path: automation
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: needs.scope.outputs.docs-only != 'true'
-        with:
-          node-version: "26"
-          check-latest: true
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      - name: Use the package npm version
-        if: needs.scope.outputs.docs-only != 'true'
-        run: npm install --global --ignore-scripts --no-audit --no-fund "$(node -p 'require("./extension/package.json").packageManager')"
-      - name: Load the packed package in latest Pi
-        if: needs.scope.outputs.docs-only != 'true'
-        working-directory: extension
+      - name: Require the macOS smoke result for code changes
         env:
-          GH_TOKEN: ${{ github.token }}
-          OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
-          PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/macos-evidence
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          DOCS_ONLY: ${{ needs.scope.outputs.docs-only }}
+          RESOLVE_RESULT: ${{ needs.resolve.result }}
+          SUITE_RESULT: ${{ needs.macos-suite.result }}
+          SUITE_ROUTE: ${{ needs.macos-suite.outputs.route }}
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node scripts/ci-host-compat.mjs official smoke "$GITHUB_WORKSPACE/automation" "$OFFICIAL_VERSION"
-          git diff --exit-code
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && needs.scope.outputs.docs-only != 'true'
-        with:
-          name: macos-host
-          path: ${{ runner.temp }}/macos-evidence
-          if-no-files-found: warn
-          retention-days: 3
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "The scope job did not succeed (result: $SCOPE_RESULT); macOS smoke did not run." >&2
+            exit 1
+          elif [[ "$DOCS_ONLY" == "true" ]]; then
+            echo "Docs-only pull request; skipping macOS package smoke."
+          elif [[ "$RESOLVE_RESULT" != "success" ]]; then
+            echo "The resolve job did not succeed (result: $RESOLVE_RESULT); macOS smoke did not run." >&2
+            exit 1
+          elif [[ "$SUITE_RESULT" != "success" || -z "$SUITE_ROUTE" ]]; then
+            echo "No macOS execution route passed (suite result: $SUITE_RESULT)." >&2
+            exit 1
+          fi
 
   receipt:
     name: Qualification receipt
     needs: [scope, resolve, official, fork-package, fork, macos]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' && needs.official.result == 'success' && needs.fork.result == 'success' && needs.macos.result == 'success' }}
+    if: ${{ !inputs.mac_worker && !cancelled() && github.event_name == 'pull_request' && needs.scope.outputs.docs-only != 'true' && needs.resolve.result == 'success' && needs.official.result == 'success' && needs.fork.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -369,3 +381,14 @@ jobs:
           path: qualification-receipt.json
           if-no-files-found: error
           retention-days: 14
+
+  macos-worker:
+    if: github.event_name == 'workflow_dispatch' && inputs.mac_worker
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@6a5cf4bb8005666ec2d767a84d9eec3692c0ad43
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}

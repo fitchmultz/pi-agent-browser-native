@@ -92,7 +92,7 @@ jobs:
           export PATH="$tmp/shellcheck-v0.12.0:$PATH"
           shellcheck_bin="$(command -v shellcheck)"
           "$shellcheck_bin" --version >/dev/null
-          "$shellcheck_bin" scripts/check-size.sh
+          "$shellcheck_bin" scripts/check-size.sh scripts/ci-mac.sh
           shopt -s nullglob
           queued_workflow=.github/workflows/npm-version.yml
           unfiltered_workflows=()
